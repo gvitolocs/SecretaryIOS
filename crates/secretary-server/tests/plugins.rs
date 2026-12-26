@@ -170,8 +170,10 @@ async fn lucina(
         );
         return resp;
     }
-    // TC-C048: a screen's play path. The item picks which of the contract's answers
-    // come back, so one screen can stand in for 200, 400, 404, 409 and 415.
+    // TC-C048: a screen's play path. The item picks which of the contract's answers come back, so
+    // one screen can stand in for 200, 400, 404, 409 and 415. Since review 4 N1 it also stands in for
+    // what else can answer at that address: the layer *behind* a `lucina` screen, which has its own
+    // codes and statuses, and the ordinary shapes of any HTTP server — a page, no body, a redirect.
     if path.ends_with("/api/play") {
         let sent: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         let item = sent
@@ -179,20 +181,91 @@ async fn lucina(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        let (code, resp) = match item.as_str() {
+        let (code, answer) = match item.as_str() {
             "want400" => (
                 400u16,
-                json!({"ok": false, "error": "bad_request", "message": "plugin says no"}),
+                Some(json!({"ok": false, "error": "bad_request", "message": "plugin says no"})),
             ),
-            "want404" => (404, json!({"ok": false, "error": "not_found", "message": "no item"})),
-            "want409" => (409, json!({"ok": false, "error": "busy", "message": "busy"})),
+            "want404" => (
+                404,
+                Some(json!({"ok": false, "error": "not_found", "message": "no item"})),
+            ),
+            "want409" => (409, Some(json!({"ok": false, "error": "busy", "message": "busy"}))),
             "want415" => (
                 415,
-                json!({"ok": false, "error": "unsupported", "message": "cannot play"}),
+                Some(json!({"ok": false, "error": "unsupported", "message": "cannot play"})),
             ),
-            _ => (200, json!({"ok": true, "state": "playing", "item": item})),
+            // Verbatim what `lucina-server` answers for a plugin whose service is not running
+            // (`lucina-server/src/plugins.rs:334-341`), and for one that is not in its registry
+            // (`:539-545`) — the reviewer's common input, and the code this route's own relay uses.
+            "want-down" => (
+                503,
+                Some(json!({"ok": false, "error": "plugin_unavailable", "message": "the plugin service is not answering"})),
+            ),
+            "want-absent" => (
+                404,
+                Some(json!({"ok": false, "error": "plugin_not_found", "message": "no such plugin"})),
+            ),
+            // A body that is the contract's shape and not the contract's row: the code of a 409 at a
+            // 404, and a `200` that never says what state it is in.
+            "want-mismatch" => (
+                404,
+                Some(json!({"ok": false, "error": "busy", "message": "a 404 wearing a 409 code"})),
+            ),
+            "want-nostate" => (200, Some(json!({"ok": true, "item": item}))),
+            "want-redirect" => (302, Some(json!({"ok": true, "state": "playing", "item": item}))),
+            // The bodies that are not the contract's JSON, at the statuses they come with.
+            "want-empty" => (200, None),
+            "want-page" => (502, None),
+            "want-newline" => (502, None),
+            "want-huge" => (503, None),
+            "want-giant" => (503, None),
+            _ => (
+                200,
+                Some(json!({"ok": true, "state": "playing", "item": item})),
+            ),
         };
-        let mut out = (StatusCode::from_u16(code).unwrap(), Json(resp)).into_response();
+        let mut out = match answer {
+            Some(v) => (StatusCode::from_u16(code).unwrap(), Json(v)).into_response(),
+            // Not JSON at all, or a body with a line break in it, or one past any play answer: what
+            // whatever stands at that address may send instead.
+            None => {
+                let (ctype, text) = match item.as_str() {
+                    "want-empty" => ("application/json", Vec::new()),
+                    "want-newline" => (
+                        "application/json",
+                        b"{\"ok\": false, \"error\": \"plugin_unavailable\", \"message\": \"the service is down\nINFO secretary_server: FORGED-SCREEN-ENTRY\"}".to_vec(),
+                    ),
+                    "want-huge" => (
+                        "application/json",
+                        format!(
+                            "{{\"ok\": false, \"error\": \"plugin_unavailable\", \"message\": \"{}\"}}",
+                            "A".repeat(3000)
+                        )
+                        .into_bytes(),
+                    ),
+                    // Past the bound this route reads an answer to: not one body is ever held.
+                    "want-giant" => (
+                        "application/json",
+                        format!(
+                            "{{\"ok\": false, \"error\": \"plugin_unavailable\", \"message\": \"{}\"}}",
+                            "B".repeat(20 * 1024)
+                        )
+                        .into_bytes(),
+                    ),
+                    _ => (
+                        "text/html; charset=utf-8",
+                        b"<!doctype html><html><head><title>Bad Gateway</title></head><body>502</body></html>".to_vec(),
+                    ),
+                };
+                (
+                    StatusCode::from_u16(code).unwrap(),
+                    [(header::CONTENT_TYPE, ctype)],
+                    text,
+                )
+                    .into_response()
+            }
+        };
         // A cookie of the screen's own, which must not ride along on this route either.
         out.headers_mut().insert(
             HeaderName::from_static("set-cookie"),
@@ -1072,6 +1145,135 @@ async fn screens_play_passes_the_plugins_answers_through() {
     assert_eq!(h.play_calls(), 4, "each one was relayed");
 }
 
+/// N1: an `Ok` off the relay means only *an HTTP answer came back*, and whatever stands at the address
+/// the record holds answers there too — Lucina's own layer for a `lucina` screen, in its own codes and
+/// statuses, or any HTTP server, in no JSON at all. The play route passes on an answer only when it
+/// *is* one of the contract's rows; everything else is the contract's `502 screen_unreachable` with
+/// the contract's sentence, so an app written to the contract never meets a code it was not promised.
+/// The reviewer's input is `want-down`, which the layer behind a screen answers verbatim today.
+#[tokio::test]
+async fn only_a_contract_answer_passes_the_play_relay() {
+    // The subscriber goes in before the requests, so the lines they write are the ones read.
+    logs();
+    let h = harness(true).await;
+    // A screen of the record's own words, with no catalogue entry: nothing here is learned or refused
+    // before the relay, and every one of these requests reaches the address.
+    h.seed(&[rec(
+        "behind",
+        "lucina",
+        true,
+        &["play-media"],
+        &["video", "photo"],
+    )]);
+    for item in [
+        "want-down",
+        "want-absent",
+        "want-mismatch",
+        "want-nostate",
+        "want-redirect",
+        "want-page",
+        "want-empty",
+        "want-newline",
+        "want-huge",
+        "want-giant",
+    ] {
+        let (status, ans) = h
+            .play(
+                "behind",
+                json!({"kind": "video", "item": item, "scope": "films"}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{item}: {ans}");
+        assert_play_refusal(
+            &ans,
+            "screen_unreachable",
+            &format!("{item}: not one of the contract's answers"),
+        );
+        assert_eq!(
+            ans["message"], "the screen is not answering",
+            "{item}: not the contract's sentence: {ans}"
+        );
+        assert_names_no_internal_reason(
+            &ans,
+            &format!("{item}: an answer that is not the screen's was passed on"),
+        );
+    }
+    assert_eq!(h.play_calls(), 10, "the address was asked every time");
+
+    // N3, the answer side: the app has one fixed sentence, so the reason for each of these has to be
+    // where the owner reads it — one line per press carrying the status and the words that came back,
+    // bounded, and never a line the answer itself wrote. `want-newline` is an answer with a whole
+    // forged gateway entry in it, and `want-huge` three thousand characters of message.
+    let lines = unreachable_lines("behind");
+    assert_eq!(
+        lines.len(),
+        10,
+        "one reason per refusal above: {lines:?}"
+    );
+    for line in &lines {
+        assert_eq!(line.lines().count(), 1, "more than one line: {line}");
+        assert!(line.contains("screen=behind"), "{line}");
+        assert!(
+            line.contains("site=answer") || line.contains("site=big"),
+            "which failure this was is not said: {line}"
+        );
+        assert!(line.contains("status "), "{line}");
+    }
+    let joined = lines.join("\n");
+    assert!(
+        joined.contains("status 503") && joined.contains("plugin_unavailable"),
+        "the layer behind the screen is not named: {joined}"
+    );
+    assert!(
+        joined.contains("status 404") && joined.contains("plugin_not_found"),
+        "the absent plugin is not named: {joined}"
+    );
+    assert!(
+        joined.contains("status 302"),
+        "the redirect is not named: {joined}"
+    );
+    assert!(
+        joined.contains("status 200"),
+        "the answer with no state is not named: {joined}"
+    );
+    assert!(
+        joined.contains("site=big"),
+        "the answer past any play answer is not named: {joined}"
+    );
+    assert!(
+        !joined.contains(&"A".repeat(201)),
+        "a whole message was written out"
+    );
+    assert!(
+        !joined.contains("text/html") && !joined.contains("from-screen"),
+        "a header of the answer reached the log: {joined}"
+    );
+    assert!(
+        !log_text().contains("\nINFO secretary_server: FORGED-SCREEN-ENTRY"),
+        "an answer wrote an entry of the gateway's own log"
+    );
+
+    // And a row of the contract still passes, with its status and its words.
+    let (status, ans) = h
+        .play(
+            "behind",
+            json!({"kind": "video", "item": "want404", "scope": "films"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{ans}");
+    assert_eq!(ans["error"], "not_found", "the screen's own 404: {ans}");
+    assert_eq!(ans["message"], "no item", "{ans}");
+    let (status, ans) = h
+        .play(
+            "behind",
+            json!({"kind": "photo", "item": "mid-1", "scope": "gallery"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{ans}");
+    assert_eq!(ans["state"], "playing", "{ans}");
+    assert_eq!(h.play_calls(), 12, "and no answer above was asked twice");
+}
+
 #[tokio::test]
 async fn screens_play_refuses_a_bad_body_before_relay() {
     let h = harness(true).await;
@@ -1692,7 +1894,8 @@ async fn a_play_to_a_screen_at_an_address_the_guard_turns_down_is_screen_unreach
 /// where the owner actually reads it. The app gets one fixed sentence, so a cause logged below
 /// `info` is no cause at all: the deployed server emits `info` and above (`cli.rs`'s default filter
 /// is `secretary_server=info`), and so is this capture. One line per press, naming the screen, which
-/// of the relay's failures it was, and the code and words the relay used. The guard's own case is in
+/// of the relay's failures it was, and the code and words the relay used. The answer side of the rule
+/// is asserted in `only_a_contract_answer_passes_the_play_relay`, and the guard's in
 /// `a_play_to_a_screen_at_an_address_the_guard_turns_down_is_screen_unreachable`.
 #[tokio::test]
 async fn a_screen_unreachable_names_its_reason_in_the_log() {

@@ -124,7 +124,10 @@ const NOT_A_SCREEN: &str = "no screen with that id plays media";
 /// reads, a stored apiBase the guard turns down. `not_found`, `bad_request`, `busy` and
 /// `unsupported` are what the contract lets *the screen* answer with, so a screen that was never
 /// asked is never reported as having said them ([`never_reached_the_screen`]): the app hears the
-/// contract's `502 screen_unreachable`. Nor is it the refusals the device gate makes before a
+/// contract's `502 screen_unreachable`. Nor is it an answer of anything but the screen standing
+/// at that address — the layer behind it in its own codes, or any HTTP server's page and
+/// redirect: what is not one of the contract's rows is the same unreachable screen
+/// ([`is_screens_answer`]). Nor is it the refusals the device gate makes before a
 /// handler runs (`unauthorized`, `csrf`, `rate_limited`): those are what every `/v1/plugins` route
 /// answers with, nested, and this route cannot answer them in its own shape because they are not
 /// this route's to make. `owner_only` is: both handlers call [`owner_gate`] themselves, so they
@@ -1469,6 +1472,8 @@ async fn screens_list(
 /// None of them may leave this route as a code the contract gives to the screen — `not_found`
 /// among them, which an app reads as "that item is not here" and would report for every item,
 /// forever, about a TV that was never asked. They are the contract's screen that does not answer.
+/// What arrives as an `Ok` is not exempt from that rule: an `Ok` means only that something at the
+/// address answered, and [`is_screens_answer`] holds the answer to the same test.
 fn never_reached_the_screen(e: &ApiError) -> bool {
     matches!(
         e.code.as_str(),
@@ -1476,12 +1481,53 @@ fn never_reached_the_screen(e: &ApiError) -> bool {
     )
 }
 
+/// The refusals a screen may answer `POST /api/play` with, each with the status the contract pairs it
+/// with (`PLAY-ON-TV-CONTRACT.md:39-42`).
+const SCREEN_REFUSALS: &[(u16, &str)] = &[
+    (400, ERR_BAD_REQUEST),
+    (404, "not_found"),
+    (409, "busy"),
+    (415, ERR_UNSUPPORTED),
+];
+/// The two states a screen's `200` may name (`PLAY-ON-TV-CONTRACT.md:37`).
+const SCREEN_STATES: &[&str] = &["playing", "opening"];
+
+/// Is this one of the contract's answers? Status and body have to agree on a row together: `200` with
+/// `ok: true` and a state the contract names, or one of [`SCREEN_REFUSALS`] with `ok: false` and that
+/// row's own code. Everything else is somebody else standing at the stored address — Lucina's own
+/// `503 plugin_unavailable` and `404 plugin_not_found`, which `lucina-server` answers for a plugin
+/// that is down or gone; a redirect; a page; no body; a `200` that never says its state. None of them
+/// is a code an app written to the contract was promised, so none of them leaves this route as one.
+/// The body arrives buffered, and no longer than [`MAX_PLAY_BODY`].
+fn is_screens_answer(status: StatusCode, body: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let Some(fields) = value.as_object() else {
+        return false;
+    };
+    let ok = fields.get("ok").and_then(Value::as_bool);
+    if status == StatusCode::OK {
+        return ok == Some(true)
+            && fields
+                .get("state")
+                .and_then(Value::as_str)
+                .is_some_and(|s| SCREEN_STATES.contains(&s));
+    }
+    let code = fields.get("error").and_then(Value::as_str);
+    ok == Some(false)
+        && SCREEN_REFUSALS
+            .iter()
+            .any(|(s, c)| *s == status.as_u16() && code == Some(*c))
+}
+
 /// `POST /v1/screens/{id}/play`: validate the body against the table, refuse here
 /// anything that is not a screen or not a kind it plays, and otherwise relay it to
 /// the plugin's `play` API path through the `/v1/plugins/{id}/api/…` relay, so every
-/// guard of that relay applies. The screen's answer passes through with its status; a screen that
-/// does not answer is the contract's `502 screen_unreachable`, whose reason goes to the log
-/// ([`log_unreachable`]).
+/// guard of that relay applies. One of the contract's five answers passes through with its status and
+/// its words; anything else that answers at that address, and every failure of getting there, is the
+/// contract's `502 screen_unreachable` with its sentence ([`is_screens_answer`],
+/// [`never_reached_the_screen`]), whose reason goes to the log ([`log_unreachable`]).
 async fn screen_play(
     State(st): State<AppState>,
     Extension(ident): Extension<Identity>,
@@ -1587,7 +1633,40 @@ async fn screen_play(
     )
     .await;
     let resp = match relayed {
-        Ok(r) => r,
+        // An `Ok` off the relay means only that something at the stored address answered. What this
+        // route passes on is an answer a *screen* can give — one row of the contract, status and body
+        // together — and anything else is the contract's screen that did not answer.
+        Ok(r) => {
+            let (parts, body) = r.into_parts();
+            match axum::body::to_bytes(body, MAX_PLAY_BODY).await {
+                Ok(bytes) if is_screens_answer(parts.status, &bytes) => {
+                    Response::from_parts(parts, Body::from(bytes))
+                }
+                Ok(bytes) => {
+                    log_unreachable(
+                        screen,
+                        "answer",
+                        &format!(
+                            "status {} body {}",
+                            parts.status.as_u16(),
+                            String::from_utf8_lossy(&bytes)
+                        ),
+                    );
+                    screen_answer(StatusCode::BAD_GATEWAY, ERR_SCREEN_UNREACHABLE, SCREEN_QUIET)
+                }
+                Err(_) => {
+                    log_unreachable(
+                        screen,
+                        "big",
+                        &format!(
+                            "status {} body past {MAX_PLAY_BODY} bytes",
+                            parts.status.as_u16()
+                        ),
+                    );
+                    screen_answer(StatusCode::BAD_GATEWAY, ERR_SCREEN_UNREACHABLE, SCREEN_QUIET)
+                }
+            }
+        }
         // Only a screen that does not answer is the contract's unreachable screen, and
         // it says the contract's sentence, never a reason from inside the gateway.
         Err(e) if e.code == PLUGIN_UNAVAILABLE => {
@@ -2916,6 +2995,72 @@ mod tests {
             assert!(
                 !never_reached_the_screen(&e),
                 "{word} is nobody's to answer but the screen's"
+            );
+        }
+    }
+
+    /// N1, the table: exactly the contract's answers are a screen's answer, and nothing else. Every
+    /// row of `PLAY-ON-TV-CONTRACT.md:37-42` passes, status and body together; what the layer behind a
+    /// screen answers, and what any HTTP server answers, does not.
+    #[test]
+    fn only_the_contract_s_answers_are_a_screens_answer() {
+        let row = |status: u16, body: &str| {
+            is_screens_answer(StatusCode::from_u16(status).unwrap(), body.as_bytes())
+        };
+
+        // The five, as the contract writes them.
+        for (status, body) in [
+            (200, r#"{"ok": true, "state": "playing", "item": "m1"}"#),
+            (200, r#"{"ok": true, "state": "opening", "item": "m1"}"#),
+            (400, r#"{"ok": false, "error": "bad_request", "message": "not the table"}"#),
+            (404, r#"{"ok": false, "error": "not_found", "message": "no item"}"#),
+            (409, r#"{"ok": false, "error": "busy", "message": "playing something else"}"#),
+            (415, r#"{"ok": false, "error": "unsupported", "message": "not this file"}"#),
+        ] {
+            assert!(row(status, body), "the contract's own answer was refused: {status} {body}");
+        }
+
+        // Everything else. The first six are what `lucina-server` and this server's own machinery
+        // answer with, verbatim; the rest are the ordinary shapes of whatever else stands at a stored
+        // address. None of them is a word the apps were promised.
+        for (status, body) in [
+            (503, r#"{"ok": false, "error": "plugin_unavailable", "message": "the plugin service is not answering"}"#),
+            (404, r#"{"ok": false, "error": "plugin_not_found", "message": "no such plugin"}"#),
+            (400, r#"{"ok": false, "error": "plugin_path_unsafe", "message": "no"}"#),
+            (400, r#"{"ok": false, "error": "plugin_api_missing", "message": "no"}"#),
+            (503, r#"{"ok": false, "error": "lucina_not_configured", "message": "no"}"#),
+            (403, r#"{"ok": false, "error": "owner_only", "message": "no"}"#),
+            // A code of the contract at the wrong status, and a status of it with the wrong code.
+            (404, r#"{"ok": false, "error": "busy", "message": "a 404 wearing a 409"}"#),
+            (409, r#"{"ok": false, "error": "not_found", "message": "a 409 wearing a 404"}"#),
+            (400, r#"{"ok": true, "error": "bad_request", "message": "refused and ok"}"#),
+            (502, r#"{"ok": false, "error": "screen_unreachable", "message": "already this route's"}"#),
+            (500, r#"{"ok": false, "error": "internal", "message": "a gateway failure"}"#),
+            // A 200 that is not the contract's 200.
+            (200, r#"{"ok": true, "item": "m1"}"#),
+            (200, r#"{"ok": true, "state": "buffering"}"#),
+            (200, r#"{"ok": true, "state": 1}"#),
+            (200, r#"{"ok": true, "state": "PLAYING"}"#),
+            (200, r#"{"state": "playing"}"#),
+            (200, r#"{"ok": "true", "state": "playing"}"#),
+            (200, r#"{"ok": false, "state": "playing"}"#),
+            // Not the contract's flat object at all.
+            (200, ""),
+            (200, "[]"),
+            (200, "null"),
+            (200, r#"{"ok": true, "answer": {"state": "playing"}}"#),
+            (200, r#"{"error": {"code": "not_found"}}"#),
+            (200, "{\"ok\": true, \"state\": \"playing\""),
+            (502, "<!doctype html><html><body>502</body></html>"),
+            (404, "no such thing"),
+            // A redirect carrying the answer's own body: the contract has no row for it, and the
+            // relay follows none.
+            (302, r#"{"ok": true, "state": "playing", "item": "m1"}"#),
+            (204, ""),
+        ] {
+            assert!(
+                !row(status, body),
+                "not a screen's answer, and it would have reached the app: {status} {body}"
             );
         }
     }
