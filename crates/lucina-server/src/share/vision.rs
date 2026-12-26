@@ -1000,18 +1000,18 @@ fn names_a_personal_document(name: &str, ocr: &str) -> bool {
     PERSONAL_DOC_WORDS.iter().any(|w| says_a_word(&text, w))
 }
 
-/// A number that could be somebody's card, account or personal number: the shapes
-/// [`lucina_secrets::redact`] does not know (it only knows token shapes and `password=…`), so a picture of
-/// a card or a bank line used to reach the cloud.
+/// A number that could be somebody's card, account or personal number, and a token that could be their
+/// account: the shapes [`lucina_secrets::redact`] does not know (it only knows token shapes and `password=…`),
+/// so a picture of a card or a bank line used to reach the cloud.
 ///
-/// The rule is a shape and not an identity. No checksum is asked, because a checksum can only tell one
+/// The rules are shapes and not identities. No checksum is asked, because a checksum can only tell one
 /// printed number from another and every ordinary number is the shape of one of these: with nine digits to
 /// work on, a card, an account, a personal number, a phone number, a timestamp and an order id are the
 /// same text. All of them stay on this machine. A picture kept here by mistake costs the owner a slower
 /// answer and nothing else, and a picture read in the cloud cannot be taken back.
 fn holds_account_data(ocr: &str) -> bool {
     let folded = fold_text(ocr);
-    a_long_number_is_printed(&folded) || iban_number(ocr)
+    a_long_number_is_printed(&folded) || an_account_shape_is_printed(&folded)
 }
 
 /// The separators that may stand between two digits of one printed number, and nothing else: any
@@ -1076,58 +1076,35 @@ fn decimal_value(c: char) -> Option<u32> {
     Some(back % 10)
 }
 
-/// An IBAN: the country's two letters, its two check digits and the account, and the whole thing read
-/// as one number leaves remainder 1 modulo 97 (ISO 13616's own check). A token shaped like one — a
-/// tracking number, an SKU, a coupon code, the `PA01…` format code of an Italian electronic invoice —
-/// almost never does.
+/// Rule 2 of the picture gate: the shape an account number is printed in. Two letters, two digits and ten
+/// or more letters or digits after them — a country's code and its check digits and whatever the bank puts
+/// in the account part — read across the same separators and in whichever case the paper chose, since a
+/// statement groups the number in fours and wraps it over a line and a form field prints it lower case.
+/// What stands before or after it decides nothing: an invoice prints a purchase-order or article code of the
+/// very same shape one line above the account, and a rule that anchored on it lost the account.
 ///
-/// A statement prints the number in the groups of four a bank writes it in, and letters are letters in
-/// whichever case the paper chose, so the shape is read case-insensitively with a printed break allowed
-/// between its groups: `IBAN DE89 3704 0044 0532 0130 00` is the same account as the same twenty-two
-/// characters unbroken. A region that runs on past the number into the next word is cut at the groups.
-fn iban_number(ocr: &str) -> bool {
-    static IBAN: OnceLock<Regex> = OnceLock::new();
-    let iban = IBAN.get_or_init(|| {
-        Regex::new(r"(?i)\b[a-z]{2}[0-9]{2}(?:[ \t./-]*[a-z0-9]+)*").expect("iban regex")
+/// The ISO 13616 remainder that used to confirm the shape is gone with the others, so an SKU, a coupon code,
+/// a tracking number or an invoice format code of fourteen characters or more is kept here too. That is the
+/// cost of not asking a number what it is, and it is paid in the direction where a wrong answer costs a
+/// slower reply rather than a picture.
+fn an_account_shape_is_printed(folded: &str) -> bool {
+    static SHAPE: OnceLock<Regex> = OnceLock::new();
+    let shape = SHAPE.get_or_init(|| {
+        Regex::new(&format!(
+            r"[a-z]{{2}}[0-9]{{2}}(?:{seps}{{0,4}}[a-z0-9]+)*",
+            seps = NUMBER_SEPARATORS
+        ))
+        .expect("account shape regex")
     });
-    let folded = fold_text(ocr);
-    iban.find_iter(&folded).any(|m| is_an_iban(m.as_str()))
-}
-
-/// One printed region, as the account number it may be. Its spacing goes, leaving the characters ISO
-/// 13616 computes over; what is left must be an IBAN's length, and every length the region ends at — a
-/// printed group's end, since that is where the number stops and the next word begins — is tried against
-/// the check. The same region is therefore read both whole and short, and a wrong check digit answers for
-/// all of its lengths the way it does for one: this is not an account number.
-fn is_an_iban(region: &str) -> bool {
-    let alnum: Vec<char> = region.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    let mut ends = Vec::new();
-    let mut seen = 0;
-    for group in region.split(|c: char| !c.is_ascii_alphanumeric()) {
-        seen += group.chars().filter(|c| c.is_ascii_alphanumeric()).count();
-        ends.push(seen);
-    }
-    ends.iter().any(|&len| {
-        (15..=34).contains(&len) && passes_iban_check(&alnum[..len].iter().collect::<String>())
+    // The shortest country code and its check digits (4) plus the ten characters of an account part.
+    const AN_ACCOUNT: usize = 14;
+    shape.find_iter(folded).any(|m| {
+        m.as_str()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .count()
+            >= AN_ACCOUNT
     })
-}
-
-/// ISO 13616's own check over the characters of one candidate, spacing and case removed.
-fn passes_iban_check(candidate: &str) -> bool {
-    let mut remainder: u32 = 0;
-    // Move the four leading characters to the end, letters to their two digits (A=10 … Z=35), and read
-    // the result as one decimal number; the digits are fed in one at a time so it never overflows.
-    let moved = candidate
-        .chars()
-        .skip(4)
-        .chain(candidate.chars().take(4))
-        .filter(|c| c.is_ascii_alphanumeric());
-    for c in moved {
-        for digit in c.to_digit(36).unwrap_or(0).to_string().chars() {
-            remainder = (remainder * 10 + digit.to_digit(10).unwrap_or(0)) % 97;
-        }
-    }
-    remainder == 1
 }
 
 /// How long a failed picture reader is left alone (finding 4). Long enough that the rest of a share's
@@ -2678,9 +2655,9 @@ mod picture_tests {
         app_with_qoder, cli_line, fake_cli, kept, local_reader, marker_line, picture, QODER_ANSWER,
     };
     use super::{
-        a_long_number_is_printed, asks_to_keep_it, choose_reader, close_marker, decimal_value,
-        fold_text, holds_account_data, iban_number, in_a_secret_tree, names_a_personal_document,
-        names_an_identity_paper, passes_iban_check, pictures_are_down, privacy, read_picture,
+        a_long_number_is_printed, an_account_shape_is_printed, asks_to_keep_it, choose_reader,
+        close_marker, decimal_value, fold_text, holds_account_data, in_a_secret_tree,
+        names_a_personal_document, names_an_identity_paper, pictures_are_down, privacy, read_picture,
         split_qoder, PrivatePicture, Reader, ShareTiming, PICTURES_DOWN_FOR, PRIVACY_FAULT, PROMPT,
     };
     use crate::AppState;
@@ -3732,6 +3709,49 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         }
     }
 
+    /// What the two shapes leave to the cloud reader, which is the whole point of the switch: a picture
+    /// whose text is plainly harmless. Each row here goes out because of the length of its numbers, not
+    /// because a rule recognised what they are — a caption's year and price are four digits and three, a
+    /// street sign's house number and postal code are six, a chat's two timestamps are four each, because
+    /// a `%`, a word or a bullet is what stands between them and a word is not a separator.
+    #[test]
+    fn a_picture_whose_text_is_plainly_harmless_still_goes_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = app_with_qoder(
+            &dir,
+            Path::new("/bin/false"),
+            "http://127.0.0.1:1",
+            true,
+            20,
+        );
+        let source = Path::new("/home/nez/photos/x.png");
+        let pictures = [
+            // A photo caption: the year and the price, seven digits in all, and no account shape.
+            ("foto.png", "Sommerhus 2024 — 350 kr"),
+            // A street sign: a house number and a postal code, six digits, with a word between them.
+            ("street.png", "Vesterbrogade 63, 1620 København V"),
+            // A short chat screenshot: two times of four digits each.
+            ("chat.png", "12:05 Hej! 12:31 Hvad laver du?"),
+            // A chart: single digits for four quarters, each behind a percent sign and a label.
+            ("chart.png", "Q1 4% · Q2 7% · Q3 6% · Q4 9%"),
+            // A menu: three prices, every one of them cut off from the next by the dish's name.
+            ("menu.png", "Pizza Margherita 8,50 · Pasta 9,00 · Vin 12,00"),
+        ];
+        for (name, text) in pictures {
+            assert!(
+                !holds_account_data(text),
+                "{name}: {text} holds a number this rule counts"
+            );
+            let choice = choose_reader(&st, source, "", name, text, true, true);
+            assert_eq!(
+                choice.reader,
+                Reader::Qoder,
+                "{name}: {text} stayed home for {}",
+                choice.reason
+            );
+        }
+    }
+
     /// The fourth review's eighth finding, first half: Unicode stacks fifty consecutive digit code points
     /// in the mathematical alphanumerics — bold, double-struck, italic, bold italic, sans-serif and
     /// monospace shapes, ten each — which is how a code chart, a textbook and a monospaced terminal print a
@@ -3902,11 +3922,10 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             mega.as_str(),
         ];
         for text in texts {
-            let _ = fold_text(text);
-            let _ = a_long_number_is_printed(&fold_text(text));
-            let _ = iban_number(text);
+            let folded = fold_text(text);
+            let _ = a_long_number_is_printed(&folded);
+            let _ = an_account_shape_is_printed(&folded);
             let _ = holds_account_data(text);
-            let _ = passes_iban_check(text);
         }
     }
 
@@ -4317,14 +4336,16 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         }
     }
 
-    /// The fourth review's second finding: an IBAN was read as one unbroken run of capital letters and
-    /// digits, and nothing on earth prints an account that way. A statement writes it in the groups of
-    /// four its bank uses, a form prints it in lower case, and a letter puts the word `IBAN` in front of
-    /// it and a sentence after — every one of those went out to the cloud reader. The shape is read
-    /// case-insensitively across the printed groups now, and each group's end is a candidate length for
-    /// the mod-97 check.
+    /// The fourth review's second finding and the fifth review's first and second ones together. An account
+    /// number was read by its shape *and* its ISO 13616 remainder, and the shape was only half a shape: the
+    /// separator class stopped at a space, a dot, a slash and a hyphen-minus, so a page that wrapped the
+    /// number over a line or printed it with non-breaking spaces between its groups gave up, and any earlier
+    /// token of the same shape — a purchase-order or article code, which is exactly what stands next to an
+    /// IBAN on an invoice — was glued in front of it and shifted every printed group end off the account.
+    /// What the gate asks now is the shape alone: two letters, two digits and ten or more letters or digits
+    /// after them, across the separators a layout writes, in any case, whatever stands before or after.
     #[test]
-    fn an_iban_is_read_in_the_groups_and_the_case_its_bank_prints() {
+    fn an_account_is_read_in_the_shape_the_page_prints_it_in() {
         let dir = tempfile::tempdir().unwrap();
         let st = app_with_qoder(
             &dir,
@@ -4334,12 +4355,12 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             20,
         );
         let accounts = [
-            // The reviewer's four rows.
+            // The rows the last round gained: grouped in fours, unbroken, lower case, a label before it
+            // and the rest of the page after it.
             "IBAN DE89 3704 0044 0532 0130 00",
             "IBAN GB82 WEST 1234 5698 7654 32",
             "IBAN NL91 ABNA 0417 1643 00",
             "iban: de89370400440532013000",
-            // Grouped and unbroken, in each of seven countries' shapes.
             "IBAN FR14 2004 1010 0505 0001 3M02 606",
             "IBAN IT60 X054 2811 1010 0000 0123 456",
             "IBAN DK50 0040 0440 1162 43",
@@ -4347,15 +4368,29 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             "FR1420041010050500013M02606",
             "it60x0542811101000000123456",
             "dk50 0040 0440 1162 43",
-            // A label before it and the rest of the page after it, in mixed case.
             "Vores konto: Dk50 0040 0440 1162 43 — overførsel inden for 2 dage",
             "Contact us on gb82west12345698765432 for the transfer",
             "Your reference NL91 ABNA 0417 1643 00 is on file",
             "Bic SBISNOIT, IBAN IT60X0542811101000000123456",
+            // Finding 1: the groups a wrapped line and a justified column break apart, each of them
+            // fifteen characters and so carrying no window long enough for the card rule to rescue.
+            "Med venlig hilsen\nPeter\nIBAN NO74 5512\n3456 789",
+            "IBAN DK09 8899\n1122 3344 55",
+            "IBAN NO74\u{a0}5512\u{a0}3456\u{a0}789",
+            "IBAN DE89 3704 0044 0532\n0130 00",
+            // Finding 2: another token of the same shape standing before the account.
+            "Ref AB12 IBAN NO74 5512 3456 789",
+            "Facture AB12 / IBAN FR31 1004 3210 00A5 0500 013B",
+            "Konto AB12 IBAN DE89 3704 0044 0532 0130 00",
+            // The shape on its own, with no long run of digits in it at all: an article code, a coupon, a
+            // reference — fourteen characters or more of letters and digits, which is what an account part
+            // is, and which no rule can tell apart from an SKU.
+            "Kupong AB12CD34EF56GH78",
+            "Varenummer DE89XXYYZZQQWW",
+            "Ref AB12\nCD34 EF56 GH78",
         ];
         for text in accounts {
-            assert!(iban_number(text), "{text} is an IBAN");
-            assert!(holds_account_data(text), "{text} is an IBAN");
+            assert!(holds_account_data(text), "{text} is an account number");
             let choice = choose_reader(
                 &st,
                 Path::new("/home/nez/photos/x.png"),
@@ -4367,14 +4402,21 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             );
             assert_eq!(choice.reader, Reader::Local, "{text} went out to the cloud");
         }
-        // The same groups with a wrong check digit are no account number, and an IBAN-shaped token that
-        // fails the check is still the tracking number it is.
+        // The rows the remainder used to release: a wrong check digit, and an IBAN-shaped tracking number.
+        // Nothing is left that could tell them from an account, so they are kept with the accounts — the
+        // direction the rule chooses, and a change from what these rows asserted until now.
         for text in [
             "IBAN DE89 3704 0044 0532 0130 01",
             "iban nl91 abna 0417 1643 01",
             "Sporforsendelse TR1234567890123456",
+            "Codice 0010012345678901234",
         ] {
-            assert!(!iban_number(text), "{text} is no IBAN");
+            assert!(holds_account_data(text), "{text} is kept as an account number");
+        }
+        // Shorter than an account, and the shape is not there: a code of eight characters, and the price
+        // and the reference an ordinary page prints between them.
+        for text in ["Ref AB12CD", "Netto 12.50", "Order 1234 AB"] {
+            assert!(!holds_account_data(text), "{text} is no account number");
         }
     }
 
