@@ -1098,12 +1098,21 @@ fn passes_iban_check(candidate: &str) -> bool {
     remainder == 1
 }
 
-/// A Danish personal number, in the form a paper prints it: six birth digits, a separator, four serial
-/// digits — and the six are a date that happened. A bare ten-digit run is a Unix timestamp or a phone
-/// number and is not kept for looking like one.
+/// A Danish or Norwegian personal number, in the form a paper prints it: six birth digits, a separator,
+/// four serial digits — and the six are a date that happened. A bare ten-digit run is a Unix timestamp or
+/// a phone number and is not kept for looking like one. The registers print the date itself out
+/// (`12.07.90 1234`), so that shape is read too, and a dot or a slash separates the halves as well as a
+/// dash or a space: the card class reads both, and a number is not less a personal number for the
+/// punctuation its register chose.
 fn personal_number(ocr: &str) -> bool {
     static CPR: OnceLock<Regex> = OnceLock::new();
-    let cpr = CPR.get_or_init(|| Regex::new(r"\b[0-9]{6}[-\s][0-9]{4}\b").expect("cpr regex"));
+    let cpr = CPR.get_or_init(|| {
+        let shape = concat!(
+            r"\b[0-9]{6}[-\s./]+[0-9]{4}\b",
+            r"|\b[0-9]{2}[./][0-9]{2}[./][0-9]{2}[-\s./]+[0-9]{4}\b",
+        );
+        Regex::new(shape).expect("cpr regex")
+    });
     let folded = as_ascii_digits(ocr);
     // The whole match, read by characters: a number a picture printed in another script's numerals
     // holds characters of more than one byte, and a slice by byte offset into it is a panic.
@@ -4004,6 +4013,49 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
                 Reader::Local,
                 "{text:?} went out to the cloud"
             );
+        }
+    }
+
+    /// The fourth review's fourth finding: a personal number was read with a dash or a space between its
+    /// halves, and the registers print a dot and a slash too — the Norwegian form writes the date itself
+    /// out, `12.07.90 1234`. The card class had gained both separators in this very round and this one did
+    /// not, so a dotted personal number was read as less of a number than a dotted card.
+    #[test]
+    fn a_personal_number_in_the_separators_a_register_prints_is_still_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = app_with_qoder(
+            &dir,
+            Path::new("/bin/false"),
+            "http://127.0.0.1:1",
+            true,
+            20,
+        );
+        for text in [
+            "120790.1234",
+            "120790/1234",
+            "12.07.90 1234",
+            "12.07.90-1234",
+            "Personnummer 12.07.90/1234",
+            "12/07/90 1234",
+            "fødselsnummer 120790 . 1234",
+        ] {
+            assert!(personal_number(text), "{text} is a personal number");
+            assert!(holds_account_data(text), "{text} is a personal number");
+            let choice = choose_reader(
+                &st,
+                Path::new("/home/nez/photos/x.png"),
+                "",
+                "id-kort.png",
+                text,
+                true,
+                true,
+            );
+            assert_eq!(choice.reader, Reader::Local, "{text} went out to the cloud");
+        }
+        // The dot is a separator, not a licence: the six digits still have to be a date that happened, and
+        // an amount or an invoice number written with dots stays released.
+        for text in ["139999.1234", "12.13.90 1234", "Netto 12.50", "Fattura 2026.0001234567"] {
+            assert!(!personal_number(text), "{text} is no personal number");
         }
     }
 
