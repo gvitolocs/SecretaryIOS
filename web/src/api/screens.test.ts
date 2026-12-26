@@ -170,7 +170,9 @@ describe("asking a screen to play", () => {
     [409, { ok: false, error: "busy", message: "a call is on screen" }, "busy"],
     [415, { ok: false, error: "unsupported", message: "no HEIC here" }, "unsupported"],
     [502, { ok: false, error: "screen_unreachable", message: "connection refused" }, "screen_unreachable"],
-    // An id that is not a screen: the gateway's own 404, with no error named in it. The screen is gone, not the film.
+    // An id that is not a screen: the gateway's own 404, which names `not_a_screen`. The screen is gone, not the film.
+    [404, { ok: false, error: "not_a_screen", message: "no such plugin" }, "screen_unreachable"],
+    // …and the same answer from a gateway that names nothing at all: still not the screen's own "the film is missing".
     [404, { ok: false, message: "Not found." }, "screen_unreachable"],
   ] as const) {
     it(`keeps the contract's ${error} for a ${status}`, async () => {
@@ -178,6 +180,21 @@ describe("asking a screen to play", () => {
       expect(await playOnScreen("plug_chromecast", REQ)).toMatchObject({ ok: false, error });
     });
   }
+
+  // The two 404s of the contract are different questions (finding 6, pinned from both sides by N3): the gateway names
+  // its `not_a_screen`, and only the screen's own `not_found` may say the item is missing. The words around the code
+  // are asked nothing — the same message in both answers must not move the line the owner reads.
+  it("tells the gateway's not_a_screen from the screen's own not_found", async () => {
+    const line = (n: ReturnType<typeof noticeFor>) => t(n.key, n.params);
+    gateway({ ok: false, error: "not_a_screen", message: "no such item" }, 404);
+    const gone = await playOnScreen("plug_chromecast", REQ);
+    expect(gone).toMatchObject({ ok: false, error: "screen_unreachable" });
+    expect(line(noticeFor(gone, "Living Room TV"))).toBe("The screen did not answer.");
+    gateway({ ok: false, error: "not_found", message: "no such item" }, 404);
+    const missing = await playOnScreen("plug_chromecast", REQ);
+    expect(missing).toMatchObject({ ok: false, error: "not_found" });
+    expect(line(noticeFor(missing, "Living Room TV"))).toBe("The screen can't find it.");
+  });
 
   it("is unreachable when nothing answers at all", async () => {
     stubFetch(() => {

@@ -4,7 +4,7 @@
 //
 // GET  /v1/screens              -> {screens: [{id, name, icon, plays, online}]}
 // POST /v1/screens/{id}/play    -> the screen's answer, passed through with its status; 502 when it does not answer,
-//                                  404 for an id that is not a screen.
+//                                  404 named not_a_screen for an id that is not a screen.
 //
 // The list is read once and kept for the session: a page with thirty films asks once. Coming back to the app
 // refreshes it, so a TV that woke up or went away shows as it is before the owner presses anything.
@@ -39,6 +39,11 @@ export interface PlayRequest {
 
 /** What can go wrong: the contract's answers, plus ours when nothing answered at all. */
 export type PlayError = "bad_request" | "not_found" | "busy" | "unsupported" | "screen_unreachable";
+
+/** The code the gateway names for an id that is not a screen (`POST /v1/screens/{id}/play`, PLAY-ON-TV-CONTRACT.md).
+ *  That answer is read from this code and from nothing else in the body: an unnamed 404, or a code that is not one of
+ *  the contract's, is never the screen's own "the item is not there". */
+const NOT_A_SCREEN = "not_a_screen";
 
 export type PlayResult =
   | { ok: true; state: "playing" | "opening"; item: string }
@@ -171,8 +176,11 @@ function failureOf(err: FailureSource): { error: PlayError } {
   const named = (err.body as { error?: unknown } | undefined)?.error;
   const code = typeof named === "string" && named ? named : err.code;
   if (code === "bad_request") return { error: "bad_request" };
-  // A 404 that names the item (the screen's own) is "not there"; a bare 404 is the gateway's "that id is not a
-  // screen" — the screen itself is gone, so it reads as unreachable, never as "the film cannot be found".
+  // The gateway's "that id is not a screen" answers 404 with this code of the contract: the screen itself is gone, so
+  // it reads as one that did not answer. This word, and not a sentence of the body, is what tells the two 404s apart.
+  if (code === NOT_A_SCREEN) return { error: "screen_unreachable" };
+  // Only the screen's own `not_found` may say the item is missing; a 404 naming no code of the contract is not an
+  // answer from a screen at all, so it gets the same neutral line as the one above.
   if (code === "not_found") return { error: "not_found" };
   if (code === "busy" || err.status === 409) return { error: "busy" };
   if (code === "unsupported" || err.status === 415) return { error: "unsupported" };
