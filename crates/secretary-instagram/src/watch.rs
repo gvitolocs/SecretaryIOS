@@ -531,16 +531,25 @@ impl WatchStore {
         g.notices.clone()
     }
 
-    /// Drop a notice that was delivered, and any that are too old to matter.
+    /// Drop a notice that was delivered, and any that are too old to matter. The file moves only when
+    /// one actually left the queue: `flush_notices` calls this for every notice it looks at, once per
+    /// warmer pass, and `watch.json` is the owner's list (TC-C052, N4).
     pub fn settle_notice(&self, key: &str, now: i64) {
-        self.with(|s| {
+        self.with_if_changed(|s| {
+            let before = s.notices.len();
             s.notices
-                .retain(|n| n.key != key && now - n.at < NOTICE_MAX_AGE_SECS)
+                .retain(|n| n.key != key && now - n.at < NOTICE_MAX_AGE_SECS);
+            ((), s.notices.len() != before)
         });
     }
 
+    /// The same for the notices that aged out on their own (TC-C052, N4).
     pub fn drop_old_notices(&self, now: i64) {
-        self.with(|s| s.notices.retain(|n| now - n.at < NOTICE_MAX_AGE_SECS));
+        self.with_if_changed(|s| {
+            let before = s.notices.len();
+            s.notices.retain(|n| now - n.at < NOTICE_MAX_AGE_SECS);
+            ((), s.notices.len() != before)
+        });
     }
 
     pub fn badges(&self) -> (usize, BTreeMap<String, usize>) {

@@ -527,6 +527,42 @@ async fn a_restart_during_an_outage_does_not_claim_a_recovery() {
     assert_eq!(svc.watch.notices().len(), 1, "the stretch is not told twice across a restart");
 }
 
+/// A whole warmer pass, once the backend has said its piece: it folds the same state in, has nothing
+/// to send and drops nothing, so the file the owner's list lives in keeps its inode instead of being
+/// durably rewritten every ≤30 s (TC-C052, N4 — the finding 9 fix stopped at `note_backend`).
+#[tokio::test]
+async fn a_quiet_warmer_pass_writes_no_watch_file() {
+    use std::os::unix::fs::MetadataExt;
+    let e = env().await;
+    mount_notify(&e).await;
+    let svc = &e.st.service;
+    let p = e.dir.path().join("state").join("watch.json");
+    // A stretch the owner is owed a notice for: this pass queues it, sends it and settles it, and each
+    // of those is a real change to the file.
+    let since = chrono::Utc::now().timestamp() - 700;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/wait/stories"))
+        .respond_with(
+            ResponseTemplate::new(503).set_body_json(json!({"state": "needs_account_check", "since": since})),
+        )
+        .mount(&e.server)
+        .await;
+    assert_eq!(stories(&e, "wait").await.status, StatusCode::BAD_GATEWAY);
+    svc.watch_tick().await;
+    assert_eq!(notified(&e).await.len(), 1, "the notice went out");
+    assert_eq!(svc.watch.notices().len(), 0, "and settled");
+    let ino = std::fs::metadata(&p).unwrap().ino();
+    // The passes that follow change nothing: the same state folded in, an empty queue to drop from.
+    for _ in 0..3 {
+        svc.watch_tick().await;
+    }
+    assert_eq!(
+        std::fs::metadata(&p).unwrap().ino(),
+        ino,
+        "a pass that changes nothing writes no watch.json (N4)"
+    );
+}
+
 /// A `/health` that reports its problem with a non-2xx status is honoured: the service keeps holding
 /// requests instead of sending one real API call every minute at a backend that asked for a check
 /// (finding 5).
