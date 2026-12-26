@@ -1,12 +1,11 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{bail, Context};
 use base64::Engine;
-use regex::Regex;
 use serde_json::{json, Value};
 use tokio::process::{Child, Command};
 use tokio::sync::Notify;
@@ -661,11 +660,8 @@ fn privacy(
     {
         return Some("its text holds a credential");
     }
-    if holds_account_data(ocr) {
-        return Some("its text holds an account number");
-    }
-    if is_a_page_of_text(ocr) {
-        return Some("its text is a page of a document");
+    if carries_more_than_a_caption(ocr) {
+        return Some("its text is more than a caption");
     }
     if lucina_secrets::otp::mask_otps(ocr).as_ref() != ocr {
         return Some("its text holds a one-time code");
@@ -1024,54 +1020,57 @@ fn names_a_personal_document(name: &str, ocr: &str) -> bool {
     PERSONAL_DOC_WORDS.iter().any(|w| says_a_word(&text, w))
 }
 
-/// A number that could be somebody's card, account or personal number, and a token that could be their
-/// account: the shapes [`lucina_secrets::redact`] does not know (it only knows token shapes and `password=…`),
-/// so a picture of a card or a bank line used to reach the cloud.
+/// Whether the text of a picture is more than a caption could be: the gate's three counts, over the folded
+/// text (digits of every script written as ASCII, letters lowercased without their diacritics).
 ///
-/// The rules are shapes and not identities. No checksum is asked, because a checksum can only tell one
-/// printed number from another and every ordinary number is the shape of one of these: with nine digits to
-/// work on, a card, an account, a personal number, a phone number, a timestamp and an order id are the
-/// same text. All of them stay on this machine. A picture kept here by mistake costs the owner a slower
-/// answer and nothing else, and a picture read in the cloud cannot be taken back.
-fn holds_account_data(ocr: &str) -> bool {
+/// Round 5 matched shapes instead — a run of nine digits that belong together, a two-letter head with
+/// fourteen characters after it — and every shape is a set of holes: the same personal number printed with
+/// a `+` between its halves, an identifier whose letters do not come first, a page written by a script that
+/// puts no space between its words, and the review found each one of them out. A count cannot be evaded by
+/// how a paper prints. Nothing here asks what a number *is*: no checksum, no country code, no remainder.
+/// Six digits is too few to tell a card from an order id, and a picture kept on this machine over that
+/// difference costs the owner a slower answer and nothing else, while a picture read in the cloud cannot be
+/// taken back.
+fn carries_more_than_a_caption(ocr: &str) -> bool {
+    // Six digits is a personal number, a card's first half, a receipt's line of prices. Sixty letters is a
+    // paragraph, and a paragraph is a page of something, whatever language it is written in and whether or
+    // not that language separates its words with spaces.
+    const SIX_DIGITS: usize = 6;
+    const SIXTY_LETTERS: usize = 60;
     let folded = fold_text(ocr);
-    a_long_number_is_printed(&folded) || an_account_shape_is_printed(&folded)
+    let mut digits: usize = 0;
+    let mut letters: usize = 0;
+    for c in folded.chars() {
+        if c.is_ascii_digit() {
+            digits += 1;
+        } else if c.is_alphabetic() {
+            letters += 1;
+        }
+    }
+    digits >= SIX_DIGITS || letters >= SIXTY_LETTERS || a_mixed_token_is_printed(&folded)
 }
 
-/// The separators that may stand between two digits of one printed number, and nothing else: any
-/// whitespace — the ordinary one, the non-breaking, narrow and figure spaces a table and a word processor
-/// write, a tab, a line break — a dot, a slash, a colon, a comma, a dash (every dash-like mark folds to
-/// one, including the non-breaking hyphen whose only job is to stop a group wrapping and the soft hyphen a
-/// page holds without showing it), the fraction slash, and the zero-width marks a layout leaves inside a
-/// number. A word between two digits is the sign that they are two numbers.
-const NUMBER_SEPARATORS: &str = r"[\s.,:/\u{200b}\u{2044}\u{2060}-]";
-
-/// Rule 1 of the picture gate: nine or more digits that belong together. Below it the ordinary print of a
-/// picture stays releasable — a year, a price, a time, a date, a small chart — and at it the number is long
-/// enough to be an account, a card, a personal number or a phone number, which is all the gate needs to
-/// know. Up to four separators join what a page wrote apart: the groups of four a bank prints, a wrapped
-/// line, a padded column.
-fn a_long_number_is_printed(folded: &str) -> bool {
-    static RUN: OnceLock<Regex> = OnceLock::new();
-    let run = RUN.get_or_init(|| {
-        // The first digit and eight more, each of them behind up to four separators.
-        Regex::new(&format!(
-            r"[0-9](?:{seps}{{0,4}}[0-9]){{8,}}",
-            seps = NUMBER_SEPARATORS
-        ))
-        .expect("digit run regex")
-    });
-    run.is_match(folded)
-}
-
-/// Rule 3 of the picture gate: a page of words. More than sixty of them is not a caption, a receipt or a
-/// screen a person glanced at — it is a document photographed a page at a time, a contract, a letter from a
-/// clinic, a bank's terms — and the pictures this switch exists to speed up do not hold sixty words.
-/// Nothing here asks what the page is about: length is the whole of the rule, and a page read on this
-/// machine rather than in the cloud costs the owner a slower answer and nothing else.
-fn is_a_page_of_text(ocr: &str) -> bool {
-    const MORE_THAN_A_PAGE: usize = 60;
-    ocr.split_whitespace().count() > MORE_THAN_A_PAGE
+/// The third count: a run of characters with no space in it, six or more, holding letters and at least two
+/// digits. `C01X00T47`, an Italian tax identifier, a coupon, a boarding code, an article number — the
+/// identifiers a paper prints by mixing the two, none of which has a shape two rounds of review could name.
+///
+/// The marks inside such a run are how the paper wrote the token and not a divider of it: `12'345'678` and
+/// `4111·1111·1111·1111` are one number, so every character that is neither a letter nor a digit is
+/// dropped before the run is counted. Only a space ends one.
+fn a_mixed_token_is_printed(folded: &str) -> bool {
+    const A_MIXED_TOKEN: usize = 6;
+    folded.split_whitespace().any(|run| {
+        let mut letters: usize = 0;
+        let mut digits: usize = 0;
+        for c in run.chars() {
+            if c.is_ascii_digit() {
+                digits += 1;
+            } else if c.is_alphabetic() {
+                letters += 1;
+            }
+        }
+        letters + digits >= A_MIXED_TOKEN && letters > 0 && digits >= 2
+    })
 }
 
 /// A digit's value in whichever script wrote it. The decimal digits of a script — the `Nd` category,
@@ -1085,8 +1084,8 @@ fn is_a_page_of_text(ocr: &str) -> bool {
 /// What the rule is really on is ten numeric code points in a row, which a fraction, a superscript and a
 /// lone enclosed number are not and are refused. It is not exact: a run of circled or dingbat numbers is
 /// longer than ten, so its members take the value of their place (`①` and `⑪` both read as a zero), and a
-/// numbered list can then look like a digit run. That keeps an ordinary picture on this machine, which is
-/// the direction the rule chooses; it cannot let one out.
+/// numbered list can then look like six digits to count. That keeps an ordinary picture on this machine,
+/// which is the direction the rule chooses; it cannot let one out.
 fn decimal_value(c: char) -> Option<u32> {
     if !c.is_numeric() {
         return None;
@@ -1108,37 +1107,6 @@ fn decimal_value(c: char) -> Option<u32> {
         return None;
     }
     Some(back % 10)
-}
-
-/// Rule 2 of the picture gate: the shape an account number is printed in. Two letters, two digits and ten
-/// or more letters or digits after them — a country's code and its check digits and whatever the bank puts
-/// in the account part — read across the same separators and in whichever case the paper chose, since a
-/// statement groups the number in fours and wraps it over a line and a form field prints it lower case.
-/// What stands before or after it decides nothing: an invoice prints a purchase-order or article code of the
-/// very same shape one line above the account, and a rule that anchored on it lost the account.
-///
-/// The ISO 13616 remainder that used to confirm the shape is gone with the others, so an SKU, a coupon code,
-/// a tracking number or an invoice format code of fourteen characters or more is kept here too. That is the
-/// cost of not asking a number what it is, and it is paid in the direction where a wrong answer costs a
-/// slower reply rather than a picture.
-fn an_account_shape_is_printed(folded: &str) -> bool {
-    static SHAPE: OnceLock<Regex> = OnceLock::new();
-    let shape = SHAPE.get_or_init(|| {
-        Regex::new(&format!(
-            r"[a-z]{{2}}[0-9]{{2}}(?:{seps}{{0,4}}[a-z0-9]+)*",
-            seps = NUMBER_SEPARATORS
-        ))
-        .expect("account shape regex")
-    });
-    // The shortest country code and its check digits (4) plus the ten characters of an account part.
-    const AN_ACCOUNT: usize = 14;
-    shape.find_iter(folded).any(|m| {
-        m.as_str()
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .count()
-            >= AN_ACCOUNT
-    })
 }
 
 /// How long a failed picture reader is left alone (finding 4). Long enough that the rest of a share's
@@ -2689,11 +2657,10 @@ mod picture_tests {
         app_with_qoder, cli_line, fake_cli, kept, local_reader, marker_line, picture, QODER_ANSWER,
     };
     use super::{
-        a_long_number_is_printed, an_account_shape_is_printed, asks_to_keep_it, choose_reader,
-        close_marker, decimal_value, fold_text, holds_account_data, in_a_secret_tree,
-        is_a_page_of_text, names_a_personal_document, names_an_identity_paper, pictures_are_down,
-        privacy, read_picture, split_qoder, PrivatePicture, Reader, ShareTiming, PICTURES_DOWN_FOR,
-        PRIVACY_FAULT, PROMPT,
+        a_mixed_token_is_printed, asks_to_keep_it, carries_more_than_a_caption, choose_reader,
+        close_marker, decimal_value, fold_text, in_a_secret_tree, names_a_personal_document,
+        names_an_identity_paper, pictures_are_down, privacy, read_picture, split_qoder,
+        PrivatePicture, Reader, ShareTiming, PICTURES_DOWN_FOR, PRIVACY_FAULT, PROMPT,
     };
     use crate::AppState;
     use lucina_llm::ScriptedModel;
@@ -3596,8 +3563,8 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         assert_eq!(textless.reader, Reader::Qoder);
     }
 
-    /// Finding 4: the number shapes and the personal papers the old lists did not know, each of them
-    /// keeping even the owner's own picture on this machine.
+    /// Finding 4 of the fourth round: the numbers the old shapes missed and the personal papers the old
+    /// lists did not know, each of them keeping even the owner's own picture on this machine.
     #[test]
     fn an_account_number_or_a_personal_paper_keeps_even_an_owners_picture_home() {
         let dir = tempfile::tempdir().unwrap();
@@ -3628,11 +3595,13 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             let choice = choose_reader(&st, source, "", name, ocr, true, true);
             assert_eq!(choice.reader, Reader::Local, "{name}: {ocr}");
         }
-        assert!(holds_account_data("4111 1111 1111 1111"));
-        assert!(holds_account_data("DK5000400440116243"));
-        assert!(holds_account_data("120790-1234"));
-        assert!(!holds_account_data("Netto 12.50"));
-        assert!(!holds_account_data("2026-10-01"));
+        assert!(carries_more_than_a_caption("4111 1111 1111 1111"));
+        assert!(carries_more_than_a_caption("DK5000400440116243"));
+        assert!(carries_more_than_a_caption("120790-1234"));
+        assert!(!carries_more_than_a_caption("Netto 12.50"));
+        // A date is eight digits, and the count does not know a date from a card: this row went to the
+        // cloud reader until round 6, and the lead took the cost of it.
+        assert!(carries_more_than_a_caption("2026-10-01"));
         assert!(names_a_personal_document("skattebrev.pdf", ""));
         assert!(names_a_personal_document("foto.png", "Carta d'imbarco"));
         assert!(!names_a_personal_document("receipt.png", "Netto 12.50"));
@@ -3641,15 +3610,14 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         assert_eq!(go.reader, Reader::Qoder);
     }
 
-    /// The numbers the earlier rounds released are the rows this rule keeps. A Unix timestamp in seconds
-    /// and in milliseconds, a phone number in an address book, an order or invoice number, a parcel
-    /// tracking number, a long constant in a screenshot of source code, the format code of an Italian
-    /// electronic invoice, a personal number: each of them holds nine digits that belong together, and a
-    /// check that does not already know which of these it is looking at cannot tell any one of them from a
-    /// card, an account or a register's number. So the gate stopped asking which one it is. Every row here
-    /// is one an earlier review asked the cloud reader to keep and now reads on this machine — those rows
-    /// pinned this branch's own rule of a passing checksum, not trunk's, and the cost of the change is
-    /// time, never a picture. What still goes out is a picture whose numbers stay short.
+    /// The first count: six digits anywhere in the text. A Unix timestamp in seconds and in milliseconds, a
+    /// phone number in an address book, an order or invoice number, a parcel tracking number, a long
+    /// constant in a screenshot of source code, the format code of an Italian electronic invoice, a personal
+    /// number: none of them can be told from a card, an account or a register's number by anything short of
+    /// asking the paper what it is, and the gate stopped asking. Where an earlier round needed the digits to
+    /// sit in one run of nine, this needs only that six of them were printed, so a number cut up by its own
+    /// separators, a number split over a wrapped line and a number written beside its label are the same
+    /// answer. Every row here is kept on this machine; the cost is time, never a picture.
     #[test]
     fn a_long_number_stays_on_this_machine_whatever_it_turns_out_to_be() {
         let dir = tempfile::tempdir().unwrap();
@@ -3682,8 +3650,8 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         ];
         for (name, ocr) in long_numbers {
             assert!(
-                holds_account_data(ocr),
-                "{name}: {ocr} is nine digits to no rule"
+                carries_more_than_a_caption(ocr),
+                "{name}: {ocr} holds six digits"
             );
             let choice = choose_reader(&st, source, "", name, ocr, true, true);
             assert_eq!(
@@ -3693,8 +3661,8 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             );
         }
 
-        // The shapes the rule exists for, and the ones it now swallows with them: a card in any of the
-        // groupings it is printed in, an account of any country, a personal number of any register.
+        // What the count exists for, and what it swallows with it: a card in any of the groupings it is
+        // printed in, an account of any country, a personal number of any register.
         let accounts = [
             ("wallet.png", "4111 1111 1111 1111"),
             ("mastercard.png", "5555555555554444"),
@@ -3712,8 +3680,8 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         ];
         for (name, ocr) in accounts {
             assert!(
-                holds_account_data(ocr),
-                "{name}: {ocr} is an account number"
+                carries_more_than_a_caption(ocr),
+                "{name}: {ocr} holds six digits"
             );
             let choice = choose_reader(&st, source, "", name, ocr, true, true);
             assert_eq!(
@@ -3722,15 +3690,11 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
                 "{name}: {ocr} went out to the cloud"
             );
         }
-        // Below nine digits there is no number to know, and the cloud reader still gets the picture.
-        for text in [
-            "Netto 12.50",
-            "2026-10-01",
-            "Orario 12.50/13.50",
-            "Total 8 900",
-            "12.13.90 12",
-        ] {
-            assert!(!holds_account_data(text), "{text} is a short number");
+        // Below six digits there is nothing to count, and the cloud reader still gets the picture. A price
+        // and a total are four digits each; what the same receipt looks like once it prints a date, a pair
+        // of times or a second line is the next test's rows.
+        for text in ["Netto 12.50", "Total 8 900"] {
+            assert!(!carries_more_than_a_caption(text), "{text} is a short number");
             let choice = choose_reader(
                 &st,
                 source,
@@ -3744,11 +3708,68 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         }
     }
 
-    /// What the two shapes leave to the cloud reader, which is the whole point of the switch: a picture
-    /// whose text is plainly harmless. Each row here goes out because of the length of its numbers, not
-    /// because a rule recognised what they are — a caption's year and price are four digits and three, a
-    /// street sign's house number and postal code are six, a chat's two timestamps are four each, because
-    /// a `%`, a word or a bullet is what stands between them and a word is not a separator.
+    /// The rows the shape rules released and the counts keep: either a release this suite used to assert, or
+    /// an input of the sixth review that no shape reached. A caption with its year and its price, a street
+    /// sign with a house number and a postal code, a chat's two timestamps, a chart's four quarters, a menu's
+    /// three prices, a date. A shape rule counted the longest run; the count adds them up, and asking a
+    /// picture whether it prints six digits is a question an ordinary receipt fails on the safe side. The
+    /// cost is a slower answer, and it is the price of there being no way back from a picture read in the
+    /// cloud.
+    #[test]
+    fn a_picture_the_shapes_released_is_kept_by_the_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = app_with_qoder(
+            &dir,
+            Path::new("/bin/false"),
+            "http://127.0.0.1:1",
+            true,
+            20,
+        );
+        let source = Path::new("/home/nez/photos/x.png");
+        let kept_now = [
+            // A photo caption: the year and the price, seven digits in all.
+            "Sommerhus 2024 — 350 kr",
+            // A street sign: a house number and a postal code, six digits, a word between them.
+            "Vesterbrogade 63, 1620 København V",
+            // A short chat screenshot: two times of four digits each.
+            "12:05 Hej! 12:31 Hvad laver du?",
+            // A chart: single digits for four quarters, each behind a percent sign and a label.
+            "Q1 4% · Q2 7% · Q3 6% · Q4 9%",
+            // A menu: three prices, every one of them cut off from the next by the dish's name.
+            "Pizza Margherita 8,50 · Pasta 9,00 · Vin 12,00",
+            // A date, a pair of times, a date of birth: six digits, eight, six, none of them an account and
+            // none of them tellable from one.
+            "2026-10-01",
+            "Orario 12.50/13.50",
+            "12.13.90 12",
+            "01.02.69",
+            // The review's own false keep: two ordinary four-digit numbers behind a plus.
+            "Std 8900+1234",
+            // The third count on its own: five digits and four letters, which is no number at all but is a
+            // token, and `Ref AB12CD` was released as eight characters that never looked like an account.
+            "C01X00T47",
+            "Ref AB12CD",
+        ];
+        for text in kept_now {
+            assert!(carries_more_than_a_caption(text), "{text} is counted");
+            let choice = choose_reader(
+                &st,
+                source,
+                "what did I spend",
+                "kvittering.png",
+                text,
+                true,
+                true,
+            );
+            assert_eq!(choice.reader, Reader::Local, "{text} stayed home");
+        }
+    }
+
+    /// What the counts leave to the cloud reader, which is the whole point of the switch: a picture that
+    /// says less than a caption of digits and letters. Each row goes out because of how much text it holds,
+    /// not because a rule recognised what that text is about. A picture with no words in it — a landscape, a
+    /// plate of pasta — is what the setting exists for, and the lead's four cases are the rows here: nothing
+    /// to read, a street sign, a caption, and a shop's opening hours.
     #[test]
     fn a_picture_whose_text_is_plainly_harmless_still_goes_out() {
         let dir = tempfile::tempdir().unwrap();
@@ -3761,21 +3782,19 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         );
         let source = Path::new("/home/nez/photos/x.png");
         let pictures = [
-            // A photo caption: the year and the price, seven digits in all, and no account shape.
-            ("foto.png", "Sommerhus 2024 — 350 kr"),
-            // A street sign: a house number and a postal code, six digits, with a word between them.
-            ("street.png", "Vesterbrogade 63, 1620 København V"),
-            // A short chat screenshot: two times of four digits each.
-            ("chat.png", "12:05 Hej! 12:31 Hvad laver du?"),
-            // A chart: single digits for four quarters, each behind a percent sign and a label.
-            ("chart.png", "Q1 4% · Q2 7% · Q3 6% · Q4 9%"),
-            // A menu: three prices, every one of them cut off from the next by the dish's name.
-            ("menu.png", "Pizza Margherita 8,50 · Pasta 9,00 · Vin 12,00"),
+            // A picture with no text at all.
+            ("IMG_0411.jpg", ""),
+            // A street sign: two words and a house number of two digits.
+            ("street.png", "STOP\nVia Roma 12"),
+            // A caption with no numbers in it.
+            ("foto.png", "Sommerhus ved havnen"),
+            // A shop sign: the opening hours, written with two digits.
+            ("shop.png", "Åbent 9-17"),
         ];
         for (name, text) in pictures {
             assert!(
-                !holds_account_data(text),
-                "{name}: {text} holds a number this rule counts"
+                !carries_more_than_a_caption(text),
+                "{name}: {text} holds more than a caption"
             );
             let choice = choose_reader(&st, source, "", name, text, true, true);
             assert_eq!(
@@ -3787,12 +3806,14 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         }
     }
 
-    /// The third shape: a page of words. A picture that carries more than sixty of them is a document
-    /// photographed a page at a time, and the cloud reader is not asked to read the owner's paperwork — no
-    /// checksum, no list of subjects, no question of what the page is about, only its length. Sixty words is
-    /// still a screen of text and still goes out, so the line is where the rule says it is.
+    /// The second count: letters. A picture carrying sixty of them is a page of something — a contract, a
+    /// letter from an authority, a screenshot of an article — and the cloud reader is not asked to read the
+    /// owner's paperwork. This replaces the sixth review's finding 3, which counted *words*: a page of Thai
+    /// or Chinese is one word to `split_whitespace`, so 728 characters of a document were released as a
+    /// caption, and a letter is a letter whatever script it is written in and whether or not that script
+    /// puts a space between its words. Sixty letters is the line; the length decides, not the subject.
     #[test]
-    fn a_page_of_words_stays_on_this_machine() {
+    fn a_page_of_letters_stays_on_this_machine() {
         let dir = tempfile::tempdir().unwrap();
         let st = app_with_qoder(
             &dir,
@@ -3802,31 +3823,45 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             20,
         );
         let source = Path::new("/home/nez/photos/x.png");
-        let words = |n: usize| -> String { vec!["ord"; n].join(" ") };
-        assert!(!is_a_page_of_text(&words(60)), "sixty words is a page");
-        assert!(is_a_page_of_text(&words(61)), "sixty-one words is a page");
+        // The line itself, with no digit or space in the text to help or spoil it.
+        assert!(
+            !carries_more_than_a_caption(&"a".repeat(59)),
+            "fifty-nine letters is a caption"
+        );
+        assert!(
+            carries_more_than_a_caption(&"a".repeat(60)),
+            "sixty letters is a page"
+        );
 
         // A letter from an authority, the way the OCR of a photographed page gives it back: sixty-seven
-        // words, no number in it any rule would count and no paper any list names.
+        // words, four hundred letters, no number in it and no paper any list names. The word count of round
+        // five caught it at its own threshold; the letter count catches it a hundred times over.
         let letter = "Efter gennemgang af de fremlagte oplysninger kan vi oplyse, at din aftale \
             løber videre på de hidtidige vilkår, og at den næste regulering sker med tre måneders \
             varsel. Såfremt du ønsker at ændre dit abonnement, skal du meddele dette skriftligt \
             senest femten dage før udgangen af den igæreværende måned. Har du spørgsmål til brevets \
             indhold, er du velkommen til at kontakte os på telefon eller pr. mail";
         assert_eq!(letter.split_whitespace().count(), 67);
-        assert!(is_a_page_of_text(letter));
-        assert!(!a_long_number_is_printed(&fold_text(letter)));
-        assert!(!an_account_shape_is_printed(&fold_text(letter)));
+        assert!(carries_more_than_a_caption(letter));
+
+        // The sixth review's finding 6: the same page in a language that writes no spaces at all. These are
+        // one `split_whitespace` run apiece and 729 and 700 letters.
+        let thai = "การ".repeat(243);
+        let chinese = "中文句子".repeat(175);
+        assert_eq!(thai.split_whitespace().count(), 1);
+        assert_eq!(chinese.split_whitespace().count(), 1);
 
         for (name, text) in [
-            ("IMG_9125.jpg", words(61).as_str()),
-            ("IMG_9126.jpg", letter),
+            ("IMG_9124.jpg", "a".repeat(60)),
+            ("IMG_9125.jpg", thai),
+            ("IMG_9126.jpg", chinese),
+            ("IMG_9127.jpg", letter.to_string()),
         ] {
-            let choice = choose_reader(&st, source, "", name, text, true, true);
+            let choice = choose_reader(&st, source, "", name, &text, true, true);
             assert_eq!(choice.reader, Reader::Local, "{name} went out to the cloud");
             assert_eq!(
                 choice.reason,
-                "its text is a page of a document",
+                "its text is more than a caption",
                 "{name} was kept by some other rule"
             );
         }
@@ -3835,8 +3870,8 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             &st,
             source,
             "what does it say",
-            "IMG_9127.jpg",
-            &words(90),
+            "IMG_9128.jpg",
+            &"ord ".repeat(90),
             true,
             true,
         );
@@ -3877,17 +3912,17 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         for base in [0x1D7CEu32, 0x1D7D8, 0x1D7E2, 0x1D7EC, 0x1D7F6] {
             let text = shaped(base, "4111 1111 1111 1111 12/28");
             assert!(
-                holds_account_data(&text),
+                carries_more_than_a_caption(&text),
                 "a card in U+{base:X} shapes is a long number"
             );
             let iban = shaped(base, "DE89 3704 0044 0532 0130 00");
             assert!(
-                holds_account_data(&iban),
+                carries_more_than_a_caption(&iban),
                 "an IBAN in U+{base:X} shapes is a long number"
             );
             let cpr = shaped(base, "120790-1234");
             assert!(
-                holds_account_data(&cpr),
+                carries_more_than_a_caption(&cpr),
                 "a CPR in U+{base:X} shapes is a long number"
             );
         }
@@ -3904,15 +3939,14 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         // A row of Roman numerals folds to twelve digits by position, which is a long number to the gate:
         // the list that round four released as no card now stays on this machine, and nothing was ever
         // lost by a picture the cloud reader did not read.
-        assert!(holds_account_data("Ⅰ Ⅲ Ⅴ Ⅹ Ⅹ Ⅹ Ⅿ Ⅿ Ⅿ Ⅿ Ⅿ Ⅿ"));
+        assert!(carries_more_than_a_caption("Ⅰ Ⅲ Ⅴ Ⅹ Ⅹ Ⅹ Ⅿ Ⅿ Ⅿ Ⅿ Ⅿ Ⅿ"));
     }
 
     /// The third review's first finding: a digit is a digit in every script. The owner's card, printed in
     /// Persian, Devanagari, Thai, Khmer or Bengali numerals, is the same card, and the check that only read
-    /// ASCII let it out to the cloud — the one direction the rule says never to answer. Under this round's
-    /// rule the script decides nothing at all: the marks fold to ASCII first and nine digits that belong
-    /// together stay on this machine whatever script they were written in, so a personal number in the same
-    /// shapes is kept by the same line of code.
+    /// ASCII let it out to the cloud — the one direction the rule says never to answer. Under this rule the
+    /// script decides nothing at all: the marks fold to ASCII first and six digits are six digits whatever
+    /// script they were written in, so a personal number in the same shapes is kept by the same line of code.
     #[test]
     fn a_long_number_in_any_numerals_is_one_number() {
         let dir = tempfile::tempdir().unwrap();
@@ -3936,16 +3970,16 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             "१२०७९०-१२३४",
             "Personnummer ۰۱۰۲۶۹ ۴۵۹۹",
             "០១០២៦៩-៤៥៩៩",
-            // An ordinary number of nine digits or more in foreign numerals: the timestamp and the
-            // tracking number, which an earlier round released, and which this rule keeps.
+            // An ordinary number of six digits or more in foreign numerals: the timestamp and the tracking
+            // number, which an earlier round released, and which this rule keeps.
             "১৭৬৬০২৫৬০০",
             "๑๗๖๖๐๒๕๖๐๐",
             "๑๓๙๙๙๙ ๑๒๓๔",
         ];
         for text in numbers {
             assert!(
-                holds_account_data(text),
-                "{text} is nine digits to no rule"
+                carries_more_than_a_caption(text),
+                "{text} is six digits to a count"
             );
             let choice = choose_reader(
                 &st,
@@ -3960,7 +3994,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         }
         // A short number in foreign numerals is still a short number: the length decides, not the script.
         for text in ["Netto १२.५०", "kl. ๑๒.๐๕", "سال ۱۴۰۳"] {
-            assert!(!holds_account_data(text), "{text} is a short number");
+            assert!(!carries_more_than_a_caption(text), "{text} is a short number");
             let choice = choose_reader(
                 &st,
                 Path::new("/home/nez/photos/x.png"),
@@ -3990,7 +4024,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             "DK५१००४००४४०११६२४३",
             "PA០១ZG১০০০০০০০০০০০০০০০",
         ] {
-            assert!(holds_account_data(text), "{text} is an account number");
+            assert!(carries_more_than_a_caption(text), "{text} is an account number");
         }
     }
 
@@ -4016,9 +4050,8 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         ];
         for text in texts {
             let folded = fold_text(text);
-            let _ = a_long_number_is_printed(&folded);
-            let _ = an_account_shape_is_printed(&folded);
-            let _ = holds_account_data(text);
+            let _ = a_mixed_token_is_printed(&folded);
+            let _ = carries_more_than_a_caption(text);
         }
     }
 
@@ -4146,9 +4179,9 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
 
     /// The third review's third finding, first half: the groups a number is printed in include the dotted
     /// and the slashed ones. A card written `4111.1111.1111.1111` and an update time written
-    /// `1766.0256.00` are the same nine digits apart from each other, and under this round's rule the same
-    /// answer: a dot, a colon or a slash between two digits is a separator, so the run goes on and the
-    /// picture stays here. What is short is still released — an amount, and a time.
+    /// `1766.0256.00` are the same sixteen digits however a page chooses to break them, and a count asks
+    /// nothing about the breaks. What is short is still released — an amount, and a version string that
+    /// never reaches six digits.
     #[test]
     fn a_number_grouped_with_dots_or_slashes_is_one_number() {
         let dir = tempfile::tempdir().unwrap();
@@ -4169,7 +4202,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             "Versione 1.2.3.4.5.6.7.8.9.0.1.2.3.4",
             "Oppdatert 1766.0256.00",
         ] {
-            assert!(holds_account_data(text), "{text} is a long number");
+            assert!(carries_more_than_a_caption(text), "{text} is a long number");
             let choice = choose_reader(
                 &st,
                 Path::new("/home/nez/photos/x.png"),
@@ -4181,18 +4214,19 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             );
             assert_eq!(choice.reader, Reader::Local, "{text} went out to the cloud");
         }
-        for text in ["Orario 12.50/13.50", "Versione 1.2.3", "Netto 12.50"] {
-            assert!(!holds_account_data(text), "{text} is a short number");
+        for text in ["Versione 1.2.3", "Netto 12.50"] {
+            assert!(!carries_more_than_a_caption(text), "{text} is a short number");
         }
     }
 
-    /// The fourth review's fifth finding and the fifth review's sixth one together: the separators a
-    /// number's groups are written apart by are not only the ones a Latin keyboard types. OCR of a picture
-    /// whose number wraps gives a line break, a table gives a tab or a run of spaces, a page laid out with
-    /// a word processor gives the non-breaking space a program writes instead of one, and a typeset or
-    /// right-to-left document gives an en dash, a minus sign, a soft hyphen, a zero-width space or a
-    /// fraction slash. The old card class knew seven of them and this round's rule knows the whole class:
-    /// any whitespace, a dot, a comma, a colon, a slash or a dash, up to four of them in a row.
+    /// The fourth review's fifth finding, the fifth review's sixth one and the sixth review's second one
+    /// together: the marks a page puts between two digits are not a class any rule can finish enumerating.
+    /// OCR of a wrapped number gives a line break, a table gives a tab or a run of spaces, a word processor
+    /// gives the non-breaking space, a typeset document the en dash, the soft hyphen, the zero-width space,
+    /// the fraction slash — and then a register writes a Danish personal number `800101+2345`, a Swiss bank
+    /// `12'345'678'901`, a card `4111·1111·1111·1111`, and the class missed the plus, the apostrophe and the
+    /// middot, so each of those went out. The count asks nothing about what stands between digits: every
+    /// digit in the text is counted, wherever it was printed and whatever was printed around it.
     #[test]
     fn a_number_split_across_lines_or_padded_is_one_number() {
         let dir = tempfile::tempdir().unwrap();
@@ -4212,7 +4246,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             "4111 - 1111 . 1111/\n1111",
             "Card 5555\n5555\n5555\n4444 issued",
         ] {
-            assert!(holds_account_data(text), "{text:?} is a long number");
+            assert!(carries_more_than_a_caption(text), "{text:?} is a long number");
             let choice = choose_reader(
                 &st,
                 Path::new("/home/nez/photos/x.png"),
@@ -4255,10 +4289,31 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         ] {
             let text = format!("4111{sep}1111{sep}1111{sep}1111");
             assert!(
-                holds_account_data(&text),
+                carries_more_than_a_caption(&text),
                 "four groups apart by U+{:04X} are one long number",
                 sep as u32
             );
+        }
+        // The sixth review's finding 2: the marks that ended a number until now, because they are spacing
+        // and punctuation of a kind no separator class carried.
+        for text in [
+            "800101+2345",
+            "Fødselsnummer 010230+4567",
+            "12'345'678'901",
+            "Konto 12'345'678",
+            "4111·1111·1111·1111",
+        ] {
+            assert!(carries_more_than_a_caption(text), "{text} is counted");
+            let choice = choose_reader(
+                &st,
+                Path::new("/home/nez/photos/x.png"),
+                "",
+                "wallet.png",
+                text,
+                true,
+                true,
+            );
+            assert_eq!(choice.reader, Reader::Local, "{text} went out to the cloud");
         }
     }
 
@@ -4380,8 +4435,8 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
     /// personal number with a dash, a dot, a slash or a space between its halves and writes the date out; a
     /// form field and a copy-paste print it with nothing between them at all, and a Finnish one ends in a
     /// letter. The old rule needed the separator to be one of its own and needed six of the digits to be a
-    /// date that happened; this one counts digits, so every row below is the same case: an unbroken or a
-    /// broken run of nine digits or more, kept.
+    /// date that happened; this one counts the digits wherever they were printed, so every row below is the
+    /// same case: six of them or more, kept.
     #[test]
     fn a_personal_number_in_the_shape_a_register_prints_is_a_long_number() {
         let dir = tempfile::tempdir().unwrap();
@@ -4410,8 +4465,16 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             // A date that is not anybody's number, but eleven digits to a rule that cannot tell.
             "139999.1234",
             "12.13.90 1234",
+            // The sixth review's finding 1: an identifier whose letters do not come first, so the shape rule
+            // — two letters, two digits, and a head to start on — never saw it at all. Counted, it is seven
+            // digits and eleven letters, and the token is sixteen characters of both.
+            "RSSMRA83A01H501T",
+            "C.F. RSSMRA83A01H501T",
+            "QQ123456C",
+            "QQ 12 34 56 C",
+            "12345678-A",
         ] {
-            assert!(holds_account_data(text), "{text} is a long number");
+            assert!(carries_more_than_a_caption(text), "{text} is a long number");
             let choice = choose_reader(
                 &st,
                 Path::new("/home/nez/photos/x.png"),
@@ -4423,22 +4486,22 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             );
             assert_eq!(choice.reader, Reader::Local, "{text} went out to the cloud");
         }
-        // Below nine digits there is nothing to tell, and a date written as a date is still released.
-        for text in ["01.02.69", "12.13.90 12", "Netto 12.50"] {
-            assert!(!holds_account_data(text), "{text} is a short number");
+        // Below six digits there is nothing to count, and a short amount is still released. The date rows
+        // that were here are kept now and live in the counts' own test.
+        for text in ["Netto 12.50", "Klokken 12.30"] {
+            assert!(!carries_more_than_a_caption(text), "{text} is a short number");
         }
     }
 
-    /// The fourth review's second finding and the fifth review's first and second ones together. An account
-    /// number was read by its shape *and* its ISO 13616 remainder, and the shape was only half a shape: the
-    /// separator class stopped at a space, a dot, a slash and a hyphen-minus, so a page that wrapped the
-    /// number over a line or printed it with non-breaking spaces between its groups gave up, and any earlier
-    /// token of the same shape — a purchase-order or article code, which is exactly what stands next to an
-    /// IBAN on an invoice — was glued in front of it and shifted every printed group end off the account.
-    /// What the gate asks now is the shape alone: two letters, two digits and ten or more letters or digits
-    /// after them, across the separators a layout writes, in any case, whatever stands before or after.
+    /// The fourth review's second finding, the fifth review's first and second ones, and the third count of
+    /// this round's rule. An account number used to be read by its shape *and* its ISO 13616 remainder, and
+    /// the shape was only half a shape: it started on two letters and two digits, so a page that wrapped the
+    /// number, lowercased it, or printed an identifier whose letters come first and last and its digits in
+    /// the middle (`RSSMRA83A01H501T`, `C01X00T47`) gave up. What the gate asks now is how many letters and
+    /// digits a run holds: six characters or more of both, with two digits among them, is a token, and no
+    /// rule can tell a coupon, an SKU, a tracking number or a tax identifier apart from an account part.
     #[test]
-    fn an_account_is_read_in_the_shape_the_page_prints_it_in() {
+    fn an_account_or_a_token_of_both_is_counted() {
         let dir = tempfile::tempdir().unwrap();
         let st = app_with_qoder(
             &dir,
@@ -4483,7 +4546,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             "Ref AB12\nCD34 EF56 GH78",
         ];
         for text in accounts {
-            assert!(holds_account_data(text), "{text} is an account number");
+            assert!(carries_more_than_a_caption(text), "{text} is an account number");
             let choice = choose_reader(
                 &st,
                 Path::new("/home/nez/photos/x.png"),
@@ -4504,20 +4567,41 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             "Sporforsendelse TR1234567890123456",
             "Codice 0010012345678901234",
         ] {
-            assert!(holds_account_data(text), "{text} is kept as an account number");
+            assert!(carries_more_than_a_caption(text), "{text} is kept as an account number");
         }
-        // Shorter than an account, and the shape is not there: a code of eight characters, and the price
-        // and the reference an ordinary page prints between them.
-        for text in ["Ref AB12CD", "Netto 12.50", "Order 1234 AB"] {
-            assert!(!holds_account_data(text), "{text} is no account number");
+        // Shorter than a token, and the count is not there: the price and the reference an ordinary page
+        // prints. `Ref AB12CD` is the eight characters that used to be too few and are now a token.
+        for text in ["Netto 12.50", "Order 1234 AB"] {
+            assert!(!carries_more_than_a_caption(text), "{text} is no token");
+        }
+        // The token count's own line, on folded text: six characters of letters and digits is a token, five
+        // is not, a run of either alone is not, and the marks inside a run are part of it while a space is
+        // the end of one.
+        for (text, is_token) in [
+            ("ab12cd", true),
+            ("ab.12.cd", true),
+            ("12'34'ab", true),
+            ("c01x00t47", true),
+            ("ab12c", false),
+            ("abcdefg", false),
+            ("123456", false),
+            ("ab 12 cd", false),
+            ("a1b2", false),
+        ] {
+            assert_eq!(
+                a_mixed_token_is_printed(&fold_text(text)),
+                is_token,
+                "{text} is{} a token",
+                if is_token { "" } else { " not" }
+            );
         }
     }
 
     /// The fourth review's first finding: a card is photographed with the rest of its face on the same
     /// line, and one greedy window over the whole of it is the card *and* its expiry — a run that is not a
-    /// card, and the card inside it was never tried. The window was the problem, and the rule that replaces
-    /// the checksums has none: it counts the digits and the separators between them and lets whatever
-    /// stands beside them alone, so the card and its expiry are one long number.
+    /// card, and the card inside it was never tried. The window was the problem, and the count has none: it
+    /// adds up every digit in the text and lets whatever stands beside them alone, so a card with its
+    /// expiry, its security code and its price after it is kept by the same line as the card alone.
     #[test]
     fn a_card_with_the_rest_of_its_face_after_it_is_still_one_number() {
         let dir = tempfile::tempdir().unwrap();
@@ -4551,7 +4635,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         ];
         for text in cards {
             assert!(
-                holds_account_data(text),
+                carries_more_than_a_caption(text),
                 "{text} is a card with its face still on the line"
             );
             let choice = choose_reader(
