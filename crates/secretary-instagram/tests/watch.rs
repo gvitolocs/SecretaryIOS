@@ -1517,6 +1517,8 @@ async fn a_restart_that_finds_the_whole_list_overdue_catches_up_without_a_burst(
         Service::new(
             secretary_instagram::upstream::Upstream::new(secretary_instagram::upstream::UpstreamConfig {
                 base: e.server.uri(),
+                // Same rule as the harness: nothing this service fetches leaves the box.
+                media_base_override: Some(format!("{}/cdn", e.server.uri())),
                 api_interval: o.api_interval,
                 health_interval: o.health_interval,
                 ..Default::default()
