@@ -377,9 +377,17 @@ impl Extractor for LucinaExtractor {
 
     async fn file(&self, path: &Path, name: &str, work: &Path) -> anyhow::Result<Extracted> {
         if let Some(mut x) = ingest::basic_file(path, name).await? {
-            // A scanned PDF has no text layer: OCR what the share pipeline can.
+            // A scanned PDF has no text layer: OCR what the share pipeline can. The look at the page is this
+            // machine's own — the share's picture endpoint is the owner's setting for shares, and a notebook
+            // was never given that route (TC-C038, finding 2).
             if x.kind.as_deref() == Some("pdf") && x.text().chars().count() < 200 {
-                let ocr = crate::share::extract::pdf(&self.st, path, self.model.as_ref()).await?;
+                let ocr = crate::share::extract::pdf(
+                    &self.st,
+                    path,
+                    self.model.as_ref(),
+                    crate::share::vision::Route::ThisMachine,
+                )
+                .await?;
                 if ocr.text.trim().chars().count() > x.text().chars().count() {
                     x.parts = vec![Part { text: ocr.text, page: Some(1), start_s: None }];
                 }
@@ -630,7 +638,14 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
     /// A machine with every route configured and no route chosen: the free chain her turns run on, Mistral,
     /// and the paid host, each with its own fake.
     fn state(dir: &Path, cli: &Path, mistral: &str, paid: &str) -> AppState {
+        state_on(dir, cli, mistral, paid, None)
+    }
+
+    /// [`state`], with the owner's picture endpoint for *shares* (`LUCINA_VISION_URL`) written down as
+    /// `share_vision`: the route a notebook's own pages are never read through (TC-C038, finding 2).
+    fn state_on(dir: &Path, cli: &Path, mistral: &str, paid: &str, share_vision: Option<&str>) -> AppState {
         let mut cfg = Config::for_data_dir(dir);
+        cfg.share.vision_url = share_vision.map(str::to_owned);
         cfg.qoder.enabled = true;
         cfg.qoder.bin = cli.to_path_buf();
         cfg.qoder.cwd = dir.to_path_buf();
@@ -772,9 +787,9 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
         assert!(!log.exists(), "a notebook ran the free CLI, which is a route off this machine");
     }
 
-    /// The gateway is not there: the ingest fails and the ask says why, in the sentence about the local
-    /// model, and nothing else at all is called. A notebook does not go looking for a cloud route for want
-    /// of a local one (TC-C038, finding 1).
+    /// The gateway is not there: everything a notebook asks it for fails with the sentence about the local
+    /// model — the transformation of the source and the question both — and nothing else at all is called.
+    /// A notebook does not go looking for a cloud route for want of a local one (TC-C038, finding 1).
     #[tokio::test]
     async fn a_notebook_without_its_gateway_says_so_and_reaches_nothing_else() {
         let dir = tempfile::tempdir().unwrap();
@@ -812,11 +827,22 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
             "a notebook without its gateway did not say why: {reply}"
         );
 
+        // The words of a text source need no model, so the source is ready; what the gateway is for is the
+        // transformation every source is asked for, and that fails here with the same sentence. The read is
+        // the model's work too — `a_notebook_that_has_to_be_read_is_read_on_this_machine` and the two tests
+        // after it are that leg.
         let (_, source) = call(&nb, "GET", &format!("/sources/{src}"), None).await;
-        assert_eq!(source["status"], "failed", "{source}");
+        assert_eq!(source["status"], "ready", "{source}");
+        let (_, insights) = call(&nb, "GET", &format!("/sources/{src}/insights"), None).await;
+        let insight = insights["insights"]
+            .as_array()
+            .and_then(|v| v.first())
+            .cloned()
+            .unwrap_or(Value::Null);
+        assert_eq!(insight["status"], "failed", "a transformation ran with no model: {insights}");
         assert!(
-            source["error"].as_str().unwrap_or_default().contains("the local model is not available"),
-            "the ingest failed for another reason: {source}"
+            insight["error"].as_str().unwrap_or_default().contains("the local model is not available"),
+            "the transformation failed for another reason: {insight}"
         );
 
         assert!(mistral.requests().is_empty(), "a notebook reached Mistral");
@@ -965,8 +991,9 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
         let (_, v) = call(&nb, "POST", "/", Some(json!({ "name": "papers" }))).await;
         let id = v["id"].as_str().unwrap().to_owned();
         // The upload route's own shape, form aside: the file under the source's directory and the row
-        // `upload_source` writes for a PDF (`lucina-notebooks/src/api.rs:323-325`).
-        let sid = "s-read-on-this-machine";
+        // `upload_source` writes for a PDF (`lucina-notebooks/src/api.rs:323-325`). The id is of the shape the
+        // route accepts (`ids.rs:29`: `s` and ten hex digits), or the read below is answered with `not_found`.
+        let sid = "s5ead000001";
         let files = nb.files_dir(sid);
         std::fs::create_dir_all(&files).unwrap();
         invoice_pdf(&files.join("passport.pdf"));
@@ -985,5 +1012,180 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
         assert!(!log.exists(), "a notebook's read ran qodercli, which is a route off this machine");
         assert!(mistral.requests().is_empty(), "a notebook's read reached Mistral");
         assert!(paid.requests().is_empty(), "a notebook's read reached the paid host");
+    }
+
+    /// A fake's address as a picture server is addressed: the root, since the client adds `/v1` itself.
+    fn at_root(fake: &crate::fake::Fake) -> String {
+        fake.base_url.trim_end_matches("/v1").to_owned()
+    }
+
+    /// A page of a scan: a PDF with no text layer of its own and one JPEG in its page's XObjects — the
+    /// reviewer's passport-scan shape. The picture is the one `convert` makes, so the read's own thumbnail
+    /// step works on it and the file really does have to be *looked at* (`share::extract::pdf`).
+    fn scanned_pdf(path: &Path, work: &Path) {
+        use lopdf::content::{Content, Operation};
+        use lopdf::{dictionary, Object, Stream};
+        let jpeg = work.join("page.jpg");
+        let made = std::process::Command::new("convert")
+            .args(["-size", "64x64", "xc:white"])
+            .arg(&jpeg)
+            .status();
+        assert!(made.is_ok_and(|s| s.success()), "the scan needs a real JPEG to hold");
+        let mut doc = lopdf::Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let image = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => Object::Name(b"XObject".to_vec()),
+                "Subtype" => Object::Name(b"Image".to_vec()),
+                "Width" => 64,
+                "Height" => 64,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => Object::Name(b"DeviceRGB".to_vec()),
+                "Filter" => Object::Name(b"DCTDecode".to_vec()),
+            },
+            std::fs::read(&jpeg).unwrap(),
+        ));
+        let content = Content {
+            operations: vec![
+                Operation::new("q", vec![]),
+                Operation::new("cm", vec![300.into(), 0.into(), 0.into(), 300.into(), 0.into(), 0.into()]),
+                Operation::new("Do", vec![Object::Name(b"Im1".to_vec())]),
+                Operation::new("Q", vec![]),
+            ],
+        };
+        let content = doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+        let resources = doc.add_object(dictionary! { "XObject" => dictionary! { "Im1" => image } });
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id, "Contents" => content, "Resources" => resources,
+            "MediaBox" => vec![0.into(), 0.into(), 300.into(), 300.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {"Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1}),
+        );
+        let catalog = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages_id});
+        doc.trailer.set("Root", catalog);
+        doc.save(path).unwrap();
+    }
+
+    /// The scan above filed where `upload_source` puts it, with the row that starts the ingest.
+    async fn upload_scan(nb: &Notebooks, work: &Path) -> String {
+        let (_, v) = call(nb, "POST", "/", Some(json!({ "name": "papers" }))).await;
+        let id = v["id"].as_str().unwrap().to_owned();
+        let sid = "s5c40000001";
+        let files = nb.files_dir(sid);
+        std::fs::create_dir_all(&files).unwrap();
+        scanned_pdf(&files.join("passport.pdf"), work);
+        nb.store()
+            .create_source(sid, "pdf", "passport", "upload:passport.pdf", "queued", "", Some("passport.pdf"), &[])
+            .unwrap();
+        nb.store().link_source(&id, sid).unwrap();
+        sid.to_owned()
+    }
+
+    /// A scanned page of a notebook, with the owner's share endpoint standing at a fake of its own: the look
+    /// happens on this machine's picture model and that address never sees a byte of the page. The fake of the
+    /// machine's own server is asked, so this is the read running and not a read that never got that far
+    /// (TC-C038, finding 2).
+    #[tokio::test]
+    async fn a_notebook_s_page_is_not_read_on_the_share_s_address() {
+        use crate::share::vision::test_support;
+        let dir = tempfile::tempdir().unwrap();
+        let local = server("the local gateway answered").await;
+        let mistral = server("mistral answered").await;
+        let paid = server("the paid host answered").await;
+        let share_picture = server("CATEGORY: photo\nThe share endpoint read it.").await;
+        let own_picture = server("CATEGORY: photo\nA white square on this machine.").await;
+        let log = dir.path().join("qoder-was-run");
+        let st = state_on(
+            dir.path(),
+            &watched_cli(dir.path(), &log),
+            &mistral.base_url,
+            &paid.base_url,
+            Some(&at_root(&share_picture)),
+        );
+        let gateway = local_client_on(
+            &|k| (k == "LUCINA_NOTEBOOKS_QWEN_URL").then(|| local.base_url.clone()),
+            None,
+        );
+        let (child, pid) = test_support::server_child();
+        test_support::hold_server_at(&st, child, Some(pid as i32), false, &at_root(&own_picture)).await;
+        let nb = pipeline(
+            &st,
+            Clients {
+                primary: primary_client(&st, None, gateway.clone()),
+                qwen: gateway,
+                paid_named: paid_provider_named(&st),
+            },
+        );
+        let sid = upload_scan(&nb, dir.path()).await;
+        nb.drain().await;
+
+        let (_, source) = call(&nb, "GET", &format!("/sources/{sid}?text=1"), None).await;
+        assert_eq!(source["status"], "ready", "the scan did not get read: {source}");
+        assert!(
+            source["text"].as_str().unwrap_or_default().contains("A white square on this machine"),
+            "the page was not read by this machine's picture model: {}",
+            source["text"].as_str().unwrap_or_default().chars().take(200).collect::<String>()
+        );
+        assert!(
+            share_picture.requests().is_empty(),
+            "a notebook's page went to the endpoint the owner wrote for shares"
+        );
+        assert!(mistral.requests().is_empty() && paid.requests().is_empty(), "a notebook reached a cloud route");
+        assert!(!log.exists(), "a notebook ran the free CLI, which is a route off this machine");
+    }
+
+    /// The same scan with this machine's picture model standing but answering nothing: the source fails with
+    /// the plain sentence the text route says, and it fails before anything is asked — the share's endpoint,
+    /// the notebook's own model and the routes off this machine are all empty (TC-C038, finding 2).
+    #[tokio::test]
+    async fn a_notebook_that_cannot_read_its_picture_says_so_and_sends_nothing() {
+        use crate::share::vision::test_support;
+        let dir = tempfile::tempdir().unwrap();
+        let local = server("the local gateway answered").await;
+        let mistral = server("mistral answered").await;
+        let paid = server("the paid host answered").await;
+        let share_picture = server("CATEGORY: photo\nThe share endpoint read it.").await;
+        let log = dir.path().join("qoder-was-run");
+        let st = state_on(
+            dir.path(),
+            &watched_cli(dir.path(), &log),
+            &mistral.base_url,
+            &paid.base_url,
+            Some(&at_root(&share_picture)),
+        );
+        let gateway = local_client_on(
+            &|k| (k == "LUCINA_NOTEBOOKS_QWEN_URL").then(|| local.base_url.clone()),
+            None,
+        );
+        // The machine's picture model is there and does not answer: a port that was free a moment ago.
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let (child, pid) = test_support::server_child();
+        test_support::hold_server_at(&st, child, Some(pid as i32), false, &format!("http://{dead}")).await;
+        let nb = pipeline(
+            &st,
+            Clients {
+                primary: primary_client(&st, None, gateway.clone()),
+                qwen: gateway,
+                paid_named: paid_provider_named(&st),
+            },
+        );
+        let sid = upload_scan(&nb, dir.path()).await;
+        nb.drain().await;
+
+        let (_, source) = call(&nb, "GET", &format!("/sources/{sid}"), None).await;
+        assert_eq!(source["status"], "failed", "a scan was called read with no picture model: {source}");
+        assert!(
+            source["error"].as_str().unwrap_or_default().contains("the local model is not available"),
+            "the read failed for another reason: {source}"
+        );
+        assert!(share_picture.requests().is_empty(), "a notebook's page went to the endpoint the owner wrote for shares");
+        assert!(local.requests().is_empty(), "a source that was never read still sent its words to a model");
+        assert!(mistral.requests().is_empty() && paid.requests().is_empty(), "a notebook reached a cloud route");
+        assert!(!log.exists(), "a notebook ran the free CLI for want of its picture model");
     }
 }

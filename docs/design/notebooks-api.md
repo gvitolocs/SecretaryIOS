@@ -140,9 +140,12 @@ with the matching HTTP status.
   caller names, which is `st.model` for a share and the notebook's client for a notebook
   (`crates/lucina-server/src/share/extract.rs`). What a read does without a chat model is on this machine in
   both cases: tesseract for the words, this machine's picture model under the GPU lease for the look, local
-  Whisper for a recording. The one setting that moves a picture elsewhere is the share's own
-  `LUCINA_SHARE_VISION_URL`: an endpoint named there reads a notebook's images as it reads a share's, which is
-  what writing it down says he wants.
+  Whisper for a recording. The picture route is named by the caller as well: a notebook's page images and
+  pictures go to this machine's model and nowhere else, never through the address the owner wrote for his
+  shares (`LUCINA_VISION_URL`), whatever it holds. A notebook picture this machine cannot read fails that
+  source with the same plain sentence as the text route, and nothing has left the machine (TC-C038, round 5).
+  The only way a notebook's pictures could reach a cloud route is a notebooks setting of their own, and there
+  is none.
 - `LUCINA_NOTEBOOKS_MODEL` is the one setting that sends a notebook's documents off this machine, and only these
   words do it: `turn` (the model her own turns run on — the free chain today: Qoder, then Mistral, then the
   tailnet model, `docs/design/qoder-provider.md`), and the named routes `free`, `qoder`, `mistral`, `deepseek`,

@@ -534,14 +534,42 @@ async fn server_url(st: &AppState, cpu_too: bool, timing: &ShareTiming) -> anyho
     Ok(url)
 }
 
+/// Whose picture model a read may ask, and what it means when that model does not answer. Named by the
+/// caller, the way the text model of the same read is (`share::extract::image`), because the owner's picture
+/// address for shares is not a route a notebook was ever given (TC-C038, finding 2).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Route {
+    /// A share: the endpoint the owner named in `LUCINA_VISION_URL` when he wrote one, else this
+    /// machine's server under the GPU lease. A picture that stays unread is a warning; the words OCR found
+    /// still answer.
+    Share,
+    /// A notebook: this machine's picture model and no other, whatever the share's setting holds. A model
+    /// that does not answer fails the read, with the same sentence the notebook's text route says.
+    ThisMachine,
+}
+
+impl Route {
+    /// The endpoint this route reads from without starting a server: the share's own, when the route is the
+    /// share's and the owner named one.
+    pub(crate) fn endpoint<'a>(self, st: &'a AppState) -> Option<&'a str> {
+        (self == Route::Share).then_some(st.cfg.share.vision_url.as_deref()).flatten()
+    }
+
+    /// Whether a picture this machine cannot read is the read's own failure rather than a warning.
+    pub(crate) fn fails_without_it(self) -> bool {
+        self == Route::ThisMachine
+    }
+}
+
 /// `cpu_too`: fall back to the CPU (minutes) when the GPU is taken. Not worth it once OCR has the text.
 pub(crate) async fn describe(
     st: &AppState,
     path: &Path,
     cpu_too: bool,
     timing: &ShareTiming,
+    route: Route,
 ) -> anyhow::Result<String> {
-    if let Some(url) = &st.cfg.share.vision_url {
+    if let Some(url) = route.endpoint(st) {
         return completion_timed(url, path, PROMPT, timing).await;
     }
     // The whole look holds a use, so a lease release waits for it (never stops a server in use).
@@ -558,8 +586,9 @@ pub(crate) async fn read_text(
     st: &AppState,
     path: &Path,
     timing: &ShareTiming,
+    route: Route,
 ) -> anyhow::Result<String> {
-    if let Some(url) = &st.cfg.share.vision_url {
+    if let Some(url) = route.endpoint(st) {
         return completion_timed(url, path, READ_TEXT_PROMPT, timing).await;
     }
     let _use = st.share.vision_use.acquire(st);

@@ -294,6 +294,7 @@ async fn close_reading(
     st: &AppState,
     jpg: &Path,
     timing: &ShareTiming,
+    route: super::vision::Route,
 ) -> (Option<String>, Outcome, Option<String>) {
     // The whole of this reading holds a vision use. The server it checks here is the one it reads from
     // below, and a lease release must not step between the two looks: it waits for this guard instead.
@@ -304,7 +305,7 @@ async fn close_reading(
     // The second look reads with the server that just answered; it never starts one of its own. Gone
     // already (an idle stop, a lease given back for the text model) is worth a word to the owner, not
     // only a log line: without it the share silently loses its careful read of the small print.
-    if st.cfg.share.vision_url.is_none() && super::vision::running(st).await.is_none() {
+    if route.endpoint(st).is_none() && super::vision::running(st).await.is_none() {
         return (
             None,
             Outcome::Error,
@@ -336,7 +337,7 @@ async fn close_reading(
     if command("convert", &args).await.is_err() {
         return (None, Outcome::Error, None);
     }
-    let read = super::vision::read_text(st, &crop, timing).await;
+    let read = super::vision::read_text(st, &crop, timing, route).await;
     let _ = tokio::fs::remove_file(&crop).await;
     match read {
         Ok(s) => (Some(s), Outcome::Ok, None),
@@ -362,12 +363,13 @@ async fn image_close(
     text: &str,
     jpg: &Path,
     timing: &ShareTiming,
+    route: super::vision::Route,
 ) {
     let close = if description.is_empty() {
         None
     } else {
         let close_phase = timing.begin("close_reading", false);
-        let (read, outcome, warning) = close_reading(st, jpg, timing).await;
+        let (read, outcome, warning) = close_reading(st, jpg, timing, route).await;
         close_phase.finish(
             outcome,
             Sizes::chars(read.as_ref().map_or(0, |s| s.chars().count())),
@@ -433,13 +435,15 @@ async fn vision_jpeg(path: &Path) -> anyhow::Result<std::path::PathBuf> {
 ///
 /// `text_model` is the model this read may ask for the fields it extracts, and the caller names it: a share
 /// asks the model her turns run on, a notebook asks the model its own route has (`notebooks.rs`, TC-C038
-/// finding 1). The picture and its words come off this machine either way — tesseract, and the vision server
-/// the GPU lease holds — so the argument is only about the text that has already been read.
+/// finding 1). `route` is the same argument for the picture itself, and it is not the same answer: the
+/// owner's picture endpoint is written for shares, so a notebook's look stays on this machine and fails
+/// there rather than leaving it (TC-C038, finding 2).
 async fn image(
     st: &AppState,
     path: &Path,
     timing: &ShareTiming,
     text_model: &dyn lucina_llm::ChatModel,
+    route: super::vision::Route,
 ) -> anyhow::Result<Extracted> {
     let thumbnail = timing.begin("thumbnail", true);
     let jpg = vision_jpeg(path).await;
@@ -473,7 +477,7 @@ async fn image(
     let vision = timing.begin("vision", true);
     let description = match tokio::time::timeout(
         st.cfg.share.vision_budget,
-        super::vision::describe(st, &jpg, text.chars().count() < ENOUGH_OCR_CHARS, timing),
+        super::vision::describe(st, &jpg, text.chars().count() < ENOUGH_OCR_CHARS, timing, route),
     )
     .await
     {
@@ -486,6 +490,13 @@ async fn image(
         }
         Ok(Err(e)) => {
             vision.finish(Outcome::Error, Sizes::NONE);
+            if route.fails_without_it() {
+                // The look belongs to a notebook: it has no other picture model, and its documents are not
+                // the share's to send. The read fails here, before a word of them is asked about, and says
+                // the sentence the notebook's text route says when this machine has nothing to answer with.
+                tracing::warn!(error = %e, "notebooks: this machine did not read the picture");
+                return Err(lucina_llm::LlmError::NoLocalModel.into());
+            }
             x.warnings
                 .push(format!("vision could not read the image: {e}"));
             String::new()
@@ -502,7 +513,7 @@ async fn image(
         }
     };
     // Only when vision answered: the server is up, so this costs seconds.
-    image_close(st, &mut x, &description, &text, &jpg, timing).await;
+    image_close(st, &mut x, &description, &text, &jpg, timing, route).await;
     drop(vision_use);
     // The lease the vision server holds goes back only right before the text model is asked (it is local,
     // and 503s while the GPU is busy): the next picture of the share finds the server up, not cold.
@@ -548,11 +559,13 @@ async fn image(
     Ok(x)
 }
 /// The words of a PDF: its text layer, plus a page read of the first page when the file is a scan. The model
-/// that turns those words into invoice fields is the caller's, for the same reason [`image`] takes one.
+/// that turns those words into invoice fields is the caller's, and so is the route its pages are looked at
+/// through — for the same reason: [`image`].
 pub(crate) async fn pdf(
     st: &AppState,
     path: &Path,
     text_model: &dyn lucina_llm::ChatModel,
+    route: super::vision::Route,
 ) -> anyhow::Result<Extracted> {
     let path_owned = path.to_owned();
     let (text, pages, images) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
@@ -626,9 +639,17 @@ pub(crate) async fn pdf(
         let page = if i == 0 {
             // The page read of a PDF is not an image share: it writes no timing lines of its own,
             // the read of the whole file does.
-            image(st, &img, ShareTiming::silent(), text_model)
-                .await
-                .map(|p| p.text)
+            match image(st, &img, ShareTiming::silent(), text_model, route).await {
+                Ok(p) => Ok(p.text),
+                // A share goes on with the words it has and says what it lost; a notebook has no other
+                // picture model, and its read stops where this machine's did (TC-C038, finding 2).
+                Err(e) => {
+                    if route.fails_without_it() {
+                        return Err(e);
+                    }
+                    Err(e)
+                }
+            }
         } else {
             ocr(&img).await
         };
@@ -910,7 +931,7 @@ async fn video(
     // costs nothing per frame.
     let silent = ShareTiming::silent();
     for (i, frame) in frames.iter().enumerate() {
-        let described = match super::vision::describe(st, frame, true, silent).await {
+        let described = match super::vision::describe(st, frame, true, silent, super::vision::Route::Share).await {
             Ok(s) => {
                 chars += s.chars().count();
                 super::vision::split_category(&s).1
@@ -1084,8 +1105,8 @@ pub(super) async fn read(
         tokio::task::spawn_blocking(move || f(&path, &arg))
     };
     let mut x = match routed {
-        "image" => image(st, &path, timing, st.model.as_ref()).await?,
-        "pdf" => pdf(st, &path, st.model.as_ref()).await?,
+        "image" => image(st, &path, timing, st.model.as_ref(), super::vision::Route::Share).await?,
+        "pdf" => pdf(st, &path, st.model.as_ref(), super::vision::Route::Share).await?,
         "document" | "slides" => {
             let p = path.clone();
             let mut x = Extracted::new(routed);
@@ -1389,7 +1410,9 @@ mod tests {
         let path = dir.path().join("test.pdf");
         small_pdf(&path);
         let st = crate::AppState::build(crate::Config::for_data_dir(dir.path()), None).unwrap();
-        let x = pdf(&st, &path, st.model.as_ref()).await.unwrap();
+        let x = pdf(&st, &path, st.model.as_ref(), crate::share::vision::Route::Share)
+            .await
+            .unwrap();
         assert!(x.text.contains("PDF, 1 pages"), "{}", x.text);
         assert!(x.text.contains("Hello PDF document"), "{}", x.text);
         assert_eq!(x.title.as_deref(), Some("Hello PDF document"));
@@ -1411,6 +1434,7 @@ mod tests {
             "OCR",
             &jpg,
             ShareTiming::silent(),
+            crate::share::vision::Route::Share,
         )
         .await;
         assert!(
@@ -1525,7 +1549,13 @@ mod tests {
             assert!(made.success());
             pictures.push(file);
         }
-        let first = image(&st, &pictures[0], ShareTiming::silent(), st.model.as_ref())
+        let first = image(
+            &st,
+            &pictures[0],
+            ShareTiming::silent(),
+            st.model.as_ref(),
+            crate::share::vision::Route::Share,
+        )
             .await
             .unwrap();
         assert!(first.text.contains("A white square"), "{}", first.text);
@@ -1533,7 +1563,13 @@ mod tests {
             test_support::alive(pid),
             "the first picture handed the lease back with nothing asking the text model"
         );
-        let second = image(&st, &pictures[1], ShareTiming::silent(), st.model.as_ref())
+        let second = image(
+            &st,
+            &pictures[1],
+            ShareTiming::silent(),
+            st.model.as_ref(),
+            crate::share::vision::Route::Share,
+        )
             .await
             .unwrap();
         assert!(second.text.contains("A white square"), "{}", second.text);
