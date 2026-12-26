@@ -299,3 +299,15 @@ pub async fn spawn(
         state,
     })
 }
+
+/// The agents daemon's way of writing a fake command-line tool, reached by path the way that crate's own
+/// integration tests reach it (`crates/lucina-agentd/tests/devices.rs:40`), so there is one method in the
+/// workspace and not a copy of it per crate. A `write` plus a `chmod` leaves the name existing before it is
+/// runnable, and a spawn landing in that window is refused `ETXTBSY` — the failure `TC-C038-FIX3-BRIEF.md`
+/// measured at one red run in eight on the host. Here the script is written by a child that is reaped first,
+/// under a name nothing runs, and reaches its final path by rename.
+#[allow(dead_code)]
+#[path = "../../lucina-agentd/src/testutil.rs"]
+mod agentd;
+
+pub use agentd::write_exec;

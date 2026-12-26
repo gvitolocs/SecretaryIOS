@@ -638,7 +638,16 @@ struct MessageBody {
 
 async fn send_message(State(nb): State<Notebooks>, Path(c): Path<String>, headers: HeaderMap, Json(b): Json<MessageBody>) -> ApiResult {
     check(&c, "c", "chat")?;
-    let model = Model::parse(b.model.as_deref()).ok_or_else(|| Error::BadRequest("model is deepseek or qwen".into()))?;
+    let paid = nb.deps().llm.paid_named();
+    let model = Model::parse(b.model.as_deref(), paid).ok_or_else(|| {
+        Error::BadRequest(if paid {
+            "model is deepseek or qwen".into()
+        } else {
+            // The paid word on a server that does not answer with it: refused, not quietly reinterpreted
+            // (TC-C038, finding 1).
+            "model is qwen, or empty for this server's own model: this Lucina does not answer with the paid DeepSeek".into()
+        })
+    })?;
     if b.text.chars().count() > 8000 {
         return Err(Error::BadRequest("the message is too long".into()));
     }

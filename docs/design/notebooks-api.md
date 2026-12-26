@@ -126,17 +126,26 @@ with the matching HTTP status.
 
 ## Models
 
-- Chat, transformations and podcast scripts: the model Lucina's own turns run on (`LUCINA_MODEL_PROVIDER`,
-  `docs/design/qoder-provider.md` — the free chain today: Qoder, then Mistral, then the tailnet model), or the
-  local Qwen 3.8 27B (`model: "qwen"`) through the gateway (`127.0.0.1:11436`, under the GPU lease). The paid
-  DeepSeek answers a notebook only when the owner names it as the provider; nothing here reaches for his key
-  on its own (TC-C038, finding 1). The wire word for the first of these stays `deepseek`, which is what the
-  clients already send; it means "her primary model", and after TC-C038 that is usually not DeepSeek.
-- **Her documents leave the machine on the first of these, and not on the second.** The free chain's Qoder leg
-  is chosen because it costs no credits; it carries no retention promise, so it is not a route that used to be
-  written for the owner's private papers (`docs/design/message-delete.md` lists it as retention UNKNOWN).
-  `LUCINA_NOTEBOOKS_MODEL=local` puts every notebook ask — the default slot included — on the local gateway, so a
-  private notebook stays on his own machine; unset, an ask follows the turns, and with a setting that asks for the
-  machine and no gateway configured the turn's model answers anyway and says so in the log (TC-C038, finding N13).
+- **Where the bytes go, not what they cost.** A notebook holds the owner's documents, so with nothing set every
+  model a notebook asks — the ingest of a source, an ask, a transformation, a podcast script — goes to the local
+  model gateway on this machine (`LUCINA_NOTEBOOKS_QWEN_URL`, `127.0.0.1:11436` unless he says otherwise, under
+  the GPU lease) and to nothing else. Whether the gateway is there is decided by asking it and never by whether a
+  key file exists: a keyless gateway is the normal case. When it does not answer, the notebook's call fails with
+  the plain sentence that the local model is not available; it does not fall back to the model Lucina's turns run
+  on, to Qoder, to Mistral, or to any other cloud route by itself (TC-C038, finding 1).
+- `LUCINA_NOTEBOOKS_MODEL` is the one setting that sends a notebook's documents off this machine, and only these
+  words do it: `turn` (the model her own turns run on — the free chain today: Qoder, then Mistral, then the
+  tailnet model, `docs/design/qoder-provider.md`), and the named routes `free`, `qoder`, `mistral`, `deepseek`,
+  `paid`. It is empty by default. A setting that says nothing of the kind keeps the notebook local. The Qoder
+  leg of the chain is chosen because it costs no credits; it carries no retention promise
+  (`docs/design/message-delete.md` lists it as UNKNOWN), which is why reaching it is a word the owner has to say
+  and never something a notebook works out on its own.
+- The wire word `deepseek` names the paid provider. A client may use it only when the owner's own setting is that
+  provider (`LUCINA_MODEL_PROVIDER=deepseek`); otherwise a request carrying it is refused with a clear error, and
+  it is never accepted as a selector that silently means something else. `qwen` (or `local`) asks the local
+  gateway and fails with the sentence above when there is none.
+- Chat, transformations and podcast scripts on a notebook the owner sent off the machine: the model his turns run
+  on, under `LUCINA_MODEL_PROVIDER`. The paid DeepSeek answers a notebook only when he names it as the provider;
+  nothing here reaches for his key on its own.
 - Embeddings: the local embedding model (see `crates/lucina-notebooks/README.md`).
 - Speech: kokoro on nezopt.

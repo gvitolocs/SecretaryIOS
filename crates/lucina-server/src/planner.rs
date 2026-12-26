@@ -206,7 +206,9 @@ pub fn model_refusal_text(err: &LlmError, lang: &str) -> Option<&'static str> {
             "I have no model key set up, so I can't answer.",
             "Jeg har ingen modelnøgle sat op, så jeg kan ikke svare.",
         ),
-        LlmError::Decode(_) | LlmError::Status { .. } => return None,
+        // `NoLocalModel` is a notebook's own failure and never answers a turn: the notebook route says it
+        // in the crate's words (TC-C038, finding 1).
+        LlmError::Decode(_) | LlmError::Status { .. } | LlmError::NoLocalModel => return None,
     };
     Some(if lang.starts_with("Reply language: Danish") {
         da

@@ -7,8 +7,9 @@
 //!   Whisper; never Gemini or ZCode for a notebook), audio and video files through Whisper,
 //!   Office files and OCR from `share::extract`, files on Lucina's computer (copied from
 //!   the container with `docker cp`, or over ssh from another computer of hers);
-//! - models: the one her turns run on (the free chain unless `LUCINA_MODEL_PROVIDER` names a paid one)
-//!   and the local Qwen gateway;
+//! - models: the local Qwen gateway, which is where a notebook's documents stay unless
+//!   `LUCINA_NOTEBOOKS_MODEL` names a route off this machine (`primary_client`, TC-C038 finding 1); the
+//!   model her turns run on is such a route, and is reached only by that setting;
 //! - embeddings: `lucina-notebooks-embed.service` (EmbeddingGemma 2 on the CPU, :8897);
 //! - notes: secretary-server's Keep store (`LUCINA_SECRETARY_SERVER_URL`, service token);
 //! - speech: kokoro (:18880).
@@ -19,7 +20,9 @@
 //! `LUCINA_NOTEBOOKS_SANDBOX` (container, default `lucina-workspace`), and for a computer of
 //! hers that is not a container (`Computer` below): `LUCINA_NOTEBOOKS_SSH` (`user@host`, such
 //! as `tetris@tetris` for her desktop on the phone) and `LUCINA_NOTEBOOKS_HOME` (her home
-//! there, default `/home/cua/`).
+//! there, default `/home/cua/`). `LUCINA_NOTEBOOKS_MODEL` is the one setting that sends a
+//! notebook's documents off this machine, and only these words do: `turn`, `free`, `qoder`,
+//! `mistral`, `deepseek`, `paid` (`keeps_documents_local`).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -49,12 +52,21 @@ fn env(k: &str) -> Option<String> {
     std::env::var(k).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
 }
 
-/// The local Qwen gateway's bearer: a key file, or `QWEN_OPENAI_API_KEY` in `~/.config/qwen-openai.env`.
-fn qwen_key() -> Option<String> {
-    if let Some(f) = env("LUCINA_NOTEBOOKS_QWEN_KEY_FILE") {
+/// The gateway's address when the owner has not named one: this machine, where the model runs under the
+/// GPU lease (`docs/local-models.md`).
+const QWEN_URL: &str = "http://127.0.0.1:11436/v1";
+
+/// The local Qwen gateway's bearer: the file `LUCINA_NOTEBOOKS_QWEN_KEY_FILE` names, or
+/// `QWEN_OPENAI_API_KEY` in `~/.config/qwen-openai.env` under `home`.
+///
+/// Whether a gateway is *there* is not this question, and never was: the usual shape of one (`llama-server`,
+/// `ollama`) has no key at all, so a missing file says nothing about the model on this machine. What a key says
+/// is whether the gateway will take the call once it is made (TC-C038, finding 1).
+fn qwen_key_on(look: &dyn Fn(&str) -> Option<String>, home: Option<&Path>) -> Option<String> {
+    if let Some(f) = look("LUCINA_NOTEBOOKS_QWEN_KEY_FILE") {
         return std::fs::read_to_string(f).ok().map(|s| s.trim().to_owned());
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let home = home?;
     let text = std::fs::read_to_string(home.join(".config/qwen-openai.env")).ok()?;
     text.lines()
         .find_map(|l| l.strip_prefix("QWEN_OPENAI_API_KEY="))
@@ -62,57 +74,112 @@ fn qwen_key() -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// The local gateway, when a key for it exists. Its own function because a notebook ask can be pinned to
-/// this route as well (`LUCINA_NOTEBOOKS_MODEL=local`, TC-C038 finding N13).
-fn local_client() -> Option<Arc<dyn lucina_llm::ChatModel>> {
-    let key = qwen_key()?;
-    Some(Arc::new(
-        DeepSeek::new(DeepSeekConfig {
-            base_url: env("LUCINA_NOTEBOOKS_QWEN_URL").unwrap_or_else(|| "http://127.0.0.1:11436/v1".into()),
-            model: env("LUCINA_NOTEBOOKS_QWEN_MODEL").unwrap_or_else(|| "qwen3.8:27b-128k".into()),
-            key: KeySource::Inline(key),
-            // A cold start loads the model first.
-            timeout: Duration::from_secs(600),
-            ..DeepSeekConfig::default()
-        })
-        .ok()?,
-    ))
+/// The local gateway as a model, from the owner's settings: its address, its name, and its key when he has
+/// one. A function of a lookup and not of the process environment so a test can stand a gateway of its own at
+/// the address (`Computer::from_lookup` below is the same shape), and a keyless gateway is built exactly like a
+/// keyed one.
+fn local_client_on(
+    look: &dyn Fn(&str) -> Option<String>,
+    home: Option<&Path>,
+) -> Option<Arc<dyn lucina_llm::ChatModel>> {
+    let gateway = DeepSeek::new(DeepSeekConfig {
+        base_url: look("LUCINA_NOTEBOOKS_QWEN_URL").unwrap_or_else(|| QWEN_URL.into()),
+        model: look("LUCINA_NOTEBOOKS_QWEN_MODEL").unwrap_or_else(|| "qwen3.8:27b-128k".into()),
+        key: match qwen_key_on(look, home) {
+            Some(k) => KeySource::Inline(k),
+            None => KeySource::None,
+        },
+        // A cold start loads the model first.
+        timeout: Duration::from_secs(600),
+        ..DeepSeekConfig::default()
+    })
+    .ok()?;
+    Some(Arc::new(LocalOnly { gateway: Arc::new(gateway) }))
 }
 
-/// Does the owner keep his documents on his own machine (`LUCINA_NOTEBOOKS_MODEL`, TC-C038 finding N13)?
-/// The two words the notebooks route already takes for the local model, and nothing else. Pure: the caller
-/// reads the setting and knows whether a gateway is configured.
+/// The gateway of this machine's own settings.
+fn local_client() -> Option<Arc<dyn lucina_llm::ChatModel>> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    local_client_on(&env, home.as_deref())
+}
+
+/// A model that is only ever this machine: the gateway's own failure to answer becomes the sentence, because
+/// "could not connect to 127.0.0.1:11436" is not what the owner needs to read to learn that his notebook did
+/// not run (TC-C038, finding 1).
+struct LocalOnly {
+    gateway: Arc<dyn lucina_llm::ChatModel>,
+}
+
+#[async_trait::async_trait]
+impl lucina_llm::ChatModel for LocalOnly {
+    async fn complete(
+        &self,
+        request: lucina_llm::ChatRequest,
+    ) -> Result<lucina_llm::ChatResponse, lucina_llm::LlmError> {
+        self.gateway.complete(request).await.map_err(|e| match e {
+            lucina_llm::LlmError::Transport(_) | lucina_llm::LlmError::Timeout => {
+                lucina_llm::LlmError::NoLocalModel
+            }
+            other => other,
+        })
+    }
+}
+
+/// Which route the owner asked his notebooks to take (`LUCINA_NOTEBOOKS_MODEL`, TC-C038 finding 1): the
+/// documents stay on this machine unless the setting *names* a route off it, so the default of nothing set is
+/// the local gateway and not the model her turns run on. The names it accepts for leaving are the routes this
+/// server holds: `turn`, `free` and `qoder` for the chain the turns use, and `deepseek` for the paid host —
+/// which that chain reaches only when `LUCINA_MODEL_PROVIDER` put it there. A word that is none of these keeps
+/// the notebook on the machine: a typo is not permission to send his documents out.
 pub(crate) fn keeps_documents_local(want: Option<&str>) -> bool {
-    matches!(
+    !matches!(
         want.map(str::trim).filter(|w| !w.is_empty()).map(str::to_ascii_lowercase).as_deref(),
-        Some("local") | Some("qwen")
+        Some("turn" | "free" | "qoder" | "mistral" | "deepseek" | "paid")
     )
 }
 
-/// The model a notebook ask runs on (TC-C038, finding 1): the one her turns run on, so opening a notebook
-/// with nothing set spends nothing. A paid client is never built here — the paid provider reaches a
-/// notebook only through `cfg.model_provider`, which is what put it in front of the turns.
+/// The model a notebook's documents are handed to (TC-C038, finding 1): the local gateway, which is where they
+/// stay, unless `LUCINA_NOTEBOOKS_MODEL` names a route off this machine.
 ///
-/// The free lane is chosen because it costs no credits; it makes no promise about how long the service keeps
-/// what it is sent, and a notebook ask sends it the owner's own documents. `LUCINA_NOTEBOOKS_MODEL=local`
-/// keeps those on the machine (finding N13), which is the choice for a private notebook; `want` and `local`
-/// are that setting and the local gateway, which `build` reads and a test hands directly. With a setting that
-/// asks for the machine and no gateway to keep it there, the turn's model answers anyway and says so.
+/// This is not about money, whatever the cost of the answer is. The free lane was picked for a notebook because
+/// it spends no credits, and it carries no promise about how long a service keeps the text it was sent
+/// (`docs/design/message-delete.md` has that as UNKNOWN); a notebook hands it the owner's own documents, so the
+/// default is the model on his machine and the paid one is only what `LUCINA_MODEL_PROVIDER` named. With a
+/// setting that asks for a cloud route her turns' model answers, which is what the owner asked for and says so
+/// in the same words as a turn.
+///
+/// `want` is that setting and `local` the gateway, which `build` reads and a test hands directly. Nobody at that
+/// address takes the failure personally: the call says the local model is not available, and no cloud route is
+/// reached for want of a gateway — that fallback is the whole thing this finding is about.
 pub(crate) fn primary_client(
     st: &AppState,
     want: Option<&str>,
     local: Option<Arc<dyn lucina_llm::ChatModel>>,
 ) -> Arc<dyn lucina_llm::ChatModel> {
     if keeps_documents_local(want) {
-        if let Some(c) = local {
-            return c;
-        }
-        tracing::warn!(
-            "LUCINA_NOTEBOOKS_MODEL=local: no local gateway is set up (LUCINA_NOTEBOOKS_QWEN_KEY_FILE), \
-             so the turn's model answers and the document leaves this machine"
-        );
+        return local.unwrap_or_else(|| Arc::new(NothingHere));
     }
     st.model.clone()
+}
+
+/// The setting asked for the machine and there is no client for it at all — an address too broken to build.
+/// Failing here is the promise; falling through to a cloud model would be the finding.
+struct NothingHere;
+
+#[async_trait::async_trait]
+impl lucina_llm::ChatModel for NothingHere {
+    async fn complete(
+        &self,
+        _: lucina_llm::ChatRequest,
+    ) -> Result<lucina_llm::ChatResponse, lucina_llm::LlmError> {
+        Err(lucina_llm::LlmError::NoLocalModel)
+    }
+}
+
+/// Whether the owner's setting put the paid provider in front of this server: the only thing that makes the
+/// wire word `deepseek` mean what it says (`crates/lucina-notebooks/src/api.rs`, TC-C038 finding 1).
+pub(crate) fn paid_provider_named(st: &AppState) -> bool {
+    matches!(st.cfg.model_provider, crate::config::ModelProvider::DeepSeek)
 }
 
 fn build(st: &AppState) -> anyhow::Result<Option<Notebooks>> {
@@ -134,6 +201,7 @@ fn build(st: &AppState) -> anyhow::Result<Option<Notebooks>> {
         llm: Arc::new(Clients {
             primary: primary_client(st, env("LUCINA_NOTEBOOKS_MODEL").as_deref(), qwen.clone()),
             qwen,
+            paid_named: paid_provider_named(st),
         }),
         keep: Arc::new(HttpKeep::new(keep_url, keep_token)),
         tts: Arc::new(Kokoro::new(env("LUCINA_NOTEBOOKS_TTS_URL").unwrap_or_else(|| "http://127.0.0.1:18880".into()))),
@@ -498,5 +566,315 @@ mod computer_tests {
         let d = Computer::Container("box".into());
         let said: Vec<String> = d.stat("it's").as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(said, ["exec", "box", "stat", "-c", "%s %F", "it's"].map(String::from));
+    }
+}
+
+
+/// Where a notebook's documents go (TC-C038, finding 1). These tests run the pipeline itself — a document
+/// ingested and a question asked, through the crate's own router — against fake servers standing for each
+/// route, and read which of them was reached. The property is about where the owner's bytes go, not about
+/// what an answer costs.
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+    use crate::config::Config;
+    use axum::http::{Request, StatusCode};
+    use lucina_notebooks::keep::HttpKeep;
+    use lucina_notebooks::podcast::Kokoro;
+    use lucina_notebooks::{Config as NbConfig, Deps, Notebooks};
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    /// A model that answers every request with words of its own: the answer names the route that reached it,
+    /// and its `requests` are the witness that a call was made.
+    async fn server(words: &str) -> crate::fake::Fake {
+        let script: crate::fake::Script =
+            serde_json::from_value(json!({ "default": { "content": words } })).unwrap();
+        crate::fake::spawn("127.0.0.1:0".parse().unwrap(), script, None)
+            .await
+            .unwrap()
+    }
+
+    /// The free `qodercli`, noting in `log` every time it was run. A notebook that reached it reached a
+    /// service whose retention the repo marks UNKNOWN, which is the thing finding 1 refuses.
+    fn watched_cli(dir: &Path, log: &Path) -> PathBuf {
+        let bin = dir.join("qodercli");
+        crate::fake::write_exec(
+            &bin,
+            &format!(
+                "#!/bin/sh\ncat >/dev/null\necho asked >> '{}'\nprintf '%s'\n",
+                log.display(),
+                r#"{"result":"the free chain answered","is_error":false,"total_credits":0}"#
+            ),
+        );
+        bin
+    }
+
+    /// A machine with every route configured and no route chosen: the free chain her turns run on, Mistral,
+    /// and the paid host, each with its own fake.
+    fn state(dir: &Path, cli: &Path, mistral: &str, paid: &str) -> AppState {
+        let mut cfg = Config::for_data_dir(dir);
+        cfg.qoder.enabled = true;
+        cfg.qoder.bin = cli.to_path_buf();
+        cfg.qoder.cwd = dir.to_path_buf();
+        for field in [&mut cfg.mistral, &mut cfg.raffy] {
+            *field = DeepSeekConfig {
+                base_url: mistral.to_owned(),
+                key: KeySource::Inline("test-key".into()),
+                max_retries: 0,
+                ..DeepSeekConfig::default()
+            };
+        }
+        cfg.deepseek = DeepSeekConfig {
+            base_url: paid.to_owned(),
+            key: KeySource::Inline("test-key".into()),
+            max_retries: 0,
+            ..DeepSeekConfig::default()
+        };
+        AppState::build(cfg, None).unwrap()
+    }
+
+    /// The pipeline open on a folder of its own, with the models the server hands it.
+    fn pipeline(st: &AppState, clients: Clients) -> Notebooks {
+        let dir = st.cfg.data_dir.join("nb");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = NbConfig::new(dir.clone());
+        cfg.ffmpeg = st.cfg.video.ffmpeg.clone();
+        for d in ["files", "podcasts", "work"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        Notebooks::open(
+            cfg,
+            Deps {
+                extractor: Arc::new(LucinaExtractor { st: st.clone() }),
+                // The embedding service is not part of this question: a notebook searches by word without
+                // it, which is how `ask` finds its passages (`lucina_notebooks::search`).
+                embedder: None,
+                llm: Arc::new(clients),
+                keep: Arc::new(HttpKeep::new("http://127.0.0.1:1", "")),
+                tts: Arc::new(Kokoro::new("http://127.0.0.1:1")),
+            },
+        )
+        .unwrap()
+    }
+
+    async fn call(nb: &Notebooks, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(path);
+        let body = match body {
+            Some(v) => {
+                req = req.header(axum::http::header::CONTENT_TYPE, "application/json");
+                Body::from(v.to_string())
+            }
+            None => Body::empty(),
+        };
+        let resp = lucina_notebooks::api::router(nb.clone())
+            .oneshot(req.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    /// A document in and a question asked, with the ids the store has for them and the status the answer
+    /// came back with — which is the thing two of these tests read.
+    async fn ingest_and_ask(nb: &Notebooks) -> (String, StatusCode, Value) {
+        let (_, v) = call(nb, "POST", "/", Some(json!({ "name": "papers" }))).await;
+        let id = v["id"].as_str().unwrap().to_owned();
+        let (s, v) = call(
+            nb,
+            "POST",
+            &format!("/{id}/sources"),
+            Some(json!({
+                "kind": "text",
+                "title": "passport",
+                "text": "Passport scan of the owner. Document number E1234567. Date of birth 1980-03-01, \
+                         issued by the state, valid to 2031. The machine-readable line repeats the number \
+                         and the surname."
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+        let src = v["id"].as_str().unwrap().to_owned();
+        nb.drain().await;
+        let (s, chat) = call(nb, "POST", &format!("/{id}/chats"), Some(json!({}))).await;
+        assert_eq!(s, StatusCode::CREATED, "{chat}");
+        let c = chat["id"].as_str().unwrap().to_owned();
+        let (s, reply) = call(
+            nb,
+            "POST",
+            &format!("/chats/{c}/messages"),
+            Some(json!({ "text": "what number is on this document?" })),
+        )
+        .await;
+        (src, s, reply)
+    }
+
+    /// Nothing set: the local gateway answers the ingest and the ask, and the routes off this machine — the
+    /// chain her turns run on, Mistral, the paid host — are not reached at all (TC-C038, finding 1).
+    #[tokio::test]
+    async fn a_notebook_of_its_own_stays_on_this_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = server("the local gateway answered").await;
+        let mistral = server("mistral answered").await;
+        let paid = server("the paid host answered").await;
+        let log = dir.path().join("qoder-was-run");
+        let st = state(
+            dir.path(),
+            &watched_cli(dir.path(), &log),
+            &mistral.base_url,
+            &paid.base_url,
+        );
+        let gateway = local_client_on(
+            &|k| (k == "LUCINA_NOTEBOOKS_QWEN_URL").then(|| local.base_url.clone()),
+            None,
+        );
+        let nb = pipeline(
+            &st,
+            Clients {
+                primary: primary_client(&st, None, gateway.clone()),
+                qwen: gateway,
+                paid_named: paid_provider_named(&st),
+            },
+        );
+
+        let (src, s, reply) = ingest_and_ask(&nb).await;
+        assert_eq!(s, StatusCode::OK, "a notebook could not be asked: {reply}");
+        assert!(
+            reply["reply"]["text"].as_str().unwrap_or_default().contains("the local gateway answered"),
+            "a notebook did not run on its own machine: {reply}"
+        );
+        let (_, source) = call(&nb, "GET", &format!("/sources/{src}"), None).await;
+        assert_eq!(source["status"], "ready", "the ingest did not run: {source}");
+
+        assert!(!local.requests().is_empty(), "the local gateway was never asked");
+        assert!(mistral.requests().is_empty(), "a notebook reached Mistral");
+        assert!(paid.requests().is_empty(), "a notebook reached the paid host");
+        assert!(!log.exists(), "a notebook ran the free CLI, which is a route off this machine");
+    }
+
+    /// The gateway is not there: the ingest fails and the ask says why, in the sentence about the local
+    /// model, and nothing else at all is called. A notebook does not go looking for a cloud route for want
+    /// of a local one (TC-C038, finding 1).
+    #[tokio::test]
+    async fn a_notebook_without_its_gateway_says_so_and_reaches_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        // A gateway that is not running: an address that was free a moment ago, which is the shape of a
+        // machine whose model service is stopped.
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let mistral = server("mistral answered").await;
+        let paid = server("the paid host answered").await;
+        let log = dir.path().join("qoder-was-run");
+        let st = state(
+            dir.path(),
+            &watched_cli(dir.path(), &log),
+            &mistral.base_url,
+            &paid.base_url,
+        );
+        let url = format!("http://{dead}/v1");
+        let gateway = local_client_on(&|k| (k == "LUCINA_NOTEBOOKS_QWEN_URL").then(|| url.clone()), None);
+        let nb = pipeline(
+            &st,
+            Clients {
+                primary: primary_client(&st, None, gateway.clone()),
+                qwen: gateway,
+                paid_named: paid_provider_named(&st),
+            },
+        );
+
+        let (src, s, reply) = ingest_and_ask(&nb).await;
+        assert_ne!(s, StatusCode::OK, "a notebook answered with no gateway to answer with");
+        let message = reply["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("the local model is not available"),
+            "a notebook without its gateway did not say why: {reply}"
+        );
+
+        let (_, source) = call(&nb, "GET", &format!("/sources/{src}"), None).await;
+        assert_eq!(source["status"], "failed", "{source}");
+        assert!(
+            source["error"].as_str().unwrap_or_default().contains("the local model is not available"),
+            "the ingest failed for another reason: {source}"
+        );
+
+        assert!(mistral.requests().is_empty(), "a notebook reached Mistral");
+        assert!(paid.requests().is_empty(), "a notebook reached the paid host");
+        assert!(!log.exists(), "a notebook ran the free CLI for want of a gateway");
+    }
+
+    /// The setting that names a route off the machine is the owner's, and a word in a request body is not:
+    /// `deepseek` is refused unless `LUCINA_MODEL_PROVIDER` put the paid provider here, and it is never
+    /// accepted as a selector that silently means something else (TC-C038, finding 1).
+    #[tokio::test]
+    async fn a_request_cannot_name_the_paid_route_the_owner_did_not_choose() {
+        use lucina_notebooks::llm::Model;
+        // The words, as the crate's router reads them.
+        assert_eq!(Model::parse(Some("deepseek"), false), None, "the paid word was accepted where it is not a route");
+        assert_eq!(Model::parse(Some("deepseek"), true), Some(Model::Deepseek));
+        for word in [None, Some(""), Some("default"), Some("qwen"), Some("local")] {
+            assert!(
+                Model::parse(word, false).is_some(),
+                "{word:?} is a word the notebooks route took before and this check does not refuse"
+            );
+        }
+        // Which words the owner's own setting takes for a route off the machine.
+        assert!(!keeps_documents_local(Some("turn")));
+        assert!(!keeps_documents_local(Some("DEEPSEEK ")));
+        assert!(keeps_documents_local(None));
+        assert!(keeps_documents_local(Some("")));
+        assert!(
+            keeps_documents_local(Some("local")),
+            "the word for this machine stopped meaning this machine"
+        );
+        assert!(
+            keeps_documents_local(Some("deepsekk")),
+            "a misspelling is not permission to send a notebook out"
+        );
+
+        // And through the route: a message naming the paid model on a server that does not answer with it.
+        let dir = tempfile::tempdir().unwrap();
+        let local = server("the local gateway answered").await;
+        let mistral = server("mistral answered").await;
+        let paid = server("the paid host answered").await;
+        let st = state(
+            dir.path(),
+            &watched_cli(dir.path(), &dir.path().join("qoder-was-run")),
+            &mistral.base_url,
+            &paid.base_url,
+        );
+        let gateway = local_client_on(
+            &|k| (k == "LUCINA_NOTEBOOKS_QWEN_URL").then(|| local.base_url.clone()),
+            None,
+        );
+        let nb = pipeline(
+            &st,
+            Clients {
+                primary: primary_client(&st, None, gateway.clone()),
+                qwen: gateway,
+                paid_named: paid_provider_named(&st),
+            },
+        );
+        let (_, v) = call(&nb, "POST", "/", Some(json!({ "name": "papers" }))).await;
+        let id = v["id"].as_str().unwrap().to_owned();
+        let (_, chat) = call(&nb, "POST", &format!("/{id}/chats"), Some(json!({}))).await;
+        let c = chat["id"].as_str().unwrap().to_owned();
+        let (s, v) = call(
+            &nb,
+            "POST",
+            &format!("/chats/{c}/messages"),
+            Some(json!({ "text": "hello", "model": "deepseek" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "the paid word was not refused: {v}");
+        assert!(
+            v["error"]["message"].as_str().unwrap_or_default().contains("paid"),
+            "the refusal does not say what it refuses: {v}"
+        );
+        // A refused message reaches no model at all: not the gateway, and not a route by another name.
+        assert!(local.requests().is_empty(), "a refused request still handed its text to a model");
+        assert!(mistral.requests().is_empty() && paid.requests().is_empty(), "a refusal reached a cloud route");
     }
 }

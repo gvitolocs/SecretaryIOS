@@ -1527,8 +1527,12 @@ mod tests {
             "the paid key is here, so the health route says so"
         );
 
-        // The model a turn runs on, and the one the notebooks pipeline is handed.
-        for m in [st.model.clone(), crate::notebooks::primary_client(&st, None, None)] {
+        // The model a turn runs on, and the one a notebook is handed when the owner named a route off this
+        // machine: both are the free CLI, and neither is the paid host (finding 1).
+        for m in [
+            st.model.clone(),
+            crate::notebooks::primary_client(&st, Some("turn"), None),
+        ] {
             let r = m
                 .complete(lucina_llm::ChatRequest::default())
                 .await
@@ -1536,23 +1540,35 @@ mod tests {
             assert_eq!(r.message.text(), "ok", "the free CLI did not answer");
             assert_eq!(r.model, "efficient");
         }
+        // With nothing set a notebook is not handed the turn's model at all: its route is this machine, and a
+        // machine with no gateway says so rather than leaving (TC-C038, finding 1).
+        let e = crate::notebooks::primary_client(&st, None, None)
+            .complete(lucina_llm::ChatRequest::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(e, lucina_llm::LlmError::NoLocalModel),
+            "a notebook without a gateway reached something anyway: {e}"
+        );
+
         // The pipeline itself, not only the client under it: a notebook ask that names no model is
-        // `Model::parse(None)`, which used to mean the paid DeepSeek (finding 1). Asked through the real
-        // `Clients`, it answers from the free CLI and leaves the paid host untouched.
+        // `Model::parse(None, paid)`, which used to mean the paid DeepSeek (finding 1). Asked through the
+        // real `Clients` with the gateway under it, it answers from there and the paid host hears nothing.
+        let gateway = local_fake().await;
         let nb = lucina_notebooks::llm::Clients {
-            primary: crate::notebooks::primary_client(&st, None, None),
+            primary: crate::notebooks::primary_client(&st, None, Some(local_client(&gateway))),
             qwen: None,
+            paid_named: crate::notebooks::paid_provider_named(&st),
         };
         let ask = lucina_notebooks::llm::Ask {
-            model: lucina_notebooks::llm::Model::parse(None).unwrap(),
+            model: lucina_notebooks::llm::Model::parse(None, false).unwrap(),
             turns: vec![lucina_notebooks::llm::Turn::user("what is in here?")],
             ..Default::default()
         };
-        let (text, model) = lucina_notebooks::llm::Llm::complete(&nb, ask, None)
+        let (text, _) = lucina_notebooks::llm::Llm::complete(&nb, ask, None)
             .await
             .unwrap();
-        assert_eq!(text, "ok", "a notebook ask did not run on the free CLI");
-        assert_eq!(model, "efficient");
+        assert_eq!(text, "the local gateway answered", "a notebook ask left the machine");
         // And the route whose whole purpose is naming a provider: a body word is not the owner's setting, so
         // a try cannot build the paid client it would need (TC-C038, finding N1).
         let e = crate::model_try::handle(
@@ -1568,19 +1584,22 @@ mod tests {
         );
     }
 
-    /// TC-C038, finding N13: a notebook ask carries the owner's own documents, and the free lane is chosen
-    /// because it costs nothing — not because it promises to forget them. `LUCINA_NOTEBOOKS_MODEL=local` is
-    /// his choice to keep an ask on his own machine.
+    /// TC-C038, finding 1: the property is about where the owner's documents go, not about what an answer
+    /// costs. With nothing set a notebook stays on this machine; only his own setting sends it out; and a
+    /// machine with no gateway says so instead of reaching the turn's model, the free chain or the paid host.
+    ///
+    /// This is round 3's `a_notebook_ask_can_be_kept_on_the_local_gateway`, which asserted the last clause
+    /// backwards ("the turn's model answers anyway") and is changed to the property here.
     #[tokio::test]
-    async fn a_notebook_ask_can_be_kept_on_the_local_gateway() {
+    async fn a_notebook_ask_needs_the_owner_s_setting_to_leave_the_machine() {
+        assert!(crate::notebooks::keeps_documents_local(None));
         assert!(crate::notebooks::keeps_documents_local(Some("local")));
         assert!(crate::notebooks::keeps_documents_local(Some(" QWEN ")));
-        assert!(!crate::notebooks::keeps_documents_local(None));
-        assert!(!crate::notebooks::keeps_documents_local(Some("")));
         assert!(
             !crate::notebooks::keeps_documents_local(Some("turn")),
-            "only the words the notebooks route takes for the local model mean local"
+            "a setting that names a route off the machine stopped naming one"
         );
+        assert!(!crate::notebooks::keeps_documents_local(Some("deepseek")));
 
         let dir = tempfile::tempdir().unwrap();
         let local = local_fake().await;
@@ -1593,29 +1612,37 @@ mod tests {
         let st = AppState::build(cfg, None).unwrap();
         let here = local_client(&local);
 
-        // Nothing set: the turn's own model answers, which is the free CLI (finding 1).
+        // Nothing set, gateway under it: the machine answers, and the turn's model is not asked.
         let r = crate::notebooks::primary_client(&st, None, Some(here.clone()))
             .complete(lucina_llm::ChatRequest::default())
             .await
             .unwrap();
-        assert_eq!(r.message.text(), "ok", "the default notebook route is not the turn's model");
-        assert_eq!(r.model, "efficient");
+        assert_eq!(r.message.text(), "the local gateway answered", "a notebook left the machine by default");
+        assert!(paid.requests().is_empty(), "a notebook ask reached the paid host");
 
-        // Set: the ask stays on the machine, and the answer says so.
-        let r = crate::notebooks::primary_client(&st, Some("local"), Some(here))
+        // The owner named the route: her turns' model answers, which here is the free CLI.
+        let r = crate::notebooks::primary_client(&st, Some("turn"), Some(here))
             .complete(lucina_llm::ChatRequest::default())
             .await
             .unwrap();
-        assert_eq!(r.message.text(), "the local gateway answered");
+        assert_eq!(r.model, "efficient", "a named cloud word did not reach the turn's model");
 
-        // Asked for the machine with no gateway to keep it on: the turn's model answers anyway, and the
-        // owner reads that his document is leaving.
-        let line = logged(|| {
-            crate::notebooks::primary_client(&st, Some("local"), None);
-        });
+        // No gateway under a setting that keeps the notebook here: the call fails with the sentence, and no
+        // cloud route answers for want of the local one.
+        let e = crate::notebooks::primary_client(&st, None, None)
+            .complete(lucina_llm::ChatRequest::default())
+            .await
+            .unwrap_err();
         assert!(
-            line.contains("LUCINA_NOTEBOOKS_QWEN_KEY_FILE"),
-            "a notebook left the machine without a word: {line}"
+            matches!(e, lucina_llm::LlmError::NoLocalModel),
+            "a notebook found another route by itself: {e}"
+        );
+
+        // The wire word, refused on a server that does not answer with the paid provider.
+        assert_eq!(
+            lucina_notebooks::llm::Model::parse(Some("deepseek"), crate::notebooks::paid_provider_named(&st)),
+            None,
+            "the paid word was accepted as a selector the owner never chose"
         );
         assert!(paid.requests().is_empty(), "a notebook ask reached the paid host");
     }

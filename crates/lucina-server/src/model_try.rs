@@ -54,6 +54,9 @@ fn upstream_error(e: LlmError) -> ApiError {
         LlmError::Status { status: 429, .. } => 429,
         LlmError::NoKey => 503,
         LlmError::NoModel => 503,
+        // The local model, asked by name: it is not here, which is a state of this machine rather than a
+        // bad request from the caller (TC-C038, finding 1).
+        LlmError::NoLocalModel => 503,
         LlmError::Timeout => 504,
         _ => 502,
     };

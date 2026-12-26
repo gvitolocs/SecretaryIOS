@@ -20,9 +20,16 @@ pub enum Model {
 }
 
 impl Model {
-    pub fn parse(s: Option<&str>) -> Option<Self> {
+    /// The words a request may name, and which of them this server is allowed to mean.
+    ///
+    /// `paid` is the owner's `LUCINA_MODEL_PROVIDER` putting DeepSeek in front of this Lucina. Without it the
+    /// word `deepseek` is refused instead of answered by something else: a notebook's documents go where the
+    /// owner's setting says, and a wire word that quietly means the free chain — or, since TC-C038's finding 1,
+    /// the local gateway — is a route he never chose.
+    pub fn parse(s: Option<&str>, paid: bool) -> Option<Self> {
         match s.map(str::trim).unwrap_or("") {
-            "" | "deepseek" | "default" => Some(Self::Deepseek),
+            "" | "default" => Some(Self::Deepseek),
+            "deepseek" if paid => Some(Self::Deepseek),
             "qwen" | "local" => Some(Self::Qwen),
             _ => None,
         }
@@ -69,6 +76,12 @@ pub type Delta = Box<dyn FnMut(&str) + Send + 'static>;
 
 #[async_trait]
 pub trait Llm: Send + Sync {
+    /// Whether a request may name the paid model, which is the owner's setting and not the request's
+    /// (`Model::parse`, TC-C038 finding 1). A deployment that answers with something else refuses the word.
+    fn paid_named(&self) -> bool {
+        false
+    }
+
     /// The answer text and the model's name. `on_delta` (when given) gets the text as it streams.
     async fn complete(
         &self,
@@ -79,10 +92,14 @@ pub trait Llm: Send + Sync {
 
 /// The deployment's primary model and, when configured, the local Qwen.
 pub struct Clients {
-    /// Whatever answers Lucina's own turns: the free chain unless the owner named a paid provider
-    /// (TC-C038, finding 1). `Model::Deepseek` selects this slot.
+    /// Where a notebook's documents go: the local gateway unless `LUCINA_NOTEBOOKS_MODEL` named a route off
+    /// this machine (`crates/lucina-server/src/notebooks.rs`, TC-C038 finding 1). `Model::Deepseek` selects
+    /// this slot, which is why the slot's wire word needs the check below.
     pub primary: Arc<dyn ChatModel>,
     pub qwen: Option<Arc<dyn ChatModel>>,
+    /// Whether `LUCINA_MODEL_PROVIDER` named the paid provider: the only thing that makes the request word
+    /// `deepseek` mean what it says (finding 1).
+    pub paid_named: bool,
 }
 
 /// Reasoning models may answer `<think>…</think>` first; that never reaches a user.
@@ -99,6 +116,10 @@ pub fn strip_think(s: &str) -> String {
 
 #[async_trait]
 impl Llm for Clients {
+    fn paid_named(&self) -> bool {
+        self.paid_named
+    }
+
     async fn complete(
         &self,
         ask: Ask,
@@ -186,8 +207,11 @@ mod tests {
     fn think_blocks_are_dropped() {
         assert_eq!(strip_think("<think>hmm</think>\nAnswer"), "Answer");
         assert_eq!(strip_think("No think"), "No think");
-        assert_eq!(Model::parse(Some("qwen")), Some(Model::Qwen));
-        assert_eq!(Model::parse(None), Some(Model::Deepseek));
-        assert_eq!(Model::parse(Some("gpt")), None);
+        assert_eq!(Model::parse(Some("qwen"), false), Some(Model::Qwen));
+        assert_eq!(Model::parse(None, false), Some(Model::Deepseek));
+        assert_eq!(Model::parse(Some("gpt"), false), None);
+        // The paid word is a route the owner chose, never one a request picks (TC-C038, finding 1).
+        assert_eq!(Model::parse(Some("deepseek"), false), None);
+        assert_eq!(Model::parse(Some("deepseek"), true), Some(Model::Deepseek));
     }
 }

@@ -21,14 +21,15 @@ Nothing free configured and no provider named means no turn model at all: the tu
 a failure that has nothing to do with one. `LUCINA_MODEL_PROVIDER=deepseek` also makes a turn model exist
 again, and it costs money: name it only when paying is the point.
 
-This is about *her turns* — and about the Notebooks pipeline, which is handed the same model (`st.model`,
-`crates/lucina-server/src/notebooks.rs`): with the default provider a notebook ask runs on the free chain and
-spends nothing, and DeepSeek comes back to it only when `LUCINA_MODEL_PROVIDER` names it
-(`docs/design/notebooks-api.md`, "Models"). `LUCINA_NOTEBOOKS` turns that pipeline on or off, and
-`LUCINA_NOTEBOOKS_MODEL=local` pins its asks to the local gateway, which is the setting for a notebook whose
-documents are not to leave the machine (TC-C038, finding N13). The by-name `POST /models/try` route answers for
-the providers this state really holds: naming one in a request body is not the owner's setting, so a try cannot
-add a paid client the config refused to build (`crates/lucina-server/src/model_try.rs`, finding N1).
+This is about *her turns*. The Notebooks pipeline is a different question, because it carries his documents and
+not her small talk: with nothing set a notebook stays on this machine — its ingest and its ask go to the local
+model gateway and to nothing else, and when the gateway does not answer the call fails saying so instead of
+falling back to the chain above (`crates/lucina-server/src/notebooks.rs`). The only way a notebook reaches a
+cloud route is `LUCINA_NOTEBOOKS_MODEL` naming one, and naming a route is what sends document text off the
+machine (`docs/design/notebooks-api.md`, "Models"). `LUCINA_NOTEBOOKS` turns the pipeline on or off. The by-name
+`POST /models/try` route answers for the providers this state really holds: naming one in a request body is not
+the owner's setting, so a try cannot add a paid client the config refused to build
+(`crates/lucina-server/src/model_try.rs`, finding N1).
 
 The chain is `lucina_llm::FreeChain` (`crates/lucina-llm/src/chain.rs`): Qoder first, then the free
 providers that exist, in that order. A paid provider is never a leg of it, so a turn that runs on the

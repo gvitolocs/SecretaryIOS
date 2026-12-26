@@ -339,6 +339,12 @@ pub enum LlmError {
     /// configured nothing should be pointed at the free remedy (TC-C038 review, finding 7).
     #[error("no free model here: no qodercli to run (LUCINA_QODER_FALLBACK=off takes it out) and MISTRAL_KEY_FILE / MISTRAL_API_KEY are unset")]
     NoModel,
+    /// A notebook keeps its documents on this machine, and the model here is not answering. Kept apart
+    /// from [`NoModel`](Self::NoModel) because that one is about the free *cloud* lanes and points the
+    /// owner at a key, while this one is the route that must not be left for a cloud model at all
+    /// (TC-C038, finding 1).
+    #[error("the local model is not available (`LUCINA_NOTEBOOKS_QWEN_URL`)")]
+    NoLocalModel,
     #[error("model HTTP {status}: {body}")]
     Status { status: u16, body: String },
     #[error("model request timed out")]
@@ -354,7 +360,7 @@ impl LlmError {
         match self {
             LlmError::Status { status, .. } => *status == 429 || *status >= 500,
             LlmError::Timeout | LlmError::Transport(_) => true,
-            LlmError::NoKey | LlmError::NoModel | LlmError::Decode(_) => false,
+            LlmError::NoKey | LlmError::NoModel | LlmError::NoLocalModel | LlmError::Decode(_) => false,
         }
     }
 
@@ -370,6 +376,7 @@ impl LlmError {
             LlmError::Decode(_) => "decode".into(),
             LlmError::NoKey => "no-key".into(),
             LlmError::NoModel => "no-model".into(),
+            LlmError::NoLocalModel => "no-local-model".into(),
         }
     }
 }
