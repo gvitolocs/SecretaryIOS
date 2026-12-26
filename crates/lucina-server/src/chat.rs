@@ -4266,9 +4266,14 @@ async fn tools_turn(
                         ),
                         "",
                         "reply",
-                    )
-                    .await
-                    .unwrap_or_else(|e| fallback(&e));
+                    ),
+                )
+                .await
+                {
+                    None => NO_TEXT_REPLY.to_owned(),
+                    Some(Err(e)) => fallback(&e),
+                    Some(Ok(text)) => text,
+                };
                 effects_to_finish(&ctx.effects(), reply)
             }
         }
