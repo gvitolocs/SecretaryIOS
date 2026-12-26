@@ -318,9 +318,10 @@ pub struct WatchConfig {
     pub backend_retry: Duration,
     /// Least time between two catch-up checks while more than one account is overdue, so a backend that
     /// comes back, a restart or a changed interval never checks its accounts back to back (default 5
-    /// minutes, never under 1). A single overdue account is a check on its own schedule and arms no gap;
-    /// while a catch-up is running, the same gate holds a lone one too — in a backlog the next account
-    /// due and the next one catching up are the same account (TC-C052, fix 5).
+    /// minutes, bounded to 1-30 minutes where it is read). The gap spaces a *catch-up* only: a single
+    /// overdue account is a check on its own schedule and is offered even right after a burst armed the
+    /// gate, and a never-checked account (a fresh watch, promised its first check within seconds) goes
+    /// ahead of the gate too (TC-C052, fix 5, findings 3 and 4).
     pub catch_up_gap: Duration,
     /// Auto-saved bytes per account per UTC day.
     pub daily_cap_bytes: u64,
@@ -414,10 +415,11 @@ pub struct Service {
     json_slots: Slots,
     /// The warmer does nothing until then (a 429 sets it).
     warmer_paused_until: std::sync::Mutex<Option<tokio::time::Instant>>,
-    /// When the warmer last worked off an account of a catch-up, in milliseconds (as the gap is, and
-    /// as [`crate::watch::next_catch_up`] measures it): with more than one overdue, at most one is
-    /// checked per `catch_up_gap`, so a burst never happens (TC-C052, fix 5).
-    catch_up_not_before: std::sync::Mutex<Option<i64>>,
+    /// When the warmer last worked off an account of a catch-up, on the monotonic clock (like
+    /// [`Self::warmer_paused_until`], so a step in the wall clock cannot freeze the gap; [`crate::watch::next_catch_up`]
+    /// is handed the millis elapsed since it): with more than one overdue, at most one is checked per
+    /// `catch_up_gap`, so a burst never happens (TC-C052, fix 5, finding 3).
+    catch_up_not_before: std::sync::Mutex<Option<tokio::time::Instant>>,
     /// Wakes the warmer (a newly watched account).
     pub wake: Notify,
     /// Accounts and highlights being refreshed, and when each was last tried. Shared with the
@@ -2668,26 +2670,26 @@ impl Service {
         if self.warmer_paused().is_some() || self.up.blocked_for().is_some() {
             return TickOutcome::Paused;
         }
-        // While the backend is not ready the warmer checks nothing and moves no schedule. The gate
-        // that stops the owner's requests — `api_get_inner` asking `may_ask`, which is false for any
-        // non-`ok` state (upstream.rs) — already refuses every account request, so a pass here would
-        // spend one to learn nothing and then push an account a whole interval ahead for a failure
-        // that is not the account's (TC-C052, fix 5, point 2).
-        if self.up.backend_status().0 != BackendState::Ok {
-            // The warmer would wait for the recovery for ever if only a page or the state route went
-            // and asked: this is the pass that learns the backend is ready again, and it is the same
-            // capped ask every other caller shares — one per health interval, whoever wakes how often.
-            self.up.refresh_backend_if_waiting().await;
+        // The warmer asks the same gate a page request asks, not the remembered state. A backend whose
+        // health *names* a not-ready state is stood down here exactly as it is for a page: the pass checks
+        // nothing and moves no schedule through the whole outage (upstream.rs `health_gate`). A backend
+        // this process cannot read on `/health` (an older one, or a single bare `503`/`502` that named
+        // nothing) leaves the remembered state at `unknown`; reading the state alone would stop the warmer
+        // for the life of the process, so the gate hands back the health minute it spent learning nothing
+        // and lets the one account request per interval the request path is allowed through — that attempt
+        // either clears the state or is retried short on `backend_retry` (TC-C052, finding 1).
+        if !self.up.warmer_may_ask().await {
             return TickOutcome::Idle;
         }
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let last_catch_up = *self
+        let now_secs = chrono::Utc::now().timestamp();
+        let armed = *self
             .catch_up_not_before
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let since_catch_up = armed.map(|at| at.elapsed().as_millis() as i64);
         let Some((user, catch_up)) = self.watch.catch_up(
-            now_ms,
-            last_catch_up,
+            now_secs,
+            since_catch_up,
             self.cfg.watch.catch_up_gap.as_millis() as i64,
         ) else {
             return TickOutcome::Idle;
@@ -2719,7 +2721,7 @@ impl Service {
             *self
                 .catch_up_not_before
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(chrono::Utc::now().timestamp_millis());
+                .unwrap_or_else(|e| e.into_inner()) = Some(tokio::time::Instant::now());
         }
         self.flush_notices().await;
         match result {
@@ -2888,11 +2890,14 @@ impl Service {
     /// (TC-C052). The warmer's pass is where it is looked at, and [`Service::flush_notices`] sends
     /// what that queues.
     fn tell_owner_about_the_backend(&self) {
-        // A process starts on the state `ok` with nothing heard from the backend. Until something
-        // actually comes back, do not fold that default in: after a restart in the middle of an
-        // outage it would read the untouched `ok` as the recovery the owner was owed and re-arm the
-        // notice for the very stretch he was already told about (TC-C052, finding 4).
-        if !self.up.backend_heard() {
+        // A process starts on the state `ok` with nothing heard from the backend. Until the backend has
+        // actually *named a state*, do not fold that default in: after a restart in the middle of an
+        // outage the first thing to reach it may be a wordless answer (a 404 for a handle, a bare 502),
+        // which is contact but names no recovery. Reading the untouched `ok` as the recovery the owner
+        // was owed would post "Instagram is refreshing again" mid-outage and wipe the episode, so the
+        // same stretch is then told twice (TC-C052, finding 2). `backend_state_named` is true only once
+        // the backend has said what is wrong with itself.
+        if !self.up.backend_state_named() {
             return;
         }
         let (state, since) = self.up.backend_status();
@@ -2921,7 +2926,9 @@ impl Service {
     /// can only re-ask the capped health, so waking every second because a list is overdue achieves
     /// nothing — and an outage lasts days); when a catch-up is spacing the overdue accounts a gap apart,
     /// until the next one may be checked; else until the next account is due (at most 30 s) (TC-C052,
-    /// fix 5).
+    /// fix 5). The gap hold is measured on the monotonic clock and capped at the ordinary 30 s ceiling
+    /// however large `catch_up_gap` is set, so a big gap parks the warmer in bounded rests and never
+    /// freezes it, and a lone due account is not slept for at all (TC-C052, finding 3).
     fn until_next_due(&self) -> Duration {
         if self.up.backend_status().0 != BackendState::Ok {
             return Duration::from_secs(30);
@@ -2938,10 +2945,11 @@ impl Service {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(at) = gate {
-            let opens = at + self.cfg.watch.catch_up_gap.as_millis() as i64
-                - chrono::Utc::now().timestamp_millis();
-            if opens > 0 && due <= 1 {
-                return Duration::from_millis(opens.max(1) as u64);
+            let opens = self.cfg.watch.catch_up_gap.saturating_sub(at.elapsed());
+            // The gap spaces a catch-up — more than one overdue. A lone due account goes on the pass that
+            // finds it, so there is nothing to wait the gap for here.
+            if !opens.is_zero() && due <= 1 && self.watch.overdue_count(now) >= 2 {
+                return opens.min(Duration::from_secs(30));
             }
         }
         Duration::from_secs(due as u64)

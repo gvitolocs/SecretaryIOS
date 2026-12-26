@@ -183,15 +183,21 @@ fn since_of(v: &serde_json::Value) -> Option<i64> {
         .map(|d| d.timestamp())
 }
 
-/// When the backend entered the state it is in now.
+/// What the backend last said, and how much of this process's knowledge of it is the backend's own.
 #[derive(Debug, Clone, Copy)]
 struct BackendStatus {
     state: BackendState,
     since: i64,
-    /// Whether something has actually come back from the backend this process. The remembered state
-    /// starts `ok` before any contact, and a restart must not read that untouched default as a
-    /// recovery from a stretch the owner was already told about (TC-C052, finding 4).
+    /// Whether the backend has *named a state* to this process — set only by [`set_state`](Self::set_state),
+    /// where a state is actually stored. The remembered state starts `ok` before any such answer, and the
+    /// owner's notices must not read that untouched default as a recovery from a stretch he was already
+    /// told about (TC-C052, finding 2).
     seen: bool,
+    /// Whether anything at all came back from the backend this process — set by [`mark_heard`](Self::mark_heard)
+    /// for any response, even one that named no state. The fresh-process health probe stops on this, so it
+    /// does not ask once an interval for the life of a process that only ever meets wordless answers; the
+    /// owner's notices do not, because a wordless answer is not a recovery (TC-C052, finding 2).
+    reached: bool,
 }
 
 struct Limiter {
@@ -300,6 +306,7 @@ impl Upstream {
                 state: BackendState::Ok,
                 since: chrono::Utc::now().timestamp(),
                 seen: false,
+                reached: false,
             }),
             health_next: Mutex::new(Instant::now()),
             health_returned: Mutex::new(None),
@@ -331,19 +338,28 @@ impl Upstream {
         (g.state, g.since)
     }
 
-    /// Whether anything has actually come back from the backend since this process started. The
-    /// remembered state begins `ok` with nothing heard; until a request or a health answer lands, a
-    /// warmer pass must not read that default as news (TC-C052, finding 4).
+    /// Whether anything has come back from the backend at all this process: a state it named, or a bare
+    /// answer that named none. The fresh-process health probe stops on this, so it does not ask once an
+    /// interval for the life of a process that only ever meets wordless answers (TC-C052, finding 2).
     pub fn backend_heard(&self) -> bool {
+        let g = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        g.seen || g.reached
+    }
+
+    /// Whether the backend has *named a state* to this process. Only the owner's notices read this: after
+    /// a restart in the middle of an outage the process may have heard only wordless answers, and must not
+    /// fold the untouched `ok` default in as a recovery the owner was owed (TC-C052, finding 2).
+    pub fn backend_state_named(&self) -> bool {
         self.status.lock().unwrap_or_else(|e| e.into_inner()).seen
     }
 
     /// The backend answered a request, whatever it had to say: mark that this process has reached it,
     /// so the fresh-process health probe of [`refresh_backend_if_unheard`](Self::refresh_backend_if_unheard)
-    /// stops at the first contact — not only at an answer that named a state (TC-C052, finding 2).
-    /// Reads no state and logs nothing: an answer this service cannot place is still contact.
+    /// stops at the first contact — not only at an answer that named a state (TC-C052, finding 2). It sets
+    /// `reached` only, never `seen`: an answer this service cannot place is contact, but it names no state
+    /// and so is not the recovery the owner's notices watch for. Reads no state and logs nothing.
     fn mark_heard(&self) {
-        self.status.lock().unwrap_or_else(|e| e.into_inner()).seen = true;
+        self.status.lock().unwrap_or_else(|e| e.into_inner()).reached = true;
     }
 
     /// Move the backend to `state` and mark that the backend was heard. The `since` it gives is
@@ -357,9 +373,10 @@ impl Upstream {
         let changed = {
             let mut g = self.status.lock().unwrap_or_else(|e| e.into_inner());
             let changed = g.state != state;
+            let reached = g.reached;
             g.seen = true;
             if changed {
-                *g = BackendStatus { state, since, seen: true };
+                *g = BackendStatus { state, since, seen: true, reached };
             }
             changed
         };
@@ -378,6 +395,24 @@ impl Upstream {
     /// of page views costs one health call and no API calls at all.
     async fn may_ask(&self) -> bool {
         self.health_gate(false).await.0
+    }
+
+    /// The warmer's gate before it checks an account: it asks the *same* question a page request asks
+    /// ([`health_gate`](Self::health_gate), the one behind [`may_ask`](Self::may_ask)) rather than reading
+    /// the remembered state. A backend whose health names a not-ready state is stood down here exactly as
+    /// it is for a page, so nothing is checked and no schedule moves through the outage. A backend whose
+    /// health this process cannot read (an older one, or a bare refusal that named nothing) leaves the
+    /// state at `unknown`/`ok`; reading the state there would stop the warmer for the life of the process,
+    /// so instead the health minute this call spent learning nothing is handed back — as
+    /// [`refresh_backend_if_waiting`](Self::refresh_backend_if_waiting) did — which makes the account
+    /// request the warmer is about to make the one attempt per interval the request path is allowed. That
+    /// attempt either succeeds (clearing the state) or lands in the short `backend_retry` (TC-C052, finding 1).
+    pub async fn warmer_may_ask(&self) -> bool {
+        let (ask, until) = self.health_gate(false).await;
+        if let Some(until) = until {
+            self.give_slot_back(until).await;
+        }
+        ask
     }
 
     /// The gate behind [`may_ask`](Self::may_ask). The `bool` is whether a request may go now; the

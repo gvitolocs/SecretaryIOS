@@ -12,6 +12,7 @@ use common::*;
 use secretary_instagram::archive::Saved;
 use secretary_instagram::media::cache_key;
 use secretary_instagram::service::{Service, ServiceConfig, TickOutcome, WatchConfig};
+use secretary_instagram::upstream::BackendState;
 use serde_json::{json, Value};
 use wiremock::matchers::{header, method, path, path_regex};
 use wiremock::{Mock, Request as MockRequest, Respond, ResponseTemplate};
@@ -1367,8 +1368,14 @@ fn assert_caught_up(names: &[String], checked: &[(String, Duration)], gap: Durat
     assert_eq!(checked.len(), names.len(), "every account was caught up");
     // The gate is armed at the end of a catch-up check and no later pass may pick before it opens, so two
     // recorded passes are a gap apart — give or take the work a pass does before it asks the gate (the
-    // notices it flushes). A burst would be milliseconds apart, which is what this is looking for.
-    for w in checked.windows(2) {
+    // notices it flushes). A burst would be milliseconds apart, which is what this is looking for. The
+    // exception is the backlog's last account: once only one is overdue the gap no longer applies (a lone
+    // account is on its own schedule, TC-C052 finding 3), so it goes on the pass that finds it.
+    for (i, w) in checked.windows(2).enumerate() {
+        let still_a_catch_up = names.len() >= (i + 1) + 2;
+        if !still_a_catch_up {
+            continue;
+        }
         assert!(
             w[1].1 - w[0].1 >= gap - Duration::from_millis(80),
             "{} at {:?} and {} at {:?}: two catch-up checks inside one gap",
@@ -1590,6 +1597,67 @@ async fn one_account_overdue_on_its_own_is_checked_at_once_and_arms_no_gap() {
     assert!(svc.watch.get("natgeo").unwrap().last_check.unwrap() >= before);
 }
 
+/// The gap spaces a *catch-up*, not an account on its own schedule (TC-C052, finding 3). Two overdue
+/// accounts: the first check is one of a burst and arms the gap; the moment one is left, it is that
+/// account's own schedule again, so it is caught up on the very next pass — no gap waited — even though
+/// the gate was armed milliseconds ago. Before the fix the armed gate held this last pick too, so a big
+/// `catch_up_gap` throttled every account's checking, backlog or not.
+#[tokio::test]
+async fn the_last_account_of_a_backlog_is_caught_up_without_waiting_the_gap() {
+    let e = env_with(catch_up_opts()).await;
+    mount_notify(&e).await;
+    mount_ready(&e, ["b1", "b2"]).await;
+    let svc = &e.st.service;
+    let now = chrono::Utc::now().timestamp();
+    for u in ["b1", "b2"] {
+        assert_eq!(watch(&e, u, json!({})).await.status, StatusCode::OK);
+        svc.watch.update(u, |a| {
+            a.last_check = Some(now - 2 * 86_400);
+            a.next_due = now - 2 * 86_400;
+        });
+    }
+    // Pass 1: two overdue, a catch-up. It checks one and arms the gap.
+    assert!(matches!(svc.watch_tick().await, TickOutcome::Checked(_)));
+    // Pass 2, straight away (well inside the gap): one account is left overdue, so it is a check on its
+    // own schedule — the gap no longer holds it back.
+    assert!(
+        matches!(svc.watch_tick().await, TickOutcome::Checked(_)),
+        "the last of a backlog goes on the pass that finds it, not a gap later (finding 3)"
+    );
+}
+
+/// A newly watched account is promised its first check within seconds (service.rs `watch_put`,
+/// docs/instagram.md) — that promise must hold *while a backlog is draining*, not only when nothing else
+/// is overdue (TC-C052, finding 4). Two backlog accounts put the catch-up gap in force; a fresh account
+/// added after the first check goes ahead of the armed gap instead of waiting it out behind the backlog.
+#[tokio::test]
+async fn a_new_account_is_checked_at_once_while_a_backlog_drains() {
+    let e = env_with(catch_up_opts()).await;
+    mount_notify(&e).await;
+    mount_ready(&e, ["b1", "b2", "new"]).await;
+    let svc = &e.st.service;
+    let now = chrono::Utc::now().timestamp();
+    for u in ["b1", "b2"] {
+        assert_eq!(watch(&e, u, json!({})).await.status, StatusCode::OK);
+        svc.watch.update(u, |a| {
+            a.last_check = Some(now - 2 * 86_400);
+            a.next_due = now - 2 * 86_400;
+        });
+    }
+    // Pass 1: a backlog check (two overdue) arms the gap.
+    assert!(matches!(svc.watch_tick().await, TickOutcome::Checked(_)));
+    // A new account is watched; its promised first-check wait has now passed, so it is due — and never
+    // checked, which is what puts it ahead of the armed gap.
+    assert_eq!(watch(&e, "new", json!({})).await.status, StatusCode::OK);
+    svc.watch.update("new", |a| a.next_due = chrono::Utc::now().timestamp());
+    assert!(svc.watch.get("new").unwrap().last_check.is_none());
+    assert_eq!(
+        svc.watch_tick().await,
+        TickOutcome::Checked("new".into()),
+        "a backlog's armed gap does not push a new watch's baseline late (finding 4)"
+    );
+}
+
 /// A check that failed because the account is not there is about the account: it keeps the whole
 /// interval, and is not one of the short retries (TC-C052, fix 5, point 1, the half that stays).
 #[tokio::test]
@@ -1691,5 +1759,78 @@ async fn a_check_the_backend_answered_with_a_server_error_is_retried_short() {
     assert!(
         (0..=16).contains(&wait),
         "{wait}: retried on the short backend_retry, not a whole interval away"
+    );
+}
+
+/// A single wordless `503` must not stop the warmer for the life of the process (TC-C052, finding 1).
+/// Reading the remembered state, an `unknown` set by such a refusal is not `ok` and stood the warmer
+/// down for ever; asking the same gate a page asks, one attempt per health interval is let through, and
+/// against a backend that is in fact healthy (its `/health` 404s and names nothing) the next one is
+/// answered `200` and clears the state.
+#[tokio::test]
+async fn a_wordless_refusal_does_not_stop_the_warmer_for_good() {
+    let o = Opts {
+        health_interval: Duration::from_millis(120),
+        // No retries: the first bare `503` is one request and stands the state down as `unknown`.
+        max_retries: 0,
+        watch: WatchConfig {
+            interval: Duration::from_secs(24 * 3600),
+            jitter: Duration::ZERO,
+            backend_retry: Duration::from_secs(0),
+            catch_up_gap: Duration::from_millis(50),
+            first_check_jitter: Duration::ZERO,
+            ..WatchConfig::default()
+        },
+        ..Default::default()
+    };
+    let e = env_with(o).await;
+    mount_notify(&e).await;
+    // An older backend: `/health` 404s and names no state. natgeo is refused once with a bare `503`
+    // and answers well from then on.
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&e.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/natgeo/bundle"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&e.server)
+        .await;
+    mount_json(&e.server, "/api/v1/users/natgeo/bundle", bundle_of("natgeo")).await;
+    mount_json(&e.server, "/api/v1/users/natgeo/stories", page(vec![], None)).await;
+    mount_json(&e.server, "/api/v1/users/natgeo/highlights", json!([])).await;
+    let svc = &e.st.service;
+    assert_eq!(watch(&e, "natgeo", json!({})).await.status, StatusCode::OK);
+    let now = chrono::Utc::now().timestamp();
+    svc.watch.update("natgeo", |a| {
+        a.last_check = Some(now - 86_400);
+        a.next_due = now - 86_400;
+    });
+
+    // The warmer's first pass reaches the backend and is answered the bare `503`: the remembered state
+    // is now `unknown`, which reading the state alone would treat as "check nothing" for ever.
+    assert_eq!(svc.watch_tick().await, TickOutcome::Checked("natgeo".into()));
+    assert_eq!(svc.up.backend_status().0, BackendState::Unknown, "a wordless 503 sets unknown");
+    assert_eq!(requests_to(&e, "/api/v1/users/natgeo/bundle").await.len(), 1);
+
+    // Overdue again; past the health interval the warmer asks what the request path asks, and this time
+    // the one attempt reaches the backend, which answers `200` and clears the state.
+    svc.watch.update("natgeo", |a| a.next_due = chrono::Utc::now().timestamp());
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let started = Instant::now();
+    while svc.up.backend_status().0 != BackendState::Ok && started.elapsed() < Duration::from_secs(6) {
+        svc.watch_tick().await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert_eq!(
+        svc.up.backend_status().0,
+        BackendState::Ok,
+        "a single wordless 503 did not stop the warmer for the life of the process"
+    );
+    assert!(
+        requests_to(&e, "/api/v1/users/natgeo/bundle").await.len() >= 2,
+        "the warmer reached the backend again on its own"
     );
 }

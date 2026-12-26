@@ -23,7 +23,7 @@
 //! | `INSTAGRAM_WATCH_INTERVAL_H` | `23` | hours between two checks of a watched account (1-23, ± 30 min of jitter); the owner's choice in the app (`/v1/instagram/watch-settings`) wins |
 //! | `INSTAGRAM_WATCH_PAUSE_SECS` | `1800` | the warmer's rest after the backend says 429 |
 //! | `INSTAGRAM_WATCH_RETRY_SECS` | `300` | the shorter retry a watched account waits when a check could not be made because the backend was not ready (never under 60) |
-//! | `INSTAGRAM_WATCH_CATCHUP_SECS` | `300` | least time between two catch-up checks of overdue accounts, so a backend coming back, a restart or a changed interval never checks them back to back (never under 60) |
+//! | `INSTAGRAM_WATCH_CATCHUP_SECS` | `300` | least time between two catch-up checks of overdue accounts, so a backend coming back, a restart or a changed interval never checks them back to back (clamped to 60-1800; the gate spaces a catch-up, not an account on its own schedule) |
 //! | `INSTAGRAM_WATCH_DAILY_MAX_BYTES` | `524288000` | auto-saved bytes per account per UTC day |
 //! | `INSTAGRAM_NOTIFY_URL` | unset | secretary-server's base URL, for the owner's change notices (`POST /v1/notify`) |
 //! | `INSTAGRAM_NOTIFY_TOKEN_FILE` | unset | the file with Lucina's `svc_…` service token (0600; from the broker, never in git) |
@@ -141,14 +141,26 @@ async fn main() -> anyhow::Result<()> {
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(23)
         .clamp(1, 23);
+    // The catch-up gap blocks the only pick the warmer has while a backlog drains, so a huge value would
+    // throttle every account's checking, not just the catch-up (TC-C052, finding 3). Bound it to
+    // 1-30 minutes and name the setting when an operator's number is clamped.
+    let catch_up_gap_set = secs("INSTAGRAM_WATCH_CATCHUP_SECS", 300);
+    let catch_up_gap = catch_up_gap_set.clamp(Duration::from_secs(60), Duration::from_secs(1800));
+    if catch_up_gap != catch_up_gap_set {
+        tracing::warn!(
+            requested_secs = catch_up_gap_set.as_secs(),
+            used_secs = catch_up_gap.as_secs(),
+            "INSTAGRAM_WATCH_CATCHUP_SECS is clamped to between 60 and 1800 seconds"
+        );
+    }
     let mut watch = WatchConfig {
         enabled: env("INSTAGRAM_WATCH").is_none_or(|v| v != "0"),
         interval: Duration::from_secs(interval_h * 3600),
         pause: secs("INSTAGRAM_WATCH_PAUSE_SECS", 1800),
         // A check the backend could not answer is retried shortly, not a whole interval later.
         backend_retry: secs("INSTAGRAM_WATCH_RETRY_SECS", 300).max(Duration::from_secs(60)),
-        // Overdue accounts are caught up a gap apart, never back to back. Never under a minute.
-        catch_up_gap: secs("INSTAGRAM_WATCH_CATCHUP_SECS", 300).max(Duration::from_secs(60)),
+        // Overdue accounts are caught up a gap apart, never back to back (bounded above).
+        catch_up_gap,
         ..Default::default()
     };
     if let Some(n) = env("INSTAGRAM_WATCH_DAILY_MAX_BYTES").and_then(|v| v.parse().ok()) {

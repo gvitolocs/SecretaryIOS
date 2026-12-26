@@ -607,6 +607,58 @@ async fn a_restart_during_an_outage_does_not_claim_a_recovery() {
     assert_eq!(svc.watch.notices().len(), 1, "the stretch is not told twice across a restart");
 }
 
+/// A restart inside an outage the owner was already told about, then an answer that names no state —
+/// a 404 for a handle that is not an account (TC-C052, finding 2). Round 4 made "the backend answered"
+/// end the fresh-process probe; round 6 keeps that, but a bare answer must not *also* end the outage as
+/// a recovery. Two flags now: `seen` ("the backend named a state") is what the owner notices read, and
+/// `reached` ("something came back") is what the probe stops on. So no "Instagram is refreshing again"
+/// here, and when the backend next names the very stretch he was told about, it is not told a second time.
+/// `/v1/notify` is left unmounted so a send fails and any notice stays in the queue to be looked at.
+#[tokio::test]
+async fn a_nameless_answer_after_a_restart_says_nothing_to_the_owner() {
+    let e = env().await;
+    let svc = &e.st.service;
+    // The outage the previous process already told him about, still open (same since, `told` kept, its
+    // notice settled out of the queue so only a genuinely new one could add back to it).
+    let t = chrono::Utc::now().timestamp();
+    let ago = t - 700;
+    assert!(svc
+        .watch
+        .note_backend("needs_account_check", ago, t)
+        .is_some());
+    let key = svc.watch.notices()[0].key.clone();
+    svc.watch.settle_notice(&key, t);
+    assert!(svc.watch.notices().is_empty());
+
+    // The restarted process's first contact names nothing: a handle that is not an account answers 404.
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/ghost/stories"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "not found"})))
+        .mount(&e.server)
+        .await;
+    assert_eq!(stories(&e, "ghost").await.status, StatusCode::BAD_GATEWAY);
+
+    // A warmer pass: contact was made, but no state was named — that is not the recovery the owner owed.
+    svc.watch_tick().await;
+    assert!(
+        svc.watch
+            .notices()
+            .iter()
+            .all(|n| n.text != "Instagram is refreshing again"),
+        "an answer that names no state is not a recovery (finding 2)"
+    );
+
+    // When the backend next names the very stretch the owner was told about, he is not told a second time.
+    refuse(&e.server, json!({"state": "needs_account_check", "since": ago})).await;
+    assert_eq!(stories(&e, "natgeo").await.status, StatusCode::BAD_GATEWAY);
+    svc.watch_tick().await;
+    assert!(
+        svc.watch.notices().is_empty(),
+        "the same stretch is not told twice across a restart"
+    );
+    assert_eq!(notified(&e).await.len(), 0, "nothing new was pushed to the owner");
+}
+
 /// The other half of a restart in an outage: what the apps are *shown*. `GET /backend` answers the
 /// remembered state, and a fresh process remembers `ok` because it has heard nothing — so the banner
 /// disappears and only some page's refusal brings it back. A warmer pass asks the capped health before

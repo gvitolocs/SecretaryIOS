@@ -159,22 +159,34 @@ again tomorrow, and a 429 keeps the pause. Before this, one outage pushed every 
 interval per failed pass, so a four-day backend failure left most of the list showing week-old content the
 day it came back.
 
-While the backend's state is not `ok` the warmer checks **nothing** and moves no schedule: the gate that
-refuses the owner's requests (`Upstream::may_ask`, applied at the top of `api_get_inner`) refuses every
-account request too, so a pass would spend calls to learn nothing and write off an account for a failure
-that is not the account's. The same pass is what learns the backend recovered — the warmer re-asks the
-capped `GET /health` while it waits, so a recovery is noticed with nobody looking at a page.
+Before a pass checks anything, the warmer asks the **same gate a page request asks**
+(`Upstream::may_ask`, applied at the top of `api_get_inner`) — it does not read the remembered state on
+its own. A backend whose `GET /health` *names* a not-ready state is therefore stood down here exactly as
+it is for a page: the pass checks **nothing** and moves no schedule, so an outage is not spent learning
+nothing nor writing off a day for a failure that is not the account's. But a backend this process cannot
+read on `/health` — an older one, or a single bare `503`/`502` that named no state, which leaves the
+remembered state at `unknown` — must not stop the warmer for the life of the process: the gate hands back
+the health minute it spent learning nothing and lets the **one account request per interval** the request
+path is allowed through, so that attempt either reaches a healthy backend (and the `200` clears the state)
+or lands in the short `INSTAGRAM_WATCH_RETRY_SECS` retry. A restart that has heard nothing yet re-asks the
+capped `GET /health` first, so a recovery the previous process never saw is noticed with nobody looking at
+a page; it stops at the first answer that comes back, whether or not that answer named a state.
 
 **The backlog is caught up a gap at a time.** Once the state is `ok`, overdue accounts are worked off at
-most **one per `INSTAGRAM_WATCH_CATCHUP_SECS`** (300 s, never under 60), in this order: the account the
-owner opened most recently, then the longest overdue. The spacing applies whenever two or more are overdue
-at once — a backend coming back, a restart, a changed interval — so a service that was off for a week, or
-that starts right after an outage, never checks its accounts back to back; the pattern that gets accounts
-restricted is requests without the hours between them. A single overdue account is a check on its own
-schedule: it goes on the pass that finds it and arms no gap. (The gap is measured in milliseconds on
-purpose: a gap measured in seconds can let two checks out 0.0 s apart, one on each side of a second
-boundary.) Twenty-six watched accounts a week stale are therefore caught up over about 125 minutes, not in
-the first minute after the start.
+most **one per `INSTAGRAM_WATCH_CATCHUP_SECS`** (300 s, clamped to 60-1800 where it is read), in this
+order: the account the owner opened most recently, then the longest overdue. The spacing applies **only
+while two or more are overdue at once** — a backend coming back, a restart, a changed interval — so a
+service that was off for a week, or that starts right after an outage, never checks its accounts back to
+back; the pattern that gets accounts restricted is requests without the hours between them. The gap
+spaces a *catch-up*, nothing else: a single overdue account is a check on its own schedule, so it goes on
+the pass that finds it **even right after a burst check armed the gap**, and it arms no gap. A never-checked
+account is a fresh watch, whose first check is promised within seconds — that promise holds while a backlog
+is draining too, so the armed gap does not push a new baseline up to `catch_up_gap` late. (The gap is
+measured in milliseconds on the warmer's **monotonic clock**, and the warmer's sleep is capped at the usual
+30 s however large the setting is: a seconds-wide gap could let two checks out 0.0 s apart on either side of
+a boundary, and a wall-clock gap would freeze the warmer for a step of the clock backward.) Twenty-six
+watched accounts a week stale are therefore caught up over about 125 minutes, not in the first minute after
+the start.
 
 **Auto-save.** Each refresh saves the stories that are up and not saved yet (images and videos, the
 original file through our CDN fetcher) into the Gallery through lucina-media's `POST /internal/v1/ingest`:
@@ -340,6 +352,9 @@ queues one notice through the same `watch.json` notices as the change notices: *
 confirm the account in the Instagram app."* / *"The Instagram sign-in expired."* — and one more on
 recovery, *"Instagram is refreshing again."* The episode (state, `since`, whether it was told) is
 saved with the watch list, so one stretch of trouble tells once per kind even across a restart. A
+recovery is only a state the backend *named*: an answer that named none (a `404` for a handle, a bare
+`502`) is contact but not a recovery, so a restart inside an outage is not told *"refreshing again"* mid-
+failure, and the stretch it was already told about is not told twice. A
 state that passes in under ten minutes says nothing, and `throttled`/`no_session`/`unknown` send no
 push (they are the banner's business, not the owner's).
 
