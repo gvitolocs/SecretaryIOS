@@ -34,6 +34,13 @@ pub const FACTS_FILE: &str = "lucina-house.json";
 #[cfg(test)]
 const EXAMPLE_IN_TREE: &str = "../../deploy/facts/lucina-house.example.json";
 
+/// The mode-env fragment an owner is told to append to, relative to this crate. Its comment is the
+/// only promise the owner reads *before* he has the sheet, about what the tool says then, so the
+/// sentence it quotes is checked against [`state_words`] here (N9, review 4 F6). Test-only, like
+/// `EXAMPLE_IN_TREE`.
+#[cfg(test)]
+const SHARE_ENV_EXAMPLE: &str = "../../deploy/lucina-rs/share.env.example";
+
 /// A gateway's model list answers a verdict for this long; past it the sheet says
 /// how old the list is rather than letting a seed read as a live answer.
 pub const LIST_MAX_AGE_SECS: i64 = 3600;
@@ -1150,6 +1157,37 @@ mod tests {
         ] {
             assert_eq!(off, None, "a standing rule survived as a switch");
         }
+    }
+
+    /// N9, review 4 F6: the deploy file an owner copies from must promise the words the tool really
+    /// says. The sentence is read out of `state_words` rather than typed again here, so changing the
+    /// answer fails here instead of leaving the comment behind with retired words.
+    #[test]
+    fn the_share_comment_promises_the_sentence_the_tool_renders() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(SHARE_ENV_EXAMPLE);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        // A comment wraps; compare the file with its markers and line breaks taken out.
+        let prose: String = raw
+            .lines()
+            .map(|line| line.trim().trim_start_matches('#').trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let promised = state_words(LoadState::Missing)
+            .split(", so ")
+            .next()
+            .unwrap()
+            .trim();
+        assert!(
+            prose.contains(promised),
+            "{} does not quote the sentence the tool renders ({promised:?})",
+            path.display()
+        );
+        // The clause review 4 found here: words no answer of this tool contains.
+        assert!(
+            !prose.contains("not written yet"),
+            "{} still promises words the tool retired",
+            path.display()
+        );
     }
 
     /// F8: three different files, three different answers.
