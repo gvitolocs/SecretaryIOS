@@ -109,11 +109,24 @@ const PLUGIN_UNAVAILABLE: &str = "plugin_unavailable";
 const SCREEN_QUIET: &str = "the screen is not answering";
 /// What a refusal of an id that is not an installed, enabled screen says.
 const NOT_A_SCREEN: &str = "no screen with that id plays media";
-/// The `error` code of that refusal. A screen answers `404 not_found` when the *item* it was
-/// named is not in its library, and the gateway's own id refusal shared that status, that code
-/// and a free-text `message`, so a client had nothing to tell them apart by. `message` is the
-/// contract's free text; this code is the distinction.
+/// The `error` codes of the two screens routes, each named once here. The first four are the
+/// refusals these handlers make themselves; the last three are what the machinery behind them
+/// answers with — no API to relay to, no such record, no way to Lucina — and reach a play request
+/// because it goes through `/v1/plugins/{id}/api…`. Each keeps the status and words it had there,
+/// only in this route's shape ([`screens_refusal`]), so the apps switch on one closed set: the
+/// unit test `the_screens_routes_answer_with_codes_from_one_closed_list` holds every answer of
+/// these routes to it. `internal` and `not_found` come from `error.rs` and are named there.
+const ERR_BAD_REQUEST: &str = "bad_request";
+/// The `error` code of a refusal of an id that is not an installed, enabled screen. A screen
+/// answers `404 not_found` when the *item* it was named is not in its library, and this refusal
+/// shared that status, that code and a free-text `message`, so a client had nothing to tell the
+/// two apart by. `message` is the contract's free text; this code is the distinction.
 const ERR_NOT_A_SCREEN: &str = "not_a_screen";
+const ERR_UNSUPPORTED: &str = "unsupported";
+const ERR_SCREEN_UNREACHABLE: &str = "screen_unreachable";
+const ERR_PLUGIN_NOT_FOUND: &str = "plugin_not_found";
+const ERR_PLUGIN_API_MISSING: &str = "plugin_api_missing";
+const ERR_LUCINA_NOT_CONFIGURED: &str = "lucina_not_configured";
 
 // ------------------------------------------------------------------ the store
 
@@ -334,7 +347,7 @@ impl PluginStore {
         self.lucina.as_ref().ok_or_else(|| {
             ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "lucina_not_configured",
+                ERR_LUCINA_NOT_CONFIGURED,
                 "SECRETARY_LUCINA_TOKEN_FILE is not set on the server",
             )
         })
@@ -460,7 +473,7 @@ fn too_large(field: &str, limit: usize) -> ApiError {
 fn no_api() -> ApiError {
     ApiError::new(
         StatusCode::BAD_REQUEST,
-        "plugin_api_missing",
+        ERR_PLUGIN_API_MISSING,
         "this plugin offers no API",
     )
 }
@@ -1090,7 +1103,7 @@ fn owner_gate(st: &AppState, ident: &Identity) -> Result<(), ApiError> {
 fn plugin_missing(id: &str) -> ApiError {
     ApiError::new(
         StatusCode::NOT_FOUND,
-        "plugin_not_found",
+        ERR_PLUGIN_NOT_FOUND,
         format!("no plugin is installed with the id {id}"),
     )
 }
@@ -1317,15 +1330,28 @@ fn screen_answer(status: StatusCode, error: &str, message: &str) -> Response {
         .into_response()
 }
 
+/// A failure of the store, the record or the relay behind these two routes, answered in the one
+/// shape every refusal of them has: the status and words it came with, and its code as the flat
+/// `error` string. `error.rs`'s nested `{"error":{"code":…}}` is what the gateway's other routes
+/// answer with; on these two the apps parse one shape and only one, so a failure behind the route
+/// stays readable by a client written to the contract.
+fn screens_refusal(e: &ApiError) -> Response {
+    screen_answer(e.status, &e.code, &e.message)
+}
+
 /// `GET /v1/screens`: the installed, enabled plugins that declare `play-media`. A
 /// Lucina-hosted record that predates TC-C048 learns its capabilities here from the
 /// same catalogue this call already fetches, and is written back once.
 async fn screens_list(
     State(st): State<AppState>,
     Extension(ident): Extension<Identity>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     owner_gate(&st, &ident)?;
-    let installed = st.plugins.list()?;
+    // A failure of the store is refused in this route's shape, not the gateway's nested one.
+    let installed = match st.plugins.list() {
+        Ok(installed) => installed,
+        Err(e) => return Ok(screens_refusal(&e)),
+    };
     let catalog = st.plugins.catalog().await;
     let (screens, writes) = screens_from(&installed, &catalog);
     for (id, caps, plays) in writes {
@@ -1341,7 +1367,7 @@ async fn screens_list(
             );
         }
     }
-    Ok(Json(json!({"ok": true, "screens": screens})))
+    Ok(Json(json!({"ok": true, "screens": screens})).into_response())
 }
 
 /// `POST /v1/screens/{id}/play`: validate the body against the table, refuse here
@@ -1375,7 +1401,7 @@ async fn screen_play(
                 &id,
                 "-",
                 StatusCode::BAD_REQUEST,
-                "bad_request",
+                ERR_BAD_REQUEST,
                 "the play request is too large",
             ))
         }
@@ -1387,7 +1413,7 @@ async fn screen_play(
                 &id,
                 "-",
                 StatusCode::BAD_REQUEST,
-                "bad_request",
+                ERR_BAD_REQUEST,
                 &why,
             ))
         }
@@ -1396,8 +1422,12 @@ async fn screen_play(
 
     // Is this id a screen, and does it play this kind? Both are refused here, before
     // anything is relayed, on the same words `GET /v1/screens` advertised. The id in the
-    // log line is the stored record's own.
-    let stored = st.plugins.get(&id)?;
+    // log line is the stored record's own. A failure of the store is this route's refusal,
+    // in this route's shape.
+    let stored = match st.plugins.get(&id) {
+        Ok(stored) => stored,
+        Err(e) => return Ok(screens_refusal(&e)),
+    };
     let record = stored.as_ref().filter(|p| p.enabled);
     let screen = record.map_or("-", |p| p.id.as_str());
     let Some(plugin) = record else {
@@ -1424,7 +1454,7 @@ async fn screen_play(
             screen,
             &kind,
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "unsupported",
+            ERR_UNSUPPORTED,
             "this screen does not play that kind",
         ));
     }
@@ -1453,13 +1483,14 @@ async fn screen_play(
         // Only a screen that does not answer is the contract's unreachable screen, and
         // it says the contract's sentence, never a reason from inside the gateway.
         Err(e) if e.code == PLUGIN_UNAVAILABLE => {
-            screen_answer(StatusCode::BAD_GATEWAY, "screen_unreachable", SCREEN_QUIET)
+            screen_answer(StatusCode::BAD_GATEWAY, ERR_SCREEN_UNREACHABLE, SCREEN_QUIET)
         }
-        // Any other refusal was an answer of `/v1/plugins/{id}/api…` before this route
-        // existed and stays one: its status, its code, its message.
+        // Any other refusal was an answer of `/v1/plugins/{id}/api…` before this route existed
+        // and stays one — its status, its code, its message — but told in this route's shape, so
+        // the apps read one body here and not two.
         Err(e) => {
             tracing::info!("{}", play_log(screen, &kind, e.status));
-            return Err(e);
+            return Ok(screens_refusal(&e));
         }
     };
     tracing::info!("{}", play_log(screen, &kind, resp.status()));
@@ -2439,6 +2470,115 @@ mod tests {
             assert!(
                 play_log(id, "-", StatusCode::NOT_FOUND).contains(&format!("screen={id} ")),
                 "{id}"
+            );
+        }
+    }
+
+    /// N2: the codes these two routes answer with are a closed set named in one place, and
+    /// [`screens_refusal`] hands a failure of the store, the record or the relay in the contract's
+    /// flat body — never `error.rs`'s nested one, which a client of this route cannot parse.
+    #[tokio::test]
+    async fn the_screens_routes_answer_with_codes_from_one_closed_list() {
+        // The set as the apps see it: the seven named above, and the two `error.rs` owns.
+        const SCREEN_ERROR_CODES: &[&str] = &[
+            ERR_BAD_REQUEST,
+            ERR_NOT_A_SCREEN,
+            ERR_UNSUPPORTED,
+            ERR_SCREEN_UNREACHABLE,
+            ERR_PLUGIN_NOT_FOUND,
+            ERR_PLUGIN_API_MISSING,
+            ERR_LUCINA_NOT_CONFIGURED,
+            "internal",
+            "not_found",
+        ];
+        // Named once each, and shaped like a code a client may switch on.
+        let mut sorted: Vec<&str> = SCREEN_ERROR_CODES.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(
+            sorted.len(),
+            SCREEN_ERROR_CODES.len(),
+            "a code is named twice"
+        );
+        for c in SCREEN_ERROR_CODES {
+            assert!(!c.is_empty(), "an empty code");
+            assert!(
+                c.chars()
+                    .all(|ch| ch.is_ascii_lowercase() || ch == '_'),
+                "{c} is not a code the apps may switch on"
+            );
+        }
+
+        // Every code a refusal of these routes can carry is on the list: the four the handlers
+        // make, and the ones the machinery behind them answers with.
+        let dir = tempfile::tempdir().unwrap();
+        let unconfigured = store(dir.path(), None).lucina().err().unwrap();
+        for e in [
+            no_api(),
+            plugin_missing("tv"),
+            unconfigured,
+            ApiError::internal("the plugin store is corrupt"),
+            ApiError::not_found(),
+        ] {
+            assert!(
+                SCREEN_ERROR_CODES.contains(&e.code.as_str()),
+                "{} answers these routes and is not on the list",
+                e.code
+            );
+        }
+
+        // The relay's own "did not answer" is never a code of this route: it is the contract's
+        // 502 with its own name. And no code of the gate or of another route is claimed here.
+        assert_ne!(PLUGIN_UNAVAILABLE, ERR_SCREEN_UNREACHABLE);
+        assert!(
+            !SCREEN_ERROR_CODES.contains(&PLUGIN_UNAVAILABLE),
+            "the relay's code was kept instead of the contract's"
+        );
+        for other in ["lucina_error", "owner_only", "rate_limited", "csrf", "unauthorized"] {
+            assert!(
+                !SCREEN_ERROR_CODES.contains(&other),
+                "{other} is not these routes' answer to make a code of"
+            );
+        }
+
+        // One shape, whatever the failure behind it: `{ok:false, error, message}` with `error` a
+        // string from the list, and the status kept.
+        for e in [
+            no_api(),
+            plugin_missing("tv"),
+            ApiError::internal("the plugin store is corrupt"),
+            ApiError::not_found(),
+        ] {
+            let (status, code) = (e.status, e.code.clone());
+            let resp = screens_refusal(&e);
+            assert_eq!(resp.status(), status, "{code}: the status was not kept");
+            assert_eq!(
+                resp.headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("application/json"),
+                "{code}"
+            );
+            let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            let mut keys: Vec<&str> = body
+                .as_object()
+                .unwrap_or_else(|| panic!("{code}: not an object: {body}"))
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(keys, ["error", "message", "ok"], "{code}: {body}");
+            assert_eq!(body["ok"], json!(false), "{code}: {body}");
+            assert!(
+                body["error"].is_string(),
+                "{code}: the error came out as an object: {body}"
+            );
+            assert_eq!(body["error"], json!(code), "{body}");
+            assert!(body["message"].is_string(), "{code}: {body}");
+            assert!(
+                SCREEN_ERROR_CODES.contains(&code.as_str()),
+                "{code} left the list on the way out"
             );
         }
     }

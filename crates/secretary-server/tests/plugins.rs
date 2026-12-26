@@ -1354,7 +1354,8 @@ async fn a_listed_screen_offers_only_what_the_play_gate_accepts() {
 
 /// F3: a plugin with no API to relay to is not a screen that is offline. The 502 of the
 /// contract is only for a screen that does not answer; anything else the relay refuses keeps
-/// the status and wording `/v1/plugins/{id}/api/…` gives for the same failure.
+/// the status and wording `/v1/plugins/{id}/api/…` gives for the same failure — in this
+/// route's own body shape (N2), not the gateway's nested one.
 #[tokio::test]
 async fn screens_play_keeps_the_relays_own_answer_for_other_failures() {
     let h = harness(true).await;
@@ -1365,14 +1366,107 @@ async fn screens_play_keeps_the_relays_own_answer_for_other_failures() {
             .play("tv", json!({"kind": "video", "item": "mid", "scope": "films"}))
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{kind}: {ans}");
-        assert_eq!(ans["error"]["code"], "plugin_api_missing", "{kind}: {ans}");
-        assert_ne!(ans["error"], "screen_unreachable", "{kind}");
+        assert_eq!(ans["error"], "plugin_api_missing", "{kind}: {ans}");
         assert_eq!(h.play_calls(), 0);
     }
 }
 
+/// N2: what a client written to the contract parses. Every refusal of the two screens routes is
+/// `{"ok": false, "error": "<string>", "message": "<string>"}` — the relay's and the store's own
+/// failures included — so `body.error` is never an object and `body.ok` is never missing. The
+/// first input is the reviewer's: a `manifest_url` screen that declares `play-media` and a kind
+/// but has no `apiBase`, listed online and then played.
+#[tokio::test]
+async fn every_refusal_of_the_screens_routes_has_the_contract_shape() {
+    fn assert_flat(ans: &Value, code: &str, what: &str) {
+        let obj = ans
+            .as_object()
+            .unwrap_or_else(|| panic!("{what}: a body that is not an object: {ans}"));
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["error", "message", "ok"],
+            "{what}: not the contract's three fields: {ans}"
+        );
+        assert_eq!(obj["ok"], json!(false), "{what}: a refusal without ok: {ans}");
+        assert_eq!(
+            obj["error"].as_str(),
+            Some(code),
+            "{what}: error is not the code {code} (and so may be an object): {ans}"
+        );
+        assert!(
+            obj["message"]
+                .as_str()
+                .is_some_and(|m| !m.trim().is_empty()),
+            "{what}: no message: {ans}"
+        );
+    }
+
+    let h = harness(true).await;
+    // Listed as an online screen that plays video, and nothing to relay to.
+    h.seed(&[rec("tv", "manifest_url", true, &["play-media"], &["video"])]);
+    let screens = h.screens().await;
+    assert_eq!(screens.len(), 1, "{screens:?}");
+    assert_eq!(screens[0]["online"], json!(true), "{screens:?}");
+    assert_eq!(screens[0]["plays"], json!(["video"]), "{screens:?}");
+    let (status, ans) = h
+        .play("tv", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{ans}");
+    assert_flat(&ans, "plugin_api_missing", "a screen with no API");
+
+    // The refusals this handler makes of its own.
+    let h = harness(true).await;
+    h.seed(&[
+        rec("tv", "lucina", true, &["play-media"], &["video"]),
+        rec("plain", "lucina", true, &["cast"], &["video"]),
+    ]);
+    let (status, ans) = h
+        .play("tv", json!({"kind": "photo", "item": "mid", "scope": "gallery"}))
+        .await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{ans}");
+    assert_flat(&ans, "unsupported", "a kind this screen does not play");
+    let (status, ans) = h
+        .play("plain", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{ans}");
+    assert_flat(&ans, "not_a_screen", "a plugin that plays no media");
+    let (status, ans) = h
+        .play("tv", json!({"kind": "video", "scope": "films"}))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{ans}");
+    assert_flat(&ans, "bad_request", "a body that does not fit the table");
+    // A screen that does not answer is the contract's 502, and says it flat too.
+    let h = harness(false).await;
+    h.seed(&[rec("tv", "lucina", true, &["play-media"], &["video"])]);
+    let (status, ans) = h
+        .play("tv", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{ans}");
+    assert_flat(&ans, "screen_unreachable", "a screen that does not answer");
+
+    // A store that cannot be read is refused the same way on both routes, and nothing is relayed.
+    let h = harness(true).await;
+    h.seed(&[rec("tv", "lucina", true, &["play-media"], &["video"])]);
+    let path = h.data_dir.join("plugins.json");
+    let mut twice = h.read_plugins();
+    twice.push(twice[0].clone());
+    std::fs::write(&path, serde_json::to_vec(&twice).unwrap()).unwrap();
+    let (status, body) = h.json(reqwest::Method::GET, "/v1/screens", None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_flat(&body, "internal", "an unreadable store, listed");
+    let (status, ans) = h
+        .play("tv", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{ans}");
+    assert_flat(&ans, "internal", "an unreadable store, played");
+    assert_eq!(h.play_calls(), 0, "not one refusal above was relayed");
+}
+
 /// F3, the other half: the configuration refusing is not the screen refusing, and the
 /// contract's 502 carries words of its own rather than whatever the relay's internals said.
+/// N2: those answers are the contract's flat body, so `error` is a string here too.
 #[tokio::test]
 async fn screens_play_502_is_only_for_a_screen_that_does_not_answer() {
     // No service token on this server: the plugin cannot be reached at the configuration.
@@ -1382,7 +1476,8 @@ async fn screens_play_502_is_only_for_a_screen_that_does_not_answer() {
         .play("tv", json!({"kind": "video", "item": "mid", "scope": "films"}))
         .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{ans}");
-    assert_eq!(ans["error"]["code"], "lucina_not_configured", "{ans}");
+    assert_eq!(ans["error"], "lucina_not_configured", "{ans}");
+    assert_eq!(ans["ok"], json!(false), "{ans}");
 
     // A token, and a Lucina that is not there: this one is the contract's unreachable screen.
     let h = harness(false).await;
