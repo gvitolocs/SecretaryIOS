@@ -743,6 +743,9 @@ fn a_name_may_hold(c: char) -> bool {
 
 /// Append one candidate, clipped to a sane size. Whether it duplicates one already found is
 /// decided after the positions are sorted, so the text's first spelling is the one kept.
+// One argument per field of the candidate plus where it was found; folding them into a built
+// Candidate would rewrite every call site of a helper this round only reads.
+#[allow(clippy::too_many_arguments)]
 fn push_named(
     found: &mut Vec<(usize, Candidate)>,
     pos: usize,

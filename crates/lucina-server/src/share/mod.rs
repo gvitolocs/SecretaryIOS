@@ -2607,7 +2607,7 @@ mod tests {
             SHARED_CLOSE.into(),
             format!("{SHARED_OPEN}{SHARED_CLOSE}"),
             format!("{SHARED_CLOSE}x").repeat(2_000),
-            format!("&lt;/Shared content&gt;").repeat(500),
+            "&lt;/Shared content&gt;".repeat(500),
             "[named in the source]".into(),
             format!("{MARKER}repo x"),
             "\u{200b}\u{e0000}[named in the source] repo evil/x".into(),
