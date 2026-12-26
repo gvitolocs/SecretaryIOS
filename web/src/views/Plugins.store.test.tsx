@@ -1,6 +1,7 @@
 import { Route, Router } from "@solidjs/router";
 import { fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { FilmIcon, PlugIcon, RemoteIcon } from "../components/Icons";
 import { stubFetch, type Call } from "../test/fetch";
 import PluginsView from "./Plugins";
 import PluginStoreView from "./PluginStore";
@@ -29,6 +30,8 @@ const renderPlugins = () =>
 
 const listUrl = (c: Call) => c.method === "GET" && c.url === "/v1/plugins";
 const tile = (id: string) => document.querySelector(`[data-plugin="${id}"]`);
+const tileIcon = (id: string) => tile(id)?.querySelector(".plugin-icon svg")?.outerHTML;
+const svgOf = (Icon: () => unknown) => (Icon() as Element).outerHTML;
 const tileIds = () => Array.from(document.querySelectorAll(".plugins-grid [data-plugin]")).map((el) => el.getAttribute("data-plugin"));
 
 /** The menu of an installed tile, opened the way a pointer or a long press would. */
@@ -42,6 +45,33 @@ describe("Plugins: installed store plugins", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it("wears the plugin's own icon, the plug for a word the app does not know, a built-in its own", async () => {
+    const nasty = '<img src=x onerror=alert(1)>';
+    stubFetch((c) =>
+      listUrl(c)
+        ? {
+            body: {
+              ok: true,
+              plugins: [
+                summary({ id: "vesta-remote", name: "TV remote", icon: "av.remote" }),
+                summary({ id: "wide", name: "Wide", icon: "a/remote.png" }),
+                summary({ id: "nasty", name: "Nasty", icon: nasty }),
+              ],
+              catalog: [],
+            },
+          }
+        : { body: { ok: true } },
+    );
+    renderPlugins();
+    await waitFor(() => expect(tile("nasty")).toBeInTheDocument());
+    expect(tileIcon("vesta-remote")).toBe(svgOf(RemoteIcon));
+    expect(tileIcon("wide")).toBe(svgOf(PlugIcon));
+    expect(tileIcon("nasty")).toBe(svgOf(PlugIcon));
+    expect(tileIcon("films")).toBe(svgOf(FilmIcon));
+    expect(document.querySelector("img, script")).toBeNull();
+    expect(document.body.innerHTML).not.toContain("onerror");
   });
 
   it("is a tile of the grid, named and saying nothing else", async () => {
