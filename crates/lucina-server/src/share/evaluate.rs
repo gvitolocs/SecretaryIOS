@@ -690,7 +690,23 @@ fn push(
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         {
-            truncated |= !s.is_ascii();
+            if !s.is_ascii() {
+                truncated = true;
+                // Review 5 G2: when it is the *first* segment the line cannot spell, the address still
+                // named a page, and the run the scan did capture is as far as the line can write it —
+                // kept, with `truncated` saying the rest is missing. Keeping nothing prints a bare
+                // host with an ellipsis glued to it, which is the page lost rather than shortened.
+                // The run is ASCII by how it was found, so the slice is at a boundary.
+                if segments.is_empty() {
+                    let head = &s[..s
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+                        .unwrap_or(s.len())]
+                        .trim_end_matches(['.', '-', '_']);
+                    if !head.is_empty() {
+                        segments.push(head);
+                    }
+                }
+            }
             break;
         }
         segments.push(s);
@@ -1412,6 +1428,57 @@ mod tests {
                 labels(text).join(", "),
                 want,
                 "what follows the address is not a cut: {text:?}"
+            );
+        }
+    }
+
+    /// Review 5 G2: a first path segment the line cannot spell whole still leaves the page on the
+    /// line — its leading run of printable characters is kept and the name is marked a prefix,
+    /// rather than the segment and everything past it vanishing. These are review 4's §6 rows 38, 39
+    /// and 41, whose outputs F2's neighbour rule was supposed to produce and never did, because the
+    /// name died in the segment loop instead. A segment the address ends by on its own terms (an
+    /// ASCII `@`, `+`, `:`) still keeps the path and prints no marker, and a later segment cut is
+    /// still the earlier shape: only the first one is rescued.
+    #[test]
+    fn an_address_keeps_its_path_whatever_script_its_first_segment_is_in() {
+        for (text, want) in [
+            (
+                "詳しくは https://acme.com/x。あとで確認",
+                "site acme.com/x… (cut short — a prefix to search)",
+            ),
+            (
+                "consultez «https://acme.com/boutique» pour la suite",
+                "site acme.com/boutique… (cut short — a prefix to search)",
+            ),
+            (
+                "مرحبا https://acme.com/store—متجر",
+                "site acme.com/store… (cut short — a prefix to search)",
+            ),
+            (
+                "https://acme.com/mælk",
+                "site acme.com/m… (cut short — a prefix to search)",
+            ),
+        ] {
+            assert_eq!(
+                labels(text).join(", "),
+                want,
+                "the page a non-ASCII first segment names went from the line: {text:?}"
+            );
+        }
+        // What the fix must not reach: a refused segment of nothing but ASCII ends the pointer by the
+        // address's own rule and prints no marker, and a cut second segment still costs everything
+        // past it — only the first one is rescued.
+        for (text, want) in [
+            ("https://acme.com/@scope/pkg", "site acme.com"),
+            (
+                "Tilbud på www.netto.dk/tilbud/mælk-2024 gælder til søndag",
+                "site netto.dk/tilbud… (cut short — a prefix to search)",
+            ),
+        ] {
+            assert_eq!(
+                labels(text).join(", "),
+                want,
+                "an ASCII cut or a later segment moved with it: {text:?}"
             );
         }
     }
