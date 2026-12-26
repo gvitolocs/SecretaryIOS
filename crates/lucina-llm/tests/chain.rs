@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use lucina_llm::{
     turn_tier, with_turn_tier, ChatModel, ChatRequest, ChatResponse, FreeChain, LlmError, Message,
-    QoderConfig, QoderFree, ScriptedModel, Tier, TurnTier, QODER_DEFAULT_MODEL,
+    QoderConfig, QoderFree, ScriptedModel, Tier, Tool, TurnTier, QODER_DEFAULT_MODEL,
 };
 
 mod support;
@@ -34,6 +34,7 @@ fn qoder(dir: &Path, from: &str) -> Arc<QoderFree> {
         model: None,
         model_file: None,
         fallback_model: QODER_DEFAULT_MODEL.into(),
+        free_models: Vec::new(),
         hard_model: QODER_DEFAULT_MODEL.into(),
         timeout: Duration::from_secs(20),
         hard_timeout: Duration::from_secs(40),
@@ -160,6 +161,7 @@ async fn a_missing_cli_is_not_a_leg() {
         model: None,
         model_file: None,
         fallback_model: QODER_DEFAULT_MODEL.into(),
+        free_models: Vec::new(),
         hard_model: QODER_DEFAULT_MODEL.into(),
         timeout: Duration::from_secs(5),
         hard_timeout: Duration::from_secs(10),
@@ -194,7 +196,10 @@ async fn a_missing_cli_is_not_a_leg() {
 }
 
 /// A `qodercli` that answers with the lane it was handed, so a test can see which one the turn ran on.
-fn qoder_lanes(dir: &Path, hard: &str) -> Arc<QoderFree> {
+///
+/// `free` is the owner's lane list: these tests are about which lane a *tier* picks, and a lane the list
+/// does not hold is refused before the tier has said anything, so the list has to name it.
+fn qoder_lanes(dir: &Path, hard: &str, free: &[&str]) -> Arc<QoderFree> {
     let bin = dir.join("qodercli");
     std::fs::write(
         &bin,
@@ -216,6 +221,7 @@ printf '{"result":"%s","is_error":false,"total_credits":0}\n' "$model"
         model: None,
         model_file: None,
         fallback_model: QODER_DEFAULT_MODEL.into(),
+        free_models: free.iter().map(|s| (*s).to_owned()).collect(),
         hard_model: hard.into(),
         timeout: Duration::from_secs(20),
         hard_timeout: Duration::from_secs(40),
@@ -229,7 +235,7 @@ printf '{"result":"%s","is_error":false,"total_credits":0}\n' "$model"
 #[tokio::test]
 async fn the_tier_lands_on_the_turn_and_not_on_the_chain() {
     let d = tempfile::tempdir().unwrap();
-    let q = qoder_lanes(d.path(), "the-hard-lane");
+    let q = qoder_lanes(d.path(), "the-hard-lane", &["the-hard-lane"]);
     let c = chain(
         q.clone(),
         Arc::new(ScriptedModel::new()),
@@ -252,6 +258,30 @@ async fn the_tier_lands_on_the_turn_and_not_on_the_chain() {
         .unwrap();
     assert_eq!(got.message.text(), "the-hard-lane");
     assert_eq!(hard.get(), Tier::Hard, "the turn keeps what it was given");
+}
+
+/// A chain leg refuses a lane its owner never listed, and the turn still gets an answer from that same
+/// leg: the refusal is the leg's own business, not a failure the chain walks past (TC-C038 fix 3, N9).
+#[tokio::test]
+async fn a_leg_refuses_an_unlisted_lane_and_answers_anyway() {
+    let d = tempfile::tempdir().unwrap();
+    let q = qoder_lanes(d.path(), "unlisted-strong", &[]);
+    let mistral = Arc::new(ScriptedModel::new());
+    mistral.push_text("from mistral");
+    let c = chain(q, mistral.clone(), Arc::new(ScriptedModel::new()));
+    let hard = TurnTier::new();
+    hard.set(Tier::Hard);
+    let r = with_turn_tier(hard, c.complete(req(None))).await.unwrap();
+    assert_eq!(
+        r.message.text(),
+        QODER_DEFAULT_MODEL,
+        "a hard turn lost its leg to a lane nobody listed"
+    );
+    assert_eq!(
+        mistral.request_count(),
+        0,
+        "the refused lane was treated as a leg that failed"
+    );
 }
 
 /// Two turns in flight at once, judged differently: each call gets its own tier, and neither one leaves
@@ -282,6 +312,7 @@ printf '{"result":"%s","is_error":false,"total_credits":0}\n' "$model"
         model: None,
         model_file: None,
         fallback_model: QODER_DEFAULT_MODEL.into(),
+        free_models: vec!["the-hard-lane".into()],
         hard_model: "the-hard-lane".into(),
         timeout: Duration::from_secs(20),
         hard_timeout: Duration::from_secs(40),
@@ -456,6 +487,42 @@ async fn an_unreadable_answer_benches_nothing() {
         "fine this time"
     );
     assert_eq!(flaky.request_count(), 2);
+}
+
+/// A CLI that was given no tools and writes a vendor's tool markup anyway has not answered the turn:
+/// the chain moves to the next free model, and the leg is not benched for a thing it was never asked to do.
+#[tokio::test]
+async fn a_markup_answer_moves_the_chain_to_the_next_free_model() {
+    let d = tempfile::tempdir().unwrap();
+    let q = qoder(d.path(), "<function_calls>buy milk</function_calls>");
+    let mistral = Arc::new(ScriptedModel::new());
+    mistral.push_text("from mistral");
+    let tailnet = Arc::new(ScriptedModel::new());
+    let c = chain(q, mistral.clone(), tailnet.clone());
+    let r = c
+        .complete(ChatRequest {
+            messages: vec![Message::user("remind me about the milk")],
+            tools: vec![Tool {
+                kind: "function".into(),
+                function: lucina_llm::ToolFunction {
+                    name: "reminders".into(),
+                    description: "Remember a thing".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                },
+            }],
+            tool_choice: Some("auto".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(r.message.text(), "from mistral");
+    assert!(
+        r.message.tool_calls.is_none(),
+        "the markup that was refused here must not reach the caller as a call"
+    );
+    assert_eq!(mistral.request_count(), 1);
+    assert_eq!(tailnet.request_count(), 0);
+    assert!(!c.leg_is_down("qoder-free"), "an answer is not an outage");
 }
 
 /// Every leg benched is not an outage the turn sits out: the first leg is asked anyway, so a model

@@ -14,8 +14,14 @@
 //! turn and writes the answer into the turn's [`TurnTier`] cell). A hard turn runs on `hard_model` under
 //! a longer deadline; in this tree `efficient` is the only Qoder model that costs no credits, so the tier
 //! normally buys the deadline, not a stronger weight.
+//!
+//! **Lanes**: a name reaches `qodercli -m` only from the free list — the lanes this crate knows
+//! (`KNOWN_FREE_QODER_MODELS`) plus `LUCINA_QODER_FREE_MODELS`, the owner's own words. A name outside it,
+//! whether the paid list knows it or not, is refused wherever it is written: the setting, the lane file,
+//! the hard tier, a request's `model` field. One warning line per name per place, and the free lane
+//! answers (TC-C038 fix 3, N4).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -33,11 +39,91 @@ pub const QODER_DEFAULT_MODEL: &str = "efficient";
 /// The Qoder models that cost credits. One list, one rule: `lucina-agentd`'s `paid_only` calls this
 /// function, and a name on it is never run — not from `LUCINA_QODER_MODEL`, not from the lane file, not
 /// from `LUCINA_QODER_HARD_MODEL`, not from a request (TC-C038 review, findings 2 and 14).
+///
+/// Not the whole rule: a name is only handed to the CLI when it is on the *free* list too
+/// (`LUCINA_QODER_FREE_MODELS`, or one of the lanes this crate knows), so a name this list does not know
+/// is refused rather than passed (TC-C038 fix 3, N4).
 pub fn paid_qoder_model(m: &str) -> bool {
     matches!(
         m.trim().to_ascii_lowercase().as_str(),
         "ultimate" | "performance" | "auto"
     )
+}
+
+/// What a request's own `model` field is charged as: the CLI's default lane, since a turn runs on the
+/// lane its tier picked and not on one whoever wrote the request named.
+const REQUEST_LANE: &str = "the request";
+
+/// The lanes this crate hands to the CLI without being told: the default, which is also the hard
+/// tier's, and the lane wrapper's name for it. Nothing else is free until the owner writes it down.
+const KNOWN_FREE_QODER_MODELS: [&str; 2] = [QODER_DEFAULT_MODEL, "auto-free"];
+
+/// `LUCINA_QODER_FREE_MODELS`: lane names the owner says cost no credits, beyond the two above — the
+/// only way a lane this crate has never heard of (`qodercli` adds them on its own schedule) can be run.
+const FREE_MODELS_ENV: &str = "LUCINA_QODER_FREE_MODELS";
+
+/// The owner's list as this process has it: a daemon or an agent loop that has no [`QoderConfig`] of
+/// its own still has to ask the same question (TC-C038 fix 3, N5 and N6).
+pub fn listed_free_models() -> Vec<String> {
+    std::env::var(FREE_MODELS_ENV)
+        .ok()
+        .map(|v| {
+            v.split([',', ' ', '\n', '\t'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<String>>()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether `name` is a lane the CLI may run without spending credits, against a list the caller holds:
+/// [`listed_free_models`] where it has none of its own.
+pub fn free_qoder_model_on(name: &str, extra: &[String]) -> bool {
+    free_qoder_model_with(name, extra)
+}
+
+/// Whether `name` is a Qoder lane that costs no credits, for the places that hold no config of their
+/// own: the known free lanes plus what `LUCINA_QODER_FREE_MODELS` lists. A name nobody has said is free
+/// is not a lane, whatever else it is called (TC-C038 fix 3, N4).
+pub fn free_qoder_model(name: &str) -> bool {
+    free_qoder_model_on(name, &listed_free_models())
+}
+
+/// Whether this is the first time `name` was turned down from `from`: the places that refuse a lane
+/// share one memory, so a lane file that stays paid is said aloud once per place and not once per
+/// turn (TC-C038 review, finding 2).
+pub fn qoder_lane_refused(name: &str, from: &str) -> bool {
+    refused_once(name, from)
+}
+
+/// Whether `name` is a lane the CLI may be handed without spending credits: on the free list, and not on
+/// the paid one. The paid list wins, so an owner who writes `auto` into `LUCINA_QODER_FREE_MODELS` is
+/// refused like any other name.
+fn free_qoder_model_with(name: &str, extra: &[String]) -> bool {
+    let name = name.trim();
+    !paid_qoder_model(name)
+        && (KNOWN_FREE_QODER_MODELS.contains(&name)
+            || extra.iter().any(|f| f.trim() == name))
+}
+
+/// `name` as a lane the CLI may run: `Some` when it is on the free list, `None` when it is not — a
+/// name known to cost credits, or one nobody has said is free. Said aloud once per place it came from
+/// (`from`), with the list the owner would add the name to.
+fn free_lane_named(name: &str, from: &str, extra: &[String]) -> Option<String> {
+    if free_qoder_model_with(name, extra) {
+        return Some(name.trim().to_owned());
+    }
+    if refused_once(name, from) {
+        tracing::warn!(
+            model = %name.trim(),
+            from,
+            why = if paid_qoder_model(name) { "it costs credits" } else { "no setting says it is free" },
+            free_list = %extra.join(","),
+            "this Qoder lane is not on the free list: the free model answers instead"
+        );
+    }
+    None
 }
 
 /// Which paid lane names have been refused and said aloud already, by where the name came from: a lane
@@ -137,6 +223,11 @@ pub fn turn_tier() -> Option<TurnTier> {
     TURN_TIER.try_with(|t| t.clone()).ok()
 }
 
+/// How many `qodercli` processes one Lucina process runs at once (TC-C038, finding N11). A model call used
+/// to be one HTTPS request; now it is a Node process start, and a turn makes several of them — plan, reply,
+/// summarise, and one per round of a tools-mode turn — on a machine that also runs the local gateway.
+const MAX_LIVE_CLI_PROCESSES: usize = 2;
+
 /// Linux caps a single argv string at 128 KiB (`MAX_ARG_STRLEN`); a 60+ tool turn can blow past
 /// that, so anything larger is sent over stdin instead of `--system-prompt`.
 const MAX_SYSTEM_PROMPT_ARGV_BYTES: usize = 64 * 1024;
@@ -170,9 +261,14 @@ pub struct QoderConfig {
     /// Path to a file whose first non-empty line names the lane model (re-read every call).
     pub model_file: Option<PathBuf>,
     pub fallback_model: String,
+    /// `LUCINA_QODER_FREE_MODELS`: the lane names beyond the known free ones that cost no credits. A
+    /// name outside that list is refused wherever it is written, and the free model answers
+    /// (TC-C038 fix 3, N4).
+    pub free_models: Vec<String>,
     /// `LUCINA_QODER_HARD_MODEL`: the model a turn JEV judged hard runs on. It has to cost no
-    /// credits, so a paid name falls back to [`QODER_DEFAULT_MODEL`]; today `efficient` is the only
-    /// free one, which is why the default is it and the tier's real gain is the deadline below.
+    /// credits, so a name on the paid list, or one the free list does not hold, falls back to
+    /// [`QODER_DEFAULT_MODEL`]; today `efficient` is the only free one, which is why the default is it
+    /// and the tier's real gain is the deadline below.
     pub hard_model: String,
     pub timeout: Duration,
     /// `LUCINA_QODER_HARD_TIMEOUT_SECS`: the deadline of one call of a hard turn.
@@ -182,6 +278,28 @@ pub struct QoderConfig {
 
 /// `LUCINA_QODER_HARD_TIMEOUT_SECS`' default: twice the plain one, for a turn JEV called hard.
 pub const DEFAULT_HARD_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Where the CLI is: what the owner set, else `~/.local/bin/qodercli`, else the bare `qodercli` — and a
+/// name without a `/` is found the way a shell finds it (TC-C038, finding N17). A service started without
+/// `HOME`, or an npm global install under `/usr/local/bin`, has the same CLI as the one under the owner's
+/// home directory; treating it as missing leaves the free chain without its first leg, quietly.
+fn configured_cli(set: Option<&str>, home: Option<&Path>, path: &str) -> PathBuf {
+    let asked = set.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("qodercli");
+    if asked.contains('/') {
+        return PathBuf::from(asked);
+    }
+    if let Some(h) = home {
+        let local = h.join(".local/bin").join(asked);
+        if local.is_file() {
+            return local;
+        }
+    }
+    path.split(':')
+        .filter(|d| !d.is_empty())
+        .map(|d| Path::new(d).join(asked))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from(asked))
+}
 
 impl Default for QoderConfig {
     fn default() -> Self {
@@ -199,10 +317,11 @@ impl QoderConfig {
             None => true,
         };
         let home = get("HOME").map(PathBuf::from);
-        let bin = get("LUCINA_QODER_BIN")
-            .map(PathBuf::from)
-            .or_else(|| home.as_ref().map(|h| h.join(".local/bin/qodercli")))
-            .unwrap_or_else(|| PathBuf::from("qodercli"));
+        let bin = configured_cli(
+            get("LUCINA_QODER_BIN").as_deref(),
+            home.as_deref(),
+            get("PATH").as_deref().unwrap_or(""),
+        );
         let model = get("LUCINA_QODER_MODEL")
             .map(|m| m.trim().to_owned())
             .filter(|m| !m.is_empty());
@@ -221,10 +340,19 @@ impl QoderConfig {
             .unwrap_or(DEFAULT_HARD_TIMEOUT)
             .clamp(Duration::from_secs(5), Duration::from_secs(600))
             .max(timeout);
+        let free_models = get(FREE_MODELS_ENV)
+            .map(|v| {
+                v.split([',', ' ', '\n', '\t'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<String>>()
+            })
+            .unwrap_or_default();
         let hard_model = get("LUCINA_QODER_HARD_MODEL")
             .map(|m| m.trim().to_owned())
             .filter(|m| !m.is_empty())
-            .and_then(|m| Self::free_lane(&m, "LUCINA_QODER_HARD_MODEL"))
+            .and_then(|m| free_lane_named(&m, "LUCINA_QODER_HARD_MODEL", &free_models))
             .unwrap_or_else(|| QODER_DEFAULT_MODEL.into());
         let cwd = std::env::temp_dir().join("lucina-qoder-empty");
         Self {
@@ -233,6 +361,7 @@ impl QoderConfig {
             model,
             model_file,
             fallback_model: QODER_DEFAULT_MODEL.into(),
+            free_models,
             hard_model,
             timeout,
             hard_timeout,
@@ -240,25 +369,28 @@ impl QoderConfig {
         }
     }
 
+    /// Is there a CLI to run? A config that is switched on and cannot find its binary loses the leg, and
+    /// that is the one thing the owner has to see: the free chain answers without it, from a different
+    /// model than the one he set up (TC-C038, finding N17).
     pub fn is_available(&self) -> bool {
-        self.enabled && self.bin.is_file()
+        if !self.enabled {
+            return false;
+        }
+        if self.bin.is_file() {
+            return true;
+        }
+        tracing::warn!(
+            bin = %self.bin.display(),
+            "qodercli: switched on and not found here: the other free models answer, not it"
+        );
+        false
     }
 
-    /// The one filter every lane name passes: `Some(name)` when it is free to run, `None` when it costs
-    /// credits, with one warning the first time that name is refused. `from` is where the name came
+    /// The one filter every lane name passes: `Some(name)` when it is on the free list, `None` when it
+    /// is not, with one warning the first time that name is refused. `from` is where the name came
     /// from, so the line tells the owner which setting to fix (TC-C038 review, finding 2).
-    pub(crate) fn free_lane(name: &str, from: &str) -> Option<String> {
-        if !paid_qoder_model(name) {
-            return Some(name.trim().to_owned());
-        }
-        if refused_once(name, from) {
-            tracing::warn!(
-                model = %name.trim(),
-                from,
-                "this Qoder lane costs credits: the free model answers instead"
-            );
-        }
-        None
+    pub(crate) fn free_lane(&self, name: &str, from: &str) -> Option<String> {
+        free_lane_named(name, from, &self.free_models)
     }
 
     /// The lane model name: explicit override, then the first non-empty line of `model_file`,
@@ -266,14 +398,14 @@ impl QoderConfig {
     /// model is what the CLI is asked to run.
     pub fn active_model_name(&self) -> String {
         if let Some(m) = &self.model {
-            if let Some(lane) = Self::free_lane(m, "LUCINA_QODER_MODEL") {
+            if let Some(lane) = self.free_lane(m, "LUCINA_QODER_MODEL") {
                 return lane;
             }
         }
         if let Some(f) = &self.model_file {
             if let Ok(content) = std::fs::read_to_string(f) {
                 if let Some(line) = content.lines().map(str::trim).find(|l| !l.is_empty()) {
-                    if let Some(lane) = Self::free_lane(line, "the Qoder lane file") {
+                    if let Some(lane) = self.free_lane(line, "the Qoder lane file") {
                         return lane;
                     }
                 }
@@ -290,6 +422,9 @@ pub struct QoderFree {
     /// Latched to `true` once the lane model is found to charge credits; suppresses credit use
     /// for every subsequent call.
     force_efficient: AtomicBool,
+    /// One permit per live `qodercli` process: a model call used to be one HTTPS request and is now a
+    /// Node process start, on a machine that also runs the local gateway (TC-C038, finding N11).
+    live: Arc<tokio::sync::Semaphore>,
 }
 
 impl std::fmt::Debug for QoderFree {
@@ -304,6 +439,7 @@ impl QoderFree {
             cfg,
             usage: Arc::new(UsageTotals::default()),
             force_efficient: AtomicBool::new(false),
+            live: Arc::new(tokio::sync::Semaphore::new(MAX_LIVE_CLI_PROCESSES)),
         }
     }
 
@@ -316,16 +452,11 @@ impl QoderFree {
         self.cfg.is_available()
     }
 
-    fn resolve_model(&self, request: &ChatRequest, tier: Tier) -> String {
-        // A name carried by the request is a lane name like any other: a paid one is refused, not run.
-        if let Some(m) = request
-            .model
-            .as_ref()
-            .filter(|m| !m.is_empty())
-            .and_then(|m| QoderConfig::free_lane(m, "the request"))
-        {
-            return m;
-        }
+    /// The one lane decision: the credit guard, then the owner's pin, then the turn's tier, then the
+    /// plain lane. A request's own model name is in none of it — [`complete`](Self::complete) clears that
+    /// field before the CLI is built (TC-C038 fix 3, N4), so `--model` says what the tier judged and
+    /// nothing else (N11).
+    fn resolve_model(&self, tier: Tier) -> String {
         // The credit guard outranks the tier and every pin: a lane that charged once is never run again.
         if self.force_efficient.load(Ordering::Relaxed) {
             return self.cfg.fallback_model.clone();
@@ -336,19 +467,43 @@ impl QoderFree {
         }
         if tier == Tier::Hard {
             // The hard lane passes the same filter as the other two, so a hand-built config cannot
-            // smuggle a paid name past it either.
-            if let Some(m) = QoderConfig::free_lane(&self.cfg.hard_model, "LUCINA_QODER_HARD_MODEL")
-            {
+            // smuggle past it a lane the free list does not hold (fix 3, N9).
+            if let Some(m) = self.cfg.free_lane(&self.cfg.hard_model, "LUCINA_QODER_HARD_MODEL") {
                 return m;
             }
         }
         self.cfg.active_model_name()
     }
 
-    /// The lane a turn of `tier` runs on, for the line that says what answered: the same decision
-    /// [`complete`](Self::complete) makes, with no request of its own to contradict it.
+    /// The line a request's own model name earns, said once per name: what it costs decides the wording,
+    /// because the owner has a different thing to fix for a paid lane than for a caller that thinks it
+    /// may pick one.
+    fn say_request_lane(&self, asked: &str, tier: Tier) {
+        if !refused_once(asked, REQUEST_LANE) {
+            return;
+        }
+        let lane = self.resolve_model(tier);
+        if paid_qoder_model(asked) {
+            tracing::warn!(
+                asked = %asked,
+                lane = %lane,
+                from = REQUEST_LANE,
+                "a request asked for a Qoder lane that costs credits: the free model answers"
+            );
+        } else {
+            tracing::warn!(
+                asked = %asked,
+                lane = %lane,
+                from = REQUEST_LANE,
+                "a request does not pick the Qoder lane: the turn's tier does"
+            );
+        }
+    }
+
+    /// The lane a turn of `tier` runs on, for the line that says what answered: the one decision
+    /// [`complete`](Self::complete) makes, since a request has no part in it (TC-C038 review, N12).
     pub fn model_name(&self, tier: Tier) -> String {
-        self.resolve_model(&ChatRequest::default(), tier)
+        self.resolve_model(tier)
     }
 
     /// Returns `(system_prompt, user_prompt)`.
@@ -635,10 +790,30 @@ impl QoderFree {
 impl ChatModel for QoderFree {
     async fn complete(&self, request: ChatRequest) -> Result<ChatResponse, LlmError> {
         let started = std::time::Instant::now();
+        // A slot for the whole call: what costs is the process, not the code around it, and a turn that
+        // plans, replies and summarises makes those calls one after another (TC-C038, finding N11). The
+        // caller waits here rather than queueing a third Node process on the machine's only cores.
+        let _slot = self
+            .live
+            .acquire()
+            .await
+            .map_err(|e| LlmError::Transport(format!("qodercli queue: {e}")))?;
         // The turn's own tier, from the cell its classifier wrote: a call that is not part of a turn, or
         // a turn nobody judged, runs on the plain lane.
         let tier = turn_tier().map(|t| t.get()).unwrap_or_default();
-        let chosen_model = self.resolve_model(&request, tier);
+        // A caller's model name does not pick the lane the CLI is handed: the field is cleared here,
+        // before the command is built, so `--model` says what the turn's tier judged and nothing else
+        // (TC-C038 fix 3, N4 and N11).
+        let request = match request.model.as_deref().filter(|m| !m.trim().is_empty()) {
+            Some(asked) => {
+                self.say_request_lane(asked, tier);
+                let mut r = request;
+                r.model = None;
+                r
+            }
+            None => request,
+        };
+        let chosen_model = self.resolve_model(tier);
         let timeout = if tier == Tier::Hard {
             self.cfg.hard_timeout
         } else {
@@ -766,7 +941,32 @@ impl ChatModel for QoderFree {
             tool_call_id: None,
             reasoning_content: None,
         };
-        crate::recover_text_tool_calls(&mut message);
+        // No `recover_text_tool_calls` here (TC-C038, finding N9). The CLI runs locked — `--tools ""`, no
+        // MCP, no hooks — so `<lucina_tool_calls>` above is the only channel this answer has to ask for a
+        // tool, and it is one this project wrote into the system prompt. A vendor's own markup is not that:
+        // it is what text inside the owner's data teaches a model to imitate, and turning it back into a
+        // call would run the turn's registry on a stranger's instructions. Such an answer fails honestly,
+        // which sends the turn to the next free model instead of benching this one over a thing it was
+        // never asked to do.
+        if tools_enabled
+            && message
+                .tool_calls
+                .as_ref()
+                .is_none_or(|c| c.is_empty())
+            && message
+                .content
+                .as_deref()
+                .is_some_and(|t| crate::has_tool_markup(t))
+        {
+            tracing::warn!(
+                provider = "qoder-free",
+                purpose = request.purpose,
+                "the locked CLI wrote tool markup in its text: no call runs from it, the next free model answers"
+            );
+            return Err(LlmError::Decode(
+                "qodercli answered with tool markup it was given no tools to write".into(),
+            ));
+        }
 
         let ms = started.elapsed().as_millis() as u64;
         self.usage.calls.fetch_add(1, Ordering::Relaxed);

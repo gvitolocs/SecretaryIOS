@@ -36,8 +36,9 @@ mod qoder;
 pub use chain::FreeChain;
 pub use fallback::{should_fallback, FallbackModel, FallbackSnapshot, PAYMENT_COOLDOWN};
 pub use qoder::{
-    paid_qoder_model, turn_tier, with_turn_tier, QoderConfig, QoderFree, Tier, TurnTier,
-    DEFAULT_HARD_TIMEOUT, QODER_DEFAULT_MODEL,
+    free_qoder_model, free_qoder_model_on, listed_free_models, paid_qoder_model, qoder_lane_refused,
+    turn_tier, with_turn_tier, QoderConfig, QoderFree, Tier, TurnTier, DEFAULT_HARD_TIMEOUT,
+    QODER_DEFAULT_MODEL,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com/v1";
