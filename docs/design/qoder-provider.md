@@ -15,8 +15,9 @@ An unrecognised value logs a warning and is treated as `qoder`: a typo is not pe
 `mistral` named but no key, the free chain answers — not DeepSeek, which the owner did not ask for.
 
 Nothing free configured and no provider named means no turn model at all: the turn then says she has no
-*free* model and names the free remedies — the `qodercli` to install, `MISTRAL_KEY_FILE` to set, and
-`LUCINA_QODER_FALLBACK` if it was turned off (`LlmError::NoModel`). She does not send him to a paid key for
+*free* model and names the free remedies — that the `qodercli` is not available, which is `LUCINA_QODER_BIN` or
+`LUCINA_QODER_FALLBACK` rather than an install he has already done, and `MISTRAL_KEY_FILE` to set
+(`LlmError::NoModel`). She does not send him to a paid key for
 a failure that has nothing to do with one. `LUCINA_MODEL_PROVIDER=deepseek` also makes a turn model exist
 again, and it costs money: name it only when paying is the point.
 
