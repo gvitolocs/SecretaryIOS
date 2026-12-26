@@ -965,30 +965,35 @@ fn decimal_value(c: char) -> Option<u32> {
 }
 
 /// 13–19 digits — ISO 13606's range for a payment card — printed plain or in the groups a card or a
-/// bank line writes them in, and passing the card's own checksum. A longer run is an id or a constant
-/// and stops being a candidate at its length, not at its checksum: a run of twenty digits has nineteen
-/// of them that pass by chance one time in ten.
+/// bank line writes them in, and passing the card's own checksum. A card is written first on the line
+/// that goes on to print its expiry, its security code, its phone number or a total, so the digits
+/// around it on the line say nothing about it: every window of 13 to 19 digits of a printed run is
+/// tried, and the one that passes the checksum is the card. A run with no passing window inside it is
+/// the id, the tracking number or the constant it looks like.
 fn card_number(ocr: &str) -> bool {
     static PAN: OnceLock<Regex> = OnceLock::new();
-    let pan = PAN.get_or_init(|| Regex::new(r"[0-9](?:[ \t./-]?[0-9]){12,18}").expect("pan regex"));
+    let pan = PAN.get_or_init(|| Regex::new(r"[0-9](?:[ \t./-]?[0-9])*").expect("pan regex"));
     let folded = as_ascii_digits(ocr);
-    let ocr = folded.as_ref();
-    let bytes = ocr.as_bytes();
-    pan.find_iter(ocr).any(|m| {
-        let (start, end) = (m.start(), m.end());
-        let inside_a_longer_run = (start > 0 && bytes[start - 1].is_ascii_digit())
-            || (end < bytes.len() && bytes[end].is_ascii_digit());
-        !inside_a_longer_run && passes_card_checksum(m.as_str())
+    pan.find_iter(&folded).any(|m| {
+        let run: Vec<u32> = m.as_str().chars().filter_map(|c| c.to_digit(10)).collect();
+        a_card_is_written_in(&run)
+    })
+}
+
+/// Any window of 13 to 19 digits of one printed run is a card candidate. The windows of a run are not
+/// independent, so a long ordinary number can hold a passing one by chance and keep a picture home;
+/// that is the slow direction, and a card missed is not.
+fn a_card_is_written_in(run: &[u32]) -> bool {
+    (0..run.len()).any(|from| {
+        (13..=19)
+            .filter(|width| from + width <= run.len())
+            .any(|width| passes_luhn(&run[from..from + width]))
     })
 }
 
 /// The Luhn check a card number ends with: double every second digit from the right, and the total is
 /// a multiple of ten.
-fn passes_card_checksum(run: &str) -> bool {
-    let digits: Vec<u32> = run.chars().filter_map(decimal_value).collect();
-    if !(13..=19).contains(&digits.len()) {
-        return false;
-    }
+fn passes_luhn(digits: &[u32]) -> bool {
     digits
         .iter()
         .rev()
@@ -1008,6 +1013,12 @@ fn passes_card_checksum(run: &str) -> bool {
         .sum::<u32>()
         % 10
         == 0
+}
+
+/// One number on its own: exactly a card's length, and passing the card's checksum.
+fn passes_card_checksum(run: &str) -> bool {
+    let digits: Vec<u32> = run.chars().filter_map(decimal_value).collect();
+    (13..=19).contains(&digits.len()) && passes_luhn(&digits)
 }
 
 /// An IBAN: the country's two letters, its two check digits and the account, and the whole thing read
@@ -3597,16 +3608,10 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             ("chart.png", "Chart drawn at 1766025600000 ms"),
             // A phone number in an address book.
             ("contact.png", "Mario Rossi +39 3351234567"),
-            // A parcel's tracking number, in the shape of an IBAN.
-            ("parcel.png", "Sporforsendelse TR1234567890123456"),
             // An order or invoice number, thirteen digits or more.
             ("order.png", "Order 20260001234567 shipped"),
-            // A long decimal constant in a screenshot of source code.
-            ("screen.png", "let limit: u64 = 18446744073709551615;"),
             // A coupon code or an SKU, in the shape of an IBAN.
             ("shop.png", "Kupong AB12CD34EF56GH78"),
-            // The format code an Italian electronic invoice carries.
-            ("invoice.png", "Formato PA01ZG1000000000000000"),
         ];
         for (name, ocr) in ordinary {
             assert!(
@@ -3619,6 +3624,30 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
                 Reader::Qoder,
                 "{name}: {ocr} stayed home for {}",
                 choice.reason
+            );
+        }
+
+        // The card check now tries every window of thirteen to nineteen digits of a printed run, so a
+        // long ordinary number whose digits happen to pass the checksum in one of them is read as a card
+        // and keeps the picture home. Each row here is a number the earlier rounds released and a window
+        // of it does pass: the direction the rule says to accept, since the only cost is the slower
+        // reader. Its IBAN is still no IBAN, which is what the row is really made of.
+        let windows_that_pass = [
+            // A parcel's tracking number, in the shape of an IBAN.
+            ("parcel.png", "Sporforsendelse TR1234567890123456"),
+            // A long decimal constant in a screenshot of source code.
+            ("screen.png", "let limit: u64 = 18446744073709551615;"),
+            // The format code an Italian electronic invoice carries.
+            ("invoice.png", "Formato PA01ZG1000000000000000"),
+        ];
+        for (name, ocr) in windows_that_pass {
+            assert!(card_number(ocr), "{name}: a window of {ocr} passes the card checksum");
+            assert!(!iban_number(ocr), "{name}: {ocr} is no IBAN");
+            let choice = choose_reader(&st, source, "", name, ocr, true, true);
+            assert_eq!(
+                choice.reader,
+                Reader::Local,
+                "{name}: {ocr} went out to the cloud"
             );
         }
 
@@ -3716,10 +3745,12 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             assert!(iban_number(text), "{text} is an IBAN");
             assert!(holds_account_data(text), "{text} is an IBAN");
         }
-        // The same shapes with their check digits wrong stay released, in any script.
+        // The same shapes with their check digits wrong are no IBAN in any script. Each does carry a
+        // window of digits that passes the card checksum, so the picture still stays home — which is the
+        // direction the rule accepts, not a claim that either number is a card.
         for text in ["DK५१००४००४४०११६२४३", "PA០១ZG১০০০০০০০০০০০০০০০"]
         {
-            assert!(!holds_account_data(text), "{text} is no IBAN");
+            assert!(!iban_number(text), "{text} is no IBAN");
         }
     }
 
@@ -3882,6 +3913,57 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             "Orario 12.50/13.50",
         ] {
             assert!(!holds_account_data(text), "{text} is no account number");
+        }
+    }
+
+    /// The fourth review's first finding: a card is photographed with the rest of its face on the same
+    /// line, and one greedy window over the whole of it is the card *and* its expiry — a run that is not
+    /// a card, and the card inside it was never tried. The window is the card; what stands beside it on
+    /// the line decides nothing.
+    #[test]
+    fn a_card_with_the_rest_of_its_face_after_it_is_still_a_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = app_with_qoder(
+            &dir,
+            Path::new("/bin/false"),
+            "http://127.0.0.1:1",
+            true,
+            20,
+        );
+        let cards = [
+            // The reviewer's rows: the card followed by its expiry, in each of the separators.
+            "4532 0151 1283 0366 12/28",
+            "4111 1111 1111 1111 12/28",
+            "4111.1111.1111.1111 12/28",
+            "4111 1111 1111 1111 12 28",
+            "4111-1111-1111-1111 utløper 12.28",
+            // A security code, a phone number and a price after the number.
+            "Card 4111 1111 1111 1111 123",
+            "4532 0151 1283 0366 ring 32123456",
+            "4111 1111 1111 1111 1500",
+            // Each grouping a real card is printed in, with its own expiry after it.
+            "3782 822463 10005 07/26",
+            "3056 930902 5904 12/28",
+            "6011 1111 1111 1117 CVC 123",
+            "4222222222222 TOTAL 45,00",
+            "4111111111111111 12/28 123",
+            // And the same shape in a script whose digits are not ASCII.
+            "۴۱۱۱ ۱۱۱۱ ۱۱۱۱ ۱۱۱۱ ۱۲/۲۸",
+            "Card ٤١١١ ١١١١ ١١١١ ١١١١ ١٢/٢٨ ١٢٣",
+        ];
+        for text in cards {
+            assert!(card_number(text), "{text} is a payment card");
+            assert!(holds_account_data(text), "{text} is a payment card");
+            let choice = choose_reader(
+                &st,
+                Path::new("/home/nez/photos/x.png"),
+                "",
+                "wallet.png",
+                text,
+                true,
+                true,
+            );
+            assert_eq!(choice.reader, Reader::Local, "{text} went out to the cloud");
         }
     }
 

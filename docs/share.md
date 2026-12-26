@@ -265,15 +265,20 @@ machine and nothing is handed to Qoder.
 
 The three numbers are each read by the checksum they carry, not by their shape alone. A digit is a digit
 in every script: the numerals a picture holds are folded to their values before any of the three checks
-runs, so a card printed in Persian, Devanagari, Thai or Khmer numerals is the same card to them. A run of
-13 to 19 digits counts as a card only when it passes the card's own Luhn check, an IBAN only when its
-digits leave remainder 1 modulo 97, and a personal number only in the printed form `ddmmyy-nnnn` (or the
-same with a space) with a birth date that happened. A card's groups are read apart by a space, a dash, a
-dot or a slash, because that is how a card and a bank line print them. A shape without its checksum is
-some other number, and the ordinary screenshots this switch exists to speed up are full of them: a Unix
-timestamp in seconds or milliseconds, a phone number, a parcel tracking number, an order or invoice
-number, a coupon or SKU token, an Italian electronic-invoice format code, a long constant in a screenshot
-of source code. All of those go to the cloud reader; the card, the account and the personal number stay.
+runs, so a card printed in Persian, Devanagari, Thai or Khmer numerals is the same card to them. A card is written first on the line that goes on to print its expiry date, its security code or a total, so
+a run of digits is not taken whole: every window of 13 to 19 digits inside it is tried, and a window that
+passes the card's own Luhn check is a card. A run with no passing window is some other number, and an IBAN
+counts only when its digits leave remainder 1 modulo 97, and a personal number only in the printed form
+`ddmmyy-nnnn` (or the same with a space) with a birth date that happened. A card's groups are read apart by
+a space, a dash, a dot or a slash, because that is how a card and a bank line print them. A shape without
+its checksum is some other number, and the ordinary screenshots this switch exists to speed up are full of
+them: a Unix timestamp in seconds or milliseconds, a phone number, a parcel tracking number, an order or
+invoice number, a coupon or SKU token, an Italian electronic-invoice format code, a long constant in a
+screenshot of source code. Those go to the cloud reader; the card, the account and the personal number stay.
+Trying every window costs the other direction: a long number whose digits happen to pass the checksum in
+some window keeps its picture on the local reader, and that is the accepted failure. For a run of `n` digits
+there are `n-12` windows of 13, `n-13` of 14 and so on, so a random 13-digit run is read as a card about once
+in ten times, a 16-digit one about twice in three, and anything longer almost always.
 
 The paper rules match whole words of a name or a reading, so a brand name in the middle of an ordinary
 word keeps nothing at home, and `visa` is not the name of a paper. None of these rules can be brought
