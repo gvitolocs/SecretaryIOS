@@ -199,8 +199,8 @@ pub fn model_refusal_text(err: &LlmError, lang: &str) -> Option<&'static str> {
             "Jeg kan ikke nå min model lige nu. Prøv igen om lidt.",
         ),
         LlmError::NoModel => (
-            "No free model is set up here, so I can't answer. The qodercli is not installed, and no MISTRAL_KEY_FILE is set.",
-            "Der er ingen gratis model sat op her, så jeg kan ikke svare. qodercli er ikke installeret, og MISTRAL_KEY_FILE er ikke sat.",
+            "No free model is set up here, so I can't answer: qodercli is not available (LUCINA_QODER_BIN, LUCINA_QODER_FALLBACK) and no Mistral key is set (MISTRAL_KEY_FILE).",
+            "Der er ingen gratis model sat op her, så jeg kan ikke svare: qodercli er ikke tilgængelig (LUCINA_QODER_BIN, LUCINA_QODER_FALLBACK) og der er ingen Mistral-nøgle (MISTRAL_KEY_FILE).",
         ),
         LlmError::NoKey => (
             "I have no model key set up, so I can't answer.",
@@ -1472,14 +1472,23 @@ mod tests {
                 assert!(!line.contains("DEEPSEEK"), "{line}");
                 assert!(!line.contains("key set up"), "{line}");
             }
+            // Nothing free is configured: the sentence names the two switches that decide it, and never
+            // diagnoses which one of them the owner got wrong (TC-C038, finding N15).
             assert_eq!(
                 model_error_text_with(&LlmError::NoModel, &en, card),
-                "No free model is set up here, so I can't answer. The qodercli is not installed, and no MISTRAL_KEY_FILE is set."
+                "No free model is set up here, so I can't answer: qodercli is not available (LUCINA_QODER_BIN, LUCINA_QODER_FALLBACK) and no Mistral key is set (MISTRAL_KEY_FILE)."
             );
             assert_eq!(
                 model_error_text_with(&LlmError::NoModel, &da, card),
-                "Der er ingen gratis model sat op her, så jeg kan ikke svare. qodercli er ikke installeret, og MISTRAL_KEY_FILE er ikke sat."
+                "Der er ingen gratis model sat op her, så jeg kan ikke svare: qodercli er ikke tilgængelig (LUCINA_QODER_BIN, LUCINA_QODER_FALLBACK) og der er ingen Mistral-nøgle (MISTRAL_KEY_FILE)."
             );
+            for line in [
+                model_error_text_with(&LlmError::NoModel, &en, card),
+                model_error_text_with(&LlmError::NoModel, &da, card),
+            ] {
+                assert!(!line.contains("not installed"), "{line}");
+                assert!(!line.contains("installeret"), "{line}");
+            }
             assert_eq!(
                 model_error_text_with(&LlmError::Timeout, &da, card),
                 reach_da
