@@ -190,12 +190,13 @@ pub fn turn_budget(
 
 /// What the composer may spend. `timeout` is one attempt's wall; `turn_left` is what the turn
 /// this reply belongs to has left of its own budget, so the composer is bounded by the turn and
-/// not by a wall (§2.10, review F4); `one_attempt_under` is the draft length at or below which a
-/// draft is the ordinary short reply and gets a single attempt.
+/// not by a wall (§2.10, review F4); `one_attempt_over` is the draft length at or above which a
+/// draft is the long answer whose second attempt the owner waits too long for, and below which it
+/// keeps the retry.
 pub struct Composer {
     pub timeout: Duration,
     pub turn_left: Option<Duration>,
-    pub one_attempt_under: usize,
+    pub one_attempt_over: usize,
 }
 
 /// Ask the model for v1 JSON (JSON output mode); `attempts` retries on invalid JSON or schema
@@ -359,9 +360,10 @@ pub async fn compose(model: &Arc<dyn ChatModel>, d: Draft<'_>, c: Composer) -> O
             "rich compose skipped"
         );
     } else if !rich::is_conversational(&body) {
-        // A short draft gets one attempt: its retry is the second 25 s §2.10's turn paid for
-        // nothing, and a draft that short is the ordinary reply (review F4, the lead's rule).
-        let attempts = usize::from(body.chars().count() >= c.one_attempt_under) + 1;
+        // One attempt for a long draft: it is the second 25 s §2.10's turn paid for a richer
+        // version that failed. A shorter draft keeps the retry, because an invalid answer there
+        // costs the owner the structure of the ordinary reply (the lead's rule, review F4).
+        let attempts = 2 - usize::from(body.chars().count() >= c.one_attempt_over);
         message = compose_with_model(model, &body, d.user_text, lang, &preset, &c, attempts).await;
     }
     let mut message = match message {
@@ -432,14 +434,8 @@ mod tests {
                 use_model: true,
                 over_budget: false,
             },
-            // What is under test here is the retry, so the draft is put on the long side of the
-            // attempt rule (a short one is formatted once, which
-            // `a_short_draft_is_offered_one_attempt_and_a_long_one_two` covers).
-            Composer {
-                timeout: Duration::from_secs(5),
-                turn_left: None,
-                one_attempt_under: 0,
-            },
+            // The draft is the ordinary short one, which under the shipped rule keeps the retry.
+            composer(Duration::from_secs(5)),
         )
         .await
         .unwrap();
@@ -667,7 +663,7 @@ mod tests {
         Composer {
             timeout,
             turn_left: None,
-            one_attempt_under: 1500,
+            one_attempt_over: 1500,
         }
     }
 
@@ -762,7 +758,7 @@ mod tests {
             Composer {
                 timeout: Duration::from_secs(10),
                 turn_left: Some(Duration::from_millis(300)),
-                one_attempt_under: 1500,
+                one_attempt_over: 1500,
             },
         )
         .await;
@@ -775,17 +771,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_short_draft_is_offered_one_attempt_and_a_long_one_two() {
-        // The lead's rule for review F4: the ordinary short reply is formatted once, and the
-        // retry is kept for the long answer where a rejected draft costs the owner structure.
-        // Both are still capped by the turn (`the_composer_fits_inside_the_turn_it_is_formatting`).
+    async fn a_long_draft_gets_one_attempt_and_a_short_one_keeps_its_retry() {
+        // The lead's rule for review F4, which this branch had the wrong way round (review N1):
+        // the long answer is formatted once, because its second 25 s is what the owner waits too
+        // long for; the short one — the ordinary reply — keeps the retry, because a draft rejected
+        // there costs the owner the structure of the message he reads. Both are still capped by the
+        // turn (`the_composer_fits_inside_the_turn_it_is_formatting`).
         // Both drafts are structured (a heading and a list), so neither is the short sentence the
         // composer skips on its own: only their length differs, one side of the setting each.
         let head = "# Inventario\n";
         let short = format!("{head}{}", "- voce di prova\n".repeat(18));
         let long = format!("{head}{}", "- voce di prova\n".repeat(160));
         assert!(short.chars().count() < 1500 && long.chars().count() >= 1500);
-        for (text, want) in [(short.as_str(), 1usize), (long.as_str(), 2)] {
+        for (text, want) in [(short.as_str(), 2usize), (long.as_str(), 1)] {
             let s = Arc::new(ScriptedModel::new());
             // Not a v1 object either time: the composer retries only where it may.
             for _ in 0..want {
@@ -842,7 +840,7 @@ mod tests {
             Composer {
                 timeout: Duration::from_secs(5),
                 turn_left: Some(Duration::ZERO),
-                one_attempt_under: 1500,
+                one_attempt_over: 1500,
             },
         )
         .await;

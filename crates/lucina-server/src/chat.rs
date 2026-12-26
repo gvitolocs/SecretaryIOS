@@ -1710,7 +1710,7 @@ async fn rich_reply(
     let composer = crate::rich::Composer {
         timeout: st.cfg.rich_compose_timeout,
         turn_left: how.turn_left,
-        one_attempt_under: st.cfg.rich_compose_one_attempt_under_chars,
+        one_attempt_over: st.cfg.rich_compose_one_attempt_over_chars,
     };
     match crate::rich::compose(&st.model, draft, composer).await {
         Some(mut m) => {
@@ -4451,7 +4451,7 @@ mod composer_clock_tests {
         let composer = crate::rich::Composer {
             timeout: Duration::from_secs(5),
             turn_left: f.turn_left,
-            one_attempt_under: 1500,
+            one_attempt_over: 1500,
         };
         assert!(
             crate::rich::compose(&m, draft, composer).await.is_some(),
