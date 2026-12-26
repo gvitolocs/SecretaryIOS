@@ -751,10 +751,13 @@ pub fn names_a_calendar_add(text: &str) -> bool {
 }
 
 /// A past around a clock time: the message says when something happened ("he shared it at 13:51"),
-/// not when to act on it.
+/// not when to act on it. The four verbs at the end join the list for the sentences the review's Table B
+/// rows 11, 29 and 30 arm: *arrived*, *left*, *shipped* and *failed* are the words an owner uses about a
+/// thing that already went out, and none of them was in a list written from the Node file (2026-12-26,
+/// TC-C044 review 3 §4).
 fn looks_like_a_report(text: &str) -> bool {
     re!(
-        r"(?<![\p{L}\p{N}_])(?:applied|fixed|did|done|was|were|happened|finished|started|restarted|deployed|added|returned|since|ho|abbiamo|hai|è stato|sono stat[oi]|fatto|risolto|sistemato|applicato|finito|shared|posted|published|sent|said|wrote|asked|told|ha (?:condivis|pubblicat|dett|scritt|mess|inviat)[oaie]|condivis[oa]|pubblicat[oa]|inviat[oa]|dett[oa]|scritt[oa]|chiest[oa]|var|blev|havde|sendte|skrev|spurgte)(?![\p{L}\p{N}_])",
+        r"(?<![\p{L}\p{N}_])(?:applied|fixed|did|done|was|were|happened|finished|started|restarted|deployed|added|returned|since|ho|abbiamo|hai|è stato|sono stat[oi]|fatto|risolto|sistemato|applicato|finito|shared|posted|published|sent|said|wrote|asked|told|ha (?:condivis|pubblicat|dett|scritt|mess|inviat)[oaie]|condivis[oa]|pubblicat[oa]|inviat[oa]|dett[oa]|scritt[oa]|chiest[oa]|var|blev|havde|sendte|skrev|spurgte|arrived|left|shipped|failed)(?![\p{L}\p{N}_])",
         "i"
     )
     .test(text)
@@ -763,9 +766,10 @@ fn looks_like_a_report(text: &str) -> bool {
 /// A text that asks something rather than asking for something done, in either of two shapes, each
 /// of which needs the other half of a question:
 /// - a `?` on a text that names no reminder (a named reminder is a request, [`names_a_reminder`]);
-/// - a question word opening a real question, i.e. followed within a clause by a copula or
-///   auxiliary: "when does the hub list it", not "when you get a chance, call the plumber". A
-///   leading wh-word alone opens a conditional or adverbial clause in English and Italian.
+/// - a question word opening a real question, i.e. followed within a clause by a copula, an auxiliary or
+///   the verb the question is about — "when does the hub list it", "quando passa il corriere alle 11:00",
+///   "who set the alarm at 05:30", not "when you get a chance, call the plumber". A leading wh-word alone
+///   opens a conditional or adverbial clause in English and Italian.
 ///
 /// Bare auxiliaries are deliberately not question words — "kan du minde mig om det" and "puoi
 /// dirmi …" are requests, and Italian asks with intonation only, so it needs the `?`
@@ -781,7 +785,7 @@ pub fn looks_like_question(text: &str) -> bool {
 /// a guard and cannot ask [`looks_like_question`], which asks them back.
 fn opens_a_question(text: &str) -> bool {
     re!(
-        r"^(?:who|what|whats|when|where|why|how|whether|which|chi|cosa|che|quale|quali|quanto|quanta|quando|perche'|perché|come|hvem|hvad|hva|hvornår|hvoår|hvorfor|hvordan|hvor)(?![\p{L}\p{N}_]).{0,20}?(?<![\p{L}\p{N}_])(?:is|are|was|were|does|did|do|can|could|hai|har|er|blev|è|sono|può)(?![\p{L}\p{N}_])",
+        r"^(?:who|what|whats|when|where|why|how|whether|which|chi|cosa|che|quale|quali|quanto|quanta|quando|perche'|perché|come|hvem|hvad|hva|hvornår|hvoår|hvorfor|hvordan|hvor)(?![\p{L}\p{N}_]).{0,20}?(?<![\p{L}\p{N}_])(?:is|are|was|were|does|did|do|can|could|hai|har|er|blev|è|sono|può|passa|succede|set)(?![\p{L}\p{N}_])",
         "is"
     )
     .test(text.trim())
@@ -1473,8 +1477,9 @@ mod tests {
     /// veto (B30, B31), two that the port itself calls unreproducible (B41, B74).
     ///
     /// Round 4 moved rows of it to the reviewer's side, because review 3 §4's Table B is the rule the lead
-    /// landed and no row of it may arm: B11 and B12 to the list reading (finding 4) and B34 to the refusal
-    /// (finding 5), each with its reason on the row.
+    /// landed and no row of it may arm: B11 and B12 to the list reading (finding 4), B34 to the refusal
+    /// (finding 5), and B10, B18, B26, B50 and B51 to the report filter and the question opener, each with
+    /// its reason on the row.
     #[test]
     fn the_two_review_tables_keep_the_decision_each_row_must_get() {
         const ROWS: &[(&str, bool)] = &[
@@ -1543,15 +1548,18 @@ mod tests {
             (r"did you post the update at 09:00?", false),     // B7
             (r"the report went out at 11:20 today", true),     // B8
             (r"what was the number you quoted at 14:00", false), // B9
-            (r"he arrived at 22:00 but left again", true),     // B10
+            // B10 (Table B row 11): *arrived* and *left* are past around a clock time, and the report
+            // filter had no word for either until this round.
+            (r"he arrived at 22:00 but left again", false), // B10
             (r"can you see the reminders at 09:00 today", false), // B11
             (r"list my reminders for tomorrow at 10:00", false), // B12
-            (r"when does the shop close at 18:00", false),     // B13
-            (r"at 06:00", true),                               // B14
-            (r"2026-11-03 — renew the passport", true),        // B15
-            (r"post the release notes at 18:00", true),        // B16
-            (r"the meeting moved to 09:00 friday", false),     // B17
-            (r"who set the alarm at 05:30", true),             // B18
+            (r"when does the shop close at 18:00", false),  // B13
+            (r"at 06:00", true),                            // B14
+            (r"2026-11-03 — renew the passport", true),     // B15
+            (r"post the release notes at 18:00", true),     // B16
+            (r"the meeting moved to 09:00 friday", false),  // B17
+            // B18 (Table B row 31): `who … set` opens a question, and the verb list had no form of *set*.
+            (r"who set the alarm at 05:30", false), // B18
             (r"I need a reminder at 09:00 to sign the paper", true), // B19
             (r"could you check whether it went out at 10:00", true), // B20
             (r"ricordami alle 18:00 di pagare la bolletta", true), // B21
@@ -1561,10 +1569,13 @@ mod tests {
                 true,
             ), // B23
             (r"ricordati alle 18:00 di spegnere il forno", true), // B24
-            (r"alle 08:00 prendere le chiavi", true),          // B25
-            (r"cosa succede alle 09:00 oggi", true),           // B26
-            (r"hai già mandato il pacco alle 16:00?", false),  // B27
-            (r"il corriere passa alle 11:00", true),           // B28
+            (r"alle 08:00 prendere le chiavi", true), // B25
+            // B26 (Table B row 21): `cosa succede` asks what happens, and *succede* was not in the list
+            // that closes the opener. `il corriere passa alle 11:00` below is the same verb with no
+            // question word in front of it, and keeps its reminder.
+            (r"cosa succede alle 09:00 oggi", false), // B26
+            (r"hai già mandato il pacco alle 16:00?", false), // B27
+            (r"il corriere passa alle 11:00", true),  // B28
             (
                 r"aggiungi in calendario la revisione dell'auto venerdì alle 17:30 e fammi un grafico delle spese del mese",
                 false,
@@ -1614,8 +1625,10 @@ mod tests {
                 true,
             ), // B48
             (r"did the fix land at 11:20", false),    // B49
-            (r"it shipped at 09:00 without me", true), // B50
-            (r"the build failed at 04:00 last night", true), // B51
+            // B50, B51 (Table B rows 29, 30): the same class as B10 — *shipped* and *failed* are past
+            // around the hour, and the filter had neither word.
+            (r"it shipped at 09:00 without me", false), // B50
+            (r"the build failed at 04:00 last night", false), // B51
             (r"he said the docs are at 09:00 version", false), // B52
             (r"ricorda di chiamare l'idraulico alle 10:00", true), // B53
             (r"ricordami di chiamare il veterinario", true), // B54
@@ -1627,7 +1640,7 @@ mod tests {
             (r"puoi ricordare al tecnico di passare alle 09:00?", true), // B57
             (r"mi può ricordare alle 11:00 di firmare?", true), // B58
             (r"add a reminder at 09:00 to log the weight?", true), // B59
-            (r"crea un reminder alle 07:00?", true),  // B60
+            (r"crea un reminder alle 07:00?", true),    // B60
             (
                 r"grazie per il promemoria di ieri, ma quello che mi hai mandato alle 22:00 non era corretto: la visita era spostata, quindi non serve più nulla per quella sera",
                 false,
@@ -1644,8 +1657,8 @@ mod tests {
                 r"aggiungi in calendario la revisione dell'auto venerdì",
                 false,
             ), // B67
-            (r"ricordami domani", true),              // B68
-            (r"metti in agenda il dentista", false),  // B69
+            (r"ricordami domani", true),                // B68
+            (r"metti in agenda il dentista", false),    // B69
             (r"hai messo il dentista in calendario alle 9:30?", false), // B70
             (r"sposta l'appuntamento in calendario alle 9:30, ok?", false), // B71
             (
@@ -1748,5 +1761,188 @@ mod tests {
         };
         let c = crate::tier0::classify_tier0("tutto a posto, grazie", "", &s).unwrap();
         assert_eq!(c.intent, "chat");
+    }
+
+    /// TC-C044 review 3 §4, as the lead landed it: the review's two tables, every row verbatim, in one
+    /// table that can fail. Table A is the sentence that must arm an entry, with the hour the review writes
+    /// beside it and whether the store parser reads that hour out of the sentence; Table B is the sentence
+    /// that must not arm one, and no row of it does.
+    ///
+    /// Four rows of Table A are not armed by the narrow form and are asserted for what they are:
+    /// `gør en påmindelse om mødet kl 08:30` (row 7) names its hour with `kl`, which is no clock term, and
+    /// its word for a reminder sits inside the imperative the arm cannot reach, so it arms nothing, is
+    /// undecided, and is listed in the round's report. Rows 22 and 23 are decided by `looks_like_timer`,
+    /// which reads the live clock — the review declines to claim them from the device and so does this
+    /// table, which claims only that the duration is what answers.
+    ///
+    /// The hour column is the tree's measurement, not the review's: row 16, `remind me to log the weight at
+    /// 09:00`, is written by the review as read, and `AT_TIME_1` (`parser.rs:84`) is anchored to the ask and
+    /// will not reach an hour that comes after the thing to do. The rows where the two disagree are listed
+    /// in the report.
+    #[test]
+    fn the_two_tables_of_review_three_are_one_table_that_can_fail() {
+        let o = ParseOptions {
+            tz: chrono_tz::Europe::Rome,
+            default_hour: 9,
+            default_minute: 0,
+            now: Utc::now(),
+        };
+        let settings = Settings {
+            fast_chat: true,
+            ..Settings::default()
+        };
+        // Table A: (the sentence, the hour the entry must carry, whether the parser reads it).
+        const ARMED: &[(&str, &str, bool)] = &[
+            ("ricordami alle 07:30 di chiudere la porta", "07:30", true),
+            (
+                "potresti ricordare alle 20:00 di spegnere tutto?",
+                "20:00",
+                false,
+            ),
+            ("add a reminder at 09:00 to log the weight?", "09:00", false),
+            ("crea un reminder alle 07:00?", "07:00", false),
+            (
+                "mi puoi ricordare alle 07:30 di chiudere la porta?",
+                "07:30",
+                false,
+            ),
+            ("husk at ringe tandlægen at 17:00", "17:00", false),
+            (
+                "avvisami alle 12:15 che la lavatrice è pronta",
+                "12:15",
+                true,
+            ),
+            ("set a reminder at 22:45 to take the pills", "22:45", true),
+            (
+                "aggiungi in calendario dentista domani alle 9:30 e cosa c è in lista?",
+                "09:30",
+                false,
+            ),
+            (
+                "metti in calendario la revisione della caldaia venerdì alle 17:30",
+                "17:30",
+                false,
+            ),
+            (
+                "put the pills on my calendar for friday at 09:00",
+                "09:00",
+                false,
+            ),
+            ("schedule a call to my calendar at 23:59", "23:59", false),
+            ("mind mig om aflevere rapporten at 16:00", "16:00", false),
+            ("promemoria alle 18:30 per la bolletta", "18:30", false),
+            ("remind me to log the weight at 09:00", "09:00", false),
+            ("mi ricorda alle 08:00 che devo firmare", "08:00", false),
+            ("alle 09:00 chiamare il dentista?", "09:00", true),
+            ("husk at jeg skal have møde kl 10:00", "10:00", false),
+            (
+                "kan du huske at hente pakker i morgen kl 15:00?",
+                "15:00",
+                false,
+            ),
+            (
+                "fjern mødet fra kalenderen og husk at ringe bagefter",
+                "",
+                false,
+            ),
+            ("at 16:00 change the battery", "16:00", true),
+            ("alle 09:00 flyt vaskemaskinen", "09:00", true),
+            ("at 18:00 remove the cage from the oven", "18:00", true),
+        ];
+        assert_eq!(ARMED.len() + 3, 26, "Table A has 26 rows");
+        for (t, hour, reads) in ARMED {
+            assert!(looks_like_reminder_request(t), "Table A: {t} must arm");
+            match lucina_store::parser::parse_at_time(t, &o) {
+                Ok(p) => {
+                    assert!(
+                        reads,
+                        "Table A: {t} must not read an hour, and it read {}",
+                        p.due_at_iso()
+                    );
+                    let local = p.due_at.with_timezone(&chrono_tz::Europe::Rome);
+                    assert_eq!(local.format("%H:%M").to_string(), *hour, "Table A: {t}");
+                }
+                Err(e) => assert!(
+                    !reads,
+                    "Table A: {t} must give the hour {hour}, and the parser said {e}"
+                ),
+            }
+        }
+        // The two wall-clock rows: the decision is the duration parser's, and it reads the live clock.
+        for t in [
+            "in 20 minuti dimmi di spegnere il forno",
+            "tra un'ora chiudi la finestra",
+        ] {
+            assert!(
+                looks_like_timer(t),
+                "Table A: {t} is decided by the duration"
+            );
+            assert!(looks_like_reminder_request(t), "Table A: {t} must arm");
+        }
+        // The row the narrow form does not cover: it arms nothing and tier-0 does not schedule it, so the
+        // owner gets the classifier's answer and never an entry set without his ask.
+        let undecided = "gør en påmindelse om mødet kl 08:30";
+        assert!(!names_a_reminder(undecided), "Table A: {undecided}");
+        assert!(
+            !looks_like_reminder_request(undecided),
+            "Table A: {undecided}"
+        );
+        assert_ne!(
+            crate::tier0::classify_tier0(undecided, "", &settings)
+                .map(|c| c.intent)
+                .as_deref(),
+            Some("schedule_reminder"),
+            "Table A: {undecided} must not be armed by the pattern path"
+        );
+        // Table B: no row arms.
+        const REFUSED: &[&str] = &[
+            "quale promemoria hai per le 9:00",
+            "can you see the reminders at 09:00 today",
+            "list my reminders for tomorrow at 10:00",
+            "ci sono promemoria alle 16:00?",
+            "quali promemoria ho alle 9:00",
+            "sposta il promemoria alle 10:00",
+            "rimanda il promemoria alle 10:00",
+            "modify the reminder at 10:00 to 11:00",
+            "sposta il dentista in calendario alle 9:30",
+            "sposta l'appuntamento in calendario alle 9:30, ok?",
+            "he arrived at 22:00 but left again",
+            "il volo per Barcellona parte alle 09:00, me lo dici?",
+            "han skrev det at 13:51 i dag",
+            "the model card he shared on iOS at 13:51 today",
+            "is that the post you shared on iOS at 13:51 today?",
+            "post the news at 18:00?",
+            "pubblica la news alle 18:00?",
+            "controlla lo stato del server alle 09:00?",
+            "scrivi sul foglio le ore alle 19:00?",
+            "quando passa il corriere alle 11:00",
+            "cosa succede alle 09:00 oggi",
+            "he said the docs are at 09:00 version",
+            "grazie per il promemoria delle 07:00",
+            "grazie per il promemoria per le 08:00, ma quello che c'era scritto sopra era un altro lavoro e non l'ho fatto",
+            "non aggiungere niente al calendario alle 8:00",
+            "devo ricordare alle 09:00 quello che hai detto?",
+            "ho scritto solo ricordare alle 09:00 sul biglietto",
+            "mi ha detto di ricordare alle 18:00 la scadenza",
+            "it shipped at 09:00 without me",
+            "the build failed at 04:00 last night",
+            "who set the alarm at 05:30",
+            "alle 09:00 ho già controllato",
+        ];
+        assert_eq!(REFUSED.len(), 32, "Table B has 32 rows");
+        for t in REFUSED {
+            assert!(!looks_like_reminder_request(t), "Table B: {t} must not arm");
+            assert!(
+                !names_a_reminder(t),
+                "Table B: {t} names no reminder the guards let through"
+            );
+            assert_ne!(
+                crate::tier0::classify_tier0(t, "", &settings)
+                    .map(|c| c.intent)
+                    .as_deref(),
+                Some("schedule_reminder"),
+                "Table B: {t} must not be armed by the pattern path"
+            );
+        }
     }
 }
