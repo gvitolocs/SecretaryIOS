@@ -187,6 +187,10 @@ fn since_of(v: &serde_json::Value) -> Option<i64> {
 struct BackendStatus {
     state: BackendState,
     since: i64,
+    /// Whether something has actually come back from the backend this process. The remembered state
+    /// starts `ok` before any contact, and a restart must not read that untouched default as a
+    /// recovery from a stretch the owner was already told about (TC-C052, finding 4).
+    seen: bool,
 }
 
 struct Limiter {
@@ -239,6 +243,10 @@ const MAX_JSON: usize = 8 * 1024 * 1024;
 /// How much of a refusal is read looking for its `state`.
 const MAX_REFUSAL: usize = 16 * 1024;
 
+/// How far back (seconds) the backend's `since` is allowed to run before the service stops trusting
+/// it as a notice clock and clamps it (TC-C052, finding 8).
+const SINCE_WINDOW_SECS: i64 = 30 * 86_400;
+
 /// How often a background request looks to see whether the owner is done.
 const YIELD_STEP: Duration = Duration::from_millis(100);
 
@@ -287,6 +295,7 @@ impl Upstream {
             status: std::sync::Mutex::new(BackendStatus {
                 state: BackendState::Ok,
                 since: chrono::Utc::now().timestamp(),
+                seen: false,
             }),
             health_next: Mutex::new(Instant::now()),
             media_limiter: Limiter::new(cfg.media_interval),
@@ -317,17 +326,29 @@ impl Upstream {
         (g.state, g.since)
     }
 
-    /// Move the backend to `state`. One log line when it changes, with the state and nothing of the
-    /// answer that said it; nothing when it is what it already was (TC-C052).
+    /// Whether anything has actually come back from the backend since this process started. The
+    /// remembered state begins `ok` with nothing heard; until a request or a health answer lands, a
+    /// warmer pass must not read that default as news (TC-C052, finding 4).
+    pub fn backend_heard(&self) -> bool {
+        self.status.lock().unwrap_or_else(|e| e.into_inner()).seen
+    }
+
+    /// Move the backend to `state` and mark that the backend was heard. The `since` it gives is
+    /// clamped into a plausible window before it is stored: a stamp in the future (a clock running
+    /// ahead, or a millisecond value read as seconds) must not mean the owner is never told, and one
+    /// far in the past is the backend's guess, not our notice clock (TC-C052, finding 8). One log
+    /// line when the state changes; nothing when it is what it already was (TC-C052).
     fn set_state(&self, state: BackendState, since: i64) {
+        let now = chrono::Utc::now().timestamp();
+        let since = since.clamp(now - SINCE_WINDOW_SECS, now);
         let changed = {
             let mut g = self.status.lock().unwrap_or_else(|e| e.into_inner());
-            if g.state == state {
-                false
-            } else {
-                *g = BackendStatus { state, since };
-                true
+            let changed = g.state != state;
+            g.seen = true;
+            if changed {
+                *g = BackendStatus { state, since, seen: true };
             }
+            changed
         };
         if !changed {
             return;
@@ -373,17 +394,28 @@ impl Upstream {
         }
     }
 
+    /// `GET /backend` is polled by the web on entry and every minute, but it is not itself a health
+    /// poll: until now the remembered state was only ever re-evaluated by page traffic. When that
+    /// state is not `ok`, run the same capped `GET /health` a page request would, so a recovery is
+    /// learned here instead of only when some store entry goes stale (up to a day). The
+    /// once-per-`health_interval` cap already makes it safe whatever the page traffic is
+    /// (TC-C052, finding 6).
+    pub async fn refresh_backend_if_waiting(&self) {
+        if self.backend_status().0 != BackendState::Ok {
+            self.may_ask().await;
+        }
+    }
+
     /// `GET /health`: the state it names (with the moment it says it began), or `None` when the
     /// answer names none.
     async fn health(&self) -> Option<(BackendState, Option<i64>)> {
         let url = format!("{}/health", self.cfg.base.trim_end_matches('/'));
         let mut resp = self.http.get(&url).send().await.ok()?;
-        if !(200..300).contains(&resp.status().as_u16()) {
-            return None;
-        }
+        // A degraded backend reports its problem on `/health` with a non-2xx status and the same
+        // `state` in the body — the shape the brief itself describes (`503 {"state": …}`). So read
+        // and honour a named state before the status, and only treat health as unreadable when it
+        // names nothing (an older backend with no such route, or an answer with no state in it).
         let said = BackendState::from_body(&body_text(&mut resp, MAX_REFUSAL).await);
-        // `unknown` is what an answer that says nothing recognisable becomes; a backend that cannot
-        // say what is wrong with it is not a reason to leave it unasked.
         (said.0 != BackendState::Unknown).then_some(said)
     }
 
@@ -510,10 +542,15 @@ impl Upstream {
             // 5xx policy (TC-C052).
             if status == 503 {
                 let said = BackendState::from_body(&body_text(&mut resp, MAX_REFUSAL).await);
-                self.set_state(
-                    said.0,
-                    said.1.unwrap_or_else(|| chrono::Utc::now().timestamp()),
-                );
+                // A `503` that names `ok` contradicts itself. A refusal never ends a not-ok stretch —
+                // only a real answer (the 2xx above) does — so honour a named problem but do not let
+                // a contradictory `ok` clear the state the service already has (TC-C052, finding 10).
+                if said.0 != BackendState::Ok {
+                    self.set_state(
+                        said.0,
+                        said.1.unwrap_or_else(|| chrono::Utc::now().timestamp()),
+                    );
+                }
                 if !matches!(said.0, BackendState::Unknown | BackendState::Ok) {
                     return Err(UpstreamError::Status(status));
                 }
@@ -523,8 +560,10 @@ impl Upstream {
                 return Err(UpstreamError::Status(status));
             }
             // A request that started while the backend was already waiting for someone else spends
-            // no retry budget on it: one attempt, and the store answers the page (TC-C052).
-            if !was_well && self.backend_status().0 != BackendState::Ok {
+            // no retry budget on it: one attempt, and the store answers the page (TC-C052). A 429 is
+            // left on the old path even so: it carries the `Retry-After` the client needs and sets
+            // the block, so the next request is held (TC-C052, finding 7).
+            if !was_well && status != 429 && self.backend_status().0 != BackendState::Ok {
                 return Err(UpstreamError::Status(status));
             }
             if attempt < self.cfg.max_retries {
