@@ -3536,22 +3536,39 @@ mod tests {
 
     /// [`dir_size_bytes`] adds the tree up, nested, counts allocated blocks (so a sparse
     /// file is not overcharged), does not follow a symlink out of the tree, and reports an
-    /// unreadable directory as a violation rather than skipping it (finding 5).
+    /// unreadable directory as a violation rather than skipping it (finding 5). The two bounds are
+    /// written in terms of what **this** filesystem charges (finding N7): the old upper bound was the
+    /// outside file's exact 64 KiB, which fired on a host whose minimum block size is 64 KiB, where
+    /// the tree's own inodes cost that before any follow — and an oracle that fails on a healthy
+    /// host is not an oracle.
     #[test]
     fn dir_size_counts_the_tree_not_a_symlink() {
+        use std::os::unix::fs::MetadataExt;
         let t = tempfile::tempdir().unwrap();
         let outside = t.path().join("outside");
-        std::fs::write(&outside, vec![0u8; 64 << 10]).unwrap();
+        // Far larger than anything in the tree, so no block size, directory charge or alignment
+        // bridges the gap between "the tree" and "the tree plus what the link points at".
+        std::fs::write(&outside, vec![7u8; 4 << 20]).unwrap();
         std::fs::create_dir(t.path().join("d")).unwrap();
-        std::fs::write(t.path().join("d/x"), vec![0u8; 1000]).unwrap();
+        let inner = t.path().join("d/x");
+        std::fs::write(&inner, vec![0u8; 1000]).unwrap();
         std::os::unix::fs::symlink(&outside, t.path().join("d/link")).unwrap();
         let job = t.path().join("d");
+        let blocks = |p: &std::path::Path| {
+            std::fs::metadata(p)
+                .unwrap()
+                .blocks()
+                .saturating_mul(512)
+        };
+        let cost = blocks(&inner);
+        let escaped = blocks(&outside);
         let n = dir_size_bytes(&job).unwrap();
-        assert!(n >= 1000, "the file inside is counted: {n}");
-        // The bound is the outside file's own 64 KiB: following the symlink out would add it,
-        // and the walk now charges the inodes of the directories it walks as well (finding 3),
-        // so the slack is one or two blocks wide, not nothing.
-        assert!(n < 64 * 1024, "the symlink is not followed out: {n}");
+        assert!(n >= cost, "the file inside is not counted: {n} < {cost}");
+        assert!(
+            n < cost + escaped,
+            "the symlink was followed out of the tree: {n}, where the tree costs {cost} and the file \
+             it links to costs {escaped}"
+        );
         // A missing directory is not a size of zero: it cannot be read, so it is reported.
         assert_eq!(dir_size_bytes(&t.path().join("gone")), Err(()));
         // A sparse file of length 1 GiB occupies almost nothing.
@@ -3565,10 +3582,10 @@ mod tests {
             .unwrap()
             .set_len(1 << 30)
             .unwrap();
-        let blocks = dir_size_bytes(&sparse).unwrap();
+        let counted = dir_size_bytes(&sparse).unwrap();
         assert!(
-            blocks < (1u64 << 20),
-            "a 1 GiB sparse file must not count as 1 GiB: {blocks}"
+            counted < (1u64 << 20),
+            "a 1 GiB sparse file must not count as 1 GiB: {counted}"
         );
     }
 
@@ -3577,9 +3594,14 @@ mod tests {
     /// mkdir build`, a checkout swapping a file for a symlink, `git fetch` unlinking
     /// `tmp_pack_*` — and not evidence of hidden writes. Before the fix any such race ended
     /// the walk with `Err`, which the supervisor turns into a killed run, a deleted job
-    /// directory and a verdict of "made its directory unreadable to hide writes".
+    /// directory and a verdict of "made its directory unreadable to hide writes". Finding N7: the
+    /// count of rounds the churner ran is not proof that a walk ever met one, so the test asks the
+    /// churner how many names it removed **while a walk was in flight**, and says so when the answer
+    /// is none.
     #[test]
     fn a_name_the_run_removed_under_the_walk_is_not_a_violation() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+        use std::sync::Arc;
         let t = tempfile::tempdir().unwrap();
         let job = t.path().join("job");
         std::fs::create_dir(&job).unwrap();
@@ -3589,37 +3611,58 @@ mod tests {
         for i in 0..200 {
             std::fs::write(job.join(format!("f{i}")), b"x").unwrap();
         }
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let removed = Arc::new(AtomicUsize::new(0));
         let churner = {
             let job = job.clone();
             let stop = stop.clone();
+            let removed = removed.clone();
             std::thread::spawn(move || {
                 // Fixed names, so every walk that lists them meets a removal.
-                let mut n = 0u64;
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    n += 1;
+                let mut rounds = 0usize;
+                while !stop.load(Relaxed) {
+                    rounds += 1;
                     let d = job.join("volatile");
                     let _ = std::fs::create_dir_all(d.join("inner"));
                     let _ = std::fs::write(job.join("tmp_pack"), b"pack");
                     let _ = std::fs::remove_dir_all(&d);
                     let _ = std::fs::remove_file(job.join("tmp_pack"));
+                    removed.fetch_add(2, Relaxed);
                 }
-                n
+                rounds
             })
         };
         let mut reported = 0;
+        let mut walks = 0;
+        let mut met = 0;
         for _ in 0..400 {
-            if dir_size_bytes(&job).is_err() {
-                reported += 1;
+            let before = removed.load(Relaxed);
+            match dir_size_bytes(&job) {
+                Ok(_) => walks += 1,
+                Err(()) => reported += 1,
+            }
+            if removed.load(Relaxed) > before {
+                met += 1;
             }
         }
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        stop.store(true, Relaxed);
         let churned = churner.join().unwrap();
         assert!(churned > 0, "the churner never ran alongside the walk");
         assert_eq!(
             reported, 0,
             "ordinary churn was reported as hiding writes {reported} times in 400 walks"
         );
+        if met == 0 {
+            // Nothing was raced, so the walk of this finding was never asked. On a host told to
+            // prove the fence that is a failure of the proof, and it is named as one.
+            assert!(
+                !fence_required(),
+                "LUCINA_REQUIRE_FENCE=1 but no walk met a name the run removed under it: {walks} \
+                 walks, {churned} churn rounds, nothing removed during a walk"
+            );
+            eprintln!("no walk met a vanished name here: skipped");
+            return;
+        }
     }
 
     /// Finding 3: a *refusal* to be measured is still the violation it was. The walk of a tree
@@ -3649,13 +3692,12 @@ mod tests {
         .unwrap();
     }
 
-    /// Finding 3: the walk charged only files, so a directory storm — `mkdir -p a{1..900000}`,
-    /// one name holding a million entries — was free and invisible to `scratch_total_mib`. It now
-    /// adds every inode it walks, the directories included. The floor is what this filesystem
-    /// charges for the one directory the tree really costs, so the assertion is about the walk and
-    /// not about the block size under it: on a disk filesystem that price is blocks and the old
-    /// walk reported 0 for this tree; on an in-memory one a directory inode carries no blocks and
-    /// the fence's `--size` tmpfs is the bound instead.
+    /// Findings 2/3/7/10: the walk charged only files, so a directory storm — `mkdir -p a{1..900000}`,
+    /// one name holding a million entries — was free and invisible to `scratch_total_mib`. It now adds
+    /// every inode it walks, the directories included. Finding N7: where this filesystem charges
+    /// nothing for a directory inode the comparison below is `n >= 0`, which is no oracle, so the
+    /// absence is said out loud and a host told to prove the fence fails on it instead of passing on
+    /// nothing.
     #[test]
     fn the_walk_counts_the_directories_it_walks() {
         use std::os::unix::fs::MetadataExt;
@@ -3667,6 +3709,16 @@ mod tests {
             std::fs::create_dir(wide.join(format!("d{i}"))).unwrap();
         }
         let cost = std::fs::metadata(&wide).unwrap().blocks().saturating_mul(512);
+        if cost == 0 {
+            assert!(
+                !fence_required(),
+                "LUCINA_REQUIRE_FENCE=1 but directories cost no blocks in {}, so the walk has \
+                 nothing to be tested against",
+                t.path().display()
+            );
+            eprintln!("directories cost no blocks here: skipped");
+            return;
+        }
         let n = dir_size_bytes(&job).unwrap();
         assert!(
             n >= cost,
