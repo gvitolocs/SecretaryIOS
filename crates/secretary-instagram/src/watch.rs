@@ -886,7 +886,9 @@ mod tests {
                 // come from the rule: a first, then b, c, … by how long each has been overdue.
                 let opened = (i == 0).then_some(now - 5);
                 let stale = if i == 0 { 0 } else { (11 - i) * 100 };
-                overdue(&format!("{}", b'a' + i as u8), opened, now - stale)
+                // `char::from`, not the `u8`: printed as a number the names would be "97"…"106", which
+                // is the same order but not the one this assertion is written to read.
+                overdue(&char::from(b'a' + i as u8).to_string(), opened, now - stale)
             })
             .collect();
         let mut last: Option<i64> = None;
