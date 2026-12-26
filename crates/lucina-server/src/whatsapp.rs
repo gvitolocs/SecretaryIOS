@@ -5699,7 +5699,8 @@ mod tests {
         );
         // Its rules name the heading the list will stand under, and no mark.
         assert!(
-            turn.share_note.contains(crate::share::NAMED_SOURCES_HEADING),
+            turn.share_note
+                .contains(crate::share::NAMED_SOURCES_HEADING),
             "a container turn reached rules that never name where its list is: {}",
             turn.share_note
         );

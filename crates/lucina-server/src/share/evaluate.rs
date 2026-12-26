@@ -427,8 +427,7 @@ fn scan(text: &str) -> Scan {
         // ideographic space — and a name the class stopped inside is marked by the segment loop,
         // which sees the characters that were left out. A query, a fragment, a port and an ASCII
         // delimiter end a pointer by its own rule and mark nothing (finding 8).
-        let cut =
-            host.chars().count() > MAX_HOST || text.as_bytes().get(all.end()) == Some(&b'%');
+        let cut = host.chars().count() > MAX_HOST || text.as_bytes().get(all.end()) == Some(&b'%');
         let host: String = host.chars().take(MAX_HOST).collect();
         if push(&mut found, at, host, path, linked, all.as_str(), cut) {
             hits += 1;
@@ -707,7 +706,9 @@ fn push(
                 // The run is ASCII by how it was found, so the slice is at a boundary.
                 if segments.is_empty() {
                     let head = &s[..s
-                        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+                        .find(|c: char| {
+                            !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                        })
                         .unwrap_or(s.len())]
                         .trim_end_matches(['.', '-', '_']);
                     if !head.is_empty() {
@@ -1424,8 +1425,14 @@ mod tests {
                 "it's on github.com🎉 go look",
                 "site github.com (mentioned, not a link)",
             ),
-            ("see https://acme.com/store\u{3000}next", "site acme.com/store"),
-            ("see https://acme.com/store\u{a0}next", "site acme.com/store"),
+            (
+                "see https://acme.com/store\u{3000}next",
+                "site acme.com/store",
+            ),
+            (
+                "see https://acme.com/store\u{a0}next",
+                "site acme.com/store",
+            ),
             ("see https://acme.com/store\nnext", "site acme.com/store"),
             (
                 "see https://acme.com/docs/the%20manual",

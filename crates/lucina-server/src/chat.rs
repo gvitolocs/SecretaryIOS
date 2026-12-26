@@ -1125,7 +1125,9 @@ async fn run_turn_scoped(
     // The owner's own text of a share: the list of named sources does not count an address in it as a
     // source the shared content named. A channel's file turn has none, and every name in its container
     // came from the file.
-    let own: Vec<String> = existing.as_ref().map_or_else(Vec::new, |s| s.shared.clone());
+    let own: Vec<String> = existing
+        .as_ref()
+        .map_or_else(Vec::new, |s| s.shared.clone());
     let reply_meta = existing.as_ref().map(|s| s.reply_meta.clone());
     // The phases of a share carry on inside its turn: what the turn waits for before the intent step
     // (the quoted message, the secrets pre-check) is time the owner waits too, and the share cannot
@@ -1223,8 +1225,10 @@ async fn run_turn_scoped(
     // The trusted list of what this turn's shared content names goes in the system text, never in the
     // message: a file cannot write into what the server vouches for (round 7). Empty unless the message
     // carries the container and the scan named something.
-    let extra_system =
-        format!("{extra_system}{}", crate::share::named_sources_note(&message, &own));
+    let extra_system = format!(
+        "{extra_system}{}",
+        crate::share::named_sources_note(&message, &own)
+    );
     let share = normal_share || origin.as_ref().is_some_and(|o| o.share);
     let share_note = if normal_share {
         secrets_text.clone().unwrap_or_default()
@@ -4415,14 +4419,21 @@ mod tests {
             provider.base_url = "http://127.0.0.1:1/v1".into();
         }
         let st = AppState::build(cfg, Some(model.clone())).unwrap();
-        let surface = crate::surface::chat_surface(&st.cfg, Some(crate::surface::BearerVerified::checked()), "telegram", None);
+        let surface = crate::surface::chat_surface(
+            &st.cfg,
+            Some(crate::surface::BearerVerified::checked()),
+            "telegram",
+            None,
+        );
         let origin = ChannelOrigin {
             planner_platform: "telegram",
             platform_label: "Telegram",
             user_label: USER_LABEL.to_owned(),
             // What Telegram passes for a file: the share rules, with its own channel named.
-            extra_system: crate::share::SHARE_SYSTEM
-                .replace("owner share from the Secretary app", "owner share on Telegram"),
+            extra_system: crate::share::SHARE_SYSTEM.replace(
+                "owner share from the Secretary app",
+                "owner share on Telegram",
+            ),
             peer_id: "owner".into(),
             recent: st.recent.clone(),
             recent_key: "chat-1".into(),
@@ -4499,10 +4510,17 @@ mod tests {
                 );
             }
         }
-        assert!(told > 0, "no model call of the turn was told the share rules: {} calls", calls.len());
+        assert!(
+            told > 0,
+            "no model call of the turn was told the share rules: {} calls",
+            calls.len()
+        );
         // And the message the turn was built with holds no list of its own: the file's copy of the
         // marker's words is there, but spoiled off the shape the server writes.
-        assert!(!message.contains(crate::share::NAMED_SOURCES_HEADING), "{message}");
+        assert!(
+            !message.contains(crate::share::NAMED_SOURCES_HEADING),
+            "{message}"
+        );
         assert_eq!(
             message
                 .lines()
@@ -4540,7 +4558,10 @@ mod tests {
             );
         }
         // The container and the file's own words are what she is told the turn was made of, so they stay.
-        assert!(kept.contains("Shared content"), "the stores lost the turn's container: {kept}");
+        assert!(
+            kept.contains("Shared content"),
+            "the stores lost the turn's container: {kept}"
+        );
         assert!(
             kept.contains("github.com/acme/widgets"),
             "the stores lost what the file named: {kept}"
