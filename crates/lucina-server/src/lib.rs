@@ -1500,6 +1500,23 @@ mod tests {
             assert_eq!(r.message.text(), "ok", "the free CLI did not answer");
             assert_eq!(r.model, "efficient");
         }
+        // The pipeline itself, not only the client under it: a notebook ask that names no model is
+        // `Model::parse(None)`, which used to mean the paid DeepSeek (finding 1). Asked through the real
+        // `Clients`, it answers from the free CLI and leaves the paid host untouched.
+        let nb = lucina_notebooks::llm::Clients {
+            primary: crate::notebooks::primary_client(&st),
+            qwen: None,
+        };
+        let ask = lucina_notebooks::llm::Ask {
+            model: lucina_notebooks::llm::Model::parse(None).unwrap(),
+            turns: vec![lucina_notebooks::llm::Turn::user("what is in here?")],
+            ..Default::default()
+        };
+        let (text, model) = lucina_notebooks::llm::Llm::complete(&nb, ask, None)
+            .await
+            .unwrap();
+        assert_eq!(text, "ok", "a notebook ask did not run on the free CLI");
+        assert_eq!(model, "efficient");
         assert!(
             srv.requests().is_empty(),
             "a path in the default configuration reached the paid host"
