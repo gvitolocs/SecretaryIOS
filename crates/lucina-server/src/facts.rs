@@ -1028,6 +1028,23 @@ mod tests {
         WithSetting { had, _lock }
     }
 
+    /// [`env_lock`] held and the setting cleared for the caller's duration — but with the sheet's
+    /// location resolved **first**, while the setting was still where [`facts_file`] could find it.
+    /// Resolving after the clear can only answer with the data directory, so a guard built that way
+    /// checks a file the server never reads on exactly the host that uses the setting (review 4 F2).
+    /// The guard comes back so the caller can hold it; the third item is the file `LUCINA_DATA_DIR`
+    /// alone would give, which is the location on a host that sets nothing.
+    fn resolve_then_without_the_setting() -> (NoSetting, PathBuf, PathBuf) {
+        let _lock = env_lock();
+        let had = std::env::var("LUCINA_HOUSE_FACTS_DIR").ok();
+        let data = PathBuf::from(std::env::var("LUCINA_DATA_DIR").unwrap_or_default());
+        let resolved = facts_file(&data);
+        let of_data_dir = facts_file_from(|_| None, &data);
+        // SAFETY: every test that reads or moves this variable holds `env_lock` while it does.
+        unsafe { std::env::remove_var("LUCINA_HOUSE_FACTS_DIR") };
+        (NoSetting { had, _lock }, resolved, of_data_dir)
+    }
+
     /// N8: an installation that sets nothing. The tool the registration builds and the refresh are
     /// handed the same `cfg.data_dir`, and with no `LUCINA_HOUSE_FACTS_DIR` in the process both
     /// reach `<data dir>/lucina-house.json`: the sheet the agent reads is the file the refresh
@@ -1169,18 +1186,31 @@ mod tests {
     }
 
     /// N8: no facts test writes where the owner keeps his sheet. Every write of this module goes to
-    /// a `tempfile` directory, and this checks the two places it must never touch — the tree's
-    /// example and whatever the environment names on this machine — are byte-identical and unmoved
-    /// after a refresh has run. A later hunk that hands a refresh a path from the environment, or
-    /// restores a checkout fallback, fails here rather than rewriting the owner's file.
+    /// a `tempfile` directory, and this checks the three places it must never touch — the tree's
+    /// example and both files the environment can name on this machine — are byte-identical and
+    /// unmoved after a refresh has run. A later hunk that hands a refresh a path from the environment,
+    /// or restores a checkout fallback, fails here rather than rewriting the owner's file.
+    ///
+    /// Review 4 F2: the two locations come from [`resolve_then_without_the_setting`], which resolves
+    /// them *before* clearing the setting; resolving afterwards would name the data directory on a
+    /// host whose owner keeps the sheet in the override, and the guard would pass having guarded
+    /// nothing. It says which of the two it looked at, and fails when a directory was named and no
+    /// sheet was found in either.
     #[tokio::test]
     async fn no_test_writes_where_the_owner_keeps_the_sheet() {
-        let _setting = without_the_setting();
-        // What the environment names, exactly as the server resolves it on this host. Empty where
-        // nothing is set, which is what an automated run sees.
-        let data = PathBuf::from(std::env::var("LUCINA_DATA_DIR").unwrap_or_default());
-        let owner = facts_dir(&data).join(FACTS_FILE);
-        let before = std::fs::read(&owner).ok();
+        // Empty where nothing is exported, which is what an automated run sees.
+        let (_setting, resolved, of_data_dir) = resolve_then_without_the_setting();
+        let names_a_directory = !std::env::var("LUCINA_DATA_DIR")
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
+            || _setting
+                .had
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty());
+        let resolved_before = std::fs::read(&resolved).ok();
+        let data_before = std::fs::read(&of_data_dir).ok();
+        let checked = resolved_before.is_some() || data_before.is_some();
         let tree = tree_facts().join(FACTS_FILE);
         let example = tree_facts().join("lucina-house.example.json");
         let example_before = std::fs::read(&example).unwrap();
@@ -1218,12 +1248,50 @@ mod tests {
             example_before,
             "a facts test moved the tree's example"
         );
-        if let Some(before) = before {
+        // Neither file the environment names moved: the one this host resolves, and the one the data
+        // directory alone gives when the setting points elsewhere.
+        for (path, before) in [(&resolved, resolved_before), (&of_data_dir, data_before)] {
+            if let Some(before) = before {
+                assert_eq!(
+                    std::fs::read(path).unwrap_or_default(),
+                    before,
+                    "a facts test wrote the sheet of this machine ({})",
+                    path.display()
+                );
+            }
+        }
+        // The ordering, pinned. On a host that uses the setting the file the guard watched is the
+        // override's; resolve after the clear and this names the data directory instead, which is the
+        // file the server never reads there.
+        if let Some(named) = _setting
+            .had
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
             assert_eq!(
-                std::fs::read(&owner).unwrap_or_default(),
-                before,
-                "a facts test wrote the sheet of this machine ({})",
-                owner.display()
+                resolved,
+                PathBuf::from(named).join(FACTS_FILE),
+                "the guard resolved the owner's sheet after clearing the setting, so it watched a \
+                 file this server does not read"
+            );
+        }
+        // And the guard does not pass for nothing: a host that names a directory and keeps no sheet in
+        // either location has nothing here to protect, which is what the check has to say.
+        if names_a_directory {
+            assert!(
+                checked,
+                "this host names a directory and no {FACTS_FILE} stands in it, so the guard checked \
+                 nothing: resolved to {}, the data directory to {}",
+                resolved.display(),
+                of_data_dir.display()
+            );
+        } else {
+            eprintln!(
+                "nothing is exported on this host: the guard watched {} and {}, neither of which is \
+                 a sheet of this machine",
+                resolved.display(),
+                of_data_dir.display()
             );
         }
     }
