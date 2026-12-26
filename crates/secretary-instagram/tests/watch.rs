@@ -1481,7 +1481,7 @@ async fn the_backlog_of_an_outage_is_caught_up_one_per_gap_in_the_right_order() 
     for (u, due) in names.iter().zip(&during) {
         let a = svc.watch.get(u).unwrap();
         assert!(a.last_check.unwrap() > now - stale, "{u} is checked afresh");
-        assert!(a.next_due > due, "{u} was overdue all through the outage");
+        assert!(a.next_due > *due, "{u} was overdue all through the outage");
         assert!(a.next_due > now + 86_000, "{u} is a full interval ahead now");
         assert_eq!(a.status, None, "{u} answers well: nothing is owed about it");
     }
