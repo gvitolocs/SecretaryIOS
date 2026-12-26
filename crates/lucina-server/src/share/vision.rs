@@ -722,11 +722,11 @@ const KEEP_IT_WORDS: &[&[&str]] = &[
     &["tienilo", "per", "te"],
 ];
 
-/// Whether the owner's own message says this picture is not to be seen elsewhere.
+/// Whether the owner's own message says this picture is not to be seen elsewhere. The note is read through
+/// the same fold as a paper's name, because `don´t share` is the phrase on the list.
 fn asks_to_keep_it(note: &str) -> bool {
-    let note = plain_apostrophe(note);
+    let note = fold_text(note);
     let words: Vec<String> = note
-        .to_lowercase()
         .split(|c: char| !c.is_alphanumeric() && c != '\'')
         .filter(|w| !w.is_empty())
         .map(str::to_owned)
@@ -824,43 +824,83 @@ const ID_PAPER_WORDS: &[&str] = &[
     "permesso di soggiorno",
 ];
 
-/// The mark inside a phrase, whichever of the two apostrophes a page printed. A word processor writes
-/// U+2019, and `CARTA D’IMBARCO` then splits into `carta`, `d`, `imbarco` — three words that are not the
-/// phrase on any list. Both the paper rules and the owner's own note carry phrases with a mark in them.
-fn plain_apostrophe(text: &str) -> Cow<'_, str> {
-    if text.contains('\u{2019}') {
-        Cow::Owned(text.replace('\u{2019}', "'"))
-    } else {
-        Cow::Borrowed(text)
-    }
+/// The picture's text as every rule below reads it: the case folded, the diacritics taken off, the digits
+/// of every script written as their ASCII value, every apostrophe-like mark one `'` and every dash-like
+/// mark one `-`.
+///
+/// A page and the reader of it disagree about all four. A word processor writes U+2019 for an apostrophe
+/// and `tesseract` answers the same printed mark with an acute, a left quote or a modifier letter, and any
+/// of them splits `d` from `imbarco` — three words that are not the phrase on any list. The accents go the
+/// same way: `KØREKORT` and `KOREKORT`, `CARTA D'IDENTITÀ` and `carta d'identita` are one paper, and the
+/// lists carry the accented spelling. A rule that reads only one of the shapes is a rule that misses the
+/// number or the paper written in the other one.
+fn fold_text(text: &str) -> String {
+    // `lucina-intent`'s own fold: lower case, decomposition, the combining marks off the result, and the
+    // letters no decomposition carries (`ø` to `o`, `æ` to `ae`) by table.
+    lucina_intent::name_match::fold(text)
+        .chars()
+        .map(|c| {
+            if is_an_apostrophe_mark(c) {
+                '\''
+            } else if is_a_dash_mark(c) {
+                '-'
+            } else {
+                decimal_value(c)
+                    .and_then(|d| char::from_digit(d, 10))
+                    .unwrap_or(c)
+            }
+        })
+        .collect()
 }
 
-/// The words of a picture's name and text, lower-cased, one space between them and padded at both
+/// The marks a page, a word processor or an OCR puts where an apostrophe was printed. U+00B4 and U+02BC
+/// are what `tesseract` returns for the typographic one it was shown.
+fn is_an_apostrophe_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{b4}' | '\u{2bb}' | '\u{2bc}' | '\u{2bd}' | '\u{2be}' | '\u{2bf}' | '\u{2018}'
+            | '\u{2019}' | '\u{201b}'
+    )
+}
+
+/// The marks a layout puts where a hyphen was printed, including the ones whose only purpose is to stop a
+/// number wrapping: the non-breaking hyphen an Excel export and a word processor write between the groups.
+/// The soft hyphen is a code point the page holds but does not show.
+fn is_a_dash_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}' | '\u{2010}'..='\u{2015}' | '\u{2043}' | '\u{2212}' | '\u{2e3a}' | '\u{2e3b}'
+    )
+}
+
+/// The words of a picture's name and text, folded, one space between them and padded at both
 /// ends: a list entry is then matched at a word's start, so `visa` is not the tail of `condivisa`. An
-/// apostrophe stays inside a word, because `carta d'imbarco` is one phrase.
+/// apostrophe stays inside a word, because `carta d'imbarco` is one phrase; one at a word's edge is the
+/// quote a sentence put around it, and goes.
 fn words_of(name: &str, ocr: &str) -> String {
     // A file name hyphenates what a sentence writes apart: `codice-fiscale.png` names the same paper.
-    let joined = format!("{name} {ocr}");
-    let joined = plain_apostrophe(&joined);
+    let joined = fold_text(&format!("{name} {ocr}"));
     let words = joined
         .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .map(|w| w.trim_matches('\''))
         .filter(|t| !t.is_empty())
         .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
+        .join(" ");
     format!(" {words} ")
 }
 
-/// Whether a padded [`words_of`] text says a list entry. The left edge is a word's start, so a list word
-/// is not found inside another one: `visa` is not the tail of `condivisa`, and neither is it the head of a
-/// longer word that only looks like it. The right edge is open, because a paper is written in more than the
-/// one form on the list — `bank statements`, `residence permits`, `Kørekortet`, `Lønsedlen`, `Cedolini` name
-/// the same paper as their entry, and a whole-word edge let every one of them out to the cloud reader. An
-/// entry short enough to be the beginning of an unrelated word is the exception, and takes only a plural on
-/// its end: `payslips` and `two passports` protect, `passporting` is a verb about goods crossing a border.
+/// Whether a padded [`words_of`] text says a list entry, both sides read through [`fold_text`]. The left
+/// edge is a word's start, so a list word is not found inside another one: `visa` is not the tail of
+/// `condivisa`, and neither is it the head of a longer word that only looks like it. The right edge is open,
+/// because a paper is written in more than the one form on the list — `bank statements`, `residence
+/// permits`, `Kørekortet`, `Lønsedlen`, `Cedolini` name the same paper as their entry, and a whole-word edge
+/// let every one of them out to the cloud reader. An entry short enough to be the beginning of an unrelated
+/// word is the exception, and takes only a plural on its end: `payslips` and `two passports` protect,
+/// `passporting` is a verb about goods crossing a border.
 fn says_a_word(text: &str, entry: &str) -> bool {
-    let strict = SHORT_ENTRIES.contains(&entry);
-    text.match_indices(entry).any(|(at, _)| {
+    let entry = fold_text(entry);
+    let strict = SHORT_ENTRIES.contains(&entry.as_str());
+    text.match_indices(entry.as_str()).any(|(at, _)| {
         if text.as_bytes()[at - 1] != b' ' {
             return false;
         }
@@ -4238,6 +4278,53 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         // The plain mark still works, and a word that merely ends in a quote is left alone.
         assert!(names_a_personal_document("foto.png", "carta d'imbarco"));
         assert!(!names_an_identity_paper("foto.png", "the season\u{2019}s tickets"));
+    }
+
+    /// The fifth review's fifth finding: the fold covered one code point of a class. A page prints an
+    /// apostrophe and the reader of it returns one of six marks — the typographic one, an acute, a left
+    /// single quote, or one of the modifier letters — and every mark that is not alphanumeric splits `d`
+    /// from `imbarco`, which is the same failure the last round fixed, with the other bytes. The diacritics
+    /// the lists carry are the same problem in the other direction: an entry written with an accent matches
+    /// only a reading that kept it, and `tesseract` drops accents as often as it swaps them.
+    #[test]
+    fn the_marks_a_page_and_a_reader_write_for_one_letter_are_one_mark_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = app_with_qoder(
+            &dir,
+            Path::new("/bin/false"),
+            "http://127.0.0.1:1",
+            true,
+            20,
+        );
+        // The same phrase, each time with another mark where its apostrophe was printed.
+        for mark in ['\u{b4}', '\u{2bb}', '\u{2bc}', '\u{2018}', '\u{2019}', '\u{201b}'] {
+            let text = format!("CARTA D{mark}IMBARCO e bagaglio a mano");
+            assert!(
+                names_a_personal_document("foto.png", &text),
+                "{text:?} named no paper"
+            );
+            let choice = choose_reader(
+                &st,
+                Path::new("/home/nez/photos/x.png"),
+                "",
+                "foto.png",
+                &text,
+                true,
+                true,
+            );
+            assert_eq!(choice.reader, Reader::Local, "{text:?} went out to the cloud");
+        }
+        // The accented spelling of a listed phrase, written without its accent, and a Danish letter read as
+        // the plain one: the same paper, so the same answer.
+        assert!(names_an_identity_paper("foto.png", "carta d'identita"));
+        assert!(names_an_identity_paper("foto.png", "CARTA D'IDENTITA"));
+        assert!(names_an_identity_paper("foto.png", "KOREKORT"));
+        assert!(names_an_identity_paper("korekort.png", ""));
+        // The owner's note is read the same way, and a mark that only quotes a word is not an apostrophe
+        // inside it: `passaporto` in quotes is still the paper it names.
+        assert!(asks_to_keep_it("don\u{b4}t share this"));
+        assert!(names_an_identity_paper("foto.png", "\u{2018}passport\u{2019}"));
+        assert!(!names_an_identity_paper("foto.png", "the season\u{b4}s tickets"));
     }
 
     /// The fourth review's fourth finding: a personal number was read with a dash or a space between its
