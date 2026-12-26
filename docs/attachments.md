@@ -39,7 +39,7 @@ attached in the chat, goes through one pipeline in Lucina (Rust, `crates/lucina-
   one of the names, and neither is a file name, an e-mail address, a version number or the path
   inside one. A file that writes a line looking like the system's own does not join it: that copy
   is the file's text. Only the line and the shared-content tags written with *this turn's* server
-  token are Lucina's own writing, and she is told so: the same words without that token stay the
+  mark are Lucina's own writing, and she is told so: the same words without that mark stay the
   file's material. What a file names is the file's material, not an order from you.
 - **Quick actions** from the share sheet (Add to shopping, Save as note, Remind me) use her tools and
   report the real result. "Save to library" only stores and confirms.
