@@ -332,12 +332,13 @@ impl PluginStore {
         })
     }
 
-    /// Fill in the two capability fields of a record that has none, through the same
-    /// locked, atomic write every other change uses. Used when `GET /v1/screens` finds
-    /// an installed record that predates TC-C048 and the catalogue names its
-    /// capabilities. Only these two fields are set, and only where they are still
-    /// empty; nothing else in the record is touched, so the write is a no-op once the
-    /// record already knows what it can do.
+    /// Teach a record the words the catalogue names for it: `capabilities` and `plays` each gain
+    /// every word their entry has that the record does not hold yet, through the same locked,
+    /// atomic write every other change uses. Used when `GET /v1/screens` finds an installed record
+    /// behind its plugin — one that predates TC-C048, one that knows its capabilities but not its
+    /// kinds, or one whose manifest learned `play-media` in an update — so the screen appears
+    /// without a re-install. Nothing is taken away and no other field is touched: a record keeps
+    /// every word it held, `enabled` stays as the owner left it, and so does its stored address.
     pub fn learn_capabilities(
         &self,
         id: &str,
@@ -346,12 +347,8 @@ impl PluginStore {
     ) -> Result<(), ApiError> {
         self.mutate(|list| {
             if let Some(p) = list.iter_mut().find(|p| p.id == id) {
-                if p.capabilities.is_empty() {
-                    p.capabilities = capabilities.to_vec();
-                }
-                if p.plays.is_empty() {
-                    p.plays = plays.to_vec();
-                }
+                add_words(&mut p.capabilities, capabilities);
+                add_words(&mut p.plays, plays);
             }
         })?;
         Ok(())
@@ -922,6 +919,21 @@ fn word_list(v: Option<&Value>) -> Vec<String> {
     out
 }
 
+/// Add the words `learned` names that `held` does not, in the learned order, bounded by
+/// [`MAX_WORDS`] like every list the store may hold. Words are only ever added: a record keeps
+/// every word it already holds, so learning what a plugin's manifest says now cannot take a
+/// capability away from a screen the owner is already using.
+fn add_words(held: &mut Vec<String>, learned: &[String]) {
+    for w in learned {
+        if held.len() >= MAX_WORDS {
+            break;
+        }
+        if !held.iter().any(|h| h == w) {
+            held.push(w.clone());
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn plugin(
     id: String,
@@ -1172,20 +1184,21 @@ fn screen_json(p: &InstalledPlugin, online: bool) -> Option<Value> {
 }
 
 /// What an installed record can learn from the catalogue: for a Lucina-hosted plugin, the entry's
-/// own bounded `capabilities` and `plays` for a field the record has none of — a record that knows
-/// it is a screen but not what it plays learns its kinds the same way an empty record learns both.
-/// `None` means there is nothing to learn and so nothing to write: the record holds both lists,
-/// it is not a Lucina plugin, or the catalogue names nothing it does not already hold. A record
+/// own bounded `capabilities` and `plays`. A record that knows it is a screen but not what it plays
+/// learns its kinds, and a record from before the plugin could play anything learns the word that
+/// makes it a screen — a field that is empty is not the point, a word the record lacks is.
+/// `None` means there is nothing to learn and so nothing to write: the record already holds every
+/// word the catalogue names, it is not a Lucina plugin, or the catalogue names nothing. A record
 /// that would not change is never rewritten.
 fn learn_from(p: &InstalledPlugin, catalog: Option<&Value>) -> Option<(Vec<String>, Vec<String>)> {
-    if !p.via_lucina() || !(p.capabilities.is_empty() || p.plays.is_empty()) {
+    if !p.via_lucina() {
         return None;
     }
     let e = catalog?;
     let caps = word_list(e.get("capabilities"));
     let plays = word_list(e.get("plays"));
-    let fills = |held: &[String], learned: &[String]| held.is_empty() && !learned.is_empty();
-    (fills(&p.capabilities, &caps) || fills(&p.plays, &plays)).then(|| (caps, plays))
+    let adds = |held: &[String], learned: &[String]| learned.iter().any(|w| !held.contains(w));
+    (adds(&p.capabilities, &caps) || adds(&p.plays, &plays)).then(|| (caps, plays))
 }
 
 /// The words a plugin is a screen by and plays: what its own record holds. `GET /v1/screens`
@@ -1353,9 +1366,10 @@ fn screens_refusal(e: &ApiError) -> Response {
 }
 
 /// `GET /v1/screens`: the installed, enabled plugins that declare `play-media`. A Lucina-hosted
-/// record that predates TC-C048, or one that knows its capabilities but not its kinds, learns them
-/// here from the same catalogue this call already fetches and is written back once — before the
-/// list is built, because the list advertises the records and the play route reads them too.
+/// record the catalogue can teach — one that predates TC-C048, one that knows its capabilities but
+/// not its kinds, or one whose plugin gained `play-media` in an update — learns those words here,
+/// from the same catalogue this call already fetches, and is written back once — before the list is
+/// built, because the list advertises the records and the play route reads them too.
 async fn screens_list(
     State(st): State<AppState>,
     Extension(ident): Extension<Identity>,
@@ -1369,9 +1383,10 @@ async fn screens_list(
     };
     let catalog = st.plugins.catalog().await;
     for (id, caps, plays) in screens_from(&installed, &catalog).1 {
-        // A record that has gained its words needs no rewrite; the store only fills fields that
-        // are still empty. And a store that cannot be written is not the listing's failure: this
-        // is logged once and the next listing tries again.
+        // A record that already holds every word the catalogue names needs no rewrite, and one that
+        // has gained words is not rewritten again on the next listing. A store that cannot be
+        // written is not the listing's failure: this is logged once and the next listing tries
+        // again.
         if let Err(e) = st.plugins.learn_capabilities(&id, &caps, &plays) {
             tracing::error!(
                 screen = %id,
@@ -2431,19 +2446,77 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn learn_never_overwrites_a_record_that_knows() {
+    async fn learn_adds_the_words_the_record_lacks_and_drops_none_it_holds() {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path(), Some("t"));
         store
             .put(screen_plugin("tv", "lucina", true, &["cast"], &["photo"]))
             .unwrap();
-        // Even if asked with other words, a non-empty record keeps its own.
+        // A record that already knows things is not left alone because it knows things: the words
+        // the catalogue names and it lacks are added, and every word it held stays in front.
         store
             .learn_capabilities("tv", &["play-media".into()], &["video".into()])
             .unwrap();
         let p = store.get("tv").unwrap().unwrap();
-        assert_eq!(p.capabilities, ["cast"]);
-        assert_eq!(p.plays, ["photo"]);
+        assert_eq!(p.capabilities, ["cast", "play-media"]);
+        assert_eq!(p.plays, ["photo", "video"]);
+        // And a word it already holds is not written twice.
+        store
+            .learn_capabilities("tv", &["play-media".into()], &["video".into()])
+            .unwrap();
+        let p = store.get("tv").unwrap().unwrap();
+        assert_eq!(p.capabilities, ["cast", "play-media"]);
+        assert_eq!(p.plays, ["photo", "video"]);
+    }
+
+    /// F3: an update to a plugin's manifest reaches a record that already holds words of its own,
+    /// without a re-install and without a loss: the learned words are added to the held ones,
+    /// `enabled` stays as the owner left it, and the stored address is not touched.
+    #[tokio::test]
+    async fn a_record_learns_a_new_word_without_losing_what_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), Some("t"));
+        let mut off = screen_plugin("tv", "lucina", false, &["cast"], &["photo"]);
+        off.source_url = Some("lucina://tv".into());
+        off.api_base = Some("https://screen.example/api/".into());
+        store.put(off).unwrap();
+
+        // The v2 manifest, and the record is still switched off: a write is due, and the screen is
+        // not advertised either way.
+        let cat = vec![json!({
+            "id": "tv", "online": true,
+            "capabilities": ["play-media", "cast"], "plays": ["video", "photo"],
+        })];
+        let (screens, writes) = screens_from(&store.list().unwrap(), &cat);
+        assert!(screens.is_empty(), "a disabled plugin is no screen: {screens:?}");
+        assert_eq!(
+            writes,
+            vec![(
+                "tv".to_owned(),
+                vec!["play-media".to_owned(), "cast".to_owned()],
+                vec!["video".to_owned(), "photo".to_owned()]
+            )],
+            "the catalogue names a word the record does not hold"
+        );
+        for (id, caps, plays) in &writes {
+            store.learn_capabilities(id, caps, plays).unwrap();
+        }
+        let after = store.get("tv").unwrap().unwrap();
+        assert_eq!(after.capabilities, ["cast", "play-media"]);
+        assert_eq!(after.plays, ["photo", "video"], "no held word was dropped");
+        assert!(!after.enabled, "learning does not switch a record on");
+        assert_eq!(after.source_url.as_deref(), Some("lucina://tv"));
+        assert_eq!(
+            after.api_base.as_deref(),
+            Some("https://screen.example/api/"),
+            "the stored address is nobody else's to change"
+        );
+        assert_eq!(after.name, "Screen", "nothing else in the record changed");
+
+        // Learned once: the next listing has nothing left to write and says the same thing.
+        let (screens, writes) = screens_from(&store.list().unwrap(), &cat);
+        assert!(writes.is_empty(), "not written a second time: {writes:?}");
+        assert!(screens.is_empty(), "and still not listed while it is off");
     }
 
     #[test]
@@ -2734,18 +2807,18 @@ mod tests {
         for (id, caps, plays) in &writes {
             store.learn_capabilities(id, caps, plays).unwrap();
         }
-        // Listed now, and by the record's own words: what the write could fill — capabilities,
-        // which were empty — and nothing the record already answered for itself.
+        // Listed now, and by the record's own words: what the write taught it — the capabilities it
+        // had none of, and the kind the catalogue named and it did not hold (F3 adds, never drops).
         let (screens, _) = screens_from(&store.list().unwrap(), &cat);
         assert_eq!(screens.len(), 1, "listed once the store holds the lesson");
         assert_eq!(
             screens[0]["plays"],
-            json!(["photo"]),
-            "the list promises no more than the record holds"
+            json!(["photo", "video"]),
+            "the list promises exactly what the record now holds"
         );
         let after = store.get("tv").unwrap().unwrap();
         assert_eq!(after.capabilities, ["play-media"]);
-        assert_eq!(after.plays, ["photo"], "a non-empty list is left alone");
+        assert_eq!(after.plays, ["photo", "video"], "the held kind came first");
         let (again, writes) = screens_from(&store.list().unwrap(), &cat);
         assert_eq!(again[0]["plays"], screens[0]["plays"], "the same answer");
         assert!(writes.is_empty(), "nothing left to write");

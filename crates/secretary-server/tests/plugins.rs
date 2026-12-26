@@ -1328,13 +1328,15 @@ async fn screens_play_never_writes_the_callers_id_into_the_log() {
     assert!(!log.contains(&"t".repeat(200)), "an unbounded line was logged");
 }
 
-/// F2: what the list advertises for a screen and what a play request accepts are the same
-/// words. A record that holds one kind is not listed as playing the catalogue's two, because
-/// the store leaves a non-empty `plays` alone when it writes the learned capabilities back.
+/// F2/F3: what the list advertises for a screen and what a play request accepts are the same
+/// words, read from the same record. A Lucina screen's words are the ones its record held plus the
+/// ones the catalogue names and it lacked — F3 teaches a word, it never drops one — and a screen
+/// with nothing to learn is listed by exactly what it holds, the gate refusing a kind the list does
+/// not name.
 #[tokio::test]
 async fn a_listed_screen_offers_only_what_the_play_gate_accepts() {
     let h = harness(true).await;
-    // A v1 record: one kind of its own. The mock's catalogue names two.
+    // A v1 record: one kind of its own. The mock's catalogue names two, and one of them is new.
     h.seed(&[rec("lucina-trading", "lucina", true, &[], &["photo"])]);
     let screens = h.screens().await;
     let tv = screens
@@ -1343,29 +1345,85 @@ async fn a_listed_screen_offers_only_what_the_play_gate_accepts() {
         .expect("the catalogue taught it that it is a screen");
     assert_eq!(
         tv["plays"],
-        json!(["photo"]),
-        "the list promises no more than the record holds"
+        json!(["photo", "video"]),
+        "the list is the record: held word first, learned word after"
     );
     assert_eq!(tv["online"], json!(true));
-    // The write-back left `plays` at the record's own words.
     let stored = h
         .read_plugins()
         .into_iter()
         .find(|r| r["id"] == "lucina-trading")
         .unwrap();
     assert_eq!(stored["capabilities"], json!(["play-media"]));
-    assert_eq!(stored["plays"], json!(["photo"]));
-    // The gate agrees with the list, both ways.
+    assert_eq!(stored["plays"], json!(["photo", "video"]), "{stored}");
+    // The gate agrees with the list, both ways: each kind it advertised is accepted ...
+    for kind in ["photo", "video"] {
+        let (status, ans) = h
+            .play("lucina-trading", json!({"kind": kind, "item": "mid", "scope": "gallery"}))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {ans}");
+    }
+    assert_eq!(h.play_calls(), 2, "an advertised kind was not relayed");
+    // ... a second listing says the same thing from the record alone, and writes nothing more.
+    let before = h.read_plugins();
+    assert_eq!(h.screens().await[0]["plays"], json!(["photo", "video"]));
+    assert_eq!(before, h.read_plugins(), "no write without a lesson");
+
+    // And the other half, with a screen that has no catalogue entry to learn from: the list shows
+    // one kind, so the other is refused here and never reaches the screen.
+    h.seed(&[rec("tv", "manifest_url", true, &["play-media"], &["photo"])]);
+    let tv = h
+        .screens()
+        .await
+        .into_iter()
+        .find(|s| s["id"] == json!("tv"))
+        .expect("an installed enabled screen");
+    assert_eq!(tv["plays"], json!(["photo"]), "{tv}");
+    let (status, ans) = h
+        .play("tv", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{ans}");
+    assert_eq!(h.play_calls(), 2, "a kind the list does not name was relayed");
+}
+
+/// F3, the reviewer's steps 1–4: a plugin installed before it could play anything, updated on
+/// Lucina so its manifest now declares `play-media`, becomes a screen on the next listing — no
+/// re-install. The record holds words of its own (`cast`, `photo`), so an empty field is not what
+/// triggers the lesson: the catalogue naming a word the record lacks is.
+#[tokio::test]
+async fn an_updated_plugin_learns_the_screen_word_without_a_reinstall() {
+    let h = harness(true).await;
+    h.seed(&[rec("lucina-trading", "lucina", true, &["cast"], &["photo"])]);
+
+    // Before the listing: not a screen, and the play route says so without asking the plugin.
     let (status, ans) = h
         .play("lucina-trading", json!({"kind": "video", "item": "mid", "scope": "films"}))
         .await;
-    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{ans}");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{ans}");
+    assert_eq!(ans["error"], "not_a_screen", "{ans}");
+
+    // One listing teaches it the word, keeps the words it held, and the TV is in the list.
+    let screens = h.screens().await;
+    assert_eq!(ids_of(&screens), ["lucina-trading"], "{screens:?}");
+    assert_eq!(
+        screens[0]["plays"],
+        json!(["photo", "video"]),
+        "the kinds it held, then the kinds it learned"
+    );
+    let stored = h.read_plugins()[0].clone();
+    assert_eq!(stored["capabilities"], json!(["cast", "play-media"]), "{stored}");
+    assert_eq!(stored["plays"], json!(["photo", "video"]), "{stored}");
+    assert_eq!(stored["enabled"], json!(true), "{stored}");
+
+    // The play that was refused now relays, and the next listing changes nothing.
     let (status, ans) = h
-        .play("lucina-trading", json!({"kind": "photo", "item": "mid", "scope": "gallery"}))
+        .play("lucina-trading", json!({"kind": "video", "item": "mid", "scope": "films"}))
         .await;
     assert_eq!(status, StatusCode::OK, "{ans}");
-    // A second listing says the same thing from the record alone.
-    assert_eq!(h.screens().await[0]["plays"], json!(["photo"]));
+    assert_eq!(h.play_calls(), 1, "{ans}");
+    let before = h.read_plugins();
+    h.screens().await;
+    assert_eq!(before, h.read_plugins(), "learned once, not rewritten");
 }
 
 /// F3: a plugin with no API to relay to is not a screen that is offline. The 502 of the
