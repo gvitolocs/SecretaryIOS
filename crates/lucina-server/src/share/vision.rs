@@ -786,6 +786,8 @@ const IDENTITY_WORDS: &[&str] = &[
     "identification card",
     "passport",
     "passaporto",
+    // The Italian plural replaces the entry's final vowel, which an open right edge never reaches.
+    "passaporti",
     // The Danish and Norwegian word for the same paper, and the form a page writes it in with the article
     // on the end. `pas` is short, so it keeps the whole-word rule: `PAS udstedt af Danmark` and `pas nr.`
     // are the paper, `passed` and `passenger` are not.
@@ -810,6 +812,15 @@ const IDENTITY_WORDS: &[&str] = &[
     "carte d'identità",
     "carta di identità",
     "patente",
+    // The plural turns the entry's `e` to `i`, so it is not a prefix of it — and `patente` is on the short
+    // list, whose right edge takes only a plural on the end.
+    "patenti",
+    // The plural of the health card inflects both words.
+    "tessere sanitarie",
+    // The American and Canadian print, which carries no possessive `s`, and the Danish name of the personal
+    // number, which is not the Swedish and Norwegian word above.
+    "driver license",
+    "fødselsnummer",
     "social security number",
     "health insurance card",
     "residence permit",
@@ -824,6 +835,9 @@ const ID_PAPER_WORDS: &[&str] = &[
     "identity document",
     "identity proof",
     "national id",
+    // The two English words a card is called by, shorter than `identity card` and on no list until now.
+    "id card",
+    "health card",
     "id kort",
     "id bevis",
     "id06",
@@ -973,6 +987,8 @@ const PERSONAL_DOC_WORDS: &[&str] = &[
     "cedolino",
     // Medical.
     "medical record",
+    // The English name of the same paper, which `referto medico` and `medical record` never reach.
+    "medical report",
     "patient journal",
     "epicrisis",
     "sygejournal",
@@ -998,6 +1014,8 @@ const PERSONAL_DOC_WORDS: &[&str] = &[
     "boardingpass",
     "boardingskort",
     "carta d'imbarco",
+    // The phrase inflects on its first word, which no prefix of the entry above reaches.
+    "carte d'imbarco",
     "travel itinerary",
     // The plural changes the vowel of the last word, so the entry above never reaches it.
     "travel itineraries",
@@ -4698,8 +4716,9 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         assert!(names_a_personal_document("foto.png", "Card number ****"));
     }
 
-    /// The fourth review's third finding, which is a regression: the whole-word edge added by the last
-    /// round matched a list entry exactly, and a paper is not written exactly once. `bank statements`,
+    /// The fourth review's third finding, which is a regression, and the sixth review's third finding, which
+    /// is the same hole in the other direction: the whole-word edge added by the last round matched a list
+    /// entry exactly, and a paper is not written exactly once. `bank statements`,
     /// `medical records`, `payslips`, `tax returns`, `boarding passes`, `residence permits`, `passports`,
     /// `identity documents` and `card numbers` all sent their picture to the cloud reader, where the round
     /// before that they had kept it home. The left edge stays a word's start — a list word is not found in
@@ -4754,6 +4773,20 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             "TESSERA SANITARIA EUROPEA",
             "PAS udstedt af Danmark",
             "Driver\u{b4}s Licence No. 12345",
+            // The sixth review's finding 3: the Italian plurals that change their last vowel, the phrase
+            // that inflects on its first word, the American print with no possessive, and the two English
+            // names of the same cards. Each is asserted through the lists themselves, because a row like
+            // `ID CARD 1234567` is kept by the digit count too and would prove nothing on its own.
+            "PASSAPORTI",
+            "Passaporti scaduti nel cassetto",
+            "Patenti di guida",
+            "Carte d'imbarco",
+            "Tessere sanitarie dei figli",
+            "Driver License No. 4522",
+            "ID CARD 1234567",
+            "Health card 1234567",
+            "Medical report from the clinic",
+            "Fødselsnummer",
         ];
         for text in papers {
             assert!(
