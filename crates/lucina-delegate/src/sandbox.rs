@@ -974,6 +974,12 @@ pub fn pilot_rlimit_args(prlimit: &Path, caps: &PilotCaps) -> Vec<String> {
 /// sandbox command, and its first element is `systemd_run`: the **absolute path** the delegate execs,
 /// resolved once by [`PilotTools::resolve`]. The delegate clears the launcher's environment, so a bare
 /// name would be looked up in no `PATH` at all (finding N2).
+///
+/// `--quiet` is not decoration: a launcher that introduces itself writes onto the run's error stream.
+/// Measured on nezopt with systemd 259, `systemd-run --user --scope /usr/bin/true` exits 0 and prints
+/// "Running as unit: run-p….scope; invocation ID: …", and the same command with `--quiet` prints
+/// nothing. The locked run's start-up check takes an empty error stream as part of what a clean start
+/// is, so without this option a fence that works is refused for the launcher's own sentence.
 pub fn pilot_scope_args(
     systemd_run: &Path,
     unit: &str,
@@ -984,6 +990,7 @@ pub fn pilot_scope_args(
         systemd_run.to_string_lossy().into_owned(),
         "--user".into(),
         "--scope".into(),
+        "--quiet".into(),
         format!("--unit={unit}"),
         "-p".into(),
         format!("MemoryMax={}", caps.mem_bytes()),
@@ -1274,7 +1281,7 @@ fn pilot_fence_pieces(host_path: &str, fence_path: &str) -> Vec<&'static str> {
 
 /// The whole command line a locked pilot run executes, in order:
 ///
-/// `<systemd-run> --user --scope --unit=<unit> [-p MemoryMax=… -p TasksMax=… -p CPUQuota=… -p RuntimeMaxSec=…] --`
+/// `<systemd-run> --user --scope --quiet --unit=<unit> [-p MemoryMax=… -p TasksMax=… -p CPUQuota=… -p RuntimeMaxSec=…] --`
 /// `<bwrap> <pilot fence> -- <prlimit> --fsize=… -- <program> <args…>`
 ///
 /// The three helpers come from `tools` and are **absolute paths**, because the exec chain that runs
@@ -1562,7 +1569,7 @@ pub async fn run(
 /// `Locked` is the pinned pilot run of a stranger's code, and it is *only* ever
 /// the locked kind when the caller supplies caps:
 ///
-/// - `systemd-run --user --scope -p MemoryMax -p TasksMax -p CPUQuota` puts the
+/// - `systemd-run --user --scope --quiet -p MemoryMax -p TasksMax -p CPUQuota` puts the
 ///   whole tree in its own transient scope, so memory, process count and CPU are
 ///   enforced on the run **as a group** (findings 5/6). If the user manager is not
 ///   reachable the run is refused: a locked run never starts uncapped.
@@ -2629,7 +2636,8 @@ mod tests {
 
     /// Findings 5/6: the memory, process and CPU bounds are group limits on the run's own
     /// transient scope, the scope carries its own maximum run time, and it is named so two
-    /// pilots never share one (finding 3). The values applied are the configured ones.
+    /// pilots never share one (finding 3). The values applied are the configured ones, and the
+    /// launcher is silenced with `--quiet` so what it prints is nothing (round 5's host run).
     #[test]
     fn pilot_scope_args_apply_the_configured_group_caps() {
         let caps = PilotCaps {
@@ -2651,6 +2659,7 @@ mod tests {
                 "/usr/bin/systemd-run".to_owned(),
                 "--user".into(),
                 "--scope".into(),
+                "--quiet".into(),
                 "--unit=lucina-pilot-1-0.scope".into(),
                 "-p".into(),
                 "MemoryMax=268435456".into(),

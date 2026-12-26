@@ -450,6 +450,8 @@ fn the_argv_of_every_isolation_kind_is_exact() {
         "/usr/bin/systemd-run".to_owned(),
         "--user".into(),
         "--scope".into(),
+        // The launcher says nothing of its own — the rule, and why, are pinned below.
+        "--quiet".into(),
         // A unique unit so a stop reaches exactly this run, and its own wall clock so the
         // scope, not the delegate, ends the run (finding 3) — the caller's 120 s deadline
         // **plus the 30 s margin**, so the delegate always wins the race it is watching
@@ -508,6 +510,33 @@ fn the_argv_of_every_isolation_kind_is_exact() {
         assert!(
             !argv.iter().any(|a| a == bare),
             "the locked argv runs the bare name {bare}: {argv:?}"
+        );
+    }
+    // The launcher is silenced, in **both** places the scope's argument list appears here: the literal
+    // above and the list the product builds. Without `--quiet` the launcher prints its own "Running as
+    // unit: …" line on the error stream (measured on nezopt, systemd 259), and the live start-up check
+    // counts an empty error stream and exit 0 as a clean start and refuses anything else — so on a host
+    // where the fence works, the launcher's sentence alone fails it. The rule is read out of the built
+    // list as well as the literal, so a change that moves both copies together is still caught. And
+    // `--quiet` must be an option **of the launcher**, before the `--` that ends the scope: past that
+    // separator it is an argument of the stranger's program, silencing the run instead.
+    for (where_, list) in [
+        ("the pinned literal", full.as_slice()),
+        ("the argv the product builds", argv.as_slice()),
+    ] {
+        let sep = list
+            .iter()
+            .position(|t| t == "--")
+            .expect("the scope names its separator");
+        assert_eq!(
+            list[..sep].iter().filter(|t| *t == "--quiet").count(),
+            1,
+            "the launcher is started without its own --quiet option in {where_}: {list:?}"
+        );
+        assert!(
+            !list[sep..].iter().any(|t| t == "--quiet"),
+            "`--quiet` sits past the scope's separator in {where_}, where it is the run's argument \
+             and not the launcher's: {list:?}"
         );
     }
 }
