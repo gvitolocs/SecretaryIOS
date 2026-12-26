@@ -645,6 +645,56 @@ async fn a_429_during_a_not_ok_stretch_is_still_a_rate_limit() {
     );
 }
 
+/// The same, with a `Retry-After` short enough for the retry loop to sit out: during a stretch the
+/// service is standing down, the request the gate let out is still one call. Retrying it here would be
+/// three real requests a minute at a backend that said "waiting for my holder", and the owner would
+/// wait out each `Retry-After` inside his own request (TC-C052, N2).
+#[tokio::test]
+async fn a_429_inside_the_retry_cap_while_it_waits_is_one_request() {
+    let e = env_with(Opts {
+        max_retries: 2,
+        health_interval: Duration::from_millis(20),
+        ..Default::default()
+    })
+    .await;
+    // A refusal on its own path puts the backend in a state the owner has to deal with.
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/wait/stories"))
+        .respond_with(
+            ResponseTemplate::new(503).set_body_json(json!({"state": "needs_account_check", "since": 1})),
+        )
+        .mount(&e.server)
+        .await;
+    assert_eq!(stories(&e, "wait").await.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(asked(&e, "/api/v1/users/wait/stories").await, 1);
+    // The next request the gate lets through meets a `429` whose wait (1 s) is inside the 5 s cap of
+    // this config, so the retry loop would happily sit it out.
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/late/stories"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "1")
+                .set_body_json(json!({"message": "slow down"})),
+        )
+        .mount(&e.server)
+        .await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let r = stories(&e, "late").await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(r.json["error"], "rate_limited");
+    assert_eq!(r.json["retryAfter"], 1, "the contract of a 429 stands (finding 7)");
+    assert_eq!(
+        asked(&e, "/api/v1/users/late/stories").await,
+        1,
+        "one attempt at a standing-down backend, not the whole budget (N2)"
+    );
+    assert_eq!(
+        backend(&e).await["state"],
+        "needs_account_check",
+        "a rate limit is not the backend saying what is wrong with it"
+    );
+}
+
 /// The backend's `since` is not trusted without a range check: a stamp ahead of `now` would postpone
 /// the notice for ever, and `0` prints "56 years ago" in the web. It is clamped into the window
 /// before it enters the state (finding 8).

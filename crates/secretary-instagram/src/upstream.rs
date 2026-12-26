@@ -599,10 +599,17 @@ impl Upstream {
                 return Err(UpstreamError::Status(status));
             }
             // A request that started while the backend was already waiting for someone else spends
-            // no retry budget on it: one attempt, and the store answers the page (TC-C052). A 429 is
-            // left on the old path even so: it carries the `Retry-After` the client needs and sets
-            // the block, so the next request is held (TC-C052, finding 7).
-            if !was_well && status != 429 && self.backend_status().0 != BackendState::Ok {
+            // no retry budget on it: one attempt, and the store answers the page (TC-C052). A `429`
+            // keeps its contract there — the client gets `rate_limited` with the `Retry-After` the
+            // backend asked for and the next request is held (TC-C052, finding 7) — but it is not
+            // retried either: the one request the gate let out must not become three at a backend that
+            // stood down, waited out inside the owner's request (TC-C052, N2).
+            if !was_well && self.backend_status().0 != BackendState::Ok {
+                if status == 429 {
+                    let secs = hinted.unwrap_or(self.cfg.default_block.as_secs()).max(1);
+                    self.block(secs);
+                    return Err(UpstreamError::RateLimited(secs));
+                }
                 return Err(UpstreamError::Status(status));
             }
             if attempt < self.cfg.max_retries {
