@@ -561,9 +561,10 @@ pub fn looks_like_generate_image(text: &str) -> bool {
 }
 
 /// A message about the reminders he already has rather than a new one: delete it, move it, correct
-/// it ("cancella i promemoria di oggi", "the reminder you sent was wrong").
+/// it ("cancella i promemoria di oggi", "the reminder you sent was wrong", "modify the reminder at
+/// 10:00 to 11:00").
 pub fn names_a_reminder_change(text: &str) -> bool {
-    re!(r"(?<![\p{L}\p{N}_])(?:cancel|delete|remove|clear|edit|change|move|snooze|postpone|wrong|cancella|elimina|rimuovi|sposta|modifica|rimanda|sbagliat[oaie]|slet|fjern|ændr|ændre|flyt|udsæt|forkert)(?![\p{L}\p{N}_])", "iu").test(text)
+    re!(r"(?<![\p{L}\p{N}_])(?:cancel|delete|remove|clear|edit|change|move|modify|snooze|postpone|wrong|cancella|elimina|rimuovi|sposta|modifica|rimanda|sbagliat[oaie]|slet|fjern|ændr|ændre|flyt|udsæt|forkert)(?![\p{L}\p{N}_])", "iu").test(text)
 }
 
 pub fn looks_like_reminder_list(text: &str) -> bool {
@@ -608,16 +609,20 @@ pub fn names_a_reminder(text: &str) -> bool {
     looks_like_timer(text) || asks_for_a_reminder(text) || speaks_of_one_at_an_hour(text)
 }
 
-/// The wordings that ask for a reminder outright: they read no guard, which is fix round 2's
-/// decision. A request wins over a second ask in the same message, so
+/// The wordings that ask for a reminder outright: they read no guard but the change veto, which is
+/// fix round 2's decision. A request wins over a second ask in the same message, so
 /// "aggiungi in calendario dentista domani alle 9:30 e cosa c è in lista?" keeps its reminder with the
 /// `?` on it, and "puoi ricordarmi alle 18:00 di pagare la bolletta?" does too.
 fn asks_for_a_reminder(text: &str) -> bool {
     re!(
-        r"(remind me|set a reminder|schedule a reminder|ricordami|ricordarmi|ricordare|avvisami|mi ricorda|mi ricordi (alle|di|che devo)|mandami un promemoria|promemoria (per|domani|alle)|husk(e)? at|(?<![\p{L}\p{N}_])påmind(?![\p{L}\p{N}_]))",
+        r"(remind me|set a reminder|schedule a reminder|ricordami|ricordarmi|ricordare|avvisami|mi ricorda|mi ricordi (alle|di|che devo)|mandami un promemoria|husk(e)? at|(?<![\p{L}\p{N}_])påmind(?![\p{L}\p{N}_]))",
         "i"
     )
     .test(text)
+        // `promemoria alle 10:00` asks for one — until the message says what to do with the one he has:
+        // "sposta il promemoria alle 10:00", "rimanda il promemoria alle 10:00" (2026-12-26, TC-C044
+        // review 2 N3). The other arms read this veto already; this alternative sat in the phrase list.
+        || (re!(r"promemoria (per|domani|alle)", "i").test(text) && !names_a_reminder_change(text))
 }
 
 /// A reminder noun, or an explicit put-it-in-the-calendar wording, beside a clock time: a reminder
@@ -636,9 +641,10 @@ fn speaks_of_one_at_an_hour(text: &str) -> bool {
             || names_a_calendar_add(text))
 }
 
-/// The length cap, the report filter and a question word opening the message, in the one place both
-/// inferred arms read them. Not the `?` at the end of a message: that is what a second ask looks
-/// like, and [`looks_like_question`] cannot be consulted here because it asks [`names_a_reminder`].
+/// The length cap, the report filter and a question word opening the message, in the one place the two
+/// inferred arms and the clock-time branch read them. Not the `?` at the end of a message: that is what
+/// a second ask looks like, and [`looks_like_question`] cannot be consulted from [`names_a_reminder`]
+/// because it asks that predicate back.
 fn passes_the_clock_guards(text: &str) -> bool {
     utf16_len(text) <= 80 && !looks_like_a_report(text) && !opens_a_question(text)
 }
@@ -718,16 +724,21 @@ pub fn looks_like_reminder_request(text: &str) -> bool {
         return true;
     }
     if re!(r"\b(?:alle|at)\s+\d{1,2}[:.]\d{2}\b", "i").test(text) {
+        // A request to move or cancel the reminder at that hour is about the entry he has, and this
+        // branch is the path such a message actually takes: "sposta il dentista in calendario alle
+        // 9:30" names no add verb, so the arm's guard never saw it (2026-12-26, TC-C044 review 2 N3).
+        if names_a_reminder_change(text) {
+            return false;
+        }
         // Bare times are useful for notes to self, but timestamps in reports
         // must not schedule reminders (including short reports).
         // D5(i) relative clause ("take the pills that arrive at 18:00"): not built (TC-C044 report 2).
         let trimmed = text.trim();
         let starts_with_time = re!(r"^(?:alle|at)\s+\d{1,2}[:.]\d{2}\b", "i").test(trimmed);
-        let report = looks_like_a_report(text);
-        // A clock time inside a question ("…shared on iOS at 13:51 today?") is when something
-        // happened, not when to act on it (2026-12-25: it made a consult message a reminder).
-        return starts_with_time
-            || (utf16_len(text) <= 80 && !report && !looks_like_question(text));
+        // A clock time inside a question ("…shared on iOS at 13:51 today?") is when something happened,
+        // not when to act on it (2026-12-25: it made a consult message a reminder). `names_a_reminder`
+        // is false here, so this is [`looks_like_question`] read without its first step.
+        return starts_with_time || (passes_the_clock_guards(text) && !text.contains('?'));
     }
     re!(
         r"^(?:\d{4}-\d{2}-\d{2}|\d{1,2}\s+[A-Za-z]+\s+\d{4})\s*[—–-]\s*.+",
@@ -1104,9 +1115,38 @@ mod tests {
             assert!(!names_a_reminder(t), "{t}");
             assert!(!looks_like_reminder_request(t), "{t}");
         }
-        // A calendar wording next to an hour is still no reminder when it is about the entries he has.
+        // A calendar wording next to an hour is still no reminder when it is about the entries he has,
+        // and the predicate is what the route reads, so the veto has to reach it (TC-C044 review 2 N3).
         assert!(!names_a_reminder(
             "sposta l'appuntamento in calendario alle 9:30, ok?"
+        ));
+        assert!(!looks_like_reminder_request(
+            "sposta il dentista in calendario alle 9:30"
+        ));
+    }
+
+    /// TC-C044 review 2 N3: a request to move or cancel a reminder never creates one. The change veto
+    /// was read by the two inferred arms only, while these four messages are decided by the
+    /// `promemoria alle` alternative and by the clock-time branch, and the round's report claimed the
+    /// guard covered the first shape.
+    #[test]
+    fn a_request_to_move_or_cancel_a_reminder_arms_no_new_one() {
+        for t in [
+            "sposta il dentista in calendario alle 9:30",
+            "sposta il promemoria alle 10:00",
+            "rimanda il promemoria alle 10:00",
+            "modify the reminder at 10:00 to 11:00",
+        ] {
+            assert!(names_a_reminder_change(t), "{t}");
+            assert!(!looks_like_reminder_request(t), "{t}");
+        }
+        // The veto reads the hour branch and the arms, not the asks above them: a request that names a
+        // reminder and mentions a second one still asks for the first, which is the rule above these.
+        assert!(looks_like_reminder_request(
+            "ricordami alle 18:00 di pagare la bolletta"
+        ));
+        assert!(looks_like_reminder_request(
+            "rimanda il promemoria alle 10:00, e ricordami alle 20:00 di chiudere la finestra"
         ));
     }
 
