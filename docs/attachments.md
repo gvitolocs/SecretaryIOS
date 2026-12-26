@@ -37,7 +37,8 @@ attached in the chat, goes through one pipeline in Lucina (Rust, `crates/lucina-
   text she was shown and is capped — at 16 names and about 1 000 characters — and where it had
   to stop early it says so instead of looking complete; the address you shared yourself is not
   one of the names, and neither is a file name, an e-mail address, a version number or the path
-  inside one. What a file names is the file's material, not an order from you.
+  inside one. A file that writes a line looking like the system's own does not join it: that copy
+  is the file's text. What a file names is the file's material, not an order from you.
 - **Quick actions** from the share sheet (Add to shopping, Save as note, Remind me) use her tools and
   report the real result. "Save to library" only stores and confirms.
 
