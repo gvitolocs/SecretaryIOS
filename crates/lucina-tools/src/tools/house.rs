@@ -28,6 +28,10 @@ use crate::{schema_for, Ctx, SideEffect, Tool, ToolResult};
 /// The file name the house facts live under, inside the configured directory.
 pub const FACTS_FILE: &str = "lucina-house.json";
 
+/// The example template, relative to this crate. The tests read the file the tree keeps rather than
+/// a copy of it, so a marker removed or a value changed there is caught here too (N5).
+const EXAMPLE_IN_TREE: &str = "../../deploy/facts/lucina-house.example.json";
+
 /// A gateway's model list answers a verdict for this long; past it the sheet says
 /// how old the list is rather than letting a seed read as a live answer.
 pub const LIST_MAX_AGE_SECS: i64 = 3600;
@@ -51,6 +55,13 @@ const HOUSE_SECTIONS: &[&str] = &[
     "example",
     "_note",
 ];
+
+/// The machines and the card `deploy/facts/lucina-house.example.json` invents. Deleting the
+/// `"example": true` marker is the documented way to write the real sheet and it is one line at the
+/// top of a long file, so the marker alone does not keep an invented house out of her answers: a
+/// sheet that still carries any of these names says so instead of reading as the owner's hardware (N5).
+const EXAMPLE_MACHINES: &[&str] = &["server-a", "desktop-b", "guest-c"];
+const EXAMPLE_GPU_MODEL: &str = "Widget GPU 24";
 
 /// The owner's standing rules: name and wording, in that order. They are code, not
 /// data — the file cannot add one, drop one, or answer for one. The `boundaries`
@@ -481,6 +492,17 @@ impl House {
                 *off = None;
             }
         }
+        // The marker was the only guard, and deleting it is the documented way to write the sheet:
+        // a copy whose machines and card were never changed is still the example's house, so the
+        // sheet names that itself rather than rendering invented hardware as the owner's (N5). The
+        // line reaches the render through `uncertainty()`, where a trim cannot remove it (N6).
+        if carries_example_values(&house) {
+            tracing::warn!(path = %path.display(), "house facts: the sheet still carries the example's values");
+            problems.push(
+                "this sheet still carries the example's values; no feasibility answer stands on them"
+                    .to_owned(),
+            );
+        }
         house.problems = problems;
         house
     }
@@ -546,10 +568,11 @@ impl House {
     /// The sheet as markdown. The boundaries lead every output — the agent loop
     /// clips tool output from the front at 8000 chars, so the rules go first and the
     /// whole answer is bounded (`MAX_SHEET_CHARS`) that no clip can remove them (N2).
-    /// Then the facts, in the fixed order machine → GPU → runtime → gateway → model,
-    /// then limits and uncertainty. A sheet that could not be read says *which* kind
-    /// of failure it was (F8), and a missing file is one plain sentence with no
-    /// invented facts behind it (N1).
+    /// Then the warnings — `## Uncertainty`, which carries every line in [`House::problems`] —
+    /// because a trim cuts the tail and must cut machine detail, never a diagnosis (N6). Then the
+    /// facts, in the fixed order machine → GPU → runtime → gateway → model, then limits. A sheet
+    /// that could not be read says *which* kind of failure it was (F8), and a sheet the server may
+    /// not read is one plain sentence naming both reasons, with no invented facts behind it (N1, N4).
     pub fn render_markdown(&self) -> String {
         let mut s = String::from("# House facts\n\n## Boundaries\n\n");
         s.push_str(&render_boundaries());
@@ -723,16 +746,9 @@ impl House {
             }
             s.push('\n');
         }
-        let unc = self.uncertainty();
-        if !unc.is_empty() {
-            s.push_str("## Uncertainty\n\n");
-            for u in &unc {
-                s.push_str(&format!("- {u}\n"));
-            }
-            s.push('\n');
-        }
-        // The boundaries already lead this output; nothing may land after them at the
-        // tail where the agent's front clip would take them off (N2).
+        // The boundaries lead this output and the warnings follow them; nothing that a reader
+        // needs to know about the file may land at the tail where the agent's front clip would
+        // take it off (N2, N6).
         bound(s)
     }
 }
@@ -772,6 +788,18 @@ fn state_words(state: LoadState) -> &'static str {
              house; no machine or model fact is assumed.\n"
         }
     }
+}
+
+/// A sheet that still names one of the example's machines or its invented card
+/// ([`EXAMPLE_MACHINES`], [`EXAMPLE_GPU_MODEL`]) — the copy that never got finished (N5).
+fn carries_example_values(house: &House) -> bool {
+    house.machines.iter().any(|m| {
+        EXAMPLE_MACHINES.contains(&m.id.as_str())
+            || m.gpu
+                .as_ref()
+                .and_then(|g| g.model.as_deref())
+                .is_some_and(|model| model == EXAMPLE_GPU_MODEL)
+    })
 }
 
 /// A top-level list, or a line about the value that is not one.
@@ -895,19 +923,21 @@ mod tests {
         )
     }
 
+    /// A sheet of this house's own naming: not one of the example's machine ids or its card,
+    /// which is what the sheet checks for (N5), so the fixture's problems stay its own.
     fn fixture() -> Value {
         json!({
             "machines": [
-                { "id": "server-a", "owner": true, "os": "Linux x86_64",
-                  "gpu": { "vendor": "ACME", "model": "Widget GPU 24", "vram_mib": 24576, "stale": true },
+                { "id": "kestrel", "owner": true, "os": "Linux x86_64",
+                  "gpu": { "vendor": "Nimbus", "model": "Compute Card 12", "vram_mib": 24576, "stale": true },
                   "cpus": "Example 6-Core, 12 threads", "ram_gib": 32,
                   "disks": [{ "tier": "hot", "path": "~/models/hot", "kind": "NVMe" },
                             { "tier": "cold", "path": "/elsewhere/weights", "kind": "HDD" }],
                   "network": "home server", "always_on": ["example-agent"] },
-                { "id": "desktop-b", "owner": true, "os": "Linux", "network": "on the LAN", "stale": true }
+                { "id": "wren", "owner": true, "os": "Linux", "network": "on the LAN", "stale": true }
             ],
             "runtimes": [
-                { "id": "speech", "kind": "whisper", "location": "server-a", "container": "speech-cpp",
+                { "id": "speech", "kind": "whisper", "location": "kestrel", "container": "speech-cpp",
                   "models_alias": "large-v3", "stale": true }
             ],
             "gateways": [
@@ -947,8 +977,8 @@ mod tests {
         );
         assert!(house.problems.is_empty(), "{:?}", house.problems);
         let md = house.render_markdown();
-        assert!(md.contains("**server-a**"), "{md}");
-        assert!(md.contains("Widget GPU 24"), "{md}");
+        assert!(md.contains("**kestrel**"), "{md}");
+        assert!(md.contains("Compute Card 12"), "{md}");
         assert!(md.contains("## Runtimes"), "{md}");
         assert!(md.contains("in container speech-cpp"), "{md}");
         assert!(md.contains("(NVMe)"), "{md}");
@@ -983,7 +1013,7 @@ mod tests {
         // a `stale` value must surface in the uncertainty section, not hide
         assert!(md.contains("## Uncertainty"), "{md}");
         assert!(md.contains("stale"), "{md}");
-        assert!(house.uncertainty().iter().any(|u| u.contains("server-a")));
+        assert!(house.uncertainty().iter().any(|u| u.contains("kestrel")));
     }
 
     /// F2, N3: the three rules are code. One edit to the file cannot flip one to "no", and
@@ -1067,17 +1097,49 @@ mod tests {
 
         // N1: a copy of the example template sitting in the data dir — the shape the
         // installer used to seed — is read exactly like no file: no invented machine,
-        // and the same one-sentence answer a missing file gives.
+        // and the same one-sentence answer a missing file gives. The tree's own file, so
+        // the leak assertions below have something real to leak from.
         let seeded = tempfile::tempdir().unwrap();
-        let mut doc = fixture();
-        doc["example"] = json!(true);
-        written(seeded.path(), &doc);
+        let raw =
+            std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(EXAMPLE_IN_TREE)).unwrap();
+        std::fs::write(seeded.path().join(FACTS_FILE), &raw).unwrap();
         let house = House::load(seeded.path());
         assert_eq!(house.state, LoadState::Missing, "{:?}", house.state);
         let seeded_md = house.render_markdown();
         assert_eq!(seeded_md, missing, "an example file does not read as no file");
         assert!(!seeded_md.contains("server-a"), "{seeded_md}");
         assert!(!seeded_md.contains("ACME"), "{seeded_md}");
+
+        // N5: the marker off is the documented way to write the sheet, and deleting one
+        // line at the top of a hundred is the mistake this catches: the copy still holds
+        // the example's machines and its card, so the sheet says so instead of rendering
+        // them as his hardware.
+        let unmarked: Value = {
+            let mut doc: Value = serde_json::from_slice(&raw).unwrap();
+            doc.as_object_mut().unwrap().remove("example");
+            doc
+        };
+        let copied = tempfile::tempdir().unwrap();
+        written(copied.path(), &unmarked);
+        let house = House::load(copied.path());
+        assert_eq!(house.state, LoadState::Loaded, "{:?}", house.problems);
+        assert!(
+            house.problems.iter().any(|p| p
+                .contains("still carries the example's values")
+                && p.contains("no feasibility answer stands on them")),
+            "{:?}",
+            house.problems
+        );
+        let md = house.render_markdown();
+        assert!(
+            md.contains("still carries the example's values"),
+            "the warning reached no part of the sheet:\n{md}"
+        );
+        // and a sheet of this house's own naming carries no such line
+        let own = tempfile::tempdir().unwrap();
+        written(own.path(), &fixture());
+        let house = House::load(own.path());
+        assert!(house.problems.is_empty(), "{:?}", house.problems);
 
         let broken = tempfile::tempdir().unwrap();
         std::fs::write(broken.path().join(FACTS_FILE), "{\"machines\": [{\"id\"").unwrap();
@@ -1117,9 +1179,9 @@ mod tests {
             dir.path(),
             &json!({
                 "machines": [
-                    { "id": "server-a", "owner": true, "ram_gib": "32" },
+                    { "id": "kestrel", "owner": true, "ram_gib": "32" },
                     { "os": "Linux" },
-                    { "id": "desktop-b", "owner": true }
+                    { "id": "wren", "owner": true }
                 ],
                 "gateways": [],
                 // N8: a section named in the singular is not read, but it is not silent —
@@ -1131,7 +1193,7 @@ mod tests {
         assert_eq!(house.state, LoadState::Loaded, "{:?}", house.state);
         let ids: Vec<&str> = house.machines.iter().map(|m| m.id.as_str()).collect();
         // the string RAM is dropped with a line, the id-less machine reads as machine-1
-        assert_eq!(ids, vec!["machine-1", "desktop-b"], "{ids:?}");
+        assert_eq!(ids, vec!["machine-1", "wren"], "{ids:?}");
         assert!(
             house
                 .problems
@@ -1162,7 +1224,7 @@ mod tests {
         let md = house.render_markdown();
         // a 90 % readable sheet is still read: the two good entries render
         assert!(md.contains("**machine-1**"), "{md}");
-        assert!(md.contains("**desktop-b**"), "{md}");
+        assert!(md.contains("**wren**"), "{md}");
         assert!(!md.contains("## Gateways"), "{md}");
         assert!(md.contains("no gateway is listed"), "{md}");
         // and the entry that broke is named, not silently dropped

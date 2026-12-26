@@ -723,10 +723,19 @@ mod tests {
         assert!(!md.contains("Widget GPU"), "{md}");
 
         // The shape §3-e names, checked on the marker taken off (a real sheet parses and
-        // renders every part of it).
+        // renders every part of it) — and read the way the server reads it, because deleting that
+        // one line is the documented way to write the sheet: a copy whose values were never
+        // changed is still the example's house, and the sheet has to say so (N5).
         let mut shape = doc.clone();
         shape.as_object_mut().unwrap().remove("example");
-        let house: House = serde_json::from_value(shape).unwrap();
+        let shape_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            shape_dir.path().join(FACTS_FILE),
+            serde_json::to_vec(&shape).unwrap(),
+        )
+        .unwrap();
+        let house = load_from(|_| None, shape_dir.path());
+        assert_eq!(house.state, LoadState::Loaded, "{:?}", house.problems);
         let ids: Vec<&str> = house.machines.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["server-a", "desktop-b", "guest-c"], "{ids:?}");
         for id in &ids {
@@ -751,6 +760,19 @@ mod tests {
 
         let md = house.render_markdown();
         assert!(md.contains("**server-a**"), "{md}");
+        // N5: the copy is Loaded — it no longer marks itself — and it says in the sheet that what
+        // it names are the example's values, so an unfinished copy cannot reach her as his house.
+        assert!(
+            house.problems.iter().any(|p| p
+                .contains("still carries the example's values")
+                && p.contains("no feasibility answer stands on them")),
+            "{:?}",
+            house.problems
+        );
+        assert!(
+            md.contains("still carries the example's values"),
+            "the sheet hid the warning:\n{md}"
+        );
         assert!(md.contains("24576 MiB"), "{md}");
         assert!(md.contains("stale"), "{md}");
         assert!(md.contains("in container speech-cpp"), "{md}");

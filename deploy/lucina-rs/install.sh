@@ -39,7 +39,10 @@ mv -f "$CATALOG.new" "$CATALOG"
 # long as a copy still carries that marker, house_facts says in one plain sentence that this server has
 # no house facts sheet it may read (none installed, or one that still marks itself as the example)
 # rather than inventing a machine, and an example file
-# that somehow lands there (still marked "example") is read exactly like no file. facts_dir resolves the
+# that somehow lands there (still marked "example") is read exactly like no file. Deleting the marker is
+# not the whole job: House::load also recognises the example's own machine ids and its invented card and
+# says in the sheet that it still carries the example's values, so a copy whose hardware was never
+# changed cannot answer a feasibility question either (N5). facts_dir resolves the
 # directory as LUCINA_HOUSE_FACTS_DIR else LUCINA_DATA_DIR — so the data dir this script and the unit use
 # (lucina.env's LUCINA_DATA_DIR) must be where the owner keeps the sheet, or the server will not find it.
 
