@@ -259,22 +259,31 @@ What marks a picture private, once it is the owner's own share: text recognition
 available (the content rules could not run, which is a check that did not happen), the owner's own words
 being about his secrets or asking for this one to stay private (English, Danish, Italian), a file out of a
 tree the secret keeper owns (`source_deny`, `scrub_dirs`, the built-in deny list), a credential in its OCR
-text or in its name, a long number, an account-shaped token or a page of text in it, a one-time code, an
-identity paper, or a bank, tax, payslip, medical, contract or travel paper. A private picture's bytes never
-leave the machine and nothing is handed to Qoder.
+text or in its name, text that holds more than a caption does — digits, letters, or an identifier mixing the
+two —, a one-time code, an identity paper, or a bank, tax, payslip, medical, contract or travel paper. A
+private picture's bytes never leave the machine and nothing is handed to Qoder.
 
-Nothing asks what a number *is*. A checksum can only tell one printed number from another, and with nine
-digits to work on a card, an account, a personal number, a phone number, a timestamp and an order id are the
-same text: every ordinary number is the shape of one of the private ones. So the gate reads shapes and counts
-instead of doing arithmetic, and three of them keep a picture on this machine —
+Nothing asks what a number *is*, and nothing any more asks what *shape* it was printed in. A checksum can
+only tell one printed number from another, and every ordinary number is the shape of a private one; a shape
+rule — nine digits that belong together, two letters then two digits then ten more characters, more than
+sixty words — is a list of the shapes nobody thought of, and the sixth review walked through the holes: the
+same personal number with a `+` between its halves, an identifier whose letters do not come first, a page of
+a language that writes no spaces. So the gate counts instead. Three counts and the paper lists keep a
+picture on this machine —
 
-- **Nine digits or more that belong together**, however they are written apart. A separator is any
-  whitespace — the ordinary one, the non-breaking, narrow, figure and ideographic spaces a table and a word
-  processor write, a tab, a line break — a dot, a comma, a colon, a slash or a dash, up to four of them in a
-  row. A word between two digits is the sign that they are two numbers.
-- **An account-shaped token**: two letters, two digits and ten or more letters or digits after them, read
-  across the same separators, in whichever case the paper chose, whatever stands before or after it.
-- **A page of text**: more than sixty words.
+- **Six digits or more anywhere in the text.** Not six digits in a row: `800101+2345`, `12'345'678'901` and
+  `4111·1111·1111·1111` are the number a Danish register, a Swiss bank and a card issuer print, and what
+  stands between their digits belongs to no count. Six digits is a personal number, a card's first half, or
+  a receipt with three prices and a date on it.
+- **Sixty letters or more**, of any script. Sixty letters is a paragraph, and a paragraph inside a picture
+  is a page of something — a contract, a letter from an authority, a screenshot of an article. This replaces
+  a word count, which could not see a page of Thai or Chinese at all: 728 characters of it are one word.
+- **A token that mixes the two**: a run of characters with no space in it, six or more, holding letters and
+  at least two digits. `C01X00T47`, a coupon, a boarding code, an article number, an Italian tax identifier.
+  The marks inside such a run are dropped before it is counted, because they are how the paper wrote the
+  token and not a divider of it; only a space ends one.
+- **The papers a list names** — an identity paper, or a bank, tax, payslip, medical, contract or travel one,
+  matched at a word's start and in the forms its name is written in (below).
 
 The text every rule reads is folded first, and one fold is shared by all of them: the digits of every script
 written as their ASCII value, the case and the diacritics off the letters, every apostrophe-like mark one `'`
@@ -286,17 +295,17 @@ rules as their plain spelling is. A digit is a digit in every script: a script's
 a row, and the row is found by walking down to where the numeric code points start, which covers the fifty
 stacked mathematical shapes a monospaced or double-struck number is printed in. A numeric run of ten or more
 that is not a script's digits (① to ⑳, a dingbat list) is folded as if it were and takes the value of its
-place, so a numbered list can read as a digit run: that keeps a picture on the local reader, which is the
-answer the rule chooses when it has to guess.
+place, so a numbered list can read as six digits to count: that keeps a picture on the local reader, which is
+the answer the rule chooses when it has to guess.
 
-The cost of counting shapes is precision, and it is paid in one direction only. A Unix timestamp in seconds
-or milliseconds, a phone number, an order or invoice number, a parcel tracking number, a SKU or coupon token,
-an electronic-invoice format code and a long constant in a screenshot of source code are kept on this machine
+The cost of counting instead of recognising is precision, and it is paid in one direction only. A date, a
+line of prices, a chat's two timestamps, a chart of small values, a Unix timestamp in seconds or
+milliseconds, a phone number, an order or invoice number, a parcel tracking number, a SKU or coupon token, an
+electronic-invoice format code and a long constant in a screenshot of source code are kept on this machine
 now; a picture kept here costs the owner a slower answer and nothing else, while a picture read in the cloud
-cannot be taken back. What still goes out is a picture whose text is plainly harmless — a caption with a year
-and a price, a street sign's house number, a short chat screenshot with a time, a chart of small values, a
-menu's prices — because none of it holds nine digits that belong together, an account's shape or a page of
-words. This is why the origin, and not the content, is the load-bearing rule.
+cannot be taken back. What still goes out is a picture with nothing to count — no text at all, a street sign,
+a caption without numbers, a shop sign open 9-17 — which is the reading this switch exists to make faster.
+This is why the origin, and not the content, is the load-bearing rule.
 
 The paper rules match a listed word at a word's start of a name or a reading, so a brand name inside an
 ordinary word keeps nothing at home and `visa` is not the name of a paper, while every form the paper is
@@ -305,7 +314,9 @@ themselves. A phrase inflects on its first word, which a prefix of the entry nev
 the OCR is set to read (`eng+ita+dan`) is the language the list has to speak: `carte d'identità`, `buste
 paga`, `estratti conto`, `referti medici`, `cartelle cliniche`, `contratti di lavoro`, `avvisi di addebito`,
 `dichiarazioni dei redditi`, `permessi di soggiorno`, `codici fiscali`, `travel itineraries`, `personnumre`,
-`passaporto`, `tessera sanitaria`, `driver's licence` and the Danish `pas` are entries of their own. The
+`passaporto`, `tessera sanitaria`, `driver's licence` and the Danish `pas` are entries of their own, and so
+are the forms the sixth review found outside them: `passaporti`, `patenti`, `carte d'imbarco`, `tessere
+sanitarie`, `driver license`, `id card`, `health card`, `medical report` and `fødselsnummer`. The
 short entries are the exception, matched as the whole word or with `s` or `es` on the end, because at that
 length a list word stops being only itself — `passporting` is a verb about goods crossing a border. None of
 these rules can be brought down by what a
@@ -322,8 +333,10 @@ text recognition is kept home: an empty reading from a page is a scan we could n
 nothing on it. A *photograph* whose OCR finds no words is still just a photograph, and goes; which means a
 paper shot at an angle and named `IMG_4471.JPG` is decided by the cloud model's own care rather than by
 these rules, the same way a QR or barcode is decided by nobody at all — no decoder runs here, so a code
-drawn as squares carries no digits for a rule to match. That is the residual of reading pictures in the
-cloud at all, and it is why the origin, not the content, is the load-bearing rule.
+drawn as squares carries no digits for a rule to match. A page whose words did arrive is kept by their count,
+however badly the reader cut them up: sixty letters is sixty letters whether they came as sixty words, as two
+long runs or as one page of Thai. That is the residual of reading pictures in the cloud at all, and it is why
+the origin, not the content, is the load-bearing rule.
 
 Anything else is Qoder's to read, in one prompt-only `qodercli` call (`--attachment`, the `efficient`
 model, no tools, no session, a configuration home of its own and no request retries) that asks the two
