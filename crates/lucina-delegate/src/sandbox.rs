@@ -4205,8 +4205,12 @@ mod tests {
     /// directories, its other mounts and its system-information tree are absent, an owner secret
     /// (by path name; never read) is unreadable, the network is only loopback, the injected
     /// variable is *unset* rather than present-and-empty, the run's own `report.md` is written in
-    /// its job directory, and a write to any of four places outside that directory is refused
-    /// (finding 4). The job directory is built **outside every home directory** so that the
+    /// its job directory, and **the writable set is what the builder says it is** (findings 4, N1):
+    /// a new name refused in each of `/`, `/etc`, `/usr` and `/dev` and by a traversal out of `$HOME`;
+    /// `/dev/null` still writable as the node it is; `/tmp` and `/dev/shm` writable and refused past
+    /// the `--size` the argv gave them. A `dd` of the kind finding 1 named — `of=/dev/blob` — is
+    /// among the refusals, which is the write no byte cap could ever have counted. The job directory
+    /// is built **outside every home directory** so that the
     /// emptiness assertions are the true ones: bwrap creates the ancestors of a bind destination
     /// on the run's own root, so a home-rooted job directory necessarily shows the owner's user
     /// name as a path component, and `/home/nez/scratch/lucina-delegate` would show the job ids
@@ -4241,7 +4245,12 @@ mod tests {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let caps = PilotCaps::default();
+        let caps = PilotCaps {
+            // Small enough that filling one is a few megabytes of a tmpfs: the `--size` bound is
+            // part of what finding N1 promises, so the loop has to try to break it.
+            tmpfs_mib: 8,
+            ..PilotCaps::default()
+        };
         // The home directory's parent (`/home`), the host's mount point (`/mnt`) and the system
         // information tree's network directory (`/sys/class/net`) are listed from inside and show
         // none of the host's entries — they are not even created, because nothing under them is
@@ -4268,6 +4277,9 @@ mod tests {
                       echo devnull=$(echo ok >/dev/null 2>/dev/null && echo wrote || echo refused); \
                       echo tmp_wrote=$(echo x >/tmp/lucina-escape 2>/dev/null && echo yes || echo no); \
                       echo shm_wrote=$(echo x >/dev/shm/lucina-escape 2>/dev/null && echo yes || echo no); \
+                      echo tmp_over=$(dd if=/dev/zero of=/tmp/lucina-fill bs=1M count=24 2>/dev/null && echo wrote || echo refused); \
+                      echo shm_over=$(dd if=/dev/zero of=/dev/shm/lucina-fill bs=1M count=24 2>/dev/null && echo wrote || echo refused); \
+                      rm -f /tmp/lucina-escape /tmp/lucina-fill /dev/shm/lucina-escape /dev/shm/lucina-fill; \
                       echo found > report.md; test -f report.md && echo report-wrote";
         let out = run_with_caps(
             Isolation::Locked,
@@ -4322,13 +4334,40 @@ mod tests {
         // The run's own artifact is written and readable inside the job directory. Finding 5:
         // the token is `report-wrote`, so it cannot be read as the escape probe's success.
         assert!(o.contains("report-wrote"), "{o}");
-        // Finding 4/5: the job directory is the *only* writable place, so each of the four
+        // Finding 4/5: the job directory is the *only* writable place that is measured, so each of the
         // writes the fence must refuse failed — the top of the run's own filesystem, the `/etc`
-        // directory that holds the bound files, inside the read-only `/usr` bind, and a
-        // traversal out of `$HOME`, which is the job directory.
+        // directory that holds the bound files, inside the read-only `/usr` bind, a traversal out of
+        // `$HOME`, and a new name in `/dev`.
         assert!(
             !o.contains("escape-wrote"),
             "the run wrote outside its job directory: {o}"
+        );
+        // Finding N1, stated rather than implied: the writable set of a locked run is its job
+        // directory and the two sized tmpfses, and each is bounded.
+        //  * `/dev` holds no file. `dd of=/dev/blob` is the write no byte cap would ever have seen —
+        //    the supervisor walks the job directory alone — and it fails, because the device
+        //    directory is remounted read-only and only the nodes are handed back.
+        //  * the nodes still work: `>/dev/null` succeeds, which is the reason the binds are there
+        //    and the reason a plain `--remount-ro /dev` was not the fix (finding 8's lesson — the
+        //    run must not break for the wrong reason).
+        //  * `/tmp` and `/dev/shm` are the run's own and writable, and they are bounded by
+        //    `tmpfs_mib` (8 here): 24 MiB written into either fails, so no writable place of a
+        //    locked run sits outside a cap the argv sets.
+        assert!(
+            o.contains("dev_dd=refused"),
+            "the run left a file in its /dev, which the byte cap never walks: {o}"
+        );
+        assert!(
+            o.contains("devnull=wrote"),
+            "the read-only /dev took the device nodes with it: {o}"
+        );
+        assert!(
+            o.contains("tmp_wrote=yes") && o.contains("shm_wrote=yes"),
+            "the run's own sized tmpfses are not writable: {o}"
+        );
+        assert!(
+            o.contains("tmp_over=refused") && o.contains("shm_over=refused"),
+            "a tmpfs took a write past the --size the argv gave it: {o}"
         );
         // Finding 5: proof that the fence is on *this* process, not on a shell beside it. The
         // per-file cap `prlimit` set inside the namespace is the run's own limit, and the

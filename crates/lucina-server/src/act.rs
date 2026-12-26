@@ -276,7 +276,8 @@ pub fn pilot_brief(task: &str, url: &str, sha: &str) -> String {
          whole in memory, process count and CPU and given a hard time limit. It may write in two places: its \
          working directory, which is measured against a byte budget and whose files cannot grow past a size \
          limit, and its own size-capped temporary filesystems `/tmp` and `/dev/shm`; nothing else in its \
-         filesystem takes a write, its `/dev` included. If the run writes past its total byte budget it is \
+         filesystem can hold a file — its `/dev` is read-only apart from the device nodes a program opens, \
+         which store nothing. If the run writes past its total byte budget it is \
          stopped and its directory deleted.\n\n",
     );
     out.push_str("The claim to test:\n");
@@ -826,6 +827,20 @@ mod tests {
         assert!(
             !b.contains("no home directory"),
             "no claim broader than what is built: {b}"
+        );
+        // Finding N1: the writable set the brief names is the set the argv mounts — two places, each
+        // bounded, and a `/dev` that holds no file without pretending a program cannot open its nodes.
+        assert!(
+            b.contains("write in two places")
+                && b.contains("/tmp")
+                && b.contains("/dev/shm")
+                && b.contains("size-capped")
+                && b.contains("device nodes"),
+            "the brief does not name the run's writable set: {b}"
+        );
+        assert!(
+            !b.contains("takes a write, its `/dev` included"),
+            "the brief still claims `/dev` takes no write at all, which `>/dev/null` contradicts: {b}"
         );
         assert!(
             !b.contains("lucina_decide") && !b.contains("He sent it from"),
