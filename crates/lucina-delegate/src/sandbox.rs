@@ -498,12 +498,22 @@ async fn clone_steps(
     Ok(head)
 }
 
-/// Resolves once the directory at `dir` holds more than `max_bytes` (finding 4). An
-/// unreadable entry counts as a breach. Polls fast enough to stop a large fetch while
-/// it is still running, not after it has filled the disk.
+/// Resolves once the directory at `dir` holds more than `max_bytes` (finding 4). A tree that
+/// **refuses** to be measured counts as a breach; a name the fetch unlinked mid-walk does not
+/// (finding 3). Polls fast enough to stop a large fetch while it is still running, not after
+/// it has filled the disk, and walks on a blocking thread so a large tree cannot stall the
+/// reactor every 20 ms (finding 3, the same move the run supervisor makes).
 async fn watch_size(dir: &Path, max_bytes: u64) {
+    let dir = dir.to_path_buf();
     loop {
-        if dir_size_bytes(dir).map(|n| n > max_bytes).unwrap_or(true) {
+        let d = dir.clone();
+        let over = tokio::task::spawn_blocking(move || {
+            dir_size_bytes(&d).map(|n| n > max_bytes).unwrap_or(true)
+        })
+        .await
+        // A blocking walk that died cannot be trusted to have read the tree.
+        .unwrap_or(true);
+        if over {
             return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -905,31 +915,48 @@ pub fn pilot_scope_available() -> bool {
 
 /// Total **disk usage** in bytes of everything under `dir` (following the tree, not
 /// symlinks), counted in allocated **blocks** not apparent length (finding 5: a sparse
-/// file of length 1 TB occupies a handful of blocks). Used by the write-cap supervisor.
-/// Returns `Err` if any directory or entry cannot be read — a run that `chmod`s its own
-/// tree to hide its writes has **not** stayed within its bound, so an unreadable entry is
-/// reported as a violation rather than skipped (finding 5).
+/// file of length 1 TB occupies a handful of blocks) **including the directories
+/// themselves**, so a tree of a million empty ones is charged too (finding 3). Used by the
+/// write-cap supervisor.
+/// Returns `Err` only for a directory or entry that **refuses** to be measured — a run that
+/// `chmod`s its own tree to hide its writes has not stayed within its bound. A name that is
+/// simply gone by the time the walk reaches it is skipped: ordinary churn (`rm -rf build`,
+/// `git checkout` swapping a file for a symlink) is not concealment, and the walk races the
+/// run by one syscall (finding 3). `Err` for a missing `dir` itself, which is not churn:
+/// the supervisor created that tree for the run.
 pub fn dir_size_bytes(dir: &Path) -> Result<u64, ()> {
     use std::os::unix::fs::MetadataExt;
     let mut total = 0u64;
     let mut stack = vec![dir.to_path_buf()];
+    let mut walked_any = false;
     while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else {
-            // Cannot read this directory: the run may be hiding an over-cap tree.
-            return Err(());
+        let rd = match std::fs::read_dir(&d) {
+            Ok(rd) => rd,
+            // A subdirectory the run unlinked between the parent's listing and this read.
+            Err(e) if walked_any && e.kind() == std::io::ErrorKind::NotFound => continue,
+            // Cannot read the root, or a permission or I/O error anywhere: the run may be
+            // hiding an over-cap tree.
+            Err(_) => return Err(()),
         };
+        walked_any = true;
         for e in rd {
             let Ok(e) = e else {
-                return Err(());
+                // The same race seen from the iterator: a name that cannot be handed over
+                // because it no longer exists is nothing to count.
+                continue;
             };
             let p = e.path();
-            let Ok(md) = std::fs::symlink_metadata(&p) else {
-                return Err(());
+            let md = match std::fs::symlink_metadata(&p) {
+                Ok(md) => md,
+                // Listed a moment ago, gone now: the run deleted it, which is what a build
+                // does. Only a refusal to be measured is a violation (finding 3).
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return Err(()),
             };
+            // Every inode of the tree costs blocks, a directory's own inode included.
+            total += md.blocks().saturating_mul(512);
             if md.is_dir() {
                 stack.push(p);
-            } else {
-                total += md.blocks().saturating_mul(512);
             }
         }
     }
@@ -2211,7 +2238,10 @@ mod tests {
         let job = t.path().join("d");
         let n = dir_size_bytes(&job).unwrap();
         assert!(n >= 1000, "the file inside is counted: {n}");
-        assert!(n < 8192, "the symlink is not followed out: {n}");
+        // The bound is the outside file's own 64 KiB: following the symlink out would add it,
+        // and the walk now charges the inodes of the directories it walks as well (finding 3),
+        // so the slack is one or two blocks wide, not nothing.
+        assert!(n < 64 * 1024, "the symlink is not followed out: {n}");
         // A missing directory is not a size of zero: it cannot be read, so it is reported.
         assert_eq!(dir_size_bytes(&t.path().join("gone")), Err(()));
         // A sparse file of length 1 GiB occupies almost nothing.
@@ -2229,6 +2259,109 @@ mod tests {
         assert!(
             blocks < (1u64 << 20),
             "a 1 GiB sparse file must not count as 1 GiB: {blocks}"
+        );
+    }
+
+    /// Finding 3: the supervisor's walk races the run it polices by one syscall, so a name
+    /// that the listing handed over and the run then removed is *churn* — `rm -rf build &&
+    /// mkdir build`, a checkout swapping a file for a symlink, `git fetch` unlinking
+    /// `tmp_pack_*` — and not evidence of hidden writes. Before the fix any such race ended
+    /// the walk with `Err`, which the supervisor turns into a killed run, a deleted job
+    /// directory and a verdict of "made its directory unreadable to hide writes".
+    #[test]
+    fn a_name_the_run_removed_under_the_walk_is_not_a_violation() {
+        let t = tempfile::tempdir().unwrap();
+        let job = t.path().join("job");
+        std::fs::create_dir(&job).unwrap();
+        // Wide and deep enough that one walk is a measurable number of syscalls, so the
+        // churner is reliably working underneath it.
+        std::fs::create_dir_all(job.join("a/b/c/d/e")).unwrap();
+        for i in 0..200 {
+            std::fs::write(job.join(format!("f{i}")), b"x").unwrap();
+        }
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let churner = {
+            let job = job.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                // Fixed names, so every walk that lists them meets a removal.
+                let mut n = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    n += 1;
+                    let d = job.join("volatile");
+                    let _ = std::fs::create_dir_all(d.join("inner"));
+                    let _ = std::fs::write(job.join("tmp_pack"), b"pack");
+                    let _ = std::fs::remove_dir_all(&d);
+                    let _ = std::fs::remove_file(job.join("tmp_pack"));
+                }
+                n
+            })
+        };
+        let mut reported = 0;
+        for _ in 0..400 {
+            if dir_size_bytes(&job).is_err() {
+                reported += 1;
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let churned = churner.join().unwrap();
+        assert!(churned > 0, "the churner never ran alongside the walk");
+        assert_eq!(
+            reported, 0,
+            "ordinary churn was reported as hiding writes {reported} times in 400 walks"
+        );
+    }
+
+    /// Finding 3: a *refusal* to be measured is still the violation it was. The walk of a tree
+    /// whose directory the run made unreadable (`chmod 000`: EACCES, not ENOENT) ends in `Err`,
+    /// so `the_write_cap_cannot_be_fooled_by_hiding_the_tree` keeps its cause.
+    #[test]
+    fn a_refusal_to_be_measured_is_still_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let job = t.path().join("job");
+        std::fs::create_dir_all(job.join("hidden")).unwrap();
+        std::fs::write(job.join("hidden/f"), b"x").unwrap();
+        std::fs::set_permissions(
+            job.join("hidden"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        assert_eq!(
+            dir_size_bytes(&job),
+            Err(()),
+            "an unreadable directory was counted as nothing"
+        );
+        std::fs::set_permissions(
+            job.join("hidden"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+
+    /// Finding 3: the walk charged only files, so a directory storm — `mkdir -p a{1..900000}`,
+    /// one name holding a million entries — was free and invisible to `scratch_total_mib`. It now
+    /// adds every inode it walks, the directories included. The floor is what this filesystem
+    /// charges for the one directory the tree really costs, so the assertion is about the walk and
+    /// not about the block size under it: on a disk filesystem that price is blocks and the old
+    /// walk reported 0 for this tree; on an in-memory one a directory inode carries no blocks and
+    /// the fence's `--size` tmpfs is the bound instead.
+    #[test]
+    fn the_walk_counts_the_directories_it_walks() {
+        use std::os::unix::fs::MetadataExt;
+        let t = tempfile::tempdir().unwrap();
+        let job = t.path().join("dirs");
+        let wide = job.join("wide");
+        std::fs::create_dir_all(&wide).unwrap();
+        for i in 0..2000 {
+            std::fs::create_dir(wide.join(format!("d{i}"))).unwrap();
+        }
+        let cost = std::fs::metadata(&wide).unwrap().blocks().saturating_mul(512);
+        let n = dir_size_bytes(&job).unwrap();
+        assert!(
+            n >= cost,
+            "the walk skipped the directories it walked: measured {n}, one grown directory \
+             costs {cost}"
         );
     }
 
