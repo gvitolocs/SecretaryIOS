@@ -100,13 +100,15 @@ async fn a_refusal_names_the_state_and_the_minute_it_began() {
         "unknown",
     ] {
         let e = env().await;
-        refuse(&e.server, json!({"state": state, "since": 1_700_000_000})).await;
+        // An in-range stamp (a few minutes ago): the backend's own moment is kept verbatim.
+        let since = chrono::Utc::now().timestamp() - 300;
+        refuse(&e.server, json!({"state": state, "since": since})).await;
         let r = stories(&e, "natgeo").await;
         assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{state}");
         assert_eq!(r.json["error"], "upstream_unavailable", "{state}");
         let b = backend(&e).await;
         assert_eq!(b["state"], state);
-        assert_eq!(b["since"], 1_700_000_000, "{state} keeps the backend's own moment");
+        assert_eq!(b["since"], since, "{state} keeps the backend's own moment");
     }
 }
 
@@ -145,7 +147,7 @@ async fn the_moment_it_began_may_be_a_date() {
     stories(&e, "natgeo").await;
     assert_eq!(
         backend(&e).await,
-        json!({"state": "session_expired", "since": 1_766_236_800})
+        json!({"state": "session_expired", "since": 1_797_757_200})
     );
 }
 
@@ -279,16 +281,15 @@ async fn requests_resume_when_health_says_the_backend_is_ready() {
         ..Default::default()
     })
     .await;
+    parked(&e, "natgeo").await;
     refuse(&e.server, json!({"state": "no_session", "since": 1})).await;
     health(&e.server, json!({"state": "ok"})).await;
-    assert_eq!(stories(&e, "natgeo").await.status, StatusCode::BAD_GATEWAY);
-    assert_eq!(backend(&e).await["state"], "no_session");
-    mount_json(
-        &e.server,
-        "/api/v1/users/ready/stories",
-        page(vec![], None),
-    )
-    .await;
+    // A refusal from another account puts the backend in `no_session`.
+    assert_eq!(stories(&e, "hold").await.status, StatusCode::BAD_GATEWAY);
+    // A parked page reads the remembered state without spending the health slot.
+    assert_eq!(stories(&e, "natgeo").await.json["data"]["backend"]["state"], "no_session");
+    // The next request asks health once, hears `ok`, and goes.
+    mount_json(&e.server, "/api/v1/users/ready/stories", page(vec![], None)).await;
     assert_eq!(stories(&e, "ready").await.status, StatusCode::OK);
     assert_eq!(asked(&e, "/api/v1/users/ready/stories").await, 1);
     assert_eq!(backend(&e).await["state"], "ok");
@@ -341,14 +342,16 @@ async fn a_page_answer_carries_the_state_only_while_it_is_not_ok() {
         "a well backend's answer is what it always was"
     );
 
-    // Another account is refused in the name of its owner.
-    refuse(&e.server, json!({"state": "needs_account_check", "since": 1_700_000_000})).await;
+    // Another account is refused in the name of its owner. An in-range stamp so the page carries it
+    // verbatim (finding 8 would clamp an absurd one).
+    let since = chrono::Utc::now().timestamp() - 300;
+    refuse(&e.server, json!({"state": "needs_account_check", "since": since})).await;
     assert_eq!(stories(&e, "hold").await.status, StatusCode::BAD_GATEWAY);
     let seen = stories(&e, "natgeo").await;
     assert_eq!(seen.status, StatusCode::OK);
     assert_eq!(
         seen.json["data"]["backend"],
-        json!({"state": "needs_account_check", "since": 1_700_000_000})
+        json!({"state": "needs_account_check", "since": since})
     );
     // The other keys of the answer are where they were.
     assert_eq!(seen.json["data"]["items"], json!([]));
@@ -481,4 +484,187 @@ async fn a_throttled_backend_sends_the_owner_nothing() {
         assert_eq!(notified(&e).await.len(), 0, "{state}");
         assert_eq!(svc.watch.notices().len(), 0, "{state}");
     }
+}
+
+// ---- the fixes from the review -------------------------------------------------------------------
+
+/// A restart in the middle of an outage must not send "Instagram is refreshing again" when nothing
+/// recovered: the remembered stretch was already told, and the fresh process has heard nothing yet
+/// (finding 4).
+#[tokio::test]
+async fn a_restart_during_an_outage_does_not_claim_a_recovery() {
+    let e = env().await;
+    let svc = &e.st.service;
+    // The stretch the previous process already told him about, as it sits in watch.json. `/v1/notify`
+    // is left unmounted so the send fails and the notice stays in the queue to be looked at.
+    let t = chrono::Utc::now().timestamp();
+    let ago = t - 700;
+    assert!(svc.watch.note_backend("needs_account_check", ago, t).is_some());
+    let q = svc.watch.notices();
+    assert_eq!(q.len(), 1);
+    assert_eq!(q[0].text, "Instagram asks you to confirm the account in the Instagram app");
+
+    // The first warmer pass of the restarted process: its backend state is the untouched `ok`, with
+    // nothing heard from the backend yet. It must not read that default as the recovery it owed.
+    svc.watch_tick().await;
+    let q = svc.watch.notices();
+    assert_eq!(q.len(), 1, "an unheard `ok` must not queue a false recovery (finding 4)");
+    assert!(
+        q.iter().all(|n| n.text != "Instagram is refreshing again"),
+        "no recovery notice before the backend has been heard"
+    );
+
+    // Once the backend is actually heard, and it still refuses, the same stretch is not told twice.
+    refuse(&e.server, json!({"state": "needs_account_check", "since": ago})).await;
+    assert_eq!(stories(&e, "natgeo").await.status, StatusCode::BAD_GATEWAY);
+    svc.watch_tick().await;
+    assert_eq!(svc.watch.notices().len(), 1, "the stretch is not told twice across a restart");
+}
+
+/// A `/health` that reports its problem with a non-2xx status is honoured: the service keeps holding
+/// requests instead of sending one real API call every minute at a backend that asked for a check
+/// (finding 5).
+#[tokio::test]
+async fn a_health_that_answers_non_2xx_but_names_the_state_is_honoured() {
+    let e = env_with(Opts {
+        health_interval: Duration::from_millis(20),
+        ..Default::default()
+    })
+    .await;
+    refuse(&e.server, json!({"state": "needs_account_check", "since": 1})).await;
+    // A degraded backend names its problem on `/health` with a 503, the shape the brief describes.
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(
+            ResponseTemplate::new(503).set_body_json(json!({"state": "needs_account_check"})),
+        )
+        .mount(&e.server)
+        .await;
+    assert_eq!(stories(&e, "a").await.status, StatusCode::BAD_GATEWAY);
+    // Across several health intervals a storm of pages still costs no API call: health keeps naming
+    // the problem, so the gate stays shut.
+    for i in 0..4 {
+        stories(&e, &format!("u{i}")).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert_eq!(asked(&e, "/api/v1/users/").await, 1, "only the request that found the outage went");
+    assert_eq!(backend(&e).await["state"], "needs_account_check");
+}
+
+/// `GET /backend` is polled every minute, but it was never itself a health ask; the remembered state
+/// was only ever re-evaluated by page traffic. When it is not `ok`, the route asks the capped health
+/// so a recovery is learned here rather than only when a store entry goes stale (finding 6).
+#[tokio::test]
+async fn the_backend_route_re_asks_health_so_a_recovery_is_learned_without_traffic() {
+    let e = env_with(Opts {
+        health_interval: Duration::from_millis(30),
+        ..Default::default()
+    })
+    .await;
+    // A refusal sets the remembered state; there is no `/health` to ask yet, so it stands.
+    refuse(&e.server, json!({"state": "no_session", "since": 1})).await;
+    assert_eq!(stories(&e, "natgeo").await.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(backend(&e).await["state"], "no_session");
+    // The backend can refresh again. No page is requested from here — only the minute-poll runs — yet
+    // the next `/backend` asks health and learns the recovery on its own.
+    health(&e.server, json!({"state": "ok"})).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(backend(&e).await["state"], "ok", "GET /backend re-checks health (finding 6)");
+}
+
+/// A `429` that arrives during a not-ok stretch keeps its contract: the app gets `rate_limited` with a
+/// `Retry-After` (and the block is set), not a bare `502` that lets the next request go straight out
+/// (finding 7).
+#[tokio::test]
+async fn a_429_during_a_not_ok_stretch_is_still_a_rate_limit() {
+    let e = env_with(Opts {
+        health_interval: Duration::from_millis(20),
+        ..Default::default()
+    })
+    .await;
+    // A wordless 503 puts the backend in `unknown`; with no readable `/health`, one request per
+    // interval is let through to try.
+    Mock::given(method("GET"))
+        .and(path_regex(r"/api/v1/users/[^/]+/stories"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&e.server)
+        .await;
+    assert_eq!(stories(&e, "a").await.status, StatusCode::BAD_GATEWAY);
+    // The next request the gate lets through is answered `429` with a `Retry-After`. The short wait
+    // re-arms the health slot the request behind `a` spent, so `b` really reaches the backend.
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/b/stories"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "120")
+                .set_body_json(json!({"message": "slow down"})),
+        )
+        .mount(&e.server)
+        .await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let r = stories(&e, "b").await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "the 429 is not swallowed into a 502");
+    assert_eq!(r.json["error"], "rate_limited");
+    assert_eq!(
+        r.headers.get("retry-after").map(|v| v.to_str().unwrap().to_string()),
+        Some("120".into()),
+        "the block the backend asked for is passed on"
+    );
+}
+
+/// The backend's `since` is not trusted without a range check: a stamp ahead of `now` would postpone
+/// the notice for ever, and `0` prints "56 years ago" in the web. It is clamped into the window
+/// before it enters the state (finding 8).
+#[tokio::test]
+async fn an_absurd_since_is_clamped_into_the_window() {
+    let now = chrono::Utc::now().timestamp();
+    // A clock ahead of ours: the stamp would postpone the notice for ever and print a future date.
+    let e = env().await;
+    refuse(&e.server, json!({"state": "session_expired", "since": now + 999_999})).await;
+    stories(&e, "natgeo").await;
+    let b = backend(&e).await;
+    assert!(
+        b["since"].as_i64().unwrap() <= chrono::Utc::now().timestamp(),
+        "a future stamp is held to now: {b}"
+    );
+
+    // A stamp of 0 (the epoch): the web prints nonsense and the notice clock is absurd.
+    let e2 = env().await;
+    refuse(&e2.server, json!({"state": "session_expired", "since": 0})).await;
+    stories(&e2, "natgeo").await;
+    let b2 = backend(&e2).await;
+    let since = b2["since"].as_i64().unwrap();
+    assert!(since > 1_700_000_000, "0 is clamped up off the epoch floor: {b2}");
+    assert!(since <= chrono::Utc::now().timestamp());
+}
+
+/// A `503` that names `ok` contradicts itself: while the backend refuses it must not clear a not-ok
+/// stretch — only a real 2xx answer ends one (finding 10).
+#[tokio::test]
+async fn a_refusal_that_names_ok_does_not_clear_a_waiting_state() {
+    let e = env_with(Opts {
+        health_interval: Duration::from_millis(20),
+        ..Default::default()
+    })
+    .await;
+    // It names a real problem first.
+    refuse(&e.server, json!({"state": "needs_account_check", "since": 1})).await;
+    assert_eq!(stories(&e, "a").await.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(backend(&e).await["state"], "needs_account_check");
+    // `/health` is unreadable (no such route), so the gate lets one request per interval through to
+    // try. The next one is a contradictory `503` that claims `ok`.
+    let now = chrono::Utc::now().timestamp();
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/b/stories"))
+        .respond_with(ResponseTemplate::new(503).set_body_json(json!({"state": "ok", "since": now})))
+        .mount(&e.server)
+        .await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let r = stories(&e, "b").await;
+    assert_eq!(r.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        backend(&e).await["state"],
+        "needs_account_check",
+        "a refusal that names ok does not end the stretch"
+    );
 }
