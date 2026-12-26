@@ -360,7 +360,9 @@ fn check_job_id(job_id: &str) -> Result<(), String> {
 /// Removes a job's sandbox directory when it is dropped still armed (finding 7): any
 /// `Err` return *and* a task cancelled at an `.await` inside the fetch run the `Drop`,
 /// so an interrupted clone leaves no half-built tree and does not hold the job id.
-/// Disarmed once the clone succeeds.
+/// Disarmed once the clone succeeds. A removal that itself fails — a tree with a mode-000
+/// directory cannot be descended — is reported, never discarded, because it does leave the
+/// directory and hold the id (finding 9).
 struct CloneGuard {
     dir: PathBuf,
     armed: bool,
@@ -378,7 +380,10 @@ impl CloneGuard {
 impl Drop for CloneGuard {
     fn drop(&mut self) {
         if self.armed {
-            let _ = std::fs::remove_dir_all(&self.dir);
+            // The reporting sibling, not a discarded `let _ =` (finding 9): a tree this
+            // process could not take back leaves the job id occupied forever, so it has to
+            // leave a record too.
+            remove_job_dir(&self.dir);
         }
     }
 }
@@ -2393,6 +2398,83 @@ mod tests {
         assert!(
             root.join("cafe0020").exists(),
             "the completed pin keeps its tree"
+        );
+    }
+
+    /// Every line `tracing` saw on this thread while `run` ran, as `field=value` text (finding
+    /// 9: between a discarded removal and a reported one the only difference is the log line).
+    /// A hand-written subscriber, so the crate gains no dev-dependency; the house precedent is
+    /// `lucina-server`'s `share/timing.rs`.
+    #[derive(Clone, Default)]
+    struct Logged(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl Logged {
+        fn text(&self) -> String {
+            self.0.lock().unwrap().join("\n")
+        }
+    }
+
+    struct CollectFields(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::field::Visit for CollectFields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{}={value:?}", field.name()));
+        }
+    }
+
+    impl tracing::Subscriber for Logged {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if event.metadata().target() != "lucina_delegate::sandbox" {
+                return;
+            }
+            event.record(&mut CollectFields(self.0.clone()));
+        }
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    fn logged_while<T>(run: impl FnOnce() -> T) -> (T, String) {
+        let cap = Logged::default();
+        let out = tracing::subscriber::with_default(cap.clone(), run);
+        (out, cap.text())
+    }
+
+    /// Finding 9: the pin guard's removal is the *reported* one. A tree it cannot take back —
+    /// a mode-000 directory, which `remove_dir_all` cannot descend — leaves a record naming the
+    /// directory, because that leftover holds the job id forever. Before the fix the `Err` was
+    /// discarded and the leftover was silent.
+    #[test]
+    fn a_guard_removal_that_fails_leaves_a_record() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let job = t.path().join("cafe0099");
+        std::fs::create_dir(&job).unwrap();
+        let hidden = job.join("unreadable");
+        std::fs::create_dir(&hidden).unwrap();
+        std::fs::write(hidden.join("f"), b"x").unwrap();
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let (_left, logged) = logged_while(|| drop(CloneGuard::new(job.clone())));
+        // Readable again: the throwaway tree must clean itself up, asserts or no asserts.
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            job.exists(),
+            "a tree the guard cannot descend was reported as removed"
+        );
+        assert!(
+            logged.contains("could not remove the pilot job directory")
+                && logged.contains("cafe0099"),
+            "a failed removal left no record: {logged}"
         );
     }
 
