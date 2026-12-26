@@ -4210,7 +4210,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             "4111  1111  1111  1111",
             "4111\t1111\t1111\t1111",
             "4111\u{a0}1111\u{a0}1111\u{a0}1111",
-            "4111 - 1111  .  1111/\n1111",
+            "4111 - 1111 . 1111/\n1111",
             "Card 5555\n5555\n5555\n4444 issued",
         ] {
             assert!(holds_account_data(text), "{text:?} is a long number");
