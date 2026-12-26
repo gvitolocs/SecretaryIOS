@@ -283,7 +283,9 @@ fn the_argv_of_every_isolation_kind_is_exact() {
         "--user".into(),
         "--scope".into(),
         // A unique unit so a stop reaches exactly this run, and its own wall clock so the
-        // scope, not the delegate, ends the run (finding 3).
+        // scope, not the delegate, ends the run (finding 3) — the caller's 120 s deadline
+        // **plus the 30 s margin**, so the delegate always wins the race it is watching
+        // (finding 2).
         "--unit=lucina-pilot-1-0.scope".into(),
         "-p".into(),
         "MemoryMax=268435456".into(),
@@ -292,7 +294,7 @@ fn the_argv_of_every_isolation_kind_is_exact() {
         "-p".into(),
         "CPUQuota=150%".into(),
         "-p".into(),
-        "RuntimeMaxSec=120".into(),
+        "RuntimeMaxSec=150".into(),
         "--".into(),
         "bwrap".into(),
     ];

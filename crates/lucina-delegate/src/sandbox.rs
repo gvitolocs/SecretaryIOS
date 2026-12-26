@@ -982,6 +982,18 @@ fn fence_occupied_dir(p: &Path) -> Option<&'static str> {
         .find(|special| p.starts_with(special))
 }
 
+/// How much longer the scope's own wall clock runs than the caller's deadline (finding 2).
+/// `wait_run` stops the run itself at the caller's deadline; the scope clock is the backstop for
+/// a delegate that never gets there, so it must not win the race against the caller's timer — a
+/// run ended by systemd one second early would be a teardown the caller cannot tell from the
+/// stranger's failure. Seconds, because `RuntimeMaxSec` is a whole-second property.
+pub const SCOPE_TIME_MARGIN: Duration = Duration::from_secs(30);
+
+/// The `RuntimeMaxSec` a locked run's scope gets for a caller deadline of `deadline`.
+pub fn scope_run_time(deadline: Duration) -> Duration {
+    deadline.saturating_add(SCOPE_TIME_MARGIN)
+}
+
 /// The whole command line a locked pilot run executes, in order:
 ///
 /// `systemd-run --user --scope --unit=<unit> [-p MemoryMax=… -p TasksMax=… -p CPUQuota=… -p RuntimeMaxSec=…] --`
@@ -991,9 +1003,10 @@ fn fence_occupied_dir(p: &Path) -> Option<&'static str> {
 /// the per-file cap is the rlimit, and the run's lifetime is the scope's own
 /// `RuntimeMaxSec` (finding 3): even if the delegate dies before it can stop the run,
 /// the user manager retires the scope at the deadline, so a stranger's process cannot
-/// outlive its job. `unit` names the transient scope so it can be stopped through the
-/// user manager (finding 3) and so two concurrent pilots never share one. This is one
-/// function so the argv a pilot really runs is inspectable (and testable) without
+/// outlive its job. The clock is [`scope_run_time`] — the caller's deadline plus a margin, so
+/// the caller normally ends its own run (finding 2). `unit` names the transient scope so it can
+/// be stopped through the user manager (finding 3) and so two concurrent pilots never share one.
+/// This is one function so the argv a pilot really runs is inspectable (and testable) without
 /// starting a process.
 pub fn pilot_command(
     program: &Path,
@@ -1002,10 +1015,12 @@ pub fn pilot_command(
     writable: &Path,
     mounts: &Mounts,
     unit: &str,
-    run_time: Duration,
+    deadline: Duration,
     caps: &PilotCaps,
 ) -> Vec<String> {
-    let mut a = pilot_scope_args(unit, run_time, caps);
+    // The scope outlives the caller's own timer by [`SCOPE_TIME_MARGIN`], so the caller ends a
+    // run it is watching and the scope only ends one it cannot reach (finding 2).
+    let mut a = pilot_scope_args(unit, scope_run_time(deadline), caps);
     a.push("bwrap".into());
     a.extend(pilot_bwrap_args(workdir, writable, mounts, caps));
     a.push("--".into());
@@ -1372,6 +1387,24 @@ enum Outcome {
 /// How often a pilot run's job directory is measured against its total write cap.
 const WRITE_POLL: Duration = Duration::from_millis(250);
 
+/// Whether a run that has just ended was ended by **its own scope's clock** rather than by its
+/// own failure (finding 2): the user manager stops the unit at `RuntimeMaxSec` with SIGTERM
+/// (signal 15, which arrives with no exit code, or as 143 from a shell reporting it) and then
+/// SIGKILL (9 / 137), and the scope cannot fire before the caller's own deadline had passed.
+/// Without that last condition a run that killed itself with SIGTERM immediately — a `make`
+/// recipe, a test harness — would be recorded as a timeout, which is the same misattribution
+/// this function exists to remove.
+fn ended_by_scope_clock(
+    status: &std::process::ExitStatus,
+    elapsed: Duration,
+    deadline: Duration,
+) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    let stopped = matches!(status.signal(), Some(15) | Some(9))
+        || matches!(status.code(), Some(143) | Some(137));
+    stopped && elapsed >= deadline
+}
+
 /// Wait for a run. With `police` it also enforces the total write bound **while the run
 /// goes on** (finding 5): every [`WRITE_POLL`] the job directory — the pinned clone plus
 /// everything the run writes into it — is measured in allocated blocks, and past the cap
@@ -1390,13 +1423,18 @@ async fn wait_run(
     police: Option<(&Path, u64)>,
     timeout: Duration,
 ) -> Result<Outcome, String> {
+    let started = tokio::time::Instant::now();
     let Some((dir, cap)) = police else {
         return Ok(match tokio::time::timeout(timeout, child.wait()).await {
             Ok(Ok(s)) => {
                 // Ended on its own: never signal a pid that may be reused.
                 group.pid = None;
                 group.unit = None;
-                Outcome::Exited(s.code())
+                if ended_by_scope_clock(&s, started.elapsed(), timeout) {
+                    Outcome::TimedOut
+                } else {
+                    Outcome::Exited(s.code())
+                }
             }
             Ok(Err(e)) => return Err(format!("wait: {e}")),
             Err(_) => {
@@ -1416,6 +1454,9 @@ async fn wait_run(
             Ok(Ok(s)) => {
                 group.pid = None;
                 group.unit = None;
+                if ended_by_scope_clock(&s, started.elapsed(), timeout) {
+                    return Ok(Outcome::TimedOut);
+                }
                 return Ok(Outcome::Exited(s.code()));
             }
             Ok(Err(e)) => return Err(format!("wait: {e}")),
@@ -2114,7 +2155,13 @@ mod tests {
             &caps,
         );
         let j: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let scope = pilot_scope_args("lucina-pilot-1-0.scope", Duration::from_secs(120), &caps);
+        // The scope's clock is the caller's deadline plus the margin, not the deadline itself
+        // (finding 2).
+        let scope = pilot_scope_args(
+            "lucina-pilot-1-0.scope",
+            scope_run_time(Duration::from_secs(120)),
+            &caps,
+        );
         assert_eq!(&j[..scope.len()], &scope[..], "the scope comes first");
         assert_eq!(j[scope.len()], "bwrap", "inside it, bubblewrap");
         assert!(j.ends_with(&[
@@ -2135,6 +2182,86 @@ mod tests {
             !toks.windows(3).any(|w| w == ["--ro-bind", "/", "/"]),
             "a locked run binds no root: {toks:?}"
         );
+    }
+
+    /// Finding 2: the scope's own wall clock is the caller's deadline **plus a margin**, so the
+    /// delegate ends the runs it is watching and the scope only ends one it cannot reach. A
+    /// clock set to the deadline itself races the caller's timer, and a run whose teardown is
+    /// slow was then recorded as the repository failing.
+    #[test]
+    fn the_scope_clock_outlives_the_callers_deadline() {
+        assert_eq!(SCOPE_TIME_MARGIN, Duration::from_secs(30));
+        assert_eq!(
+            scope_run_time(Duration::from_secs(120)),
+            Duration::from_secs(150)
+        );
+        assert!(
+            scope_run_time(Duration::ZERO) > Duration::ZERO,
+            "a zero deadline leaves the scope no clock at all"
+        );
+        let caps = PilotCaps {
+            mem_mib: 256,
+            disk_mib: 64,
+            max_pids: 32,
+            tmpfs_mib: 16,
+            scratch_total_mib: 48,
+            cpu_percent: 150,
+        };
+        let argv = pilot_command(
+            Path::new("/bin/sh"),
+            &["-c".into(), "make test".into()],
+            Path::new("/w/x"),
+            Path::new("/w"),
+            &Mounts::default(),
+            "lucina-pilot-1-0.scope",
+            Duration::from_secs(120),
+            &caps,
+        );
+        let at = argv
+            .iter()
+            .position(|t| t.starts_with("RuntimeMaxSec="))
+            .expect("the scope carries no clock");
+        assert_eq!(argv[at], "RuntimeMaxSec=150", "{argv:?}");
+    }
+
+    /// Finding 2: a run the scope's clock ended is reported as **timed out**, never as the
+    /// stranger's code failing. systemd's stop reaches us as SIGTERM (signal 15, no exit code)
+    /// or as the shell's 143 for it, and only once the caller's own deadline has passed; a
+    /// process that signalled itself earlier is the run's own business and stays a result.
+    #[test]
+    fn a_run_the_scope_ended_reads_as_a_timeout() {
+        let status_of = |script: &str| {
+            std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(script)
+                .stdin(Stdio::null())
+                .output()
+                .expect("/bin/sh runs")
+                .status
+        };
+        let killed_by_term = status_of("kill -TERM $$");
+        let reported_143 = status_of("exit 143");
+        let died_of_sigkill = status_of("kill -KILL $$");
+        let ordinary_failure = status_of("exit 3");
+        let deadline = Duration::from_secs(10);
+        let late = Duration::from_secs(12);
+        assert!(
+            ended_by_scope_clock(&killed_by_term, late, deadline),
+            "a SIGTERM after the deadline was read as the run's own failure"
+        );
+        assert!(ended_by_scope_clock(&reported_143, late, deadline));
+        assert!(ended_by_scope_clock(
+            &died_of_sigkill,
+            late,
+            deadline
+        ));
+        // Before the deadline the scope cannot have fired: that is the run killing itself.
+        assert!(
+            !ended_by_scope_clock(&killed_by_term, Duration::from_secs(1), deadline),
+            "a run that killed itself early was recorded as a timeout"
+        );
+        // And an ordinary failure is never reclassified, however late it ends.
+        assert!(!ended_by_scope_clock(&ordinary_failure, late, deadline));
     }
 
     /// Finding 4: a job directory the fence would mount over is refused **before anything
@@ -3019,6 +3146,84 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(t.path().join("report.md")).unwrap(),
             "found\n"
+        );
+    }
+
+    /// Finding 2, gated on the user manager: the wall clock really is the **scope's**, so a run
+    /// is ended by the manager at `RuntimeMaxSec` and cannot outlive its job — not even with a
+    /// `setsid` child that ignores `SIGTERM` and would have survived a kill aimed at the process
+    /// group alone. The delegate stops nothing here; the only timer is the one in the argv.
+    /// Skipped where there is no user manager, failed there under `LUCINA_REQUIRE_FENCE=1`, so
+    /// a green skip can never stand in for this proof (round 2's finding 2). The lead runs it on
+    /// nezopt, next to [`bwrap_pilot_run_has_no_network`].
+    #[tokio::test]
+    async fn the_scope_carries_its_own_wall_clock() {
+        if !pilot_scope_available() {
+            assert!(
+                !fence_required(),
+                "LUCINA_REQUIRE_FENCE=1 but there is no user manager to make a scope here"
+            );
+            eprintln!("no user manager for the pilot scope: skipped");
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let probe = t.path().join("beat");
+        let caps = PilotCaps::default();
+        let unit = pilot_unit_name();
+        let started = std::time::Instant::now();
+        // A detached child that beats into `probe` every 0.2 s and ignores SIGTERM, beside a
+        // `sleep 30` far longer than the scope's two-second clock.
+        let payload = format!(
+            "setsid sh -c 'trap \"\" TERM; while :; do printf x >> {}; sleep 0.2; done' & sleep 30",
+            probe.display()
+        );
+        let mut child = tokio::process::Command::new("systemd-run")
+            .args(pilot_scope_args(&unit, Duration::from_secs(2), &caps))
+            .args(["--", "/bin/sh", "-c", &payload])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("systemd-run runs wherever a user manager does");
+        let status = match tokio::time::timeout(Duration::from_secs(20), child.wait()).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                stop_scope(&unit);
+                panic!("waiting for the scope's process: {e}");
+            }
+            Err(_) => {
+                stop_scope(&unit);
+                panic!("the scope's own clock did not end the run within 20 s");
+            }
+        };
+        // The scope is gone whatever the assertions below decide, and the detached child can
+        // only have died with it if the beat stops.
+        stop_scope(&unit);
+        let took = started.elapsed();
+        // Long enough that the manager really ran the clock, short enough that `sleep 30` did
+        // not finish: a manager that refused the property exits at once, and that is the failure
+        // this test exists to catch.
+        assert!(
+            took >= Duration::from_millis(1500),
+            "the scoped run ended after {took:?} with {status:?}: the user manager did not \
+             accept RuntimeMaxSec for a scope"
+        );
+        assert!(
+            took < Duration::from_secs(20),
+            "nothing bounded the run: it was still alive after {took:?}"
+        );
+        assert!(
+            !status.success(),
+            "a run stopped by its own scope reported success: {status:?}"
+        );
+        let beats = std::fs::metadata(&probe).map(|m| m.len()).unwrap_or(0);
+        assert!(beats > 0, "the detached child never ran: {payload}");
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let after = std::fs::metadata(&probe).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(
+            after, beats,
+            "a setsid child that ignores SIGTERM outlived its scope ({beats} → {after} beats)"
         );
     }
 }
