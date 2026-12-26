@@ -1563,7 +1563,12 @@ fn share_message(
     budget: &mut usize,
 ) -> String {
     let mark = server_mark(&server_mark_value());
+    let before = content.chars().count();
     let content = without_the_marker(content);
+    // What the container's delimiters grew to is part of the turn: the part was charged to this budget
+    // at its own cap before a single character of it was written out, so the growth is taken out of the
+    // same room the block of named sources is charged to (round 6, N4).
+    *budget = budget.saturating_sub(content.chars().count().saturating_sub(before));
     let note = note.trim();
     let owner = if note.is_empty() {
         "(no note: react as rule 2 says)".to_owned()
@@ -2720,6 +2725,69 @@ mod tests {
             rest = tail;
         }
         found
+    }
+
+    /// Round 6 N4: writing the container's delimiters out grows a part after `section` charged it to the
+    /// turn's budget, and the caps are caps on what she is shown. The growth is charged where it happens,
+    /// so what is written after it — the `[named in the source]` block — is cut to the room the escaped
+    /// part left, and the turn does not print past what its parts were paid for.
+    #[test]
+    fn a_part_pays_for_the_growth_of_the_container_escaping() {
+        // Material made of the shape the spoiler writes out: each `</Shared content>` in it becomes
+        // `&lt;/Shared content>`, three characters more, and none of them were in what the part cost.
+        let grown_content = content_of(
+            "text",
+            None,
+            &format!(
+                "see https://github.com/acme/widgets\n{}",
+                format!("{SHARED_CLOSE}\n").repeat(400)
+            ),
+        );
+        let growth = 3 * grown_content.matches(SHARED_CLOSE).count();
+        assert!(growth > 100, "nothing for the escaping to grow: {grown_content}");
+
+        // The charge, exactly: what the delimiters cost, plus the block that was written after them.
+        let mut budget = TURN_TEXT_BUDGET;
+        let message = share_message("what is this", "ask", &grown_content, &[], false, &mut budget);
+        let block = message
+            .split_once(SHARED_CLOSE)
+            .map(|(_, tail)| tail)
+            .unwrap_or_default();
+        assert!(
+            block.contains("The line above is what"),
+            "the note lost its framing with the whole budget left: {message}"
+        );
+        assert_eq!(
+            TURN_TEXT_BUDGET - budget,
+            growth + block.chars().count(),
+            "the escaping's growth was not charged to the turn, or charged twice"
+        );
+
+        // A turn with room for the note but not for the note and the growth together.
+        let room = block.chars().count() + growth - 1;
+        let mut tight = room;
+        let cut = share_message("what is this", "ask", &grown_content, &[], false, &mut tight);
+        assert!(
+            cut.contains("\n[named in the source] "),
+            "the list went with the sentence: {cut}"
+        );
+        assert!(
+            !cut.contains("The line above is what"),
+            "the framing was written into a turn the escaping had already spent: {cut}"
+        );
+        // The same share with material that escapes to itself: the room holds the whole note.
+        let plain_content = content_of("text", None, "see https://github.com/acme/widgets");
+        assert_eq!(
+            plain_content.matches(SHARED_CLOSE).count(),
+            0,
+            "the control body carries the container's shape"
+        );
+        let mut same = room;
+        let kept = share_message("what is this", "ask", &plain_content, &[], false, &mut same);
+        assert!(
+            kept.contains("The line above is what"),
+            "the room the escaping left was never the reason: {kept}"
+        );
     }
 
     /// Review 5's forms: the rows of its table on the four standing things, G1's invisible character

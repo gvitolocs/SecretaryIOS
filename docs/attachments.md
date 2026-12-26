@@ -159,7 +159,9 @@ text. The reply gets an "Open in Drive" button.
 ## Limits
 
 - One share: at most 32 parts and 2 GB.
-- She sees about 12 000 characters per item and 30 000 per share. The rest is stored and searchable.
+- She sees about 12 000 characters per item and 30 000 per share, counting what it costs her to see it:
+  a file that wrote the container's own tags is shown with them escaped, and the escape is paid for out
+  of the same room. The rest is stored and searchable.
 - Reading time per item: 5 minutes, or 20 for audio and video. A timeout is reported, not hidden.
 - Everything stays on your servers. Vision, OCR and Whisper run on nezopt. Long-document summaries,
   invoice/receipt fields and the reply itself use Lucina's normal model (DeepSeek), as for any message.
