@@ -246,3 +246,39 @@ async fn thinking_off_is_sent_and_reasoning_is_kept() {
     assert_eq!(r.finish_reason.as_deref(), Some("length"));
     assert_eq!(r.message.reasoning_content.as_deref(), Some("hmm"));
 }
+
+/// A client built for an address that takes no credential is asked anyway, and with no header: whether the
+/// model on the owner's own machine is there is decided by asking it, and a key check cannot stand in for the
+/// question (`crates/lucina-server/src/notebooks.rs`, TC-C038, finding 1). The same missing key keeps
+/// `NoKey` for every client that was not built that way, which is what the free chain's legs read.
+#[tokio::test]
+async fn an_endpoint_that_takes_no_key_is_still_asked() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(|req: &Request| {
+            assert!(
+                req.headers.get("authorization").is_none(),
+                "a call built to carry no credential carried {:?}",
+                req.headers.get("authorization").map(|h| h.to_string())
+            );
+            ResponseTemplate::new(200).set_body_json(json!({
+                "model": "qwen3.8:27b-128k",
+                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "the local gateway answered"}}]
+            }))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    let gateway = client(&server, KeySource::None).key_optional();
+    let r = gateway.complete(req()).await.unwrap();
+    assert_eq!(r.message.text(), "the local gateway answered");
+
+    // The address being on this machine is not itself the permission: this mock is a loopback host, and a
+    // client that was not told it may go without a credential still says so before it sends anything.
+    let demanding = client(&server, KeySource::None);
+    assert!(matches!(
+        demanding.complete(req()).await,
+        Err(LlmError::NoKey)
+    ));
+}

@@ -93,6 +93,9 @@ fn local_client_on(
         timeout: Duration::from_secs(600),
         ..DeepSeekConfig::default()
     })
+    // The gateway is asked whether or not the owner wrote a key down: an endpoint on this machine usually
+    // takes none, so a key file cannot be what decides whether the model is there (finding 1).
+    .map(lucina_llm::DeepSeek::key_optional)
     .ok()?;
     Some(Arc::new(LocalOnly { gateway: Arc::new(gateway) }))
 }
@@ -601,11 +604,12 @@ mod route_tests {
         let bin = dir.join("qodercli");
         crate::fake::write_exec(
             &bin,
-            &format!(
-                "#!/bin/sh\ncat >/dev/null\necho asked >> '{}'\nprintf '%s'\n",
-                log.display(),
-                r#"{"result":"the free chain answered","is_error":false,"total_credits":0}"#
-            ),
+            &r#"#!/bin/sh
+cat >/dev/null
+echo asked >> '@LOG@'
+printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
+"#
+            .replace("@LOG@", &log.display().to_string()),
         );
         bin
     }
