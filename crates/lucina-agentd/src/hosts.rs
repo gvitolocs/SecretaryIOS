@@ -368,11 +368,34 @@ pub fn sq(s: &str) -> String {
 
 /// The model Qoder is called with for a lane model: the wrapper's `auto-free` is `efficient`
 /// today, and so is no model at all.
+///
+/// A name outside the free list — a lane that costs credits, or one nobody has said is free — is refused
+/// here rather than run: the daemon's work is not the place to find out what a lane costs. One warning
+/// line says which name and where it came from, and the free lane runs instead (TC-C038 fix 3, N5).
 pub fn qoder_model(lane_model: Option<&str>) -> String {
-    match lane_model.map(str::trim) {
-        None | Some("") | Some("auto-free") => "efficient".into(),
-        Some(m) => m.to_string(),
+    qoder_model_on(lane_model, &lucina_llm::listed_free_models())
+}
+
+/// [`qoder_model`] for a given list of free lanes, so a test can say what the owner listed.
+pub fn qoder_model_on(lane_model: Option<&str>, free: &[String]) -> String {
+    let Some(m) = lane_model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return lucina_llm::QODER_DEFAULT_MODEL.into();
+    };
+    // `auto-free` is the wrapper's name for the free lane: the daemon says the lane itself.
+    if m == "auto-free" {
+        return lucina_llm::QODER_DEFAULT_MODEL.into();
     }
+    if lucina_llm::free_qoder_model_on(m, free) {
+        return m.to_string();
+    }
+    if lucina_llm::qoder_lane_refused(m, "the agents daemon's lane") {
+        tracing::warn!(
+            lane = %m,
+            free_list = %free.join(","),
+            "this Qoder lane is not on the free list: the free model answers instead"
+        );
+    }
+    lucina_llm::QODER_DEFAULT_MODEL.into()
 }
 
 /// What a remote Qoder may touch: its own files, the searches over them, and `Bash` for the
@@ -1021,7 +1044,30 @@ mod tests {
         assert_eq!(qoder_model(Some("auto-free")), "efficient");
         assert_eq!(qoder_model(None), "efficient");
         assert_eq!(qoder_model(Some("")), "efficient");
-        assert_eq!(qoder_model(Some("ultimate")), "ultimate");
+        // A lane that costs credits, and one nobody has said is free, are both refused: the daemon runs
+        // the free lane and says so (TC-C038 fix 3, N5 — this test used to assert `ultimate` came out).
+        for paid in ["ultimate", "performance", "auto"] {
+            assert_eq!(
+                qoder_model_on(Some(paid), &[]),
+                "efficient",
+                "a paid lane reached the CLI: {paid}"
+            );
+        }
+        assert_eq!(
+            qoder_model_on(Some("quantum-9000"), &[]),
+            "efficient",
+            "an unknown lane reached the CLI"
+        );
+        // The owner's list is what changes that answer, and a free lane is kept as it is written.
+        assert_eq!(
+            qoder_model_on(Some("quantum-9000"), &["quantum-9000".to_owned()]),
+            "quantum-9000"
+        );
+        assert_eq!(qoder_model_on(Some("efficient"), &[]), "efficient");
+        // The command the remote host really runs carries the refused name and nothing else.
+        let cmd = run_cmd(&s20(), "la-r001-x", &qoder_model_on(Some("ultimate"), &[]), 600);
+        assert!(cmd.contains("-m 'efficient'"), "{cmd}");
+        assert!(!cmd.contains("ultimate"), "a paid lane reached the run: {cmd}");
         let a = qoder_args("efficient");
         let head: Vec<String> = [
             "-p",
