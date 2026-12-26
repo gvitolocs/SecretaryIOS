@@ -162,6 +162,10 @@ const MAX_ANSWER_CHARS: usize = 6_800;
 const MATERIAL_COST: usize = 64;
 /// The floor a field is never cut below while bounding the answer.
 const MIN_TEXT: usize = 24;
+/// The floor a list is never cut below while bounding the answer, counted in
+/// *elements*: that is the unit the length of a list is in, and no list this tool
+/// writes is as long as the character budget its halving call is handed alongside it.
+const MIN_LIST_ITEMS: usize = 1;
 /// Fields this file writes as provenance or as a verdict: [`fit`] trims anything
 /// else first, and never one of these. A cut `url` is a link that does not go
 /// where it said it would.
@@ -1486,54 +1490,64 @@ fn trim_at(v: &mut Value, target: usize, amount: usize, root: bool) -> bool {
 }
 
 /// Keep the first half of the longest trimmable list: the tail of a ranked answer
-/// is the least of it, and a whole answer beats a fragment. `floor` is the budget
-/// counted on the *result*, so a list is never cut below what is left of it once
-/// the answer is under budget.
-fn halve_longest_list(v: &mut Value, floor: usize) -> bool {
-    let target = longest_list(v, floor);
+/// is the least of it, and a whole answer beats a fragment. `budget` is the answer's
+/// character budget, used only to ask whether halving a list would free anything;
+/// what the halved list keeps is counted in elements ([`MIN_LIST_ITEMS`]), because
+/// that is what the length of a list is.
+fn halve_longest_list(v: &mut Value, budget: usize) -> bool {
+    let target = longest_list(v, budget);
     if target < 2 {
         return false;
     }
-    halve_at(v, target, (floor + 1) / 2)
+    halve_at(v, target, MIN_LIST_ITEMS)
 }
 
-fn longest_list(v: &Value, floor: usize) -> usize {
+fn longest_list(v: &Value, budget: usize) -> usize {
     match v {
         // The length of the longest array below that is worth halving, so
         // `halve_at` can find it: a nesting depth would never equal an array's own
         // length. Half of a list whose items are larger than the whole budget
         // would free nothing, so it is not a candidate.
         Value::Array(a) => {
-            let here = if serialized_len(a) <= 2 * floor {
+            let here = if serialized_len(a) <= 2 * budget {
                 a.len()
             } else {
                 0
             };
-            here.max(a.iter().map(|x| longest_list(x, floor)).max().unwrap_or(0))
+            here.max(
+                a.iter()
+                    .map(|x| longest_list(x, budget))
+                    .max()
+                    .unwrap_or(0),
+            )
         }
         Value::Object(m) => m
             .values()
-            .map(|x| longest_list(x, floor))
+            .map(|x| longest_list(x, budget))
             .max()
             .unwrap_or(0),
         _ => 0,
     }
 }
 
-fn halve_at(v: &mut Value, target: usize, floor: usize) -> bool {
+/// Truncate to half the first array holding `target` elements, never below
+/// `min_items` — both counted in elements, not in characters.
+fn halve_at(v: &mut Value, target: usize, min_items: usize) -> bool {
     match v {
         Value::Array(a) => {
             if a.len() == target {
-                let keep = ((a.len() + 1) / 2).max(floor);
+                let keep = ((a.len() + 1) / 2).max(min_items);
                 if keep >= a.len() {
                     return false;
                 }
                 a.truncate(keep);
                 return true;
             }
-            a.iter_mut().any(|x| halve_at(x, target, floor))
+            a.iter_mut().any(|x| halve_at(x, target, min_items))
         }
-        Value::Object(m) => m.values_mut().any(|x| halve_at(x, target, floor)),
+        Value::Object(m) => m
+            .values_mut()
+            .any(|x| halve_at(x, target, min_items)),
         _ => false,
     }
 }
@@ -3185,6 +3199,23 @@ mod tests {
                     json!(true),
                     "{shape}: five models with a 64-tag list each cannot fit, so it must say it cut"
                 );
+                // Finding 1: and the cut came from the list rung, not from shaving every
+                // name in the answer down to `MIN_TEXT`. The fixture gives each candidate
+                // `MAX_TAGS` tags and `MAX_FILES` files; an answer that sheds prose
+                // instead of a tail keeps all of them whole.
+                let hits = out["hits"].as_array().unwrap();
+                assert!(
+                    hits.len() < 5
+                        || hits.iter().any(|h| {
+                            h["tags"]
+                                .as_array()
+                                .is_some_and(|t| t.len() < MAX_TAGS)
+                                || h["files"]
+                                    .as_array()
+                                    .is_some_and(|f| f.len() < MAX_FILES)
+                        }),
+                    "{shape}: the tail of a ranked answer is shed before its prose: {out}"
+                );
             }
             // The oversized remote text is gone from the answer, not only counted out
             // of it: no field carries a run of 300 characters of one letter.
@@ -3256,6 +3287,30 @@ mod tests {
         assert!(s.chars().count() <= 400, "{s}");
         assert_eq!(out["partial"], json!(true), "and says it shed the tail");
         assert!(out["hits"].as_array().unwrap().len() < 200);
+        // Which rung this answer took is visible in what its items are: this list is
+        // longer than `longest_list`'s candidate guard, so it was never a list to shed —
+        // the answer was substituted, and its three items are the tool's own, not the
+        // nine-character ones the host sent.
+        assert_eq!(out["hits"][0], json!({}), "a substituted answer: {out}");
+        // The other rung: a list the ladder can reach is halved, and what survives is
+        // the head of the list the answer had. Before finding 1 was fixed the floor
+        // `halve_at` compared against an element count was half the *character* budget,
+        // so no list anywhere could ever be shed and this answer was substituted too.
+        let halved = fit(
+            json!({"hits": (0..40).map(|i| json!(format!("item {i:04}"))).collect::<Vec<_>>()}),
+            400,
+        );
+        assert_eq!(halved["partial"], json!(true), "{halved}");
+        assert!(
+            halved["hits"].as_array().unwrap().len() < 40,
+            "the list rung fires: {halved}"
+        );
+        assert_eq!(
+            halved["hits"][0],
+            json!("item 0000"),
+            "the tail goes, the prose stays: {halved}"
+        );
+        assert!(serialized_len(&halved) <= 400, "{halved}");
         let small = json!({"a": "x", "list": [1, 2, 3]});
         assert_eq!(fit(small.clone(), 4000), small, "nothing to bound");
         // The bound is counted on the serialized text, so escapes that cost two
