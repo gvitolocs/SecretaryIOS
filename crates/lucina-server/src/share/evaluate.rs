@@ -602,7 +602,11 @@ pub fn named_in_source(text: &str, own: &[String], room: usize) -> Option<String
 /// stays.
 fn names_own_address(pointer: &str, own: &[[String; 2]]) -> bool {
     own.iter().any(|[full, host]| {
-        pointer == host.as_str() || runs_into(pointer, full) || runs_into(full, pointer)
+        pointer == host.as_str()
+            // The prefix test runs on the address he shared, never on its host alone: a root
+            // address *is* its host, and read that way the test asks "is this pointer on his
+            // host" and takes every article a front page points at along with it.
+            || (full != host && (runs_into(pointer, full) || runs_into(full, pointer)))
     })
 }
 
@@ -1720,6 +1724,40 @@ mod tests {
             named_in_source("see acme.com/pricing", &[blog], MAX_LINE).as_deref(),
             Some("[named in the source] site acme.com/pricing"),
             "a pointer the page makes elsewhere was taken with his own"
+        );
+    }
+
+    /// Review 4 F1: a share whose address is a site root — a front page, a shop home, a profile, the
+    /// commonest link there is — still names what the page points at. The host alone is not the page
+    /// he is reading, so the segment-by-segment comparison needs a path on his side to run against;
+    /// his own address, printed whole, is the one pointer that stays out.
+    #[test]
+    fn a_shared_site_root_keeps_the_pointers_the_page_makes_on_it() {
+        let page = "Nyheder: dr.dk/nyheder/politik/udspil — Kultur: dr.dk/kultur/anmeldelse";
+        let root = ["https://www.dr.dk".to_owned()];
+        assert_eq!(
+            named_in_source(page, &[], MAX_LINE).as_deref(),
+            named_in_source(page, &root, MAX_LINE).as_deref(),
+            "a root share switched the list off for its own host"
+        );
+        assert_eq!(
+            named_in_source(page, &root, MAX_LINE).as_deref(),
+            Some("[named in the source] site dr.dk/nyheder/politik, site dr.dk/kultur/anmeldelse"),
+            "the articles a front page points at are the sources of a front page"
+        );
+        // The address he shared, in the shape the line prints it, is still not one of them.
+        assert_eq!(
+            named_in_source("kilden er https://dr.dk, set i dag", &root, MAX_LINE),
+            None,
+            "his own address came back as something the page points at"
+        );
+        // With a path on his side the comparison runs, and his own article is eaten while the
+        // page's other pointer stays (the third review's rows).
+        let deep = ["https://www.dr.dk/nyheder/politik/udspil".to_owned()];
+        assert_eq!(
+            named_in_source(page, &deep, MAX_LINE).as_deref(),
+            Some("[named in the source] site dr.dk/kultur/anmeldelse"),
+            "the page's own article is named back at him, or the other one went with it"
         );
     }
 
