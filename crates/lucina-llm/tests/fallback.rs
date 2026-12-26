@@ -490,8 +490,8 @@ fn kept(
     let primary = Arc::new(ScriptedModel::new());
     let backup = Arc::new(ScriptedModel::new());
     let fb = FallbackModel::new(
-        primary as Arc<dyn ChatModel>,
-        backup as Arc<dyn ChatModel>,
+        primary.clone() as Arc<dyn ChatModel>,
+        backup.clone() as Arc<dyn ChatModel>,
         "primary".into(),
         "backup".into(),
     )
