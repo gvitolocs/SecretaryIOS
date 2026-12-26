@@ -289,7 +289,8 @@ struct ResolveArgs {
     path: Option<String>,
     /// How many candidates to return (default 5, at most 7 — the most one call can
     /// ask a source host for inside its window: the search plus one per candidate).
-    /// A larger number is answered with what fits, and the answer says so.
+    /// A larger number is refused by the argument check before this tool runs, so ask
+    /// for at most 7.
     #[schemars(range(min = 1, max = 7))]
     limit: Option<u8>,
 }
@@ -523,8 +524,12 @@ impl ResolveSourceTool {
         // exact string. (Field order is serde_json's, which sorts keys; the guarantee
         // is presence on every path, not position in the text.)
         let mut out = remote_cleaned(answer);
-        // A caller who asked for more candidates than one call may spend is told
-        // what it got, in the field that carries the reason for every other cut.
+        // A caller who asked for more candidates than one call may spend is told what
+        // it got, in the field that carries the reason for every other cut. The agent
+        // never reaches this: `Registry::validate` refuses an out-of-range `limit`
+        // against the schema before `call` runs (the doc on the field says so), so what
+        // is left is a caller that skipped the schema and dialed `Tool::call` directly
+        // — served the largest call the host budget allows, and told.
         if a.read.is_none() && limit != asked {
             out["note"] = json!(format!(
                 "`limit` {asked} is more than one call may ask a source host for; this answer serves {limit}"
@@ -3771,6 +3776,18 @@ mod tests {
         let v = jsonschema::validator_for(&schema).unwrap();
         assert!(v.is_valid(&json!({"what": "model", "query": "acme", "limit": MAX_LIMIT})));
         assert!(!v.is_valid(&json!({"what": "model", "query": "acme", "limit": MAX_LIMIT + 1})));
+        // Finding 3: the range is enforced before this tool ever runs (`Registry::validate`,
+        // called by the agent loop), so the doc text a model reads must say so rather than
+        // promise a partial answer for a number the schema refuses. The doc is part of the
+        // schema, so it is pinned here.
+        let doc = schema["properties"]["limit"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(doc.contains("refused"), "the doc says what the rule does: {doc}");
+        assert!(
+            !doc.contains("answered with what fits"),
+            "a larger `limit` is refused, not served: {doc}"
+        );
     }
 
     #[tokio::test]
