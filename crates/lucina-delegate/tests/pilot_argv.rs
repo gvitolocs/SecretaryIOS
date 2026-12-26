@@ -169,7 +169,8 @@ fn the_argv_of_every_isolation_kind_is_exact() {
     // pieces hidden. There is no `--ro-bind / /`: only the system tree (if present) is
     // bound read-only, the merged-`/usr` symlinks are recreated, the configuration
     // allowlist is bound one file at a time (only those that exist), the run gets a fresh
-    // sized `/tmp` and `/dev/shm`, and its job directory is the only writable place.
+    // sized `/tmp` and `/dev/shm`, its job directory is the only writable place, and its own
+    // root is remounted read-only so nothing else is (finding 4).
     let caps = PilotCaps {
         mem_mib: 256,
         disk_mib: 64,
@@ -226,6 +227,11 @@ fn the_argv_of_every_isolation_kind_is_exact() {
         "--bind".into(),
         s(&job),
         s(&job),
+        // Finding 4: last of the mounts, and not recursive — the run's own root becomes
+        // read-only, so the bind just above and the two sized tmpfses are the only places a
+        // write can land at all.
+        "--remount-ro".into(),
+        "/".into(),
         // Finding 11: an empty environment plus a fixed minimal set.
         "--clearenv".into(),
         "--setenv".into(),

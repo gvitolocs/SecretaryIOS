@@ -681,7 +681,9 @@ pub fn bwrap_args(workdir: &Path, writable: &Path, mounts: &Mounts) -> Vec<Strin
 /// merged-`/usr` symlinks [`PILOT_SYSTEM_SYMLINKS`] recreated in its own root, a fresh
 /// `/proc` and `/dev`, the closed configuration allowlist [`PILOT_ETC_RO`] (and nothing
 /// else in `/etc`), one fresh **size-capped** empty `/tmp`, and its own job directory as
-/// `HOME` and the only writable place. There is **no `--ro-bind / /`**: the host's home,
+/// `HOME` and the only writable place — the run's root is remounted read-only after that
+/// bind, so it is the only place a write can land, and the two tmpfses are the only sized
+/// scratch (finding 4). There is **no `--ro-bind / /`**: the host's home,
 /// mounts, `/sys`, `/run` and the rest of `/etc` are simply not present, so nothing of
 /// the owner's is readable inside it by construction. The environment is cleared to a
 /// fixed minimal set (finding 11); the `mounts` — an API agent's own state — are **never**
@@ -749,6 +751,12 @@ pub fn pilot_bwrap_args(
     // The job directory: `HOME` and the only writable place.
     let w = real(writable).unwrap_or_else(|| writable.to_path_buf());
     a.extend(["--bind".into(), s(&w), s(&w)]);
+    // The root of the run's own filesystem is then remounted **read-only**, so the sentence
+    // "the job directory is the only writable place" is enforced rather than intended: the
+    // directories bwrap made for its mount points, and anything the run would create at the
+    // top of the tree, take no writes (finding 4). It comes last, and `--remount-ro` is not
+    // recursive, so the job bind and the two sized tmpfses stay writable as their own mounts.
+    a.extend(["--remount-ro".into(), "/".into()]);
     // An *empty* environment plus a fixed minimal set (finding 11): `--clearenv` drops
     // everything the delegate/server process carries, and only PATH/LANG and a sandboxed
     // `HOME` (the job dir, so `~` cannot name the real home) are set.
@@ -963,6 +971,17 @@ pub fn dir_size_bytes(dir: &Path) -> Result<u64, ()> {
     Ok(total)
 }
 
+/// A job directory that sits on a path the locked fence **mounts over** — its own sized
+/// tmpfs at `/tmp`, the sized tmpfs at `/dev/shm`, the host's runtime directory at `/run`.
+/// Bound at the same path inside, such a directory would be covered by the tmpfs (or cover
+/// it), so the run's writes would land on a host tree the disk meter never walks and the
+/// `--size` cap never bounds (finding 4). Compared component-wise, so `/tmpx` is fine.
+fn fence_occupied_dir(p: &Path) -> Option<&'static str> {
+    ["/tmp", "/dev/shm", "/run"]
+        .into_iter()
+        .find(|special| p.starts_with(special))
+}
+
 /// The whole command line a locked pilot run executes, in order:
 ///
 /// `systemd-run --user --scope --unit=<unit> [-p MemoryMax=… -p TasksMax=… -p CPUQuota=… -p RuntimeMaxSec=…] --`
@@ -1166,6 +1185,17 @@ pub async fn run_with_caps(
                         .to_owned(),
                 );
             }
+            // The job directory is the run's only writable place, so it may not sit on a path
+            // the fence mounts over (finding 4). Checked on the given path first, so the
+            // refusal does not depend on this host having a user manager to reach.
+            if let Some(special) = fence_occupied_dir(writable) {
+                return Err(format!(
+                    "the locked run's job directory {} is under {special}, which the fence \
+                     fills with its own sized tmpfs: refusing to start a run whose only \
+                     writable place the fence itself mounts over",
+                    writable.display()
+                ));
+            }
             if !pilot_scope_available() {
                 return Err(
                     "no user manager to run the locked pilot in (systemd --user is not \
@@ -1177,6 +1207,14 @@ pub async fn run_with_caps(
             // supervisor measures against; it is resolved here, for this kind only.
             let job_dir = std::fs::canonicalize(writable)
                 .map_err(|e| format!("the locked run's job directory: {e}"))?;
+            if let Some(special) = fence_occupied_dir(&job_dir) {
+                return Err(format!(
+                    "the locked run's job directory {} resolves under {special}, which the \
+                     fence fills with its own sized tmpfs: refusing to start a run whose only \
+                     writable place the fence itself mounts over",
+                    job_dir.display()
+                ));
+            }
             police = Some((job_dir, caps.total_disk_bytes()));
             // A unique scope per run, so two concurrent pilots are stopped separately
             // and one run's lifetime cannot be shared with another's (finding 3).
@@ -1939,6 +1977,29 @@ mod tests {
         assert!(j.contains("--size 16777216 --tmpfs /tmp"), "{j}");
         // Its own job directory as home and the only writable place.
         assert!(j.contains("--bind /w /w"), "{j}");
+        // Finding 4: the run's own root is remounted **read-only**, so the job directory and
+        // the two sized tmpfses really are the only writable places — and it comes after the
+        // job bind, with no mount following it, because `--remount-ro` is not recursive and
+        // would otherwise make the writable binds read-only too.
+        let ro = a
+            .windows(2)
+            .position(|w| w == ["--remount-ro", "/"])
+            .expect("the run's root is never made read-only");
+        let bind = a
+            .windows(3)
+            .position(|w| w == ["--bind", "/w", "/w"])
+            .expect("the job directory is not bound");
+        assert!(ro > bind, "the root goes read-only before the job bind: {a:?}");
+        assert_eq!(
+            a[ro + 2..]
+                .iter()
+                .filter(|t| {
+                    ["--bind", "--ro-bind", "--tmpfs", "--dev", "--proc"].contains(&t.as_str())
+                })
+                .count(),
+            0,
+            "a mount follows the read-only root: {a:?}"
+        );
         assert!(j.contains("--chdir /w/x"), "{j}");
         assert!(j.contains("LUCINA_DELEGATION_DEPTH 1"), "{j}");
         // Only the vetted system-configuration allowlist is read-only; the owner's other
@@ -2074,6 +2135,48 @@ mod tests {
             !toks.windows(3).any(|w| w == ["--ro-bind", "/", "/"]),
             "a locked run binds no root: {toks:?}"
         );
+    }
+
+    /// Finding 4: a job directory the fence would mount over is refused **before anything
+    /// starts**, with a reason that names the fence path. The paths are ones that do not exist:
+    /// the refusal must not need to touch them, and a test must not write on the host's `/tmp`.
+    #[tokio::test]
+    async fn a_job_directory_the_fence_mounts_over_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        for (special, refused) in [
+            ("/tmp/lucina-no-job", true),
+            ("/dev/shm/lucina-no-job", true),
+            ("/run/lucina-no-job", true),
+            // A name that merely starts like one of them is an ordinary directory: the run's
+            // own, which must not be refused.
+            ("/tmpx/lucina-job", false),
+        ] {
+            let e = run_with_caps(
+                Isolation::Locked,
+                Path::new("/bin/true"),
+                &[],
+                t.path(),
+                Path::new(special),
+                &Mounts::default(),
+                &[],
+                "",
+                Duration::from_secs(5),
+                Some(&PilotCaps::default()),
+            )
+            .await
+            .unwrap_err();
+            if refused {
+                assert!(
+                    e.contains(special) && e.contains("tmpfs"),
+                    "the refusal does not name the fence path {special}: {e}"
+                );
+            } else {
+                assert!(
+                    !e.contains("the fence fills"),
+                    "an ordinary path was refused as a fence path: {e}"
+                );
+            }
+        }
     }
 
     /// Finding 4: the total write bound is enforced *while* the run goes on. A run that
@@ -2754,6 +2857,11 @@ mod tests {
                 "--ro-bind",
                 "/usr",
                 "/usr",
+                // Finding 4: the locked argv ends by making the run's own root read-only, so
+                // a bubblewrap without that option cannot build the fence the argv describes
+                // and the live tests must not pretend otherwise.
+                "--remount-ro",
+                "/",
                 "--",
                 "/bin/true",
             ])
@@ -2797,9 +2905,9 @@ mod tests {
 
     /// The live locked fence, run here rather than argued: from inside it, the host's
     /// home directory, its other mounts and its system-information tree are absent, an
-    /// owner secret (by path name; never read) is unreadable, the network is only
-    /// loopback, the injected variable is *unset* rather than present-and-empty, and the
-    /// only write is `report.md` in the job directory. Skipped where the fence cannot
+    /// loopback, the injected variable is *unset* rather than present-and-empty, the run's own
+    /// `report.md` is written in its job directory, and a write to any of three places outside
+    /// that directory is refused (finding 4). Skipped where the fence cannot
     /// run, and failed there when `LUCINA_REQUIRE_FENCE=1` is set (findings 1 and 2).
     #[tokio::test]
     async fn bwrap_pilot_run_has_no_network() {
@@ -2826,6 +2934,8 @@ mod tests {
                       echo sysnet=$(ls -A /sys/class/net 2>/dev/null | tr '\\n' ','); \
                       echo credential=$(test -r /home/nez/.claude/.credentials.json && echo READABLE || echo GONE); \
                       echo shadow=$(test -r /etc/shadow && echo READABLE || echo GONE); \
+                      for p in /escape /etc/lucina-escape /usr/share/lucina-escape; do \
+                        echo x >\"$p\" 2>/dev/null && echo \"escape-wrote $p\"; done; \
                       echo found > report.md; test -f report.md && echo wrote";
         let out = run_with_caps(
             Isolation::Locked,
@@ -2873,6 +2983,13 @@ mod tests {
         assert!(!o.contains("shadow=READABLE"), "{o}");
         // The run's own artifact is written and readable inside the job directory.
         assert!(o.contains("wrote"), "{o}");
+        // Finding 4: the job directory is the *only* writable place, so the three writes the
+        // fence must refuse each failed — the top of the run's own filesystem, the `/etc`
+        // directory that holds the bound files, and inside the read-only `/usr` bind.
+        assert!(
+            !o.contains("escape-wrote"),
+            "the run wrote outside its job directory: {o}"
+        );
         assert_eq!(
             std::fs::read_to_string(t.path().join("report.md")).unwrap(),
             "found\n"
