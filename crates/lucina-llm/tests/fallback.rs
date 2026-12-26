@@ -547,6 +547,58 @@ async fn a_payment_hold_survives_the_process_that_made_it() {
     assert_eq!(backup.request_count(), 1);
 }
 
+/// TC-C038, finding N16: the hold says when this account ran out of money, so it is the owner's own file —
+/// `0600` whatever the directory's umask is — and a write that cannot be renamed leaves no temp behind.
+#[tokio::test]
+async fn the_payment_hold_is_the_owners_own_file() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("hold-mode");
+    let (fb, primary, backup) = kept(&at, PAYMENT_COOLDOWN);
+    primary.push(Err(LlmError::Status {
+        status: 402,
+        body: "out of credit".into(),
+    }));
+    backup.push_text("free");
+    fb.complete(req(None)).await.unwrap();
+    let mode = std::fs::metadata(&at).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "the billing state is readable by anyone: {mode:#o}");
+    // A `.tmp` left behind by an older build keeps the mode it already had — creating over one changes
+    // nothing — so the write has to set the mode on the file it renames in.
+    let stale_at = dir.path().join("hold-loose");
+    let stale = dir.path().join("hold-loose.tmp");
+    std::fs::write(&stale, "1\told\n").unwrap();
+    std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let (again, primary, backup) = kept(&stale_at, PAYMENT_COOLDOWN);
+    primary.push(Err(LlmError::Status {
+        status: 402,
+        body: "out of credit".into(),
+    }));
+    backup.push_text("free");
+    again.complete(req(None)).await.unwrap();
+    let mode = std::fs::metadata(&stale_at).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "the stale temp file's loose mode came along: {mode:#o}");
+
+    // The other way a write fails: nothing to rename onto. The temp file it made has to leave with it.
+    let blocked = dir.path().join("blocked");
+    std::fs::create_dir(&blocked).unwrap();
+    let (third, primary, backup) = kept(&blocked, PAYMENT_COOLDOWN);
+    primary.push(Err(LlmError::Status {
+        status: 402,
+        body: "out of credit".into(),
+    }));
+    backup.push_text("free");
+    third.complete(req(None)).await.unwrap();
+    let left: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect();
+    assert!(left.is_empty(), "a failed write left {left:?} behind");
+}
+
 /// The kept hold is the payment day and nothing else: a five-minute auth refusal is not worth a restart's
 /// attention, and a deadline that has passed must not keep a refilled key out of the turn.
 #[tokio::test]

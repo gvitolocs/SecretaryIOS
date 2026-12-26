@@ -247,10 +247,25 @@ impl FallbackModel {
             .unwrap_or_default();
         let tmp = path.with_file_name(format!("{file}.tmp"));
         let dir = path.parent().unwrap_or(std::path::Path::new("."));
-        let wrote = std::fs::create_dir_all(dir)
-            .and_then(|_| std::fs::write(&tmp, body))
-            .and_then(|_| std::fs::rename(&tmp, path));
+        // The owner's billing state, not the world's: the mode is set on the way in, and again after it,
+        // because a `.tmp` left by an older build keeps the permissions it already had (TC-C038, N16).
+        let wrote = std::fs::create_dir_all(dir).and_then(|_| {
+            use std::io::Write as _;
+            use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(body.as_bytes())?;
+            f.flush()?;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+            std::fs::rename(&tmp, path)
+        });
         if let Err(e) = wrote {
+            // A half-written temp file is not a hold anyone can read, and it is not to be left behind.
+            let _ = std::fs::remove_file(&tmp);
             // The hold stands for this process; only the restart would forget it, and that is worth a line.
             tracing::warn!(
                 target: "lucina_llm::payment",
