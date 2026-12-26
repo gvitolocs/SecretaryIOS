@@ -110,7 +110,7 @@ const SCREEN_QUIET: &str = "the screen is not answering";
 /// What a refusal of an id that is not an installed, enabled screen says.
 const NOT_A_SCREEN: &str = "no screen with that id plays media";
 
-/// The `error` codes of the two screens routes, each named once here. The first four are the
+/// The `error` codes of the two screens routes, each named once here. The first five are the
 /// refusals these handlers make themselves; the last two are what the machinery behind them
 /// answers with — no API to relay to, no way to Lucina — and reach a play request because it goes
 /// through `/v1/plugins/{id}/api…`. Each keeps the status and words it had there, only in this
@@ -124,9 +124,11 @@ const NOT_A_SCREEN: &str = "no screen with that id plays media";
 /// reads, a stored apiBase the guard turns down. `not_found`, `bad_request`, `busy` and
 /// `unsupported` are what the contract lets *the screen* answer with, so a screen that was never
 /// asked is never reported as having said them ([`never_reached_the_screen`]): the app hears the
-/// contract's `502 screen_unreachable`. The refusals the device gate makes before a handler runs
-/// (`unauthorized`, `csrf`, `owner_only`, `rate_limited`) are what every `/v1/plugins` route
-/// answers with, nested, and are not in this set.
+/// contract's `502 screen_unreachable`. Nor is it the refusals the device gate makes before a
+/// handler runs (`unauthorized`, `csrf`, `rate_limited`): those are what every `/v1/plugins` route
+/// answers with, nested, and this route cannot answer them in its own shape because they are not
+/// this route's to make. `owner_only` is: both handlers call [`owner_gate`] themselves, so they
+/// answer it flat like every other refusal of theirs.
 const ERR_BAD_REQUEST: &str = "bad_request";
 /// An id that is not an installed, enabled screen. The screen's own `404 not_found` says the
 /// *item* is not there: they share a status, and `message` is free text, so this code is the
@@ -134,6 +136,9 @@ const ERR_BAD_REQUEST: &str = "bad_request";
 const ERR_NOT_A_SCREEN: &str = "not_a_screen";
 const ERR_UNSUPPORTED: &str = "unsupported";
 const ERR_SCREEN_UNREACHABLE: &str = "screen_unreachable";
+/// The device behind an owner-only route is not the owner's own app. Named here because these two
+/// routes make the refusal themselves, and so owe it their own shape.
+const ERR_OWNER_ONLY: &str = "owner_only";
 const ERR_PLUGIN_API_MISSING: &str = "plugin_api_missing";
 const ERR_LUCINA_NOT_CONFIGURED: &str = "lucina_not_configured";
 
@@ -1102,7 +1107,7 @@ fn owner_gate(st: &AppState, ident: &Identity) -> Result<(), ApiError> {
     if st.devices.is_test(&ident.device_id) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "owner_only",
+            ERR_OWNER_ONLY,
             "only the owner's own apps manage plugins",
         ));
     }
@@ -1337,11 +1342,12 @@ fn screen_answer(status: StatusCode, error: &str, message: &str) -> Response {
         .into_response()
 }
 
-/// A failure of the store, the record or the relay behind these two routes, answered in the one
-/// shape every refusal of them has: the status and words it came with, and its code as the flat
-/// `error` string. `error.rs`'s nested `{"error":{"code":…}}` is what the gateway's other routes
-/// answer with; on these two the apps parse one shape and only one, so a relay that refuses is
-/// readable by a client written to the contract.
+/// A failure of the store, the record or the relay behind these two routes, and the owner gate in
+/// front of them, answered in the one shape every refusal of them has: the status and words it came
+/// with, and its code as the flat `error` string. `error.rs`'s nested `{"error":{"code":…}}` is what
+/// the gateway's other routes answer with; on these two the apps parse one shape and only one, so a
+/// relay that refuses, and a device that is not the owner's, are both readable by a client written
+/// to the contract.
 fn screens_refusal(e: &ApiError) -> Response {
     screen_answer(e.status, &e.code, &e.message)
 }
@@ -1354,7 +1360,9 @@ async fn screens_list(
     State(st): State<AppState>,
     Extension(ident): Extension<Identity>,
 ) -> Result<Response, ApiError> {
-    owner_gate(&st, &ident)?;
+    if let Err(e) = owner_gate(&st, &ident) {
+        return Ok(screens_refusal(&e));
+    }
     let installed = match st.plugins.list() {
         Ok(installed) => installed,
         Err(e) => return Ok(screens_refusal(&e)),
@@ -1415,7 +1423,9 @@ async fn screen_play(
     PathExtract(id): PathExtract<String>,
     body: Body,
 ) -> Result<Response, ApiError> {
-    owner_gate(&st, &ident)?;
+    if let Err(e) = owner_gate(&st, &ident) {
+        return Ok(screens_refusal(&e));
+    }
     // The segment arrives here percent-decoded, so it is held to the shape a plugin id
     // has before anything else is done: read, looked up, or written to the log. An odd
     // one is no screen's id and is named `screen=-`.
@@ -2528,7 +2538,8 @@ mod tests {
     /// [`screens_refusal`] hands a failure of the store or of the record in the contract's flat
     /// body — never `error.rs`'s nested one, which a client of this route cannot parse. F1: the
     /// failures of the relay that happened before a request reached the screen are not on that set,
-    /// because the codes they carry are the screen's to give.
+    /// because the codes they carry are the screen's to give. F2: `owner_only` is on it, because
+    /// both handlers call the gate themselves and so owe it this route's shape.
     #[tokio::test]
     async fn the_screens_routes_answer_with_codes_from_one_closed_list() {
         // The set as the apps see it: the handlers' refusals, the machinery's own answers that are
@@ -2538,6 +2549,7 @@ mod tests {
             ERR_NOT_A_SCREEN,
             ERR_UNSUPPORTED,
             ERR_SCREEN_UNREACHABLE,
+            ERR_OWNER_ONLY,
             ERR_PLUGIN_API_MISSING,
             ERR_LUCINA_NOT_CONFIGURED,
             "internal",
@@ -2560,13 +2572,20 @@ mod tests {
             );
         }
 
-        // Every code a refusal of these routes can carry is on the list: the four the handlers
+        // Every code a refusal of these routes can carry is on the list: the five the handlers
         // make, and the two the machinery behind them answers with that this route passes on.
         let dir = tempfile::tempdir().unwrap();
         let unconfigured = store(dir.path(), None).lucina().err().unwrap();
+        // F2: the gate these handlers call themselves, as they answer it.
+        let gate = ApiError::new(
+            StatusCode::FORBIDDEN,
+            ERR_OWNER_ONLY,
+            "only the owner's own apps manage plugins",
+        );
         for e in [
             no_api(),
             unconfigured.clone(),
+            gate.clone(),
             ApiError::internal("the plugin store is corrupt"),
         ] {
             assert!(
@@ -2583,7 +2602,7 @@ mod tests {
             !SCREEN_ERROR_CODES.contains(&PLUGIN_UNAVAILABLE),
             "the relay's code was kept instead of the contract's"
         );
-        for other in ["lucina_error", "owner_only", "rate_limited", "csrf", "unauthorized"] {
+        for other in ["lucina_error", "rate_limited", "csrf", "unauthorized"] {
             assert!(
                 !SCREEN_ERROR_CODES.contains(&other),
                 "{other} is not these routes' answer to make a code of"
@@ -2604,6 +2623,7 @@ mod tests {
         for e in [
             no_api(),
             unconfigured.clone(),
+            gate,
             ApiError::internal("the plugin store is corrupt"),
         ] {
             let (status, code) = (e.status, e.code.clone());

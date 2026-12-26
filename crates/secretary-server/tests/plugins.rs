@@ -1240,7 +1240,23 @@ async fn only_the_owner_apps_touch_screens() {
         let r = req.send().await.unwrap();
         assert_eq!(r.status(), StatusCode::FORBIDDEN, "{path}");
         let body: Value = r.json().await.unwrap();
-        assert_eq!(body["error"]["code"], "owner_only", "{path}");
+        // F2: this 403 is made *inside* these two handlers, so it leaves in their own flat shape —
+        // `error` a string, `ok` there — like every other refusal of the screens routes. The gate's
+        // own refusals (401, 403 csrf, 429), made before a handler runs, stay nested everywhere.
+        let mut keys: Vec<&str> = body
+            .as_object()
+            .unwrap_or_else(|| panic!("{path}: a body that is not an object: {body}"))
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["error", "message", "ok"], "{path}: {body}");
+        assert_eq!(body["ok"], json!(false), "{path}: {body}");
+        assert_eq!(body["error"], json!("owner_only"), "{path}: {body}");
+        assert!(
+            body["message"].as_str().is_some_and(|m| !m.trim().is_empty()),
+            "{path}: {body}"
+        );
     }
 
     // A service token is not a device.
