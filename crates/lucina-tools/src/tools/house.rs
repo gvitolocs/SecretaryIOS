@@ -220,7 +220,9 @@ pub struct Boundaries {
 
 impl Boundaries {
     /// The rules the file tried to switch off, by name (F2): the sheet reports the
-    /// attempt and renders the rule anyway.
+    /// attempt and renders the rule anyway. On a block that came from [`House::load`] this is
+    /// empty, because the load reads every attempted `false` back as `None` (N3); it names them
+    /// on a block taken straight from the file.
     pub fn refusals(&self) -> Vec<&'static str> {
         let said = [
             (
@@ -448,15 +450,23 @@ impl House {
                 Err(e) => skipped(&mut problems, "boundaries", 0, &e),
             }
         }
-        for name in house.boundaries.refusals() {
-            problems.push(format!(
-                "boundaries.{name} says the rule is off; it is fixed in code and still applies"
-            ));
-        }
-        // The two booleans a later piece reads are not switches this file may turn
-        // off: a `false` is normalised to "not mine to decide" (`None`), warned, and
-        // named, so the sheet cannot quietly read as consent to skip a card (N4).
+        // Every boundary is a constant, in the struct as well as in the sheet: none of the
+        // five — not a standing rule, not a card parameter — is a value this file may set. A
+        // `false` is warned and named, and read back as "not the owner's call to make" (`None`),
+        // so a later piece that takes this `House` with it finds no switch to implement (N3).
         for (field, off) in [
+            (
+                "never_cost_money_without_owner",
+                &mut house.boundaries.never_cost_money_without_owner,
+            ),
+            (
+                "no_host_install_without_owner",
+                &mut house.boundaries.no_host_install_without_owner,
+            ),
+            (
+                "nothing_public_without_owner",
+                &mut house.boundaries.nothing_public_without_owner,
+            ),
             ("credentials", &mut house.boundaries.credentials),
             ("public_post", &mut house.boundaries.public_post),
         ] {
@@ -970,7 +980,8 @@ mod tests {
         assert!(house.uncertainty().iter().any(|u| u.contains("server-a")));
     }
 
-    /// F2: the three rules are code. One edit to the file cannot flip one to "no".
+    /// F2, N3: the three rules are code. One edit to the file cannot flip one to "no", and
+    /// cannot leave a `false` behind for the next piece to find.
     #[test]
     fn the_file_cannot_weaken_a_boundary() {
         let dir = tempfile::tempdir().unwrap();
@@ -989,14 +1000,31 @@ mod tests {
         }
         assert!(!md.contains(": **no**"), "{md}");
         // the attempt is reported, so the owner sees it instead of trusting the file
-        assert!(
-            house.problems.iter().any(
-                |p| p.contains("never_cost_money_without_owner") && p.contains("fixed in code")
-            ),
-            "{:?}",
-            house.problems
-        );
+        for name in [
+            "never_cost_money_without_owner",
+            "no_host_install_without_owner",
+            "nothing_public_without_owner",
+        ] {
+            assert!(
+                house
+                    .problems
+                    .iter()
+                    .any(|p| p.contains(name) && p.contains("fixed in code")
+                        && p.contains("the sheet ignores it")),
+                "no problem line for boundaries.{name}: {:?}",
+                house.problems
+            );
+        }
         assert_eq!(house.problems.len(), 3, "{:?}", house.problems);
+        // N3: and the same holds in the struct a later piece reads. None of the three is a
+        // value this file sets, so the reviewer's `false` never reaches P4 as a switch.
+        for off in [
+            house.boundaries.never_cost_money_without_owner,
+            house.boundaries.no_host_install_without_owner,
+            house.boundaries.nothing_public_without_owner,
+        ] {
+            assert_eq!(off, None, "a standing rule survived as a switch");
+        }
     }
 
     /// F8: three different files, three different answers.
