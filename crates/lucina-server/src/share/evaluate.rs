@@ -3,9 +3,10 @@
 //! call.
 //!
 //! The share turn (`super::share_message`, and `super::turn_message` for a file read
-//! outside a share job) runs [`named_in_source`] over the content she was given and puts
-//! the one `[named in the source] …` line in *her message*: the part text keeps only what
-//! was read, so nothing derived from it is stored, indexed or summarised.
+//! outside a share job) runs [`named_in_source`] over the text she was given and puts the
+//! one `[named in the source] …` line in *the system text of that turn* (`super::named_sources_note`):
+//! a shared file can write into his message and into nothing else. The part text keeps only
+//! what was read, so nothing derived from it is stored, indexed or summarised.
 //! [`candidate_sources`] is the same list as data, for the pieces that want it as data.
 //!
 //! Piece P3 of TC-C037 (study §4.3). The rung ladder below is the names of the steps
@@ -200,6 +201,10 @@ const MAX_NAME: usize = 120;
 const MAX_HOST: usize = 253;
 /// Longest the whole `[named in the source]` line is allowed to be.
 const MAX_LINE: usize = 1_000;
+
+/// The room a caller gives the line when it has no room of its own to spare: the line's own cap,
+/// which is what bounds it either way.
+pub(crate) const LINE_ROOM: usize = MAX_LINE;
 
 /// An optional scheme and `www.`, a host of letters and digits ending in a lettered suffix
 /// (case-insensitive folding lets a non-ASCII letter in at the head, so the scan keeps only
@@ -537,9 +542,10 @@ fn scan(text: &str) -> Scan {
     }
 }
 
-/// The line the renderer writes, once per share. A part whose own text carries a line looking like
-/// it is neutralised where the message is built (`super::share_message`), so a file cannot put its
-/// own list where the system's stands.
+/// The line the renderer writes, once per share, in the system text of that turn
+/// (`super::named_sources_note`). A part whose own text carries a line looking like it is
+/// neutralised where the message is built (`super::share_message`), so a file cannot put its own
+/// list where the system's stands.
 pub(crate) const MARKER: &str = "[named in the source] ";
 
 /// The `[named in the source]` line for a stretch of text, or `None` when it names nothing.
@@ -563,12 +569,14 @@ pub fn named_in_source(text: &str, own: &[String], room: usize) -> Option<String
     }
     // What the text names that she is not given, whether the line's room or the list's cap
     // hid it. A scan that gave up at its cap cannot count the rest, so its number is a floor.
+    // `shown` and not `listed`: the pre-check of the owner's own text matches `list` as a substring of
+    // its status markers, and these words are the server's, not the shared content's (round 7, finding 4).
     let tail = |hidden: usize| -> String {
         match (hidden, scan.open_ended) {
             (0, false) => String::new(),
-            (0, true) => format!(" (no more than {MAX_CANDIDATES} names are listed)"),
+            (0, true) => format!(" (no more than {MAX_CANDIDATES} names shown)"),
             (n, false) => format!(" (+{n} more)"),
-            (n, true) => format!(" (+{n} more, and no more than {MAX_CANDIDATES} are listed)"),
+            (n, true) => format!(" (+{n} more, and no more than {MAX_CANDIDATES} shown)"),
         }
     };
     // Its room is taken before the first name, not left to overflow the cap afterwards.
@@ -2054,7 +2062,7 @@ mod tests {
                 assert_eq!(got.len(), MAX_CANDIDATES, "row {}: {got:?}", n + 1);
                 let line = line_for(input).expect("a page of links names a list");
                 assert!(
-                    line.contains("(no more than 16 names are listed)"),
+                    line.contains(&format!("(no more than {MAX_CANDIDATES} names shown)")),
                     "row {}: {} names read as the whole page: {line}",
                     n + 1,
                     got.len()
