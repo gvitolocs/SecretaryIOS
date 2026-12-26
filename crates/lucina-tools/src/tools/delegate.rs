@@ -52,6 +52,29 @@ fn asked_limit(ctx: &Ctx) -> Duration {
         .map_or(crate::agent::PER_TOOL_TIMEOUT, |d| handover_limit(d))
 }
 
+/// How long a hand-over may wait inline for the answer (TC-C037 §2.4, §2.5; reviews N6, M1): the
+/// delegate's inline wait, capped, and never past what the caller can answer inside. `given` is this
+/// call's wall, `turn` what the turn has left of its clock, `spent` what has gone since the call
+/// began, `inline_wait` what the delegate offers.
+///
+/// Half of `given` at most, so a turn with two hand-overs still has the other half for the next one
+/// and its answer; and three quarters of what the turn has left at most, because what remains when
+/// the wait ends has to carry the answer this round writes *and* a second hand-over's own
+/// self-review — that remainder is not slack, it is the turn's last round. The planner path's
+/// delegation (the server's `delegation::run`) calls this same function, which is why the rule is a
+/// function and not four lines inside the hand-over: whichever path asked for the wait, it cannot
+/// outlast the clock it was given.
+pub fn handover_wait(
+    given: Duration,
+    turn: Duration,
+    spent: Duration,
+    inline_wait: Duration,
+) -> Duration {
+    let given = given.min(turn - turn / 4);
+    let afford = given.saturating_sub(spent + ANSWER_MARGIN);
+    inline_wait.min(INLINE_WAIT_CAP).min(afford).min(given / 2)
+}
+
 /// The answer about a job this call really started, read from the job record: the finished
 /// answer, or the running fact with the job named. Nothing here is a promise about later
 /// (TC-C037 §2.5): it is only ever called on a job the store holds.
@@ -193,7 +216,9 @@ async fn run(
     // of it may be reported as running: only the wait after a real start is planned here, from
     // the budget the loop actually gave this call.
     let began = std::time::Instant::now();
-    match d.start(req).await {
+    // The call's own budget goes into the start with it (review M5): the clone a code job does
+    // inside `start()` gets what the budget still holds instead of outlasting the call that asked.
+    match d.start_within(req, ctx.call_budget()).await {
         StartOutcome::Refused(r) => Ok(json!({
             "status": "refused",
             "code": r.code(),
@@ -210,21 +235,10 @@ async fn run(
             // The job is in the store from here on: a call cut after this point can report it.
             ctx.note_handover(&s.job.id);
             // Wait at most the inline wait, capped, and never past what this call can afford to
-            // answer inside (TC-C037 §2.4, §2.5). Half the call's own time at most, so a turn
-            // with two hand-overs still has the other half left for the next one and its answer.
+            // answer inside — the shared rule, so the planner path plans the same wait (§2.4, §2.5).
             let given = ctx.call_budget().unwrap_or_else(|| handover_limit(&d));
-            // The turn, not just this call: what is left when the wait ends has to carry the
-            // answer this round writes *and* a second hand-over's own self-review. Three quarters
-            // of what the turn has left is the most a wait may take — the rest is not slack, it is
-            // the turn's last round (§2.4, review N6).
             let turn = ctx.call_turn_left().unwrap_or(given);
-            let given = given.min(turn - turn / 4);
-            let afford = given.saturating_sub(began.elapsed() + ANSWER_MARGIN);
-            let wait = d
-                .inline_wait()
-                .min(INLINE_WAIT_CAP)
-                .min(afford)
-                .min(given / 2);
+            let wait = handover_wait(given, turn, began.elapsed(), d.inline_wait());
             match s.wait(wait).await {
                 Some(job) => Ok(handover_answer(&job)),
                 // The watch closed without a change: the job may have landed in that instant, so
@@ -845,6 +859,25 @@ mod tests {
             DelegationCancelTool.call_time_limit(&json!({"job": "abcdef"}), &long),
             crate::agent::PER_TOOL_TIMEOUT
         );
+    }
+
+    /// The rule on its own, because the planner path now plans its wait with it too (review M1):
+    /// what it returns always fits the wall it was given, with the answer's margin left over.
+    #[test]
+    fn the_handover_wait_fits_the_wall_it_is_given() {
+        let s = |n: u64| Duration::from_secs(n);
+        // Plenty of room: the delegate's offer, capped by the inline cap (§2.4).
+        assert_eq!(handover_wait(s(120), s(120), s(0), s(40)), s(20));
+        // A short turn with a second of it spent: three quarters of what the turn has left is the
+        // wall, half of that wall the wait, and the answer's margin never comes off the wall.
+        assert_eq!(handover_wait(s(30), s(8), s(1), s(20)), s(2));
+        // No room to answer once a wait ends: it waits not at all, and the caller is left to report
+        // the job it started (§2.5: never a promise about a wait that cannot end).
+        assert_eq!(handover_wait(s(30), s(3), s(0), s(20)), Duration::ZERO);
+        // The shape the planner path passes, where the run's wall *is* the turn's clock.
+        let wait = handover_wait(s(20), s(20), s(0), s(60));
+        assert_eq!(wait, Duration::from_millis(7500));
+        assert!(wait + s(3) <= s(20) - s(20) / 4, "{wait:?} of a 20s turn");
     }
 
     #[tokio::test]

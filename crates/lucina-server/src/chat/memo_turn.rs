@@ -81,8 +81,10 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
         Message::system(system),
         Message::user(Prompts::user_block(&t.user_label, memory, &t.message)),
     ];
+    // The turn's clock, not a fresh one (review M4).
+    let (budget, left) = t.loop_clock_at(st.cfg.turn_deadline);
     let cfg = AgentConfig {
-        deadline: st.cfg.turn_deadline,
+        deadline: left,
         max_rounds: 5,
         ..AgentConfig::default()
     };
@@ -111,7 +113,7 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
     {
         Ok(out) if !out.text.is_empty() => {
             let mut f = Finish::reply(out.text.clone(), "memos");
-            t.note_loop(&mut f, &out, cfg.deadline);
+            t.note_loop(&mut f, &out, budget);
             let calls = out.records.iter().filter(|r| r.name == "memos").count();
             f.action_result = format!("[memos {calls} call(s)]");
             Some(f)

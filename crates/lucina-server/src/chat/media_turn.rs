@@ -25,6 +25,11 @@ use crate::api::PLATFORM_LABEL;
 use crate::prompts::Prompts;
 use crate::share::library::LibraryReader;
 
+/// How long a picture turn's loop may run: looking at a photo can wait for the GPU and a cold model
+/// load, so it is given more than an ordinary turn (`LUCINA_TURN_DEADLINE_MS`) and the turn carries
+/// that budget for everything it answers with (review M6).
+const MEDIA_LOOP_SECS: u64 = 420;
+
 const GUIDE: &str = "Giuseppe's photos, videos, audio and files are in his own library, reachable with the media tool, in three places: \
 the Gallery (scope gallery, the default: what his phones backed up), Films (scope films) and the Drive (scope drive: his folders of files: \
 documents, PDFs, spreadsheets, code and projects such as Tracer, old archives, audio, and his university lectures in the folder Lezioni, one subfolder per course). \
@@ -272,12 +277,18 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
         Message::user(Prompts::user_block(&t.user_label, memory, &t.message)),
     ];
     // search, maybe a second search, read, answer; a read shows up to 12 000 characters.
+    let media_budget = st
+        .cfg
+        .turn_deadline
+        .max(std::time::Duration::from_secs(MEDIA_LOOP_SECS));
+    // The turn carries this loop's own budget before the loop is built (review M6): every reply the
+    // turn takes from here — including the one this loop's fall-through arm drops on the floor — is
+    // then measured against the seven minutes the loop really had, not against a 90 s guess.
+    t.note_more_time(media_budget);
+    // And the loop runs on that one clock, from the turn's start (review M4).
+    let (budget, left) = t.loop_clock_at(media_budget);
     let cfg = AgentConfig {
-        // Looking at a photo can wait for the GPU and a cold model load.
-        deadline: st
-            .cfg
-            .turn_deadline
-            .max(std::time::Duration::from_secs(420)),
+        deadline: left,
         max_rounds: 5,
         max_tool_output_chars: 20_000,
         ..AgentConfig::default()
@@ -309,7 +320,7 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
             let mut f = Finish::reply(out.text.clone(), "media");
             // The picture turn runs longer than an ordinary one: its composer's ceiling is this
             // loop's own remaining budget (review F5).
-            t.note_loop(&mut f, &out, cfg.deadline);
+            t.note_loop(&mut f, &out, budget);
             let found = out.records.iter().filter(|r| r.name == "media").count();
             f.action_result = format!("[media {found} call(s)]");
             let lang = crate::rich::guess_language(&out.text, &t.message);

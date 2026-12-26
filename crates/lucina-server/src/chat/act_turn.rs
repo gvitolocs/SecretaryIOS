@@ -184,7 +184,7 @@ mod tests {
         Turn {
             st,
             began: std::time::Instant::now(),
-            deadline: st.cfg.turn_deadline,
+            deadline: crate::chat::TurnDeadline::new(crate::chat::turn_deadline(false, &st.cfg)),
             message: message.into(),
             session: session.into(),
             channel: channel.into(),

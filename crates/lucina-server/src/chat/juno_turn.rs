@@ -556,7 +556,9 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
         Prompts::user_block(&t.user_label, memory, &t.message),
     );
     let opening = msgs.len();
-    let cfg = loop_config(st.cfg.turn_deadline);
+    // The turn's clock, not a fresh one (review M4).
+    let (budget, left) = t.loop_clock_at(st.cfg.turn_deadline);
+    let cfg = loop_config(left);
     let calls = Mutex::new(Vec::new());
     let on_tool = |r: &ToolRecord| {
         calls
@@ -585,7 +587,7 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
     match run {
         Ok(out) if !out.text.is_empty() => {
             let mut f = effects_to_finish(&ctx.effects(), out.text.clone());
-            t.note_loop(&mut f, &out, cfg.deadline);
+            t.note_loop(&mut f, &out, budget);
             Some(f)
         }
         _ => None,

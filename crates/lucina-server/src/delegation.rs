@@ -5,7 +5,7 @@
 //! proactive engine).
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lucina_delegate::engine::{chat_result, Card, Sink};
 use lucina_delegate::policy::Refusal;
@@ -202,7 +202,16 @@ pub struct Ran {
 }
 
 /// Start it and wait a little for a quick answer.
-pub async fn run(d: &Arc<Delegator>, req: Request) -> Ran {
+///
+/// `turn_left`: what the turn that asked still has of its own clock, `None` when no turn waits on this
+/// answer (the proactive engine's own API call). This is the path the live JSON planner takes, and it
+/// runs no tool loop, so nothing on it bounded a delegation before: the self-review and the sandbox
+/// clone inside `start()` could take a judge timeout twice and a clone of any length, and the inline
+/// wait was the flat setting on top of that. The turn's clock now reaches both — a start that cannot
+/// fit inside it is refused before a job exists, and the wait is capped by the same rule the tool
+/// hand-over plans with, from the same function (review M1).
+pub async fn run(d: &Arc<Delegator>, req: Request, turn_left: Option<Duration>) -> Ran {
+    let began = Instant::now();
     let lang = req
         .lang
         .as_deref()
@@ -212,7 +221,30 @@ pub async fn run(d: &Arc<Delegator>, req: Request) -> Ran {
             _ => "en",
         })
         .unwrap_or_else(|| guess_lang(&req.task));
-    match d.start(req).await {
+    let started = match turn_left {
+        None => d.start_within(req, None).await,
+        Some(left) => match tokio::time::timeout(left, d.start_within(req, Some(left))).await {
+            Ok(out) => out,
+            // Nothing of a start this late reached the store: no job exists to report, so the turn
+            // says so itself rather than waiting for an answer no job will send.
+            Err(_) => {
+                tracing::warn!(
+                    seconds = left.as_secs_f64(),
+                    "delegation: the turn's clock ran out before the start did"
+                );
+                return Ran {
+                    lang,
+                    job: None,
+                    refusal: Some(Refusal::NoAgent(format!(
+                        "this turn's {}s ran out before it could be started",
+                        left.as_secs_f64()
+                    ))),
+                    finished: false,
+                };
+            }
+        },
+    };
+    match started {
         StartOutcome::Refused(r) => Ran {
             lang,
             job: None,
@@ -225,20 +257,34 @@ pub async fn run(d: &Arc<Delegator>, req: Request) -> Ran {
             refusal: None,
             finished: true,
         },
-        StartOutcome::Started(mut s) => match s.wait(d.inline_wait()).await {
-            Some(j) => Ran {
-                lang,
-                job: Some(j),
-                refusal: None,
-                finished: true,
-            },
-            None => Ran {
-                lang,
-                job: Some(s.job.clone()),
-                refusal: None,
-                finished: false,
-            },
-        },
+        StartOutcome::Started(mut s) => {
+            // The wait the tool hand-over would plan, planned here (review M1): `wait` ends with this
+            // number, so the reply the turn writes after it is still inside the clock it was given.
+            // With no turn behind it, the inline wait is the setting, as it has always been.
+            let wait = match turn_left {
+                None => d.inline_wait(),
+                Some(turn) => lucina_tools::tools::delegate::handover_wait(
+                    turn,
+                    turn,
+                    began.elapsed(),
+                    d.inline_wait(),
+                ),
+            };
+            match s.wait(wait).await {
+                Some(j) => Ran {
+                    lang,
+                    job: Some(j),
+                    refusal: None,
+                    finished: true,
+                },
+                None => Ran {
+                    lang,
+                    job: Some(s.job.clone()),
+                    refusal: None,
+                    finished: false,
+                },
+            }
+        }
     }
 }
 
@@ -383,7 +429,9 @@ pub async fn api_delegate(
             }
         });
     }
-    let r = run(d, req).await;
+    // No owner's turn waits on this one: the proactive engine reads the job back from the timeline,
+    // so nothing here is bounded by a turn (`run`'s `None`, review M1).
+    let r = run(d, req, None).await;
     Ok(match (&r.refusal, &r.job) {
         (Some(x), _) => json!({"status": "refused", "code": x.code(), "reason": x.message("en")}),
         (None, Some(j)) => {
@@ -474,5 +522,126 @@ mod tests {
         assert!(plain_reply(&refused).contains("Lucina MCP"));
         assert_eq!(action_result(&refused), "[delegation refused: mcp_origin]");
         assert_eq!(channel_of("proactive"), "other");
+    }
+
+    // Review M1: on the planner mode this host runs (`LUCINA_PLANNER=json`, DELEGATION.md:16) a
+    // delegation is started here, outside any tool loop, and until now no clock of the owner's turn
+    // reached it — neither the self-review and clone inside `start()` nor the inline wait after it.
+    // These two tests drive `run` with a short turn and an agent that never answers.
+
+    /// The agent exists and never comes back: the job stays running, so nothing but the wait's own
+    /// bound can end the run.
+    struct NeverAnswers;
+
+    #[async_trait::async_trait]
+    impl lucina_delegate::agents::Agent for NeverAnswers {
+        fn id(&self) -> AgentId {
+            AgentId::Grok
+        }
+        fn supports(&self, _: Kind) -> bool {
+            true
+        }
+        async fn backend(&self) -> Result<String, String> {
+            Ok("never".into())
+        }
+        async fn run(
+            &self,
+            _: &lucina_delegate::agents::AgentJob,
+        ) -> Result<lucina_delegate::agents::AgentReply, String> {
+            std::future::pending::<()>().await;
+            Err("never answers".into())
+        }
+    }
+
+    /// A self-review that never returns: the state `start()` is in when the turn runs out (§2.4).
+    struct SleepyJudge;
+
+    #[async_trait::async_trait]
+    impl lucina_llm::ChatModel for SleepyJudge {
+        async fn complete(
+            &self,
+            _: lucina_llm::ChatRequest,
+        ) -> Result<lucina_llm::ChatResponse, lucina_llm::LlmError> {
+            std::future::pending::<Result<lucina_llm::ChatResponse, lucina_llm::LlmError>>().await
+        }
+    }
+
+    /// A delegator of its own, on a temp dir: no agentd, no network, no other test's budget.
+    fn engine(judge: bool) -> (Arc<Delegator>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = DelegateConfig::load(None, dir.path()).unwrap();
+        cfg.sandbox_root = dir.path().join("sandboxes");
+        cfg.isolation = lucina_delegate::config::Isolation::None;
+        // The offer this host makes: longer than the turn these tests give it.
+        cfg.inline_wait_secs = 30;
+        cfg.judge = judge;
+        cfg.judge_timeout_secs = 5;
+        let judge_model: Option<Arc<dyn lucina_llm::ChatModel>> =
+            judge.then(|| Arc::new(SleepyJudge) as Arc<dyn lucina_llm::ChatModel>);
+        let d = Arc::new(Delegator::new(
+            cfg,
+            vec![Arc::new(NeverAnswers) as Arc<dyn lucina_delegate::agents::Agent>],
+            judge_model,
+            Arc::new(lucina_delegate::engine::NullSink),
+            chrono_tz::Europe::Rome,
+        ));
+        (d, dir)
+    }
+
+    fn research() -> Request {
+        Request {
+            to: Some(AgentId::Grok),
+            kind: Kind::Research,
+            task: "chiedi le ultime notizie su Rust 1.95".into(),
+            workspace: None,
+            origin: Origin::Owner,
+            depth: 0,
+            caller: None,
+            session_id: "secretary_fortuna-m1".into(),
+            channel: "web".into(),
+            lang: None,
+            resume_job: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_planner_paths_inline_wait_ends_inside_the_turn() {
+        // The reviewer's numbers: `s.wait(d.inline_wait())` was a flat 20 s — here 30 s, whatever the
+        // turn holds — on a path no tool loop bounds. Only the wait's own bound ends this run, so the
+        // wait the tools path plans is the wait this one gets.
+        let (d, _dir) = engine(false);
+        let began = Instant::now();
+        let ran = run(&d, research(), Some(Duration::from_millis(800))).await;
+        let spent = began.elapsed();
+        assert!(
+            spent < Duration::from_secs(2),
+            "the run outlasted the turn it was given: {spent:?}"
+        );
+        // §2.5: the job really started, so it is not a timeout — the turn stopped waiting for it and
+        // says so, and nothing about it is invented.
+        let job = ran.job.as_ref().expect("the delegation was started");
+        assert_eq!(job.status, JobStatus::Running);
+        assert!(!ran.finished);
+        assert_eq!(
+            plain_reply(&ran),
+            "I asked Grok: I will post the answer here as soon as it replies."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_start_that_cannot_fit_the_turn_is_cut_before_a_job_exists() {
+        let (d, _dir) = engine(true);
+        let turn = Duration::from_millis(400);
+        let began = Instant::now();
+        let ran = run(&d, research(), Some(turn)).await;
+        let spent = began.elapsed();
+        assert!(
+            spent < Duration::from_secs(2),
+            "the start outlasted the {turn:?} it was given: {spent:?}"
+        );
+        assert!(ran.job.is_none(), "a start the turn cut stores no job");
+        // And the owner is told: `job: None` with no refusal would answer him with nothing at all.
+        let reply = plain_reply(&ran);
+        assert!(reply.contains("ran out"), "{reply}");
     }
 }

@@ -13,6 +13,7 @@
 //! `LUCINA_PLANNER=tools` is the native tool loop (Rust tools, confirmation
 //! flow); it is not part of the Node parity surface.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Utc};
@@ -699,6 +700,56 @@ impl Finish {
     }
 }
 
+/// What a turn was given to run under (reviews F5, N3, M2): `LUCINA_TURN_DEADLINE_MS`, or the
+/// share's own wait for a share turn, whose pipeline runs before the turn's loops do
+/// (`chat::share_turn`). The one place that rule is written, so a turn and the loop inside it
+/// cannot pick different numbers — and so a share that loses this branch is caught: its reply
+/// would be bounded by 90 s and the composer would skip a turn the owner was given eight minutes.
+fn turn_deadline(share: bool, cfg: &crate::Config) -> Duration {
+    if share {
+        cfg.turn_deadline.max(share_turn::REQUEST_DEADLINE)
+    } else {
+        cfg.turn_deadline
+    }
+}
+
+/// What an agent loop started *now* still has of a budget measured from `began` (review M4): the
+/// loops run by the same clock the composer is judged by, so time spent before a loop starts —
+/// context preparation, a confirmed action, a sub-turn — counts against the loop that follows it,
+/// which is what the owner waits under. A loop and its report therefore meet at one deadline:
+/// [`loop_clock`] measures from `began` against the whole budget, this against the same instant.
+fn loop_budget(began: Instant, budget: Duration) -> Duration {
+    budget.saturating_sub(began.elapsed())
+}
+
+/// The deadline one turn runs under, shared with its sub-turns (reviews M4, M6): the turn's own
+/// [`turn_deadline`], raised once by the sub-turn whose loop may run longer than that
+/// ([`Turn::note_more_time`]) and never lowered. An atomic rather than a cell because the turn lives
+/// inside a future that is sent between threads, which needs `Sync`; milliseconds, so the number
+/// survives the round trip a duration makes on its way into a log line.
+#[derive(Debug)]
+struct TurnDeadline(AtomicU64);
+
+impl TurnDeadline {
+    fn new(deadline: Duration) -> Self {
+        Self(AtomicU64::new(Self::as_millis(deadline)))
+    }
+
+    fn get(&self) -> Duration {
+        Duration::from_millis(self.0.load(Ordering::Relaxed))
+    }
+
+    /// Carry a longer budget into the turn: what it was given, or this, whichever is the larger.
+    fn raise(&self, deadline: Duration) {
+        self.0
+            .fetch_max(Self::as_millis(deadline), Ordering::Relaxed);
+    }
+
+    fn as_millis(deadline: Duration) -> u64 {
+        u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
 /// What an agent loop leaves for the composer, said in the one place that reads it (reviews F4,
 /// F5, N4): `over_budget` when the loop ran past its own deadline, and `turn_left` — what was still
 /// inside that same deadline — which is the ceiling of every composer attempt. A loop with a
@@ -860,25 +911,58 @@ struct Turn<'a> {
     /// When this turn began: one clock for the whole turn, and every place that asks "is this turn
     /// over its budget" reads it (see [`loop_clock`], [`composer_clock`], TC-C037 §2.10, review N2).
     began: Instant,
-    /// What this turn was given: `LUCINA_TURN_DEADLINE_MS`, or the share's own wait for a share
-    /// turn, whose pipeline runs before the turn's loops (`chat::share_turn`).
-    deadline: Duration,
+    /// What this turn was given: [`turn_deadline`], or the longer budget a sub-turn's own loop runs
+    /// under once it says so through [`Turn::note_more_time`] (review M6). One shared number rather
+    /// than a copied one because the turn is handed by reference to its sub-turns, and the budget a
+    /// loop may run into is only known when that loop is built: raised, never a second clock.
+    deadline: TurnDeadline,
 }
 
 impl Turn<'_> {
-    /// The turn's own clock for the composer, after one of its agent loops (review F5: every
-    /// loop that can reach the composer says so here, with the deadline it ran under).
+    /// A sub-turn's loop, as one clock (reviews M4, M6): `(budget, left)` — the deadline the loop
+    /// runs under, which is this turn's own unless `cap` is shorter, and what a loop built *now*
+    /// still has of it, measured from the turn's start. A loop is built with the second and reports
+    /// back through [`Turn::note_loop`] with the first, from the same call, so the two ends of a
+    /// loop cannot read different clocks: a turn that spent time preparing gets a shorter loop, not
+    /// a fresh one, and `turn_left` says what the owner really has left.
+    pub(super) fn loop_clock_at(&self, cap: Duration) -> (Duration, Duration) {
+        let budget = self.deadline.get().min(cap);
+        (budget, loop_budget(self.began, budget))
+    }
+
+    /// A sub-turn whose loop may run past the ordinary deadline records it here *before* it bounds
+    /// that loop (review M6): the turn then measures every reply it takes — including one whose loop
+    /// reported nothing and fell through — against the budget its loops really had, and the fallback
+    /// in [`composer_clock`] stops guessing a 90 s turn for a loop that was given seven minutes.
+    pub(super) fn note_more_time(&self, budget: Duration) {
+        self.deadline.raise(budget);
+    }
+
+    /// What this turn still has of its own deadline, from its start (review M1): for a sub-turn that
+    /// runs a bounded sequence of calls of its own rather than an agent loop — the planner path's
+    /// delegation, whose start and inline wait are planned together — this is the one number the turn
+    /// lends it. [`Turn::loop_clock_at`] is the same arithmetic for a loop, which needs the deadline
+    /// it runs under as well.
+    pub(super) fn turn_left(&self) -> Duration {
+        loop_budget(self.began, self.deadline.get())
+    }
+
+    /// The turn's own clock for the composer, after one of its agent loops (reviews F5, M4): the
+    /// loop reports through the turn, from the turn's start, against the `budget` it was built with
+    /// by [`Turn::loop_clock_at`].
     pub(super) fn note_loop(&self, f: &mut Finish, out: &agent::AgentOutcome, budget: Duration) {
         loop_clock(f, out, self.began, budget);
     }
 
-    /// What the composer may still spend for this turn's settled reply (review N3): the loop that
-    /// answered said it (`note_loop`, `loop_clock`), otherwise the turn's own clock — so a reply
-    /// that came from the planner, or from a loop whose outcome the turn dropped when it timed out,
-    /// is bounded too. `None, false` only ever means a reply no turn's clock runs under (a job
-    /// result), which is `How::default()` at its own call site, never this one.
+    /// What the composer may still spend for this turn's settled reply (reviews N3, M6): the loop
+    /// that answered said it (`note_loop`, `loop_clock`), otherwise the turn's own clock — one
+    /// deadline, which a sub-turn with a longer one of its own has already written here
+    /// ([`Turn::note_more_time`]) — so a reply that came from the planner, or from a loop whose
+    /// outcome the turn dropped when it timed out, is bounded by the time its turn really had.
+    /// `None, false` only ever means a reply no turn's clock runs under (a job result), which is
+    /// `How::default()` at its own call site, never this one.
     pub(super) fn composer_clock(&self, f: &Finish) -> (bool, Duration) {
-        composer_clock(f, self.began, self.deadline)
+        composer_clock(f, self.began, self.deadline.get())
     }
     /// The meta that marks this turn's items as an agent's (none for the owner's own turn).
     fn agent_mark(&self) -> Meta {
@@ -1186,6 +1270,11 @@ async fn run_turn_scoped(
         })
         .unwrap_or_default()
         .merge(device_meta);
+    // The turn's one start (review M2): taken here, before the planner mode is branched on, and
+    // passed down — to `tools_turn` as an argument and to the `Turn` below as its `began`. A clock
+    // that a path takes for itself at the point its own loop starts is the second origin §2.10's
+    // whole rule turns on, and it is what let a tools turn's preparation disappear from the ledger.
+    let turn_began = Instant::now();
     if st.cfg.planner == PlannerMode::Tools && !normal_share && origin.is_none() {
         let from_mcp = mcp_turn.is_some();
         // Tools mode has no intent step: the turn goes straight to the tool loop.
@@ -1207,6 +1296,7 @@ async fn run_turn_scoped(
                     existing,
                     reply_to,
                     turn_meta.clone(),
+                    turn_began,
                 ),
             )
             .await;
@@ -1298,14 +1388,10 @@ async fn run_turn_scoped(
         share,
         share_note,
         origin,
-        began: Instant::now(),
-        // A share's wait is the owner's wait, and it runs under the share's own deadline: the
-        // composer of a reply that no loop timed is bounded by that, not by the ordinary 90 s.
-        deadline: if share {
-            st.cfg.turn_deadline.max(share_turn::REQUEST_DEADLINE)
-        } else {
-            st.cfg.turn_deadline
-        },
+        began: turn_began,
+        // The share's longer wait is the owner's wait, and it is the deadline this turn's loops run
+        // under too (`turn_deadline`, review M2).
+        deadline: TurnDeadline::new(turn_deadline(share, &st.cfg)),
     };
     // Secrets first, without the model: a fixed refusal for reveal requests
     // (MCP included), status and audit for the owner.
@@ -3146,7 +3232,10 @@ async fn delegated_finish(
     memory: &str,
 ) -> Finish {
     use crate::delegation as dg;
-    let ran = dg::run(d, req).await;
+    // The turn's own clock goes into the run with it (review M1): on this path — the one the JSON
+    // planner runs, where a delegation is started before the planner is ever asked — nothing else
+    // ever told `start()` how long the owner was waiting.
+    let ran = dg::run(d, req, Some(t.turn_left())).await;
     let fallback = dg::plain_reply(&ran);
     let reply = match &ran.job {
         Some(job) if ran.finished && job.status == lucina_delegate::JobStatus::Done => {
@@ -3749,11 +3838,16 @@ async fn tools_turn(
     existing: Option<ShareTurn>,
     reply_to: Option<String>,
     device_meta: Meta,
+    // The turn's own start, taken by the caller before it branched on the planner mode (review M2):
+    // the loop's budget, the composer's ceiling and the `Turn` at the end all read this instant,
+    // because `tools_turn` has no `Turn` to borrow one from before its loop. It takes no instant of
+    // its own — that was the second origin.
+    began: Instant,
 ) -> Result<Value, ApiError> {
-    // The turn's one clock (review N2), taken where the turn begins rather than where its loop
-    // does: the tool set, the timeline and the memory built below are time the owner waits under
-    // the same deadline. `tools_turn` has no `Turn` before its loop, so this is that start.
-    let began = Instant::now();
+    // The turn's one deadline (reviews M2, M4): the same rule the `Turn` below is built with, and the
+    // budget every clock here measures from `began` against. Not a share's longer wait: the caller
+    // reaches tools mode only for a turn that is not a share pipeline (`normal_share`, `origin`).
+    let deadline = turn_deadline(false, &st.cfg);
     // The tool set and the origin follow the same authorization as the JSON planner: an agent's
     // consultation is guarded even when the relay itself is trusted, so trust opens the owner's own
     // apps only. Memory reads and writes follow `surface`.
@@ -3865,7 +3959,9 @@ async fn tools_turn(
         );
     };
     let agent_cfg = AgentConfig {
-        deadline: st.cfg.turn_deadline,
+        // The turn's own deadline, minus what the turn has already taken (review M4): the loop is
+        // bounded by the clock its composer is judged by, not by a fresh 90 s of its own.
+        deadline: loop_budget(began, deadline),
         // Owner turns only: Jev's first-tool hint (TypeSafe; off without JEV_API_KEY).
         router: if mcp {
             None
@@ -4025,8 +4121,9 @@ async fn tools_turn(
                 // `out` is read again below for the loop's clocks, so the text is cloned, not moved.
                 let mut f = effects_to_finish(&ctx.effects(), out.text.clone());
                 // What the loop's clocks say about the composer, from the one place that reads
-                // them (TC-C037 §2.10, reviews F4, F5).
-                loop_clock(&mut f, &out, began, agent_cfg.deadline);
+                // them: the turn's deadline, measured from the turn's start (TC-C037 §2.10, reviews
+                // F4, F5, M4).
+                loop_clock(&mut f, &out, began, deadline);
                 if meshy_turn::after_agent(&st, &out.records, &message).await {
                     meshy_turn::mark_pending(&st, &mut f, &message);
                 }
@@ -4049,7 +4146,7 @@ async fn tools_turn(
                     .await
                     .unwrap_or_else(|e| fallback(&e));
                 let mut f = effects_to_finish(&ctx.effects(), reply);
-                loop_clock(&mut f, &out, began, agent_cfg.deadline);
+                loop_clock(&mut f, &out, began, deadline);
                 f
             }
             Err(_) => {
@@ -4079,8 +4176,8 @@ async fn tools_turn(
     crate::voice::settle(&reply, false);
     // The composer's ceiling, from the turn's one clock: the loop reported it when it ended in a
     // stop or an answer, and the turn's start measures it; a loop that only errored leaves the
-    // turn's own budget minus what the turn has taken (reviews N2, N3).
-    let (over_budget, turn_left) = composer_clock(&finish, began, st.cfg.turn_deadline);
+    // turn's own budget minus what the turn has taken (reviews N2, N3, M2).
+    let (over_budget, turn_left) = composer_clock(&finish, began, deadline);
     let (rich_msg, reply, remembered) = rich_reply(
         &st,
         &reply,
@@ -4137,7 +4234,7 @@ async fn tools_turn(
         share_note: String::new(),
         origin: None,
         began,
-        deadline: st.cfg.turn_deadline,
+        deadline: TurnDeadline::new(deadline),
     };
     remember_turn(&st, &t2, &finish.action, &remembered, &finish.action_result);
     let lucina_item = turn.record_lucina(
@@ -4677,6 +4774,252 @@ mod composer_clock_tests {
                 b - a < Duration::from_millis(50),
                 "{spent}s of a {budget}s turn, {stop:?}: {measured:?} against {left:?}"
             );
+        }
+    }
+
+    /// The body of one function of this file, as written.
+    fn source_body(src: &str, signature: &str) -> String {
+        let at = src
+            .find(signature)
+            .unwrap_or_else(|| panic!("chat.rs has no `{signature}`"));
+        let end = src[at..]
+            .find("\n}")
+            .unwrap_or_else(|| panic!("`{signature}` never ends"));
+        src[at..at + end].to_owned()
+    }
+
+    #[test]
+    fn the_turn_takes_one_instant_and_no_path_another() {
+        // Review M2, and the lead's rule for it: a test must fail if a second origin is introduced.
+        // No type and no runtime assertion can catch `let began = Instant::now()` moved back to just
+        // before a loop — that is exactly what sat at `83a6abaa`, and the suite was green over it — so
+        // this reads the file it lives in: one instant, taken before the planner mode is branched on,
+        // handed to `tools_turn` and to the `Turn` alike.
+        let src = include_str!("chat.rs");
+        let scoped = source_body(src, "async fn run_turn_scoped(");
+        assert_eq!(
+            scoped.matches("Instant::now()").count(),
+            1,
+            "run_turn_scoped takes one start for the turn: {scoped}"
+        );
+        assert!(
+            scoped.contains("let turn_began = Instant::now();"),
+            "and it is the turn's own: {scoped}"
+        );
+        // Before the branch, so the tools path cannot take a later one of its own.
+        let at_began = scoped
+            .find("let turn_began = Instant::now();")
+            .expect("turn_began");
+        let at_branch = scoped
+            .find("PlannerMode::Tools && !normal_share")
+            .expect("the planner-mode branch");
+        assert!(
+            at_began < at_branch,
+            "the start is taken before the planner mode is branched on"
+        );
+        assert!(
+            scoped.contains("turn_meta.clone(),\n                    turn_began,"),
+            "and it is passed down into tools_turn: {scoped}"
+        );
+        assert!(
+            scoped.contains("began: turn_began,"),
+            "and it is the `Turn`'s: {scoped}"
+        );
+        let tools = source_body(src, "async fn tools_turn(");
+        assert!(
+            !tools.contains("Instant::now()"),
+            "tools_turn takes no instant of its own: {tools}"
+        );
+    }
+
+    #[test]
+    fn only_a_share_turn_is_given_the_shares_wait() {
+        // Review M2's second regression: the share branch of `Turn::deadline` deleted left a share
+        // reply that no loop timed bounded by 90 s, so the §2.10 skip fired on a turn the owner was
+        // given eight minutes. The rule is one function now, and this is its test.
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::Config::for_data_dir(dir.path());
+        cfg.turn_deadline = Duration::from_secs(90);
+        assert_eq!(turn_deadline(false, &cfg), Duration::from_secs(90));
+        assert_eq!(
+            turn_deadline(true, &cfg),
+            Duration::from_secs(480),
+            "a share gets the share's own wait, not the ordinary turn's"
+        );
+        // A host that waits longer than the share's own ceiling keeps its number: a max, not a
+        // literal that would shorten the owner's wait behind his back.
+        cfg.turn_deadline = Duration::from_secs(600);
+        assert_eq!(turn_deadline(true, &cfg), Duration::from_secs(600));
+        assert_eq!(turn_deadline(false, &cfg), Duration::from_secs(600));
+        // And the two ends of the turn agree: the `Turn` is built from this function alone.
+        let src = include_str!("chat.rs");
+        assert!(
+            source_body(src, "async fn run_turn_scoped(")
+                .contains("TurnDeadline::new(turn_deadline(share, &st.cfg))"),
+            "the literal no longer picks a deadline for itself"
+        );
+    }
+
+    #[test]
+    fn a_loop_started_late_is_given_what_the_turn_has_left() {
+        // Review M4: 50 s of context preparation and a confirmed action inside a 90 s turn, then a
+        // 45 s loop that answered. The loop used to be handed a fresh 90 s and the composer was
+        // judged from the turn's start, so the turn was over budget on a rule nothing had violated.
+        // One clock now: the loop is bounded by the same deadline it is reported against.
+        let began = Instant::now() - Duration::from_secs(50);
+        let turn = Duration::from_secs(90);
+        let left = loop_budget(began, turn);
+        assert!(
+            left > Duration::from_secs(39) && left < Duration::from_secs(41),
+            "the loop gets the turn's remainder, not a fresh 90 s: {left:?}"
+        );
+        assert!(left < turn, "and the two ends cannot both be 90 s");
+        // A turn that is already over has no loop left in it: 0, never a negative budget a
+        // `tokio::time::timeout` would panic on.
+        assert_eq!(loop_budget(began, Duration::from_secs(30)), Duration::ZERO);
+        // The report and the bound meet: a loop given `left` and answered in 30 s of it is inside
+        // the turn's deadline, with the same remainder the turn itself says.
+        let mut f = Finish::reply("Fatto.", "reply");
+        loop_clock(
+            &mut f,
+            &outcome(agent::Stop::Answered),
+            began,
+            loop_budget(began, turn) + Duration::from_secs(30),
+        );
+        assert!(!f.over_budget);
+        // Wiring: every loop of a tools turn is bounded through `loop_budget`, and reports against
+        // the turn's deadline — one instant, one deadline (review M4).
+        let src = include_str!("chat.rs");
+        let tools = source_body(src, "async fn tools_turn(");
+        assert!(
+            tools.contains("deadline: loop_budget(began, deadline)"),
+            "the tools loop starts from the turn's clock: {tools}"
+        );
+        assert_eq!(
+            tools
+                .matches("loop_clock(&mut f, &out, began, deadline)")
+                .count(),
+            2,
+            "and both of its reports measure from it too"
+        );
+        assert!(
+            tools.contains("composer_clock(&finish, began, deadline)"),
+            "with the same deadline the composer is judged by"
+        );
+        for (site, body) in [
+            ("about_turn", include_str!("chat/about_turn.rs")),
+            ("drive_turn", include_str!("chat/drive_turn.rs")),
+            ("juno_turn", include_str!("chat/juno_turn.rs")),
+            ("memo_turn", include_str!("chat/memo_turn.rs")),
+            ("meshy_turn", include_str!("chat/meshy_turn.rs")),
+            ("plugin_turn", include_str!("chat/plugin_turn.rs")),
+            ("reach_turn", include_str!("chat/reach_turn.rs")),
+            ("secret_turn", include_str!("chat/secret_turn.rs")),
+            ("media_turn", include_str!("chat/media_turn.rs")),
+            ("share_turn", include_str!("chat/share_turn.rs")),
+        ] {
+            assert!(
+                body.contains("t.loop_clock_at("),
+                "{site}'s loop takes the turn's clock"
+            );
+            assert!(
+                !body.contains("deadline: st.cfg.turn_deadline"),
+                "{site} no longer hands its loop a fresh turn budget"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_carries_the_budget_its_longest_loop_may_run_under() {
+        // Review M6: the picture loop is allowed 420 s, and the arm that drops its outcome reports
+        // nothing, so the turn measured the whole media run against the ordinary 90 s and the reply
+        // lost its formatting — the same question answered in 10 s got bubbles. The turn's one
+        // deadline now carries the longest budget a loop of it may run under.
+        let (st, _dir) = state();
+        let t = turn(&st);
+        let f = Finish::reply("Fatto.", "reply");
+        let (over, left) = t.composer_clock(&f);
+        assert!(!over);
+        assert!(
+            left < Duration::from_secs(90),
+            "an ordinary turn is bounded by its own deadline: {left:?}"
+        );
+        // What `media_turn` does before it bounds its loop.
+        t.note_more_time(Duration::from_secs(420));
+        let (over, left) = t.composer_clock(&f);
+        assert!(
+            !over,
+            "a reply of a turn given seven minutes is not over budget"
+        );
+        assert!(
+            left > Duration::from_secs(419) && left < Duration::from_secs(421),
+            "the fallback reads the loop's own wait: {left:?}"
+        );
+        // And a loop of it is given what is left of that, not of 90 s (review M4).
+        let (budget, loop_left) = t.loop_clock_at(Duration::from_secs(420));
+        assert_eq!(budget, Duration::from_secs(420));
+        assert!(loop_left > Duration::from_secs(419));
+        // The media turn really calls it, before its loop is built.
+        let media = include_str!("chat/media_turn.rs");
+        let at_note = media
+            .find("t.note_more_time(")
+            .expect("media_turn records its loop's budget on the turn");
+        let at_cfg = media
+            .find("let cfg = AgentConfig")
+            .expect("media_turn's loop config");
+        assert!(at_note < at_cfg, "the budget is carried before it is spent");
+    }
+
+    #[test]
+    fn the_planner_paths_delegation_is_lent_the_turns_clock() {
+        // Review M1's wiring: on the planner mode this host runs, a delegation is started by
+        // `delegated_finish`, which no tool loop and no `AgentConfig` ever passes. A constant where
+        // `t.turn_left()` is now would keep every clock of this turn to itself and leave the
+        // delegation running under no clock at all, so the hand of it is asserted here.
+        let src = include_str!("chat.rs");
+        let finish = source_body(src, "async fn delegated_finish(");
+        assert!(
+            finish.contains("dg::run(d, req, Some(t.turn_left()))"),
+            "the run is given what the turn has left: {finish}"
+        );
+        assert!(
+            !finish.contains("dg::run(d, req)"),
+            "the call that took no clock is gone"
+        );
+    }
+
+    /// A state on a temp dir, and a turn built the way `run_turn_scoped` builds one: enough for the
+    /// clocks, which are the only thing here that reads it (the composer itself needs the whole
+    /// server, which is why the tests above go from the same fields to `rich::compose` directly).
+    fn state() -> (AppState, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::Config::for_data_dir(dir.path());
+        cfg.memory_mode = lucina_memory::MemoryMode::Off;
+        (AppState::build(cfg, None).unwrap(), dir)
+    }
+
+    fn turn(st: &AppState) -> Turn<'_> {
+        Turn {
+            st,
+            began: Instant::now(),
+            deadline: TurnDeadline::new(turn_deadline(false, &st.cfg)),
+            message: String::new(),
+            session: "secretary_app".into(),
+            channel: "web".into(),
+            mcp: None,
+            surface: crate::surface::chat_surface(
+                &st.cfg,
+                Some(crate::surface::BearerVerified::checked()),
+                "web",
+                None,
+            ),
+            guarded: false,
+            consult: false,
+            user_label: USER_LABEL.into(),
+            extra_system: String::new(),
+            share: false,
+            share_note: String::new(),
+            origin: None,
         }
     }
 }

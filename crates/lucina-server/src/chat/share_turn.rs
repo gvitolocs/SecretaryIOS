@@ -290,9 +290,16 @@ pub(super) async fn run(t: &Turn<'_>, memory: &str) -> Finish {
         Message::system(system),
         Message::user(Prompts::user_block(&t.user_label, memory, &t.message)),
     ];
+    // Whichever loop this is, it runs on the turn's clock (review M4): the share's own wait when he
+    // asked something of the file, the ordinary turn's cap when the file is only read.
+    let (budget, left) = if asked {
+        t.loop_clock_at(t.st.cfg.turn_deadline.max(REQUEST_DEADLINE))
+    } else {
+        t.loop_clock_at(t.st.cfg.turn_deadline)
+    };
     let cfg = if asked {
         AgentConfig {
-            deadline: t.st.cfg.turn_deadline.max(REQUEST_DEADLINE),
+            deadline: left,
             max_rounds: REQUEST_ROUNDS,
             router: crate::jev_route::tool_router(),
             // The router reads what he wrote, not the file's text.
@@ -301,7 +308,7 @@ pub(super) async fn run(t: &Turn<'_>, memory: &str) -> Finish {
         }
     } else {
         AgentConfig {
-            deadline: t.st.cfg.turn_deadline,
+            deadline: left,
             max_rounds: 6,
             ..AgentConfig::default()
         }
@@ -327,7 +334,7 @@ pub(super) async fn run(t: &Turn<'_>, memory: &str) -> Finish {
             );
             // The composer's ceiling is this loop's own remaining budget: a share turn runs far
             // longer than an ordinary one, so it is not bounded by `turn_deadline` (review F5).
-            t.note_loop(&mut f, &out, cfg.deadline);
+            t.note_loop(&mut f, &out, budget);
             f
         }
         Ok(out) => {
@@ -342,7 +349,7 @@ pub(super) async fn run(t: &Turn<'_>, memory: &str) -> Finish {
                 ),
                 "share_error",
             );
-            t.note_loop(&mut f, &out, cfg.deadline);
+            t.note_loop(&mut f, &out, budget);
             f
         }
         Err(e) => {
