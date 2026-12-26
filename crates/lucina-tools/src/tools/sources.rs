@@ -111,7 +111,9 @@ const MAX_LIMIT: usize = HOST_BUDGET - 1;
 const HOST_BUDGET: usize = 8;
 const HOST_WINDOW: Duration = Duration::from_secs(60);
 /// Characters of README/file text kept (head+tail). Bounded so the whole answer
-/// stays inside [`MAX_ANSWER_CHARS`] instead of being clipped by the loop.
+/// stays inside [`MAX_ANSWER_CHARS`] instead of being clipped by the loop. Every
+/// field's own cap, by kind, is tabulated in `REMOTE_FIELD_BOUNDS` (test module) and
+/// swept there shape by shape, so a write cannot forget one quietly.
 const BODY_CHARS: usize = 3_200;
 /// Characters kept of a hoisted licence/results section, and of release notes.
 const HOIST_CHARS: usize = 700;
@@ -2456,7 +2458,8 @@ fn hardware_line(body: &str) -> Option<String> {
     for line in body.lines() {
         let l = line.to_ascii_lowercase();
         if NEEDLES.iter().any(|n| l.contains(n)) {
-            let clean: String = line.trim().chars().take(200).collect();
+            // One line of prose, so the bound of a prose field of this size.
+            let clean: String = line.trim().chars().take(MAX_NAME_CHARS).collect();
             if !clean.is_empty() {
                 return Some(clean);
             }
@@ -3049,6 +3052,398 @@ mod tests {
         );
     }
 
+    /// Every shape a successful answer can take, under the name the tests report it by.
+    /// One list, so no test can claim to walk them all and skip one: the bound sweep
+    /// below and the size sweep after it are over the same eleven.
+    fn every_shape() -> Vec<(&'static str, Value)> {
+        vec![
+            (
+                "repo search",
+                json!({"what": "repo", "query": "acme", "limit": 10}),
+            ),
+            (
+                "org search",
+                json!({"what": "org", "query": "acme", "limit": 10}),
+            ),
+            (
+                "model lookup",
+                json!({"what": "model", "query": "acme", "limit": 5}),
+            ),
+            (
+                "readme",
+                json!({"what": "repo", "query": "acme/thing", "read": "readme"}),
+            ),
+            (
+                "directory",
+                json!({"what": "repo", "query": "acme/thing", "read": "file", "path": "docs"}),
+            ),
+            (
+                "licence read",
+                json!({"what": "repo", "query": "acme/thing", "read": "license"}),
+            ),
+            (
+                "file body read",
+                json!({"what": "repo", "query": "acme/thing", "read": "file", "path": "LICENSE"}),
+            ),
+            (
+                "release",
+                json!({"what": "repo", "query": "acme/thing", "read": "release"}),
+            ),
+            (
+                "tags",
+                json!({"what": "repo", "query": "acme/thing", "read": "tags"}),
+            ),
+            (
+                "crossref paper",
+                json!({"what": "paper", "query": "10.5061/dryad.abc"}),
+            ),
+            (
+                "arxiv paper",
+                json!({"what": "paper", "query": "arxiv:2310.12345"}),
+            ),
+        ]
+    }
+
+    /// The ledger of the bound at the write: one row per (answer shape, field) that can
+    /// hold text a host wrote, and the ceiling on that text's length, in characters, the
+    /// write applies. For a field this file writes as a list, the row bounds one element.
+    ///
+    /// Two kinds of bound, both of them the field's kind and not the answer's size: a
+    /// *cut* (`name_field`, `list_item`, `head_tail`, `remote_bounded`), which keeps the
+    /// first `cap` characters, and a *refusal* (`safe_ident`, `spdx_of`, `safe_path`,
+    /// `commit_sha`), which leaves the field out altogether — so a row is a ceiling either
+    /// way and an absent field satisfies it. What is not in the table is what no host
+    /// wrote: a `url`, `kind`, `source`, `source_host` or `fetched_at` built here, and a
+    /// `note`, which is this tool's own sentence — where it names a remote thing at all it
+    /// names it through `remote_ident`. Those are [`PROVENANCE_KEYS`] names, which [`fit`]
+    /// may not trim, so a length unsettled at the write is one no rung can pay for.
+    /// The longest `owner/name` (or hub `namespace/name`) one of these hosts may answer
+    /// and this file keeps: two [`MAX_LABEL_CHARS`] segments and the slash between them.
+    const MAX_NAME_IDENT: usize = MAX_LABEL_CHARS * 2 + 1;
+    /// A page link built from one: the site, the slash, the identifier.
+    const GITHUB_PAGE_URL: usize = GITHUB_PAGE.len() + MAX_NAME_IDENT + 1;
+    const HF_PAGE_URL: usize = HF_API.len() + MAX_NAME_IDENT + 1;
+    const REMOTE_FIELD_BOUNDS: &[(&str, &str, usize)] = &[
+        // A repository search: the name is what the hit is, the rest of it is prose.
+        ("repo search", "hits.name", MAX_NAME_IDENT),
+        ("repo search", "hits.url", GITHUB_PAGE_URL),
+        ("repo search", "hits.description", MAX_NAME_CHARS),
+        ("repo search", "hits.language", MAX_NAME_CHARS),
+        ("repo search", "hits.pushed_at", MAX_NAME_CHARS),
+        ("repo search", "hits.license", MAX_SPDX_CHARS),
+        // An account, and the one repository of it this call read.
+        ("org search", "hits.login", MAX_LABEL_CHARS),
+        ("org search", "hits.url", GITHUB_PAGE.len() + MAX_LABEL_CHARS + 1),
+        ("org search", "hits.newest_repo.full_name", MAX_NAME_IDENT),
+        ("org search", "hits.newest_repo.url", GITHUB_PAGE_URL),
+        ("org search", "hits.newest_repo.description", MAX_NAME_CHARS),
+        ("org search", "hits.newest_repo.created_at", MAX_NAME_CHARS),
+        ("org search", "hits.newest_repo.pushed_at", MAX_NAME_CHARS),
+        ("org search", "hits.newest_repo.license", MAX_SPDX_CHARS),
+        // A model lookup: the id this call dialled, and the two lists beside it.
+        ("model lookup", "hits.id", MAX_NAME_IDENT),
+        ("model lookup", "hits.url", HF_PAGE_URL),
+        ("model lookup", "hits.license", MAX_SPDX_CHARS),
+        ("model lookup", "hits.tags", MAX_LIST_ITEM),
+        ("model lookup", "hits.files", MAX_LIST_ITEM),
+        // A README: the body, and every list and hoisted section read out of it. The
+        // bound on a body is its cap plus the room its own omission marker costs.
+        ("readme", "path", MAX_PATH_CHARS),
+        ("readme", "readme.text", BODY_CHARS + 64),
+        ("readme", "readme.sections", MAX_LIST_ITEM),
+        ("readme", "readme.licence.heading", MAX_LIST_ITEM),
+        ("readme", "readme.licence.text", HOIST_CHARS),
+        ("readme", "readme.results.heading", MAX_LIST_ITEM),
+        ("readme", "readme.results.text", HOIST_CHARS),
+        ("readme", "readme.hardware", MAX_NAME_CHARS),
+        // A directory, listed because a file was asked for.
+        ("directory", "entries.name", MAX_LIST_ITEM),
+        ("directory", "entries.kind", MAX_LIST_ITEM),
+        // The two single reads whose verdict is a name and a path.
+        ("licence read", "spdx_id", MAX_SPDX_CHARS),
+        ("licence read", "name", MAX_NAME_CHARS + 1),
+        ("licence read", "path", MAX_PATH_CHARS),
+        ("file body read", "path", MAX_PATH_CHARS),
+        ("file body read", "text", BODY_CHARS + 64),
+        // A release: the tag, its commit, and the notes beside them.
+        ("release", "tag", MAX_LABEL_CHARS),
+        ("release", "sha", 40),
+        ("release", "name", MAX_NAME_CHARS),
+        ("release", "published_at", MAX_NAME_CHARS),
+        ("release", "assets", MAX_LIST_ITEM),
+        ("release", "notes", NOTES_CHARS),
+        (
+            "release",
+            "url",
+            GITHUB_PAGE_URL + "/releases/tag/".len() + MAX_LABEL_CHARS,
+        ),
+        // A tag page, and the head commit it is enriched with.
+        ("tags", "tags.tag", MAX_LIST_ITEM),
+        ("tags", "tags.sha", 40),
+        ("tags", "head_commit", 40),
+        ("tags", "head_date", MAX_NAME_CHARS),
+        // A paper, from either registry.
+        ("crossref paper", "title", MAX_NAME_CHARS),
+        ("crossref paper", "authors", MAX_LIST_ITEM),
+        ("crossref paper", "publisher", MAX_NAME_CHARS),
+        ("crossref paper", "licence", MAX_LIST_ITEM),
+        ("arxiv paper", "title", MAX_NAME_CHARS),
+        ("arxiv paper", "abstract", BODY_CHARS),
+    ];
+
+    /// Every value the dotted `path` selects in `v`: a step into an object takes the key,
+    /// a step through an array takes it from every element. `hits.tags` is therefore one
+    /// value per hit, which is what a list-shaped row of the table bounds.
+    fn fields_at<'a>(v: &'a Value, path: &str) -> Vec<&'a Value> {
+        let mut here = vec![v];
+        for step in path.split('.') {
+            let mut next = Vec::new();
+            for found in here.iter() {
+                match found {
+                    Value::Object(m) => next.extend(m.get(step)),
+                    Value::Array(a) => next.extend(a.iter().filter_map(|x| x.get(step))),
+                    _ => {}
+                }
+            }
+            here = next;
+        }
+        here
+    }
+
+    /// The longest string anywhere under `v` — the field itself, or one entry of it.
+    fn longest_string(v: &Value) -> usize {
+        match v {
+            Value::String(s) => s.chars().count(),
+            Value::Array(a) => a.iter().map(longest_string).max().unwrap_or(0),
+            Value::Object(m) => m.values().map(longest_string).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    /// The reviewer's input, one host answer per route: each route carries the largest
+    /// value of its kind its validator accepts — identifiers exactly one label long, so
+    /// the field reaches the answer and it is the write's bound that stops it growing
+    /// there, and prose far over every cap. The release `tag_name` is the exception, and
+    /// is fed past its bound outright: its validator bounds the segments of an identifier
+    /// and never the whole, so one label is not the largest value that reaches the write.
+    /// Each filler letter names the field it came from, so a leak says which one leaked.
+    async fn mount_every_field_at_its_largest(srv: &MockServer) {
+        let owner = "o".repeat(MAX_LABEL_CHARS);
+        let spdx = format!("MIT-{}", "s".repeat(MAX_SPDX_CHARS - 4));
+        let ident = |head: char, i: usize| -> String {
+            format!("{}{i}", head.to_string().repeat(MAX_LABEL_CHARS - 1))
+        };
+        let repo = |i: usize| format!("{owner}/{}", ident('r', i));
+        let prose = |c: char| -> String { c.to_string().repeat(6_000) };
+        let deep = format!("{}README.md", "d/".repeat(250));
+        let readme = format!(
+            "# {}\n\n{}\n\n## License\n\n{}\n\n## Results\n\n{}\n\n## {}\n\n{}\n\nneeds 24 gb of vram: {}\n",
+            "T".repeat(300),
+            prose('x'),
+            prose('L'),
+            prose('R'),
+            "S".repeat(200),
+            prose('b'),
+            "V".repeat(2_000),
+        );
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        let ids: Vec<String> = (0..10)
+            .map(|i| format!("{owner}/{}", ident('m', i)))
+            .collect();
+        let logins: Vec<String> = (0..10).map(|i| ident('u', i)).collect();
+
+        Mock::given(method("GET"))
+            .and(path("/search/repositories"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "items": (0..10).map(|i| json!({
+                    "full_name": repo(i),
+                    "description": prose('d'),
+                    "language": prose('l'),
+                    "pushed_at": prose('t'),
+                    "stargazers_count": i,
+                    "license": {"spdx_id": spdx, "name": prose('n')},
+                })).collect::<Vec<_>>()
+            })))
+            .mount(srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/search/users"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "items": logins.iter().map(|l| json!({
+                    "login": l, "type": "Organization",
+                })).collect::<Vec<_>>()
+            })))
+            .mount(srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/orgs/{}/repos", logins[0])))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"full_name": repo(1), "description": prose('d'),
+                 "created_at": prose('c'), "pushed_at": prose('t'),
+                 "license": {"spdx_id": spdx}}
+            ])))
+            .mount(srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!(ids.iter().map(|id| json!({"id": id})).collect::<Vec<_>>()),
+            ))
+            .mount(srv)
+            .await;
+        for id in &ids {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/models/{id}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "id": id,
+                    "cardData": {"license": spdx},
+                    "tags": (0..64).map(|t| ident('g', t)).collect::<Vec<_>>(),
+                    "siblings": (0..40).map(|f| json!({
+                        "rfilename": format!("{}{}", "s".repeat(199), f)
+                    })).collect::<Vec<_>>(),
+                    "downloads": 1,
+                    "likes": 1,
+                })))
+                .mount(srv)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/thing/readme"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "name": "README.md", "path": deep, "encoding": "base64",
+                "content": b64(&readme),
+            })))
+            .mount(srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/thing/contents/docs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!(
+                (0..60).map(|i| json!({
+                    "name": ident('n', i), "path": format!("docs/{}", ident('n', i)),
+                    "type": "file", "size": 1_000,
+                })).collect::<Vec<_>>()
+            )))
+            .mount(srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/thing/license"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "path": deep, "license": {"spdx_id": spdx, "name": "M".repeat(9_000)},
+            })))
+            .mount(srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/thing/contents/LICENSE"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "name": "LICENSE", "path": deep, "type": "file", "size": 1_000,
+                "content": b64(&prose('c')),
+            })))
+            .mount(srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/thing/releases/latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "tag_name": (0..4)
+                    .map(|_| "v".repeat(MAX_LABEL_CHARS))
+                    .collect::<Vec<_>>()
+                    .join("/"),
+                "target_commitish": "a".repeat(40),
+                "name": prose('n'), "published_at": prose('t'), "body": prose('b'),
+                "assets": (0..60).map(|i| json!({
+                    "name": format!("{}{}", "a".repeat(199), i)
+                })).collect::<Vec<_>>(),
+            })))
+            .mount(srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/thing/git/ref/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!(
+                (0..100).map(|i| json!({
+                    "ref": format!("refs/tags/{}", ident('y', i)),
+                    "object": {"sha": format!("{i:040x}")},
+                })).collect::<Vec<_>>()
+            )))
+            .mount(srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/thing/commits"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"sha": "b".repeat(40), "commit": {"committer": {"date": prose('d')}}}
+            ])))
+            .mount(srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/works/10.5061/dryad.abc"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "message": {
+                    "DOI": "10.5061/dryad.abc",
+                    "title": [prose('t')],
+                    "publisher": prose('p'),
+                    "author": (0..40).map(|i| json!({
+                        "given": format!("{}{i}", "g".repeat(150)),
+                        "family": "f".repeat(150),
+                    })).collect::<Vec<_>>(),
+                    "license": (0..30).map(|i| json!({
+                        "name": format!("{}{i}", "l".repeat(199)),
+                        "URL": format!("https://paywall{i}.example/{}", "u".repeat(3_000)),
+                    })).collect::<Vec<_>>(),
+                    "published": {"date-parts": [[2026, 1, 1]]},
+                }
+            })))
+            .mount(srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/abs/2310.12345"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "<h1>{}</h1>Abstract: {} Comments: {}",
+                prose('h'),
+                prose('a'),
+                prose('m')
+            )))
+            .mount(srv)
+            .await;
+    }
+
+    /// Findings 1 and 3, as a class and not as two fields: for every shape, a host answer
+    /// that puts the largest value of its kind in every remote field must leave the answer
+    /// holding what the table says it may hold. This is the property that makes the
+    /// fallback unnecessary — a field the bound cannot trim is a field the ladder cannot
+    /// pay for, and the rung after that one loses a verdict.
+    #[tokio::test]
+    async fn every_remote_field_of_every_shape_is_bounded_at_the_write() {
+        let srv = MockServer::start().await;
+        let base = srv.uri().to_owned();
+        mount_every_field_at_its_largest(&srv).await;
+        let t = tool(&base);
+        for (shape, args) in every_shape() {
+            budget_reset();
+            let out = t
+                .call(args, &held())
+                .await
+                .unwrap_or_else(|e| panic!("{shape} -> {e}"));
+            assert_bounded_whole_and_marked(&out, shape);
+            let mut rows = 0;
+            for (row, path, bound) in REMOTE_FIELD_BOUNDS {
+                if *row != shape {
+                    continue;
+                }
+                rows += 1;
+                let found = fields_at(&out, path);
+                assert!(
+                    !found.is_empty(),
+                    "{shape}: the answer holds no `{path}`, so this row bounded nothing"
+                );
+                let longest = found.iter().map(|v| longest_string(v)).max().unwrap_or(0);
+                assert!(
+                    longest <= *bound,
+                    "{shape}: `{path}` carries {longest} characters, over the {bound} its \
+                     kind is bounded at where the answer is built: {out}"
+                );
+            }
+            assert!(rows > 0, "{shape} is in no row of REMOTE_FIELD_BOUNDS");
+        }
+    }
+
     #[tokio::test]
     async fn every_answer_shape_is_bounded_whole_and_marked() {
         // Finding 1: the overflow is not exotic. An ordinary `model` lookup of a
@@ -3213,56 +3608,10 @@ mod tests {
             .await;
 
         let t = tool(&base);
-        let shapes: &[(&str, Value)] = &[
-            (
-                "repo search",
-                json!({"what": "repo", "query": "acme", "limit": 10}),
-            ),
-            (
-                "org search",
-                json!({"what": "org", "query": "acme", "limit": 10}),
-            ),
-            (
-                "model lookup",
-                json!({"what": "model", "query": "acme", "limit": 5}),
-            ),
-            (
-                "readme",
-                json!({"what": "repo", "query": "acme/thing", "read": "readme"}),
-            ),
-            (
-                "directory",
-                json!({"what": "repo", "query": "acme/thing", "read": "file", "path": "docs"}),
-            ),
-            (
-                "licence read",
-                json!({"what": "repo", "query": "acme/thing", "read": "license"}),
-            ),
-            (
-                "file body read",
-                json!({"what": "repo", "query": "acme/thing", "read": "file", "path": "LICENSE"}),
-            ),
-            (
-                "release",
-                json!({"what": "repo", "query": "acme/thing", "read": "release"}),
-            ),
-            (
-                "tags",
-                json!({"what": "repo", "query": "acme/thing", "read": "tags"}),
-            ),
-            (
-                "crossref paper",
-                json!({"what": "paper", "query": "10.5061/dryad.abc"}),
-            ),
-            (
-                "arxiv paper",
-                json!({"what": "paper", "query": "arxiv:2310.12345"}),
-            ),
-        ];
-        for (shape, args) in shapes {
+        for (shape, args) in every_shape() {
             budget_reset();
             let out = t
-                .call(args.clone(), &held())
+                .call(args, &held())
                 .await
                 .unwrap_or_else(|e| panic!("{shape} -> {e}"));
             assert_bounded_whole_and_marked(&out, shape);
@@ -3270,7 +3619,7 @@ mod tests {
             // the tail was never there. (`tags` is not one of them any more: finding
             // 3 caps the list at `MAX_TAGS`, so a crowded tag page is now a short
             // answer — the bound belongs to the write, not only to `fit`.)
-            if *shape == "model lookup" {
+            if shape == "model lookup" {
                 assert_eq!(
                     out["partial"],
                     json!(true),
@@ -3340,7 +3689,7 @@ mod tests {
                     .chars()
                     .count()
             );
-            if *shape == "licence read" {
+            if shape == "licence read" {
                 assert_eq!(
                     out["spdx_id"],
                     json!("MIT"),
@@ -3352,7 +3701,7 @@ mod tests {
                     "{shape}: a bounded name and path leave nothing out: {out}"
                 );
             }
-            if *shape == "file body read" {
+            if shape == "file body read" {
                 assert!(
                     out["text"].as_str().is_some(),
                     "{shape}: the body the caller asked for survived the bound: {out}"
