@@ -76,11 +76,19 @@ lane. So two turns in flight keep their own lanes, a turn that stops before the 
 the read-only `POST /jev/route` replay — which judges a text without running a turn — sets nothing anywhere.
 
 `LUCINA_QODER_HARD_MODEL` defaults to `efficient`. What may be handed to the CLI is an **allow-list**, not a list
-of names known to cost: `QODER_DEFAULT_MODEL` (`efficient`), the lane wrapper's own word `auto-free`, and
-whatever the owner adds to `LUCINA_QODER_FREE_MODELS` (empty by default). Anything else is refused wherever it is
+of names known to cost: `QODER_DEFAULT_MODEL` (`efficient`) and whatever the owner adds to
+`LUCINA_QODER_FREE_MODELS` (empty by default) — every one of them a name `qodercli` itself has, since a lane the CLI
+does not know fails the turn's first leg and benches it (`chain.rs:216`, TC-C038, finding 3). The lane wrapper's word
+for the default lane, `auto-free`, is **not** on the list: it is mapped to the lane itself before the list is asked,
+the way `lucina-agentd`'s `hosts::qoder_model` maps it (`docs/design/agents-pipeline.md`), so a file written by the
+wrapper names a lane the CLI has. Anything else is refused wherever it is
 written — `LUCINA_QODER_MODEL`, the lane file, the hard tier's name, a request's own `model`, the agents daemon's
 lane, `LUCINA_REACH_AGENTS_MODEL` — and a refusal is one warning line per place and lane (`lucina_llm::
-qoder_lane_refused`), with the free lane answering instead (TC-C038, finding N4). The list is one set of functions,
+qoder_lane_refused`), with the free lane answering instead (TC-C038, finding N4). Every one of those places is a
+setting the owner wrote, so its refusals are remembered by name and place — one line each, forever, which is what
+makes the second call quiet. A name that arrives in a *request body* has no setting behind it and no bound on how
+many there will be, so that one is said twice at most: once for a word that is shaped like a paid lane and once for
+any other, kept on the client rather than in the global set (TC-C038, finding 5). The list is one set of functions,
 `lucina_llm::free_qoder_model` and `free_qoder_model_on`, which `lucina-agentd`'s lane and the reach agent's model
 check both call, so the daemon, the agent loop and the server cannot disagree about which lanes cost
 (findings N5, N6). `lucina_llm::paid_qoder_model` is the old three-name deny-list, and it is only what a lane is
@@ -114,8 +122,15 @@ which stand behind it, the hard lane's name, and whether the model holds the car
 (`event="tier"`, target `lucina_jev::route`): the tier JEV gave, why, its confidence, and the model that
 now answers — the name asked of the client at that moment (`Inner::turn_lane`), because the lane file is
 re-read on every call and a name kept from start-up is the one thing that can disagree with the lane the turn
-really runs (finding N12). Every surface that runs a turn asks the tier, `LUCINA_PLANNER=tools` included: it
-skips the routing decision, not the judgement (finding N7). Nothing is logged per call about a provider that is
+really runs (finding N12). The surfaces that ask the tier are the ones that run inside the turn's scope
+(`chat.rs:1059`), and `LUCINA_PLANNER=tools` is among them: it skips the routing decision, not the judgement
+(finding N7). **Not every surface runs a judged turn**: nine of them open no scope and ask no deadline of their
+own, so they get the plain free lane under `LUCINA_TURN_DEADLINE_MS`, never the hard one, and no `event="tier"`
+line — `chat/secret_turn.rs:92`, `chat/about_turn.rs:101`, `chat/reach_turn.rs:189`, `chat/meshy_turn.rs:325`,
+`chat/memo_turn.rs:85`, `chat/drive_turn.rs:105`, `chat/media_turn.rs:279`, `chat/plugin_turn.rs:146` and
+`chat/share_turn.rs:293,302` (TC-C038, finding 6). A long document sent to a note, a share or a media turn is
+therefore not judged at all: wrapping those nine in the turn's own tier cell is a round whose file set holds
+them. Nothing is logged per call about a provider that is
 not in use; the JEV sample line (`docs/diagnostics.md`, `crates/lucina-server/src/jev_samples.rs`) carries the
 same tier word and JEV's own difficulty answer with it (finding N14), and
 `/health` reports `modelProvider` with `qoder.{available, model, usage, fallback}`.
