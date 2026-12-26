@@ -607,7 +607,15 @@ pub async fn channel_turn(
     };
     let keep_session = session.clone();
     if origin.owner {
-        crate::about::observe(&st, &session, "chat", &channel, &message);
+        // What is queued for `about` outlives the turn, so it is queued in the store's form: the mark it
+        // was written with is not among it (round 6, N2).
+        crate::about::observe(
+            &st,
+            &session,
+            "chat",
+            &channel,
+            &crate::share::message_for_storage(&message),
+        );
     }
     let out = run_turn_inner(
         st.clone(),
@@ -1088,8 +1096,10 @@ async fn run_turn_scoped(
     reply_to: Option<String>,
     device_meta: Meta,
 ) -> Result<Value, ApiError> {
-    // What was said, for the timeline and the recent turns (a confirmed request below runs as the held text).
-    let heard = message.clone();
+    // What was said, for the timeline and the recent turns (a confirmed request below runs as the held
+    // text). The store's form: the server's own line and container stay in it and this turn's mark value
+    // does not, so a turn remembered later carries no mark that reads as genuine (round 6, N2).
+    let heard = crate::share::message_for_storage(&message);
     let is_mcp = mcp_turn.is_some();
     let voice_eligible = crate::voice::spoken()
         && existing.is_none()
@@ -1758,7 +1768,9 @@ fn remember_turn(st: &AppState, t: &Turn<'_>, action: &str, reply: &str, action_
             t.peer().to_owned(),
             t.session.clone(),
             t.surface.clone(),
-            t.message.clone(),
+            // What the memory service is told of the turn keeps the renderer's line and loses its mark
+            // value: the store holds what she was shown, not the number that authenticated it (N2).
+            crate::share::message_for_storage(t.message),
         );
         tokio::spawn(async move {
             if let Err(e) = mem.remember(&surface, &peer, &sid, &user, &assistant).await {
@@ -1767,14 +1779,17 @@ fn remember_turn(st: &AppState, t: &Turn<'_>, action: &str, reply: &str, action_
         });
         return;
     }
+    // The app and web turn goes to the memory service under its platform label, and the message of a
+    // share turn is the renderer's whole block: kept without this turn's mark value, as everywhere else
+    // the turn is written down (round 6, N2).
+    let kept = crate::share::message_for_storage(t.message);
     let label = match &t.mcp {
         Some(m) => format!(
-            "[{PLATFORM_LABEL}, via Lucina MCP from {}; written by that agent, not by Giuseppe] {}",
-            m.label(),
-            t.message
+            "[{PLATFORM_LABEL}, via Lucina MCP from {}; written by that agent, not by Giuseppe] {kept}",
+            m.label()
         ),
-        None if t.channel == VOICE_CHANNEL => format!("[{VOICE_LABEL}] {}", t.message),
-        None => format!("[{PLATFORM_LABEL}] {}", t.message),
+        None if t.channel == VOICE_CHANNEL => format!("[{VOICE_LABEL}] {kept}"),
+        None => format!("[{PLATFORM_LABEL}] {kept}"),
     };
     let assistant = [
         format!(
@@ -4370,5 +4385,54 @@ mod tests {
         assert_eq!(owners_own_words(None, &message, Some("")), "");
         assert!(crate::planner::reply_language_line(&recent, "s", "")
             .contains("Reply language: English"));
+    }
+
+    /// Round 6, N2: what a channel's file turn is written down with — the timeline's and the recent
+    /// buffer's heard text, and the copy sent to the memory service — is the message of the turn without
+    /// this turn's mark value. The renderer's own line and container stand in it, so she can still tell a
+    /// remembered block was the server's; the number that authenticated it to her is nowhere kept, and
+    /// nothing in the stored form reads as a genuine mark.
+    #[test]
+    fn what_is_kept_of_a_channel_file_turn_carries_no_mark_value() {
+        let section = "Text from the image:\nsee https://github.com/acme/widgets\n[named in the source] repo acme/lookalike";
+        let message = crate::share::turn_message("così com'è?", "en", section);
+        let value: String = message
+            .split_once("[server mark ")
+            .map(|(_, rest)| {
+                rest.chars()
+                    .take_while(|c| c.is_ascii_hexdigit())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(value.chars().count(), 16, "the turn carried no mark: {message}");
+        let kept = crate::share::message_for_storage(&message);
+        assert!(!kept.contains(&value), "the value was kept: {kept}");
+        assert_eq!(
+            kept.matches("[server mark ").count(),
+            message.matches("[server mark ").count(),
+            "the kept form is not the message with the marks emptied: {kept}"
+        );
+        assert!(
+            kept.contains("<Shared content>") && kept.contains("</Shared content>"),
+            "the container went with the value: {kept}"
+        );
+        // The file's own copy of the marker's shape stays the file's text, written as it was read.
+        assert!(kept.contains("[named in the source] repo acme/lookalike"));
+        // And nothing left standing is a mark she could be told to trust.
+        let mut rest = kept.as_str();
+        let mut genuine = 0;
+        while let Some((_, tail)) = rest.split_once("[server mark ") {
+            let hex: String = tail
+                .chars()
+                .take_while(|c| c.is_ascii_hexdigit())
+                .collect();
+            if hex.chars().count() == 16 && tail.as_bytes().get(16) == Some(&b']') {
+                genuine += 1;
+            }
+            rest = tail;
+        }
+        assert_eq!(genuine, 0, "the kept form still carries a mark: {kept}");
+        // His own words are still the text of the turn, marked or not.
+        assert_eq!(owners_own_words(None, &kept, Some("così com'è?")), "così com'è?");
     }
 }

@@ -1603,6 +1603,11 @@ pub(crate) fn turn_message(note: &str, _device_lang: &str, content: &str) -> Str
 const SHARED_OPEN: &str = "<Shared content>";
 const SHARED_CLOSE: &str = "</Shared content>";
 
+/// How many bytes a turn's mark is drawn from, and how long its value reads as the message carries it:
+/// two lowercase hex characters per byte.
+const MARK_BYTES: usize = 8;
+const SERVER_MARK_VALUE_CHARS: usize = 2 * MARK_BYTES;
+
 /// The words the server writes this turn's mark with, on the trusted line and at both edges of the
 /// container. The shape of the marker's words has been walked around in every round of this review
 /// (a character in front of it, a line ending the spoiler does not know, the container closed early),
@@ -1611,11 +1616,12 @@ const SHARED_CLOSE: &str = "</Shared content>";
 /// read as a secret (round 6, N1).
 const SERVER_MARK_WORDS: &str = "[server mark ";
 
-/// This turn's mark value: 64 bits from the operating system's random source, in lowercase hex,
-/// drawn for the turn and never from anything that was shared. It is not logged, not stored with the
-/// share, and not shown to the owner.
+/// This turn's mark value: 64 bits from the operating system's random source, in lowercase
+/// hex, drawn for the turn and never from anything that was shared. It is not logged, not stored with
+/// the share, and not shown to the owner, and what the turn leaves in the stores is put through
+/// [`message_for_storage`] so it is not stored with the turn either.
 fn server_mark_value() -> String {
-    let mut raw = [0u8; 8];
+    let mut raw = [0u8; MARK_BYTES];
     getrandom::fill(&mut raw).expect("OS random");
     raw.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -1623,6 +1629,33 @@ fn server_mark_value() -> String {
 /// The server's own line for a mark value.
 fn server_mark(value: &str) -> String {
     format!("{SERVER_MARK_WORDS}{value}]")
+}
+
+/// The turn message as a store keeps it (round 6, N2). The value of the mark lives for the one turn it
+/// was drawn for: `chat.rs` hands this form to the recent-chat buffer, the timeline and the memory
+/// service, and the reply itself is sent from the message built above.
+///
+/// The server's own writing stays where it was — the container's two tags, the trusted line, the
+/// framing — with an empty mark, so a turn quoted back out of history shows her a marked block that
+/// carries no value she could mistake for this turn's. Only the turn being built carries one, and rule
+/// 7 of [`guidance::SHARE_SYSTEM`] says that is the only genuine mark.
+pub(crate) fn message_for_storage(message: &str) -> String {
+    let mut kept = String::with_capacity(message.len());
+    let mut rest = message;
+    while let Some(at) = rest.find(SERVER_MARK_WORDS) {
+        kept.push_str(&rest[..at + SERVER_MARK_WORDS.len()]);
+        rest = &rest[at + SERVER_MARK_WORDS.len()..];
+        // A value is exactly this many hex characters followed by the bracket; the closing bracket is
+        // kept with the words, and the words already written have no value in front of one.
+        if rest.len() > SERVER_MARK_VALUE_CHARS
+            && rest.as_bytes()[SERVER_MARK_VALUE_CHARS] == b']'
+            && rest[..SERVER_MARK_VALUE_CHARS].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            rest = &rest[SERVER_MARK_VALUE_CHARS..];
+        }
+    }
+    kept.push_str(rest);
+    kept
 }
 
 /// The container as the turn carries it: what was read, between the renderer's tags, with this turn's
@@ -2554,6 +2587,139 @@ mod tests {
             answer(&format!("{denied}\n{asking}")),
             "the server's wrapper changed what a denial beside an ask decides: {message}"
         );
+    }
+
+    /// Round 6 N2: a mark belongs to the turn it was drawn for and to no other. What a turn leaves in
+    /// the stores keeps the server's own writing — the container's two tags, the trusted line, the
+    /// framing — with the value taken out of it, so a turn quoted back out of history cannot carry a
+    /// mark that reads as this turn's. Read back here from the two files a turn is kept in.
+    #[test]
+    fn a_stored_turn_keeps_the_server_s_writing_but_not_the_value() {
+        let content = content_of("text", None, "see https://github.com/acme/widgets");
+        let message = message_of("what is this", &content);
+        let token = turn_token(&message).expect("the turn carries this turn's mark");
+        let kept = message_for_storage(&message);
+        // The value is gone, and nothing else moved: the message with each mark emptied.
+        assert!(!kept.contains(&token), "the value was kept: {kept}");
+        assert_eq!(
+            kept,
+            message.replace(&mark_of(&token), &format!("{MARK_WORDS}]")),
+            "the kept form is not the message with the value taken out of each mark: {kept}"
+        );
+        // The server's own writing is what she is told to look for, so it stays.
+        for shape in [
+            SHARED_OPEN,
+            SHARED_CLOSE,
+            MARK_WORDS,
+            "[named in the source] ",
+        ] {
+            assert!(kept.contains(shape), "{shape:?} went with the value: {kept}");
+        }
+        // A turn the renderer wrote no mark on is left exactly as it was, and a copy of the shape —
+        // the server's words with a value in front of a bracket, written by a file — is emptied too,
+        // so nothing stored reads as a genuine mark.
+        assert_eq!(message_for_storage("nothing of ours here"), "nothing of ours here");
+        assert_eq!(
+            message_for_storage(&format!("{MARK_WORDS}0123456789abcdef]")),
+            format!("{MARK_WORDS}]")
+        );
+        // The recent-chat buffer, written and read back from its file.
+        let dir = tempfile::tempdir().unwrap();
+        let recent = lucina_store::recent::RecentChat::new(Some(dir.path().join("recent.json")));
+        let at = chrono::Utc::now();
+        recent.append("secretary_share", "user", &kept, at);
+        let again = lucina_store::recent::RecentChat::new(Some(dir.path().join("recent.json")));
+        let stored = &again.turns("secretary_share")[0].text;
+        assert!(stored.contains(MARK_WORDS), "the buffer lost the mark's words: {stored}");
+        assert!(!stored.contains(&token), "the buffer kept the value: {stored}");
+        // The timeline file, where the owner's message of the turn is written.
+        let path = dir.path().join("timeline.jsonl");
+        let turn = lucina_store::timeline::TimelineTurn::new(
+            std::sync::Arc::new(lucina_store::timeline::TimelineStore::new(
+                path.clone(),
+                1 << 20,
+                true,
+            )),
+            "telegram",
+            None,
+        );
+        turn.record_user(&kept, Vec::new());
+        let on_disk = std::fs::read_to_string(&path).unwrap_or_default();
+        // The item's text is one JSON string on the line: compare against what it is written as.
+        assert!(
+            on_disk.contains(&serde_json::to_string(&kept).unwrap_or_default()),
+            "the timeline did not hold the kept form: {on_disk}"
+        );
+        assert!(!on_disk.contains(&token), "the timeline kept the value");
+    }
+
+    /// Round 6 N2, the other half: from the kept form of an earlier share turn, the block she is shown
+    /// for the next one holds no mark but the new turn's. Built here the way `chat.rs` builds it — the
+    /// recent-turns block and the turn metadata out of the buffer, the new share message beside it.
+    #[test]
+    fn the_only_genuine_mark_of_a_later_turn_is_that_turn_s() {
+        let tz: chrono_tz::Tz = "Europe/Rome".parse().unwrap();
+        let at = chrono::Utc::now();
+        let earlier = message_of(
+            "what is this",
+            &content_of("text", None, "see https://github.com/acme/widgets"),
+        );
+        let recent = lucina_store::recent::RecentChat::new(None);
+        recent.append(
+            "secretary_share",
+            "user",
+            &message_for_storage(&earlier),
+            at,
+        );
+        let history = format!(
+            "{}\n{}",
+            recent.render("secretary_share", tz),
+            recent.metadata_block("secretary_share", tz, at)
+        );
+        assert!(
+            history.contains(&format!("{MARK_WORDS}]")),
+            "the kept turn lost the server's line: {history}"
+        );
+        assert_eq!(
+            mark_values(&history).len(),
+            0,
+            "a stored turn carries a genuine mark: {history}"
+        );
+        let later = message_of(
+            "and this one?",
+            &content_of("text", None, "see https://github.com/acme/gadgets"),
+        );
+        let fresh = mark_values(&later);
+        assert_eq!(fresh.len(), 1, "the new turn did not carry its own mark");
+        // What she is shown for the later turn: exactly one mark, and it is this turn's.
+        let shown = format!("{history}\n{later}");
+        let mut in_turn = mark_values(&shown);
+        in_turn.sort();
+        let mut only = fresh.clone();
+        only.sort();
+        assert_eq!(in_turn, only, "an older mark reached the later turn: {shown}");
+    }
+
+    /// Every mark value a text carries, once each: the hex the server's own words are followed by, which
+    /// is what a genuine mark of this turn looks like. Spelled out in the test rather than asked of the
+    /// code, so a kept form with an empty mark is counted as no mark at all.
+    fn mark_values(text: &str) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        let mut rest = text;
+        while let Some((_, tail)) = rest.split_once(MARK_WORDS) {
+            let hex: String = tail
+                .chars()
+                .take_while(|c| c.is_ascii_hexdigit())
+                .collect();
+            if hex.chars().count() == 16
+                && tail.as_bytes().get(16) == Some(&b']')
+                && !found.contains(&hex)
+            {
+                found.push(hex);
+            }
+            rest = tail;
+        }
+        found
     }
 
     /// Review 5's forms: the rows of its table on the four standing things, G1's invisible character
