@@ -1,7 +1,9 @@
 import { Route } from "@solidjs/router";
 import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { playQueue } from "../state/media";
+import type { MediaItem } from "../api/player";
+import { resetScreens } from "../api/screens";
+import { media, playQueue } from "../state/media";
 import { stubFetch } from "../test/fetch";
 import { renderAt } from "../test/router";
 import { stubWide } from "../test/wide";
@@ -156,5 +158,200 @@ describe("Films desktop", () => {
     const dansk = screen.getByRole("region", { name: "Dansk film" });
     expect(within(dansk).getByRole("button", { name: /^Biler/ })).toBeInTheDocument();
     expect(document.querySelector(".films-row")).toBeNull();
+  });
+});
+
+// "in the film app or in the gallery I should have the button to play them on TV" (owner, TC-C049). The gateway's
+// screen routes are faked here; the button only appears where a screen could play the film.
+
+const LIVING = { id: "plug_chromecast", name: "Living Room TV", icon: null, plays: ["video", "photo"], online: true };
+const KITCHEN = { id: "plug_kitchen", name: "Kitchen", icon: null, plays: ["video"], online: false };
+const BEDROOM = { id: "plug_bedroom", name: "Bedroom TV", icon: null, plays: ["video"], online: true };
+
+/** `answer` is what a press gets back, with its contract status. `gone` is what the list reads as from the second
+ *  read on: a press the gateway answers `not_a_screen` reads it again, and the screen it lost is not in it. */
+function serveCast(screens: unknown[], answer: { status?: number; body?: unknown } = { body: { ok: true, state: "playing", item: "itm_cars" } }, gone: unknown[] = screens) {
+  let reads = 0;
+  return stubFetch((call) => {
+    if (call.url === "/v1/media/albums?scope=films") return { body: { ok: true, albums: ALBUMS } };
+    if (call.url.startsWith("/v1/media/items")) {
+      const album = new URLSearchParams(call.url.split("?")[1]).get("album") ?? "";
+      return { body: { ok: true, items: FILMS[album] ?? [], next_cursor: null } };
+    }
+    if (call.url.startsWith("/v1/media/progress")) return { body: { ok: true, entries: [], acks: [] } };
+    if (call.url === "/v1/screens") { reads++; return { body: { screens: reads === 1 ? screens : gone } }; }
+    if (call.url.startsWith("/v1/screens/")) return answer;
+    return { status: 404, body: {} };
+  });
+}
+
+/** The film's card once the screens are known: the button appears only after the list arrives. */
+async function castButtonIn(album: string, film: RegExp) {
+  const region = await screen.findByRole("region", { name: new RegExp(`^${album}`) });
+  const card = (await within(region).findByRole("button", { name: film })).closest(".film-card") as HTMLElement;
+  return within(card).findByRole("button", { name: /Play on TV/ });
+}
+
+/** The queue, the film routes and the screens: the player of this page loads what it is handed, so its own `/play`
+ *  answer is served too. */
+function serveQueue(screens: unknown[], answer: { status?: number; body?: unknown } = { body: { ok: true, state: "playing", item: "itm_up" } }) {
+  return stubFetch((call) => {
+    if (call.url === "/v1/media/albums?scope=films") return { body: { ok: true, albums: ALBUMS } };
+    if (call.url.startsWith("/v1/media/items") && call.url.endsWith("/play")) {
+      const id = decodeURIComponent(call.url.split("/")[4] ?? "");
+      return { body: { ok: true, id, kind: "video", title: id, mode: "direct", url: `/v1/media/f/1/${id}/file`, file_url: `/v1/media/f/1/${id}/file`, hls_url: null, poster_url: null, duration_ms: 5_400_000, subtitles: [], bitmap_subtitles: 0, expires_at: 0, progress: null, resume_ms: 0 } };
+    }
+    if (call.url.startsWith("/v1/media/items")) {
+      const album = new URLSearchParams(call.url.split("?")[1]).get("album") ?? "";
+      return { body: { ok: true, items: FILMS[album] ?? [], next_cursor: null } };
+    }
+    if (call.url.startsWith("/v1/media/progress")) return { body: { ok: true, entries: [], acks: [] } };
+    if (call.url === "/v1/screens") return { body: { screens } };
+    if (call.url.startsWith("/v1/screens/")) return answer;
+    return { status: 404, body: {} };
+  });
+}
+
+/** The queue another page filled — `/drive` and `/media/library` play through the same player. */
+const FOREIGN: MediaItem = { id: "itm_dji_clip", kind: "video", title: "DJI clip", duration_ms: 240_000 };
+const UP: MediaItem = { id: "itm_up", kind: "video", title: "Up - Dansk dub + Dansk subs", duration_ms: 5_400_000 };
+
+/** The queue of the app, from the real module: `playQueue` is mocked for this file's card clicks. */
+async function queueForReal(...items: MediaItem[]) {
+  const { playQueue: queue } = await vi.importActual<typeof import("../state/media")>("../state/media");
+  void queue(items, 0);
+  await waitFor(() => expect(media.current()?.id).toBe(items[0]?.id));
+}
+
+describe("Films · Play on TV", () => {
+  beforeEach(() => resetScreens());
+  afterEach(() => {
+    media.setOpen(false);
+    resetScreens();
+  });
+
+  it("shows nothing while no screen can play a film", async () => {
+    const calls = serveCast([]);
+    renderFilms();
+    await screen.findByRole("region", { name: /^Dansk film/ });
+    // The empty answer came from the gateway: the app asked it and got nothing to show, rather than settling for a
+    // read the page above had failed.
+    await waitFor(() => expect(calls.some((c) => c.url === "/v1/screens")).toBe(true));
+    expect(screen.queryByRole("button", { name: /Play on TV/ })).toBeNull();
+  });
+
+  it("plays at once on the only screen, by id, with its album", async () => {
+    const calls = serveCast([LIVING]);
+    renderFilms();
+    fireEvent.click(await castButtonIn("Dansk film", /^Biler/));
+    await waitFor(() => expect(calls.some((c) => c.url.startsWith("/v1/screens/"))).toBe(true));
+    const play = calls.find((c) => c.url.startsWith("/v1/screens/"))!;
+    expect(play.url).toBe("/v1/screens/plug_chromecast/play");
+    expect(play.body).toEqual({ kind: "video", item: "itm_cars", scope: "films", album: "alb_dansk" });
+    expect(await screen.findByText("Playing on Living Room TV.")).toBeInTheDocument();
+  });
+
+  it("asks which screen when there are several, and will not pick a sleeping one", async () => {
+    serveCast([LIVING, KITCHEN]);
+    renderFilms();
+    const button = await castButtonIn("Dansk film", /^Biler/);
+    expect(button).toHaveAttribute("aria-haspopup", "menu");
+    fireEvent.click(button);
+    const menu = await screen.findByRole("menu", { name: "Choose a screen" });
+    expect(within(menu).getByRole("menuitem", { name: "Living Room TV" })).not.toBeDisabled();
+    const asleep = within(menu).getByRole("menuitem", { name: "Kitchen · Offline" });
+    expect(asleep).toBeDisabled();
+    fireEvent.click(asleep);
+    expect(screen.queryByText("Playing on Kitchen.")).toBeNull();
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Living Room TV" }));
+    expect(await screen.findByText("Playing on Living Room TV.")).toBeInTheDocument();
+  });
+
+  // One line per answer of the contract (PLAY-ON-TV-CONTRACT.md), never the raw error.
+  for (const [answer, line] of [
+    [{ body: { ok: true, state: "opening", item: "itm_cars" } }, "Opening on Living Room TV."],
+    [{ status: 502, body: { ok: false, error: "screen_unreachable", message: "connection refused" } }, "The screen did not answer."],
+    [{ status: 415, body: { ok: false, error: "unsupported", message: "no such codec" } }, "It can't play this."],
+    [{ status: 409, body: { ok: false, error: "busy", message: "a call is on screen" } }, "The screen is busy."],
+    [{ status: 404, body: { ok: false, error: "not_found", message: "no such item" } }, "The screen can't find it."],
+    [{ status: 400, body: { ok: false, error: "bad_request", message: "kind must be video or photo" } }, "The screen did not take that."],
+  ] as const) {
+    it(`says "${line}" when the screen answers that`, async () => {
+      serveCast([LIVING], answer);
+      renderFilms();
+      fireEvent.click(await castButtonIn("Dansk film", /^Biler/));
+      expect(await screen.findByText(line)).toBeInTheDocument();
+    });
+  }
+
+  // A bare gateway 404 ("that id is not a screen") is not the screen's own "the film is not there" (finding 6).
+  it("says the screen did not answer for the gateway's unnamed 404, not that the film is missing", async () => {
+    serveCast([LIVING], { status: 404, body: { ok: false, message: "Not found." } });
+    renderFilms();
+    fireEvent.click(await castButtonIn("Dansk film", /^Biler/));
+    expect(await screen.findByText("The screen did not answer.")).toBeInTheDocument();
+    expect(screen.queryByText("The screen can't find it.")).toBeNull();
+  });
+
+  // A 200 whose body says it failed is a failure, never announced as success (finding 7).
+  it("reads a 200 that says it failed as a failure, and never announces success", async () => {
+    serveCast([LIVING], { body: { ok: false, error: "busy", message: "a call is on screen" } });
+    renderFilms();
+    fireEvent.click(await castButtonIn("Dansk film", /^Biler/));
+    expect(await screen.findByText("The screen is busy.")).toBeInTheDocument();
+    expect(screen.queryByText("Playing on Living Room TV.")).toBeNull();
+  });
+
+  // Every row of the list carries its own television icon; a node shared by all rows shows on only the last (finding 1).
+  it("gives every row of the screen list its own icon", async () => {
+    serveCast([LIVING, BEDROOM]);
+    renderFilms();
+    fireEvent.click(await castButtonIn("Dansk film", /^Biler/));
+    const menu = await screen.findByRole("menu", { name: "Choose a screen" });
+    const rows = within(menu).getAllByRole("menuitem");
+    expect(rows).toHaveLength(2);
+    for (const row of rows) expect(row.querySelector(".cm-icon svg")).not.toBeNull();
+  });
+
+  // The refresh that drops a screen the gateway no longer knows must not drop the line that answers the press: one
+  // screen in the house, and the answer outlives the button it came from (finding 1).
+  it("keeps answering the press after the press took the screen's row away", async () => {
+    const calls = serveCast([LIVING], { status: 404, body: { ok: false, error: "not_a_screen", message: "no such plugin" } }, []);
+    renderFilms();
+    fireEvent.click(await castButtonIn("Dansk film", /^Biler/));
+    // The list came back without the plugin: the card has nothing left to press.
+    await waitFor(() => expect(screen.queryByRole("button", { name: /Play on TV/ })).toBeNull());
+    expect(calls.filter((c) => c.url === "/v1/screens")).toHaveLength(2);
+    expect(screen.getByText("The screen did not answer.")).toBeInTheDocument();
+  });
+
+  // The Films page's player is the app's player, and the queue is the app's: a Drive file or a phone backup playing
+  // here is not a film. The library comes from the item, so a video this page's folders do not hold gets no button —
+  // one that named `films` for it answered "The screen can't find it." for a file that exists (finding M1).
+  it("shows the player no button for a video the film folders do not hold", async () => {
+    const calls = serveQueue([LIVING]);
+    renderFilms();
+    await queueForReal(FOREIGN);
+    // A screen awake for a video is known by now: the page's own cards have their buttons.
+    await castButtonIn("Dansk film", /^Biler/);
+    fireEvent.click(screen.getByRole("button", { name: "Open player" }));
+    const player = await screen.findByRole("dialog", { name: FOREIGN.title });
+    expect(within(player).queryByRole("button", { name: /Play on TV/ })).toBeNull();
+    expect(calls.some((c) => c.url.startsWith("/v1/screens/"))).toBe(false);
+  });
+
+  // …and a film of this page's library keeps its button however the owner queued it, with the folder id the cards send.
+  it("sends the player the film's own library, however it was queued", async () => {
+    const calls = serveQueue([LIVING]);
+    renderFilms();
+    await queueForReal(UP);
+    fireEvent.click(screen.getByRole("button", { name: "Open player" }));
+    const player = await screen.findByRole("dialog", { name: UP.title });
+    fireEvent.click(await within(player).findByRole("button", { name: /Play on TV/ }));
+    await waitFor(() => expect(calls.some((c) => c.url === "/v1/screens/plug_chromecast/play")).toBe(true));
+    expect(calls.find((c) => c.url === "/v1/screens/plug_chromecast/play")!.body).toEqual({
+      kind: "video", item: "itm_up", scope: "films", album: "alb_dansk",
+    });
+    expect(await within(player).findByText("Playing on Living Room TV.")).toBeInTheDocument();
   });
 });
