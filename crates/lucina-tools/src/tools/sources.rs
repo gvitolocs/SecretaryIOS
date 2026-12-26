@@ -1285,6 +1285,7 @@ fn licence_name(v: &Value, spdx: &str) -> Option<String> {
 /// remote host returned.
 fn fit(value: Value, budget: usize) -> Value {
     let mut value = value;
+    let mut shed: Vec<(String, usize)> = Vec::new();
     loop {
         let size = serialized_len(&value);
         if size <= budget {
@@ -1293,16 +1294,49 @@ fn fit(value: Value, budget: usize) -> Value {
         let over = size - budget;
         // Lists first: a truncated list is still the same answer, a truncated
         // body is not. Provenance is never what gets shed to pay for prose.
-        if halve_longest_list(&mut value, budget) || trim_longest_text(&mut value, over) {
+        if halve_longest_list(&mut value, budget, &mut shed)
+            || trim_longest_text(&mut value, over)
+        {
             // Written here, not after the loop: the mark of a cut answer is part of
             // the answer, so it has to be inside the budget that is measured, not
             // sixteen characters past it.
             value["partial"] = json!(true);
+            told(&mut value, &shed);
             continue;
         }
         return guarded(value, budget);
     }
     value
+}
+
+/// What the list rung did, said in the answer's own note: which list it cut and how long
+/// that list was when the answer wrote it. One sentence per list, however many times the
+/// ladder halved it, and the number is the longest of them — the length before the first
+/// cut, which is the one a caller needs to know it is missing. `note` is a
+/// [`PROVENANCE_KEYS`] name, so the answer cannot shed this to pay for itself.
+fn told(v: &mut Value, shed: &[(String, usize)]) {
+    for key in shed
+        .iter()
+        .map(|(k, _)| k)
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        let mark = format!("the `{key}` list is the head of");
+        let note = v["note"].as_str().unwrap_or_default().to_owned();
+        if note.contains(&mark) {
+            continue;
+        }
+        let n = shed
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, n)| *n)
+            .max()
+            .unwrap_or(0);
+        v["note"] = json!(if note.is_empty() {
+            format!("{mark} {n}")
+        } else {
+            format!("{note}; {mark} {n}")
+        });
+    }
 }
 
 /// The answer that always fits: the run's own verdict, the provenance of up to
@@ -1373,11 +1407,11 @@ fn guarded(v: Value, budget: usize) -> Value {
         json!("too large to send: the bodies and lists are left out, retry with a smaller `limit`"),
     );
     out.insert("partial".to_owned(), json!(true));
-    // The verdict stays a verdict: what the tool already counted survives.
+    // The verdict stays a verdict: what the tool already counted survives — but only the
+    // counts of what the host has. A fallback carries no list at all, so a number saying
+    // how much of one this answer shows would be finding 2's contradiction at its widest.
     for k in [
         "tag_count",
-        "tags_shown",
-        "entry_count",
         "file_count",
         "has_gguf",
         "truncated",
@@ -1523,12 +1557,12 @@ fn trim_at(v: &mut Value, target: usize, amount: usize, root: bool) -> bool {
 /// character budget, used only to ask whether halving a list would free anything;
 /// what the halved list keeps is counted in elements ([`MIN_LIST_ITEMS`]), because
 /// that is what the length of a list is.
-fn halve_longest_list(v: &mut Value, budget: usize) -> bool {
+fn halve_longest_list(v: &mut Value, budget: usize, shed: &mut Vec<(String, usize)>) -> bool {
     let target = longest_list(v, budget);
     if target < 2 {
         return false;
     }
-    halve_at(v, target, MIN_LIST_ITEMS)
+    halve_at(v, target, MIN_LIST_ITEMS, shed)
 }
 
 fn longest_list(v: &Value, budget: usize) -> usize {
@@ -1561,7 +1595,10 @@ fn longest_list(v: &Value, budget: usize) -> usize {
 
 /// Truncate to half the first array holding `target` elements, never below
 /// `min_items` — both counted in elements, not in characters.
-fn halve_at(v: &mut Value, target: usize, min_items: usize) -> bool {
+///
+/// `shed` collects what the cut was, for [`told`]: a list is described by numbers this
+/// file wrote before `fit` ran, so the rung that shortens the list rewrites them with it.
+fn halve_at(v: &mut Value, target: usize, min_items: usize, shed: &mut Vec<(String, usize)>) -> bool {
     match v {
         Value::Array(a) => {
             if a.len() == target {
@@ -1572,12 +1609,51 @@ fn halve_at(v: &mut Value, target: usize, min_items: usize) -> bool {
                 a.truncate(keep);
                 return true;
             }
-            a.iter_mut().any(|x| halve_at(x, target, min_items))
+            a.iter_mut().any(|x| halve_at(x, target, min_items, shed))
         }
-        Value::Object(m) => m
-            .values_mut()
-            .any(|x| halve_at(x, target, min_items)),
+        // The key is needed here and nowhere else: a list is cut, and the object it is
+        // in is the only place its own counts can be found.
+        Value::Object(m) => {
+            let mut cut = None;
+            let mut did = false;
+            for (k, x) in m.iter_mut() {
+                let was = x.as_array().filter(|a| a.len() == target).map(|a| a.len());
+                if halve_at(x, target, min_items, shed) {
+                    did = true;
+                    if let Some(n) = was {
+                        cut = Some((k.clone(), n));
+                    }
+                    break;
+                }
+            }
+            if let Some((k, n)) = cut {
+                let kept = m.get(&k).and_then(Value::as_array).map_or(0, |a| a.len());
+                retold_counts(m, &k, kept);
+                shed.push((k, n));
+            }
+            did
+        }
         _ => false,
+    }
+}
+
+/// The sibling names under which an object counts the list held under `key`, beyond the
+/// `{key}_shown` this file writes for most of them. Only counts of what the answer
+/// *shows*: `tag_count`, `file_count` and `section_count` are counts of what the host has,
+/// and a list this tool cut leaves those true.
+const LIST_COUNT_NAMES: &[(&str, &str)] = &[("entries", "entry_count")];
+
+fn retold_counts(m: &mut serde_json::Map<String, Value>, key: &str, kept: usize) {
+    let shown = format!("{key}_shown");
+    for name in std::iter::once(shown.as_str()).chain(
+        LIST_COUNT_NAMES
+            .iter()
+            .filter(|(l, _)| *l == key)
+            .map(|(_, c)| *c),
+    ) {
+        if m.contains_key(name) {
+            m.insert(name.to_owned(), json!(kept));
+        }
     }
 }
 
@@ -3442,6 +3518,119 @@ mod tests {
             }
             assert!(rows > 0, "{shape} is in no row of REMOTE_FIELD_BOUNDS");
         }
+    }
+
+    #[tokio::test]
+    async fn a_cut_list_leaves_no_count_that_contradicts_it() {
+        // Finding 2: the list rung knows only about arrays, and every number beside a
+        // list is written when the answer is built — before `fit` runs. The reviewer's
+        // input is an ordinary search for seven popular models: legal-shaped hub data,
+        // nothing hostile in it, and each hit carrying as many tags as this tool may
+        // show. The answer cannot fit, so the rung halves the lists, and it used to
+        // leave every hit saying `tags_shown: 10` above the five tags (then three) it
+        // had just been cut down to.
+        let srv = MockServer::start().await;
+        let base = srv.uri().to_owned();
+        Mock::given(method("GET"))
+            .and(path("/api/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!(
+                (0..7)
+                    .map(|i| json!({"id": format!("acme/m{i}")}))
+                    .collect::<Vec<_>>()
+            )))
+            .mount(&srv)
+            .await;
+        for i in 0..7 {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/models/acme/m{i}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "id": format!("acme/m{i}"),
+                    "tags": (0..64)
+                        .map(|t| format!("{}{t}", "t".repeat(MAX_LIST_ITEM - 3)))
+                        .collect::<Vec<_>>(),
+                    "siblings": [],
+                })))
+                .mount(&srv)
+                .await;
+        }
+        let t = tool(&base);
+        budget_reset();
+        let out = t
+            .call(json!({"what": "model", "query": "acme", "limit": 7}), &held())
+            .await
+            .unwrap();
+        assert_bounded_whole_and_marked(&out, "a cut model list");
+        assert_eq!(
+            out["partial"],
+            json!(true),
+            "seven full tag lists cannot fit: {out}"
+        );
+        let hits = out["hits"].as_array().unwrap();
+        assert!(hits.len() > 1, "the cut is per hit, not the answer: {out}");
+        for (i, h) in hits.iter().enumerate() {
+            let shown = h["tags_shown"].as_u64();
+            assert_eq!(
+                shown,
+                Some(h["tags"].as_array().unwrap().len() as u64),
+                "hit {i}: the answer counts a list it does not show: {h}"
+            );
+        }
+        assert!(
+            hits.iter()
+                .any(|h| h["tags"].as_array().unwrap().len() < MAX_TAGS),
+            "the list rung is what made this answer fit: {out}"
+        );
+        // A count of what the *host* has says nothing about what this answer shows, so
+        // cutting the list leaves it true.
+        assert_eq!(out["hits"][0]["tag_count"], json!(64), "{out}");
+        // And the answer says which list it cut, and how long that list was when it
+        // wrote it: the number the note names is the one before the first halving, and
+        // it is named once however many times the ladder went round.
+        let note = out["note"].as_str().unwrap_or_default();
+        assert_eq!(
+            note.matches("is the head of").count(),
+            1,
+            "one list is named once: {note}"
+        );
+        assert!(
+            note.contains(&format!("the `tags` list is the head of {MAX_TAGS}")),
+            "the cut names no list, or not the length it had: {note}"
+        );
+    }
+
+    #[test]
+    fn a_cut_list_renames_the_count_that_follows_it() {
+        // Finding 2, the other name for the same field. A directory listing is the one
+        // shape whose count does not follow its list's name (`entries` / `entry_count`),
+        // and it is not large enough to reach the rung on its own, so the rung is driven
+        // here: 40 entries of 60 characters, over a budget of 2 000.
+        let out = fit(
+            json!({
+                "read": "file",
+                "dir": "docs",
+                "entries": (0..40)
+                    .map(|i| json!({"name": format!("{}{i}", "n".repeat(60))}))
+                    .collect::<Vec<_>>(),
+                "entry_count": 40,
+                "note": "40 entries, by name",
+            }),
+            2_000,
+        );
+        assert_eq!(out["partial"], json!(true), "{out}");
+        let kept = out["entries"].as_array().unwrap().len();
+        assert!(kept < 40, "the list rung fired: {out}");
+        assert_eq!(
+            out["entry_count"],
+            json!(kept),
+            "the count of a list moves with the list: {out}"
+        );
+        assert!(
+            out["note"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("the `entries` list is the head of 40"),
+            "and the answer says so: {out}"
+        );
     }
 
     #[tokio::test]
