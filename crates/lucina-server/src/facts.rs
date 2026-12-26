@@ -203,6 +203,11 @@ async fn refresh_from(
             .map(str::to_owned)
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("gateway-{i}"));
+        // The name is the owner's text and unbounded, and it goes into every `warn!` field and every
+        // line of the report below: forty-eight characters is what they carry, the same cut a section
+        // key of the sheet takes (`house.rs`, N10). This bounds no rewrite — the byte surgery matches
+        // the entry by its index, never by this name — so a long id costs only its tail.
+        let id: String = id.chars().take(48).collect();
         let base = match gw.get("base_url").and_then(Value::as_str) {
             Some(b) if !b.trim().is_empty() => b.trim().to_owned(),
             _ => {
@@ -1279,6 +1284,52 @@ mod tests {
                 "an unclear refusal: {why}"
             );
         }
+        assert_eq!(std::fs::read(dir.path().join(FACTS_FILE)).unwrap(), raw);
+    }
+
+    /// N10, review 4 F4: a gateway's `id` is the owner's text with nothing bounding it, and it is
+    /// what the `warn!` field and `report.failed` carry. The reviewer's input, one entry named in
+    /// two hundred KiB of text: the report gets the name's first forty-eight characters on both
+    /// refusal paths and none of the rest, while the file keeps every byte he wrote.
+    #[tokio::test]
+    async fn refresh_names_a_gateway_id_in_forty_eight_characters() {
+        let head = "gateway-that-never-ends-0123456789-abcdefghijklm";
+        assert_eq!(head.chars().count(), 48, "{head}");
+        let tail = "-and-the-rest-of-a-name-nobody-can-sanity-check";
+        let long_id = format!("{head}{}{tail}", "x".repeat(200 * 1024));
+        let dir = tempfile::tempdir().unwrap();
+        let raw = serde_json::to_vec(&serde_json::json!({
+            "gateways": [
+                // refused before a socket opens: this is not this machine
+                {"id": &long_id, "base_url": "http://gateway.invalid:9/v1/models",
+                 "models": [{"id": "keep"}]},
+                // asked and never answered: a loopback port nothing listens on
+                {"id": &long_id, "base_url": "http://127.0.0.1:1/v1/models",
+                 "models": [{"id": "keep"}]}
+            ]
+        }))
+        .unwrap();
+        std::fs::write(dir.path().join(FACTS_FILE), &raw).unwrap();
+
+        let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET)
+            .await
+            .unwrap();
+        assert!(report.updated.is_empty(), "{:?}", report.updated);
+        assert_eq!(report.failed.len(), 2, "{:?}", report.failed);
+        for why in &report.failed {
+            assert!(why.contains(head), "the name was cut short of forty-eight: {why}");
+            assert!(!why.contains(tail), "the rest of the name reached the report: {why}");
+        }
+        // And the whole report, which P5 logs or renders, holds no run of the padding either: the
+        // bound is on the channel out of the file, not on one message.
+        let printed = format!("{report:?}");
+        assert!(!printed.contains(&"x".repeat(64)), "an unbounded id reached the report");
+        assert!(
+            printed.chars().count() < 1024,
+            "the report grew with the name it was given: {} chars",
+            printed.chars().count()
+        );
+        // The file is his own and nothing was written: the cut costs the sheet no byte.
         assert_eq!(std::fs::read(dir.path().join(FACTS_FILE)).unwrap(), raw);
     }
 
