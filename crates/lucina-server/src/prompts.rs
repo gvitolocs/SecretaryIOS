@@ -655,26 +655,11 @@ fn re(s: &str) -> regex::Regex {
 /// tier-0 on the same message.
 pub use lucina_intent::heuristics::looks_like_reminder_request;
 
-pub fn looks_like_reminder_list(text: &str) -> bool {
-    let at_time = re(r"(?i)(alle|at)\s+\d{1,2}[:.]\d{2}");
-    if re(r"(?i)\b(list|show|see|display|get)\b.{0,24}\breminders?\b").is_match(text)
-        || re(r"(?i)\b(my|the)\s+reminders?\b").is_match(text)
-        || re(r"(?i)\breminders?\s*\??\s*$").is_match(text.trim())
-    {
-        return !at_time.is_match(text);
-    }
-    if !re(r"(?i)(promemoria|reminder|ricordami|avvisami|schedule)").is_match(text) {
-        return false;
-    }
-    if re(r"(?i)(programma|agenda)").is_match(text)
-        && !re(r"(?i)(promemoria|reminder|ricordami)").is_match(text)
-    {
-        return false;
-    }
-    re(r"(?i)(ci sono|quali|lista|elenco|mostra|vedi|hai|oggi|today|futuro|future|futuri|programmati|pending|scheduled|upcoming|quanti|for the day|list|show)").is_match(text)
-        && !at_time.is_match(text)
-        && !re(r"(?i)^(?:\d{4}-\d{2}-\d{2}|\d{1,2}\s+[a-z]+\s+\d{4})\s*[—–-]").is_match(text.trim())
-}
+/// The list predicate, from the crate tier-0 routes with (TC-C044 review 3 finding 6): the copy that used
+/// to live here had no change veto, no travel veto and no reading of a list asked for beside an hour, so on
+/// `modify my reminders for today` this file called the turn complex while tier-0 refused to route it at
+/// all. It is the same question, so it is the same function.
+pub use lucina_intent::heuristics::looks_like_reminder_list;
 
 pub fn looks_like_vulnerable_support(text: &str) -> bool {
     re(r"(?i)(urge|relapse|ricaduta|ricaduto|vergogna|shame|lonely|solitudine|mi sento solo|depress|ansia|anxiety|panic|panico|porn|compulsiv|self-harm|autolesion|suicid|non ce la faccio|i can'?t cope)").is_match(text)
@@ -752,6 +737,36 @@ mod tests {
             ("ha pubblicato il post alle 13:51", false),
         ] {
             assert_eq!(looks_like_complex_request(t, ""), want, "{t}");
+        }
+    }
+
+    /// TC-C044 review 3 finding 6: the copy of the list predicate that used to live in this file had no
+    /// change veto, so `looks_like_complex_request` and tier-0 answered opposite questions on the same
+    /// message. There is one predicate now, and a message about the entries he has is neither routed by
+    /// tier-0 (`tier0.rs:313`) nor called complex here.
+    #[test]
+    fn a_turn_about_the_entries_he_has_is_read_the_same_way_twice() {
+        for t in [
+            "modify my reminders for today",
+            "modify the reminders for tomorrow",
+            "edit my reminders",
+            "change my reminders for today",
+        ] {
+            assert!(!looks_like_reminder_list(t), "{t}");
+            assert!(!looks_like_reminder_request(t), "{t}");
+            assert!(!looks_like_complex_request(t, ""), "{t}");
+        }
+        // What does ask for the list is still complex, in either language, and an hour in the question
+        // does not turn it into a request for a new entry.
+        for t in [
+            "quali promemoria ho oggi?",
+            "hvilke påmindelser har jeg?",
+            "list my reminders",
+            "can you see the reminders at 09:00 today",
+        ] {
+            assert!(looks_like_reminder_list(t), "{t}");
+            assert!(looks_like_complex_request(t, ""), "{t}");
+            assert!(!looks_like_reminder_request(t), "{t}");
         }
     }
 
