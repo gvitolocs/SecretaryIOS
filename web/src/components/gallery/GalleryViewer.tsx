@@ -421,8 +421,9 @@ function ViewerBody(props: GalleryViewerProps & { onStackPick?: (stack: Stack, i
           <TvIcon />
         </button>
         <ContextMenu request={cast.menu()} actions={cast.rows(t("screens.offline"), TvIcon)} label={t("screens.choose")} onClose={cast.close} />
-        <Show when={cast.notice()}>{(notice) => <span class="pv-count">{t(notice().key, notice().params)}</span>}</Show>
       </Show>
+      {/* Outside the guard above: a `not_a_screen` press re-reads the list, and the line must outlive the button it answers. */}
+      <Show when={cast.notice()}>{(notice) => <span class="pv-count">{t(notice().key, notice().params)}</span>}</Show>
       <Show when={!props.trash}>
         <button type="button" class="pv-btn" classList={{ "pv-btn--on": item().favorite }} aria-label={item().favorite ? t("galleryInfo.unfavorite") : t("galleryInfo.favorite")} aria-pressed={item().favorite} onClick={favorite}><HeartIcon filled={item().favorite} /></button>
         <Show when={item().kind === "photo"}><button type="button" class="pv-btn" aria-label={item().edited ? t("editor.editEdited") : t("editor.edit")} onClick={() => setEditing(true)}><EditIcon /></button></Show>

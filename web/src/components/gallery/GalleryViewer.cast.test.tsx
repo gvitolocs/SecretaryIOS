@@ -33,9 +33,12 @@ const LIVING = { id: "plug_chromecast", name: "Living Room TV", icon: null, play
 const KITCHEN = { id: "plug_kitchen", name: "Kitchen", icon: null, plays: ["video", "photo"], online: false };
 const PHONE = { id: "plug_phone", name: "Phone in the rack", icon: null, plays: ["photo"], online: true };
 
-function serveCast(screens: unknown[], answer: { status?: number; body?: unknown } = { body: { ok: true, state: "playing", item: "a" } }) {
+/** `gone` is what the list reads as from the second read on: a press the gateway answers `not_a_screen` reads it
+ *  again, and the screen it no longer knows is not in what comes back. */
+function serveCast(screens: unknown[], answer: { status?: number; body?: unknown } = { body: { ok: true, state: "playing", item: "a" } }, gone: unknown[] = screens) {
+  let reads = 0;
   return stubFetch((call) => {
-    if (call.url === "/v1/screens") return { body: { screens } };
+    if (call.url === "/v1/screens") { reads++; return { body: { screens: reads === 1 ? screens : gone } }; }
     if (call.url.startsWith("/v1/screens/")) return answer;
     return { status: 404, body: {} };
   });
@@ -148,4 +151,16 @@ describe("the viewer's Play on TV", () => {
       expect(await screen.findByText(line)).toBeInTheDocument();
     });
   }
+
+  // The refresh that drops a screen the gateway no longer knows must not drop the line that answered the press: the
+  // toolbar keeps saying what the press did after the button it came from is gone.
+  it("answers the press after the press took the screen's row away", async () => {
+    const calls = serveCast([LIVING], { status: 404, body: { ok: false, error: "not_a_screen", message: "no such plugin" } }, []);
+    open([galleryItem("a")]);
+    fireEvent.click(await castButton());
+    // The list came back without the plugin: the toolbar has nothing left to press.
+    await waitFor(() => expect(within(toolbar()).queryByRole("button", { name: /Play on TV/ })).toBeNull());
+    expect(calls.filter((c) => c.url === "/v1/screens")).toHaveLength(2);
+    expect(screen.getByText("The screen did not answer.")).toBeInTheDocument();
+  });
 });
