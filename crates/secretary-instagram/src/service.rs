@@ -2630,12 +2630,17 @@ impl Service {
         Ok(body)
     }
 
-    /// One pass of the warmer: tell what the backend said about itself, send queued notices, then
-    /// refresh the account that is due.
+    /// One pass of the warmer: ask what the backend said if this process has not heard it yet, tell
+    /// what it said about itself, send queued notices, then refresh the account that is due.
     pub async fn watch_tick(&self) -> TickOutcome {
         if !self.cfg.watch.enabled {
             return TickOutcome::Disabled;
         }
+        // A restart in the middle of an outage leaves this process remembering `ok` because it has
+        // heard nothing, and the apps read that off `GET /backend` as a banner gone. Nothing else
+        // goes and asks: the state route only re-asks a state that is already not `ok`, and a page
+        // comes only when the owner opens one. Ask the capped health here (TC-C052, N5).
+        self.up.refresh_backend_if_unheard().await;
         self.tell_owner_about_the_backend();
         self.flush_notices().await;
         if self.warmer_paused().is_some() || self.up.blocked_for().is_some() {

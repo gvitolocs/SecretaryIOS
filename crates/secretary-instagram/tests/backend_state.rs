@@ -527,6 +527,36 @@ async fn a_restart_during_an_outage_does_not_claim_a_recovery() {
     assert_eq!(svc.watch.notices().len(), 1, "the stretch is not told twice across a restart");
 }
 
+/// The other half of a restart in an outage: what the apps are *shown*. `GET /backend` answers the
+/// remembered state, and a fresh process remembers `ok` because it has heard nothing — so the banner
+/// disappears and only some page's refusal brings it back. A warmer pass asks the capped health before
+/// it reports anything, and then the answer is the backend's and not this process's default
+/// (TC-C052, N5).
+#[tokio::test]
+async fn a_warmer_pass_asks_before_a_fresh_process_says_ok() {
+    let e = env().await;
+    let svc = &e.st.service;
+    // The backend waits for its holder and says so on `/health`. No page is requested from here, and
+    // the stretch is young enough that the owner is owed no notice by it.
+    let since = chrono::Utc::now().timestamp() - 60;
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(
+            ResponseTemplate::new(503).set_body_json(json!({"state": "needs_account_check", "since": since})),
+        )
+        .mount(&e.server)
+        .await;
+    svc.watch_tick().await;
+    let b = backend(&e).await;
+    assert_eq!(
+        b["state"], "needs_account_check",
+        "the pass earned the answer it gives (N5)"
+    );
+    assert_eq!(b["since"], since, "and it kept the backend's own moment");
+    assert_eq!(asked(&e, "/api/v1/users/").await, 0, "it asked health, not the backend");
+    assert_eq!(asked(&e, "/health").await, 1, "and once is the whole interval's share");
+}
+
 /// A whole warmer pass, once the backend has said its piece: it folds the same state in, has nothing
 /// to send and drops nothing, so the file the owner's list lives in keeps its inode instead of being
 /// durably rewritten every ≤30 s (TC-C052, N4 — the finding 9 fix stopped at `note_backend`).
