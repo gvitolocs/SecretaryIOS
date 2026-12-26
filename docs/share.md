@@ -266,28 +266,29 @@ machine and nothing is handed to Qoder.
 The three numbers are each read by the checksum they carry, not by their shape alone. A digit is a digit
 in every script: the numerals a picture holds are folded to their values before any of the three checks
 runs — a script's digits are ten code points in a row, and the row is found by walking down to where the
-numeric code points start, which covers the fifty stacked mathematical shapes a monospaced or double-struck
-number is printed in — so a card in Persian, Devanagari, Thai, Khmer or mathematical numerals is the same
-card to them. A numeric run of ten or more that is not a script's digits (① to ⑳, a dingbat list) is folded
-as if it were and takes the value of its place, so a numbered list can read as a digit run: that keeps a
-picture on the local reader, which is the answer the rule chooses when it has to guess. A card is
-written first on the line that goes on to print its expiry date, its security code or a total, so a run of
-digits is not taken whole: every window of 13 to 19 digits inside it is tried, and a window that passes the
-card's own Luhn check is a card. A run with no passing window is some other number, an IBAN counts only when
-its digits leave remainder 1 modulo 97 — read case-insensitively, across the groups of four a bank prints,
-with a label before the number and a sentence after it — and a personal number only in the printed form
-`ddmmyy-nnnn` (a dash, a space, a dot or a slash between its halves, or the date
-written out as `dd.mm.yy nnnn`) with a birth date that happened. A card's groups are read apart by any run of the spacing
-a picture is written with — a space, a dash, a dot, a slash, a line break, a tab, a non-breaking space —
-because that is how a card and a bank line print them and how a text layer gives them back. A shape without
-its checksum is some other number, and the ordinary screenshots this switch exists to speed up are full of
-them: a Unix timestamp in seconds or milliseconds, a phone number, a parcel tracking number, an order or
-invoice number, a coupon or SKU token, an Italian electronic-invoice format code, a long constant in a
-screenshot of source code. Those go to the cloud reader; the card, the account and the personal number stay.
-Trying every window costs the other direction: a long number whose digits happen to pass the checksum in
-some window keeps its picture on the local reader, and that is the accepted failure. For a run of `n` digits
-there are `n-12` windows of 13, `n-13` of 14 and so on, so a random 13-digit run is read as a card about once
-in ten times, a 16-digit one about twice in three, and anything longer almost always.
+numeric code points start, which covers the fifty stacked mathematical shapes a monospaced or
+double-struck number is printed in — so a card in Persian, Devanagari, Thai, Khmer or mathematical
+numerals is the same card to them. A numeric run of ten or more that is not a script's digits (① to ⑳, a
+dingbat list) is folded as if it were and takes the value of its place, so a numbered list can read as a
+digit run: that keeps a picture on the local reader, which is the answer the rule chooses when it has to
+guess. A card is written first on the line that goes on to print its expiry date, its security code or a
+total, so a run of digits is not taken whole: every window of 13 to 19 digits inside it is tried, and a
+window that passes the card's own Luhn check is a card. A run with no passing window is the id, the
+tracking number or the constant it looks like. An IBAN counts only when its digits leave remainder 1
+modulo 97 — read case-insensitively, across the groups of four a bank prints, with a label before the
+number and a sentence after it — and a personal number only in the printed form `ddmmyy-nnnn` (a dash, a
+space, a dot or a slash between its halves, or the date written out as `dd.mm.yy nnnn`) with a birth date
+that happened. A card's groups are read apart by any run of the spacing a picture is written with — a
+space, a dash, a dot, a slash, a line break, a tab, a non-breaking space — because that is how a card and
+a bank line print them and how a text layer gives them back. A shape without its checksum is some other
+number, and the ordinary screenshots this switch exists to speed up are full of them: a Unix timestamp in
+seconds or milliseconds, a phone number, a parcel tracking number, an order or invoice number, a coupon
+or SKU token, an Italian electronic-invoice format code, a long constant in a screenshot of source code.
+Those go to the cloud reader; the card, the account and the personal number stay. Trying every window
+costs the other direction: a long number whose digits happen to pass the checksum in some window keeps its
+picture on the local reader, and that is the accepted failure. For a run of `n` digits there are `n-12`
+windows of 13, `n-13` of 14 and so on, so a random 13-digit run is read as a card about once in ten times,
+a 16-digit one about twice in three, and anything longer almost always.
 
 The paper rules match a listed word at a word's start of a name or a reading, so a brand name inside an
 ordinary word keeps nothing at home and `visa` is not the name of a paper, while every form the paper is
@@ -295,12 +296,12 @@ written in protects with it: `bank statements`, `two passports`, `Kørekortet`, 
 themselves. The five short entries are the exception, matched as the whole word or with `s` or `es` on the
 end, because at that length a list word stops being only itself — `passporting` is a verb about goods
 crossing a border. A typographic apostrophe is read as the plain one, because a page prints
-`CARTA D’IMBARCO` where the list says `carta d'imbarco`. None of these rules can be brought
-down by what a picture contains: a number is read by characters, never by a byte offset into text that
-can hold characters of more than one byte, and a rule that faulted anyway is caught where the picture
-reader calls the rules — a check that did not happen is the answer that keeps the picture at home, and one
-bad picture cannot stop the worker that reads it or go on failing every share after it. The catch covers the
-rules and not the reader around them: a fault inside the text extraction or the copy of the picture still
+`CARTA D’IMBARCO` where the list says `carta d'imbarco`. None of these rules can be brought down by what a
+picture contains: a number is read by characters, never by a byte offset into text that can hold
+characters of more than one byte, and a rule that faulted anyway is caught where the picture reader calls
+the rules — a check that did not happen is the answer that keeps the picture at home, and one bad picture
+cannot stop the worker that reads it or go on failing every share after it. The catch covers the rules and
+not the reader around them: a fault inside the text extraction or the private copy of the picture still
 ends the share job, and the next start picks it up.
 
 The rules read text, so the honest residual is where there is no text to read. A picture that reached this
