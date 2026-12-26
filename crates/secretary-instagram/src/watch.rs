@@ -318,7 +318,10 @@ pub fn note_backend_state(
             told,
         };
     }
-    if ep.told || now - since < OWNER_NOTICE_SECS {
+    // Count the ten minutes from the episode's own (clamped) start, not from the stamp this call
+    // carried: an episode that changes its name must not restart its clock on the newest stamp
+    // (TC-C052, finding 2).
+    if ep.told || now - ep.since < OWNER_NOTICE_SECS {
         return None;
     }
     ep.told = true;
@@ -383,6 +386,23 @@ impl WatchStore {
     fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let r = f(&mut g);
+        let bytes = serde_json::to_vec(&*g);
+        let _d = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+        drop(g);
+        self.save(&bytes);
+        r
+    }
+
+    /// [`with`](Self::with), but the file is written only when `f` reports that the state moved. A
+    /// warmer pass folds the backend's state in at its head every ≤30 s; when that state is exactly
+    /// what was already remembered nothing moved, and `watch.json` — a value that almost never
+    /// changes — must not be rewritten for it (TC-C052, finding 9).
+    fn with_if_changed<R>(&self, f: impl FnOnce(&mut State) -> (R, bool)) -> R {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (r, changed) = f(&mut g);
+        if !changed {
+            return r;
+        }
         let bytes = serde_json::to_vec(&*g);
         let _d = self.disk.lock().unwrap_or_else(|e| e.into_inner());
         drop(g);
@@ -482,20 +502,27 @@ impl WatchStore {
     /// been waiting on him for ten minutes, one when it is refreshing again, never a second of
     /// either for the same stretch (TC-C052). Answers the alert queued, if any.
     pub fn note_backend(&self, state: &str, since: i64, now: i64) -> Option<BackendAlert> {
-        self.with(|s| {
-            let alert = note_backend_state(&mut s.backend, state, since, now)?;
-            // It is about the service, not one account: the notice routes to the plugin's screen.
-            let (kind, stamp) = match alert {
-                BackendAlert::NeedsOwner => (state, s.backend.since),
-                BackendAlert::Recovered => ("ok", now),
-            };
-            s.notices.push(Notice {
-                key: format!("instagram:backend:{kind}:{stamp}"),
-                text: alert.text(state),
-                route: "/instagram".into(),
-                at: now,
-            });
-            Some(alert)
+        self.with_if_changed(|s| {
+            let before = s.backend.clone();
+            let alert = note_backend_state(&mut s.backend, state, since, now);
+            match alert {
+                Some(alert) => {
+                    // It is about the service, not one account: the notice routes to the plugin's screen.
+                    let (kind, stamp) = match alert {
+                        BackendAlert::NeedsOwner => (state, s.backend.since),
+                        BackendAlert::Recovered => ("ok", now),
+                    };
+                    s.notices.push(Notice {
+                        key: format!("instagram:backend:{kind}:{stamp}"),
+                        text: alert.text(state),
+                        route: "/instagram".into(),
+                        at: now,
+                    });
+                    (Some(alert), true)
+                }
+                // No notice this pass: rewrite the file only if the episode itself moved.
+                None => (None, s.backend != before),
+            }
         })
     }
 
@@ -818,13 +845,15 @@ mod tests {
     #[test]
     fn a_stretch_keeps_the_earliest_time_it_was_heard_at() {
         let mut ep = BackendEpisode::default();
-        // A backend that stamps every refusal with its clock must not postpone the notice for ever.
+        // A backend that stamps every refusal with a newer clock must not restart the ten minutes,
+        // nor postpone the notice for ever.
         note_backend_state(&mut ep, "needs_account_check", 1_000, 1_100);
-        assert_eq!(note_backend_state(&mut ep, "session_expired", 9_000, 9_050), None);
-        assert_eq!(ep.since, 1_000);
+        assert_eq!(note_backend_state(&mut ep, "session_expired", 1_200, 1_300), None);
+        assert_eq!(ep.since, 1_000, "the stretch keeps the minute it began, not the newest stamp");
         assert_eq!(
-            note_backend_state(&mut ep, "session_expired", 9_100, 1_700),
-            Some(BackendAlert::NeedsOwner)
+            note_backend_state(&mut ep, "session_expired", 1_400, 1_700),
+            Some(BackendAlert::NeedsOwner),
+            "ten minutes from the first hearing (1_700 - 1_000), not from the last stamp"
         );
     }
 
@@ -881,6 +910,28 @@ mod tests {
         assert_eq!(again.notices()[1].text, "Instagram is refreshing again");
         assert!(again.note_backend("ok", 9_600, 9_600).is_none());
         assert_eq!(again.notices().len(), 2);
+    }
+
+    /// A warmer pass folds the backend's state in at its head every ≤30 s. When the fold changes
+    /// nothing, `watch.json` — a value that almost never moves — is left alone rather than rewritten
+    /// (an atomic write renames a fresh inode) (TC-C052, finding 9).
+    #[test]
+    fn a_backend_note_that_changes_nothing_writes_no_file() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("watch.json");
+        let store = WatchStore::open(Some(p.clone())).unwrap();
+        // A real change writes the file, and its inode is now the one a rewrite would replace.
+        store.note_backend("needs_account_check", 1_000, 1_000);
+        let ino = std::fs::metadata(&p).unwrap().ino();
+        // The same state folded again with ten minutes still to run: the episode does not move and
+        // no notice is owed, so nothing is written.
+        assert!(store.note_backend("needs_account_check", 1_000, 1_100).is_none());
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().ino(),
+            ino,
+            "a note that changes nothing must not rewrite watch.json"
+        );
     }
 
     #[test]
