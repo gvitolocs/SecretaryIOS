@@ -16,8 +16,11 @@ sandbox_root = "/home/nez/scratch/lucina-delegate"
 # work happens on branch lucina/<job>, which is fetched back; never main, never pushed).
 allowed_repo_roots = ["/home/nez/Projects"]
 # "bwrap" (bubblewrap) or "none" (tests only; code tasks are refused without bwrap).
-# Never "locked": that fence is picked per pinned pilot run by the code that starts one, and
-# the loader refuses it here — every API agent would lose its network and its own state dir.
+# Never "locked": that fence is picked per pinned pilot run by the code that starts one —
+# lucina_delegate::sandbox::prepare_pinned, the only entry point that pins a stranger's
+# repository and hands it to the locked run (no script selects it; the pilot planner in
+# the server names that function as the fence it authorises). The loader refuses it here —
+# every API agent would lose its network and its own state dir.
 isolation = "bwrap"
 # Lucina's self-review before each call (one JSON-mode DeepSeek call).
 judge = true
@@ -84,13 +87,18 @@ timeout_secs = 900
 # locked run is refused rather than started when no user manager is there to hold them.
 # mem_mib / max_pids / cpu_percent limit the run's whole process group on its transient systemd
 # scope (MemoryMax, TasksMax, CPUQuota; 200 is two cores' worth). The scope is named uniquely per
-# run and carries the run's own wall clock (RuntimeMaxSec, from that run's timeout_secs), so
+# run and carries the run's own wall clock (RuntimeMaxSec: that run's timeout_secs **plus 30 s**,
+# so the delegate's own timer is the one that ends a live run and systemd is the backstop), so
 # stopping the scope ends the run however it changed its own process group. disk_mib is the
 # largest single file it may write (RLIMIT_FSIZE). scratch_total_mib is the most its job directory
 # may hold in total: a host-side supervisor counts allocated blocks every 250 ms, and a run that
 # passes the bound or makes its directory unreadable to hide writes is stopped and its directory
 # deleted (a failed deletion is reported, not discarded), so the real total can exceed the cap by
-# what one interval writes. tmpfs_mib sizes each of the sandbox's /tmp and /dev/shm.
+# what one interval writes. tmpfs_mib sizes each of the sandbox's /tmp and /dev/shm. Those three
+# are the whole space a locked run can write: its own root and its /dev are remounted read-only,
+# and only the device nodes a program opens are handed back. A cap of zero, or of a number no host
+# could bound, is refused when this file is read and the setting is named (finding N8) — it does
+# not mean "no limit".
 [pilot_caps]
 mem_mib = 8192
 disk_mib = 2048

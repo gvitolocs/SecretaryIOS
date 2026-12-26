@@ -25,24 +25,35 @@ pub enum Isolation {
     Bwrap,
     /// The **pinned pilot** fence, tighter than [`Isolation::Bwrap`]: the run does not
     /// see the host filesystem with pieces hidden — it sees a filesystem built for it.
-    /// Read-only it gets the system's program and library directories only (`/usr`, with
-    /// the merged-`/usr` symlinks recreated, never bound) and a closed allowlist of system
-    /// configuration files. It gets fresh `proc` and `dev` views of its own; `/dev` is
-    /// remounted read-only apart from the device nodes a program needs, so it holds no file, and
-    /// `/tmp` and `/dev/shm` are each a size-capped tmpfs charged to the scope's memory. Its job
-    /// directory is `HOME` and the only place a file may be left. It does not get: his home
-    /// directory — nor any other home directory either, since the fence builds its own root and
-    /// mounts nothing from `/home` — the
-    /// host's mounts, the host's system-information tree, the host's runtime directories or
-    /// sockets, or any variable from the server's environment (`--clearenv` plus a fixed
-    /// minimal set). Network is off entirely (`--unshare-net`), so nothing of the owner's is
+    /// Read-only it gets the system's program and library tree (`/usr`) and the closed
+    /// allowlist of system configuration files this host has; the classic top-level names
+    /// (`/bin`, `/lib`, `/lib64`, `/sbin`) are carried over **as the host has them** — recreated
+    /// as the merged-`/usr` symlinks where the host's are links, bound read-only where they are
+    /// real directories, and not created where the host has no such name
+    /// ([`crate::sandbox::pilot_bwrap_args`]). It gets fresh `proc` and `dev` views of its own;
+    /// `/dev` is remounted read-only apart from the device nodes a program needs, so it holds no
+    /// file, and `/tmp` and `/dev/shm` are each a size-capped tmpfs charged to the scope's memory.
+    /// Its job directory is `HOME`. The run's own root is then remounted **read-only**, so the
+    /// writable set is the job directory and the two sized tmpfses — every one of them bounded,
+    /// the job directory against [`PilotCaps::scratch_total_mib`] by the host-side supervisor. It
+    /// does not get: his home directory — nor any other home directory either, since the fence
+    /// builds its own root and mounts nothing from `/home` — the host's mounts, the host's
+    /// system-information tree, the host's runtime directories or sockets, or any variable from
+    /// the server's environment (`--clearenv` plus a fixed minimal set). **What it does disclose:**
+    /// bwrap creates the ancestor chain of a bind destination on the run's root as empty
+    /// directories, so the *path* of the job directory is visible inside the fence — a job under
+    /// `/home/nez/scratch/…` shows the components `home`, `nez`, `scratch`, `lucina-delegate` and
+    /// the job id, holding nothing of the host (the owner's name is already in the bound
+    /// `/etc/passwd`). Network is off entirely (`--unshare-net`), so nothing of the owner's is
     /// readable inside it by construction and none of his can reach the report the run
     /// writes. Memory, the process count, CPU and the wall clock are enforced on the run as
     /// one transient systemd *scope* of the user manager (`MemoryMax`/`TasksMax`/`CPUQuota`
-    /// from [`PilotCaps`] and `RuntimeMaxSec` from the run timeout); the largest single file
-    /// stays an `RLIMIT_FSIZE` (`prlimit`), and the total bytes the job directory may hold
-    /// are bounded by a host-side supervisor that stops the run and removes the directory.
-    /// This is what a pinned pilot run of a stranger's repository gets (TC-C043). It is
+    /// from [`PilotCaps`] and `RuntimeMaxSec` from the run's timeout **plus** the
+    /// [`crate::sandbox::SCOPE_TIME_MARGIN`] that keeps the caller's own deadline the one that
+    /// ends a live run); the largest single file stays an `RLIMIT_FSIZE` (`prlimit`), and the
+    /// total bytes the job directory may hold are bounded by a host-side supervisor that stops
+    /// the run and removes the directory. This is what a pinned pilot run of a stranger's
+    /// repository gets (TC-C043). It is
     /// **never selected by configuration** — [`DelegateConfig::load`] refuses it, because
     /// the fence is chosen per run by the code that starts a pinned pilot — and no API agent
     /// runs under it (those need network and their own state dir).
@@ -59,7 +70,9 @@ pub enum Isolation {
 /// a group); the per-file limit is `RLIMIT_FSIZE`, the tmpfs sizes are the `--size`
 /// bwrap puts on the run's `/tmp` and `/dev/shm`, and the total the job directory may
 /// hold is a host-side supervisor. The scope also carries the run's wall clock as
-/// `RuntimeMaxSec`, set from [`DelegateConfig::timeout`] (the engine's `ajob.timeout`),
+/// `RuntimeMaxSec`, set from [`DelegateConfig::timeout`] (the engine's `ajob.timeout`)
+/// **plus** the [`crate::sandbox::SCOPE_TIME_MARGIN`] the scope is given so the caller's own
+/// deadline is the one that ends a live run and systemd is only the backstop,
 /// so stopping the scope stops the run however it changed its own process group
 /// (findings 3 and 6).
 ///
@@ -551,6 +564,72 @@ mod tests {
         assert_eq!(
             c.pilot_caps, d.pilot_caps,
             "the example keeps the pilot caps"
+        );
+    }
+
+    /// Finding N5: the two files an operator reads must not claim what the code disclaims. Neither
+    /// check needs a fence. Every **repository-relative** path the shipped example points at is a
+    /// path this tree has — an example that names a script nobody wrote is a shell error waiting
+    /// for the reader. And the `Locked` block states what the argv this crate builds actually
+    /// carries: the margin the scope clock is given, the root that is remounted read-only, the
+    /// ancestors the disclosure leaves visible, and every classic name the fence handles. Before
+    /// the finding the block said `RuntimeMaxSec` came from the run timeout alone, never mentioned
+    /// the root, said nothing about the disclosure, and the example's caller was unnamed.
+    #[test]
+    fn the_shipped_prose_names_only_what_the_tree_has() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let repo = manifest.join("../..");
+        let example = std::fs::read_to_string(
+            manifest.join("../../deploy/lucina-delegate/delegate.example.toml"),
+        )
+        .expect("the example an operator copies is in the tree");
+        let mut stale = Vec::new();
+        for word in example.split_whitespace() {
+            let w = word.trim_matches(|c: char| ",;()\"'`#".contains(c));
+            let names_a_file = w.contains('/')
+                && !w.starts_with(['/', '~', '<'])
+                && [".md", ".toml", ".sh", ".rs"]
+                    .iter()
+                    .any(|e| w.ends_with(e));
+            if names_a_file && !repo.join(w).exists() {
+                stale.push(format!(
+                    "the example points an operator at {w}, which this tree does not ship"
+                ));
+            }
+        }
+        let src = std::fs::read_to_string(manifest.join("src/config.rs")).unwrap();
+        let enum_at = src.find("pub enum Isolation").unwrap();
+        let caps_at = src.find("/// Caps for an").unwrap();
+        let struct_at = src.find("pub struct PilotCaps").unwrap();
+        let doc = &src[enum_at..caps_at];
+        if !doc.contains("SCOPE_TIME_MARGIN") {
+            stale.push(
+                "the Locked block promises a RuntimeMaxSec taken from the run timeout alone"
+                    .to_owned(),
+            );
+        }
+        if !doc.contains("root is then remounted") {
+            stale.push("the Locked block does not say the run's own root takes no writes".to_owned());
+        }
+        if !doc.contains("What it does disclose") {
+            stale.push(
+                "the Locked block still claims the run sees no home directory at all".to_owned(),
+            );
+        }
+        for (_, link) in crate::sandbox::PILOT_SYSTEM_SYMLINKS {
+            if !doc.contains(link) {
+                stale.push(format!(
+                    "the fence carries the classic name {link}, the block omits it"
+                ));
+            }
+        }
+        if !src[caps_at..struct_at].contains("SCOPE_TIME_MARGIN") {
+            stale.push("the caps' own block sets RuntimeMaxSec from the timeout alone".to_owned());
+        }
+        assert!(
+            stale.is_empty(),
+            "operator prose the build does not keep:\n  {}",
+            stale.join("\n  ")
         );
     }
 }
