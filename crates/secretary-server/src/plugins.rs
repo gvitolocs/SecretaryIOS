@@ -1135,11 +1135,13 @@ fn is_screen(capabilities: &[String]) -> bool {
     capabilities.iter().any(|c| c == CAP_PLAY_MEDIA)
 }
 
-/// A screen's entry in `GET /v1/screens`, or `None` if this plugin is not one: it
-/// must declare `play-media`. `plays` is what it can play; `online` is supplied by
-/// the caller (the catalogue's `online` for a Lucina-hosted plugin, else `true`).
-fn screen_json(p: &InstalledPlugin, caps: &[String], plays: &[String], online: bool) -> Option<Value> {
-    is_screen(caps).then(|| {
+/// A screen's entry in `GET /v1/screens`, or `None` if this plugin is not one: its record must
+/// declare `play-media`. The two lists are the record's own ([`screen_words`]), which is exactly
+/// what the play route reads; `online` is supplied by the caller (the catalogue's `online` for a
+/// Lucina-hosted plugin, else `true`).
+fn screen_json(p: &InstalledPlugin, online: bool) -> Option<Value> {
+    let (caps, plays) = screen_words(p);
+    is_screen(&caps).then(|| {
         json!({
             "id": p.id,
             "name": p.name,
@@ -1166,22 +1168,13 @@ fn learn_from(p: &InstalledPlugin, catalog: Option<&Value>) -> Option<(Vec<Strin
     (!caps.is_empty()).then(|| (caps, word_list(e.get("plays"))))
 }
 
-/// The words a plugin is a screen by and plays: the record's own, with the catalogue
-/// filling only a field the record has none of. This mirrors what
-/// [`PluginStore::learn_capabilities`] will store on the write-back it queues — it sets a
-/// field only while it is empty — so what `GET /v1/screens` advertises is exactly what
-/// `POST /v1/screens/{id}/play` will accept: the listing cannot promise a kind the record
-/// does not hold. Pass `None` for the catalogue where there is nothing to learn from.
-fn screen_words(p: &InstalledPlugin, entry: Option<&Value>) -> (Vec<String>, Vec<String>) {
-    let learned = learn_from(p, entry).unwrap_or_else(|| (Vec::new(), Vec::new()));
-    (
-        if p.capabilities.is_empty() {
-            learned.0
-        } else {
-            p.capabilities.clone()
-        },
-        if p.plays.is_empty() { learned.1 } else { p.plays.clone() },
-    )
+/// The words a plugin is a screen by and plays: what its own record holds. `GET /v1/screens`
+/// advertises these and `POST /v1/screens/{id}/play` gates on them, read the same way from the
+/// same stored record, so a listing cannot advertise a screen the gate refuses or a kind the gate
+/// rejects. The catalogue's words join them only through [`PluginStore::learn_capabilities`],
+/// which `screens_list` runs before it builds the list.
+fn screen_words(p: &InstalledPlugin) -> (Vec<String>, Vec<String>) {
+    (p.capabilities.clone(), p.plays.clone())
 }
 
 /// `GET /v1/screens`, the pure part: which installed plugins are screens and what a
@@ -1200,11 +1193,10 @@ fn screens_from(
     let mut writes = Vec::new();
     for p in installed {
         let entry = by_id.get(p.id.as_str()).copied();
-        let (caps, plays) = screen_words(p, entry);
-        // A stale record is taught the very words this listing advertises, so the next
-        // listing says the same thing from the record alone.
-        if learn_from(p, entry).is_some() {
-            writes.push((p.id.clone(), caps.clone(), plays.clone()));
+        // A stale record is taught from the catalogue and listed once the store holds the
+        // lesson, which is why `screens_list` writes before it answers.
+        if let Some((caps, plays)) = learn_from(p, entry) {
+            writes.push((p.id.clone(), caps, plays));
         }
         if !p.enabled {
             continue;
@@ -1218,7 +1210,7 @@ fn screens_from(
         } else {
             true
         };
-        if let Some(s) = screen_json(p, &caps, &plays, online) {
+        if let Some(s) = screen_json(p, online) {
             screens.push(s);
         }
     }
@@ -1340,8 +1332,9 @@ fn screens_refusal(e: &ApiError) -> Response {
 }
 
 /// `GET /v1/screens`: the installed, enabled plugins that declare `play-media`. A
-/// Lucina-hosted record that predates TC-C048 learns its capabilities here from the
-/// same catalogue this call already fetches, and is written back once.
+/// Lucina-hosted record that predates TC-C048 learns its capabilities here from the same
+/// catalogue this call already fetches, and is written back once — before the list is built,
+/// because the list advertises the records and the play route reads the records too.
 async fn screens_list(
     State(st): State<AppState>,
     Extension(ident): Extension<Identity>,
@@ -1353,12 +1346,10 @@ async fn screens_list(
         Err(e) => return Ok(screens_refusal(&e)),
     };
     let catalog = st.plugins.catalog().await;
-    let (screens, writes) = screens_from(&installed, &catalog);
-    for (id, caps, plays) in writes {
+    for (id, caps, plays) in screens_from(&installed, &catalog).1 {
         // A record that has since gained its capabilities needs no rewrite; the store
         // only fills fields that are still empty. And a store that cannot be written is
-        // not the listing's failure: the screens are already built from memory, so this
-        // is logged once and the next listing tries again.
+        // not the listing's failure: this is logged once and the next listing tries again.
         if let Err(e) = st.plugins.learn_capabilities(&id, &caps, &plays) {
             tracing::error!(
                 screen = %id,
@@ -1367,6 +1358,14 @@ async fn screens_list(
             );
         }
     }
+    // Read again, and list from what the store holds rather than from what the catalogue could
+    // teach: a record this call failed to write is not advertised as a screen, because the play
+    // route would refuse it. The answer stays a list of screens either way.
+    let installed = match st.plugins.list() {
+        Ok(installed) => installed,
+        Err(e) => return Ok(screens_refusal(&e)),
+    };
+    let (screens, _) = screens_from(&installed, &catalog);
     Ok(Json(json!({"ok": true, "screens": screens})).into_response())
 }
 
@@ -1420,10 +1419,10 @@ async fn screen_play(
     };
     let kind = canonical["kind"].as_str().unwrap_or_default().to_owned();
 
-    // Is this id a screen, and does it play this kind? Both are refused here, before
-    // anything is relayed, on the same words `GET /v1/screens` advertised. The id in the
-    // log line is the stored record's own. A failure of the store is this route's refusal,
-    // in this route's shape.
+    // Is this id a screen, and does it play this kind? Both are refused here, before anything is
+    // relayed, on the words of the stored record — the same ones `GET /v1/screens` advertised,
+    // because it lists that record and nothing else. The id in the log line is the record's own.
+    // A failure of the store is this route's refusal, in this route's shape.
     let stored = match st.plugins.get(&id) {
         Ok(stored) => stored,
         Err(e) => return Ok(screens_refusal(&e)),
@@ -1439,7 +1438,7 @@ async fn screen_play(
             NOT_A_SCREEN,
         ));
     };
-    let (capabilities, plays) = screen_words(plugin, None);
+    let (capabilities, plays) = screen_words(plugin);
     if !is_screen(&capabilities) {
         return Ok(refuse_play(
             screen,
@@ -2347,17 +2346,23 @@ mod tests {
         let (screens, writes) = screens_from(&store.list().unwrap(), &[]);
         assert!(screens.is_empty() && writes.is_empty());
 
-        // The catalogue names them: it becomes a screen, and a write is due.
+        // The catalogue names them: a write is due, and the record is listed as a screen only
+        // once the store holds what was written — which is the order `screens_list` keeps.
         let cat = vec![json!({"id": "tv", "online": true, "capabilities": ["play-media"], "plays": ["video", "photo"]})];
         let (screens, writes) = screens_from(&store.list().unwrap(), &cat);
-        assert_eq!(screens.len(), 1, "listed once the catalogue names its caps");
-        assert_eq!(screens[0]["plays"], json!(["video", "photo"]));
+        assert!(
+            screens.is_empty(),
+            "nothing is advertised before the store was taught: {screens:?}"
+        );
         assert_eq!(writes, vec![("tv".to_owned(), vec!["play-media".to_owned()], vec!["video".to_owned(), "photo".to_owned()])]);
 
         // The write goes through the store's own atomic write and touches nothing else.
         for (id, caps, plays) in &writes {
             store.learn_capabilities(id, caps, plays).unwrap();
         }
+        let (screens, _) = screens_from(&store.list().unwrap(), &cat);
+        assert_eq!(screens.len(), 1, "listed now that the record holds its caps");
+        assert_eq!(screens[0]["plays"], json!(["video", "photo"]));
         let after = store.get("tv").unwrap().unwrap();
         assert_eq!(after.capabilities, ["play-media"]);
         assert_eq!(after.plays, ["video", "photo"]);
@@ -2599,17 +2604,23 @@ mod tests {
             "capabilities": ["play-media"], "plays": ["video", "photo"],
         })];
         let (screens, writes) = screens_from(&store.list().unwrap(), &cat);
-        assert_eq!(screens.len(), 1, "the catalogue taught it that it is a screen");
+        assert!(
+            screens.is_empty(),
+            "the catalogue alone does not make it a screen: the play route reads the record"
+        );
+        assert_eq!(writes.len(), 1, "the record's missing capabilities are due a write");
+        for (id, caps, plays) in &writes {
+            store.learn_capabilities(id, caps, plays).unwrap();
+        }
+        // Listed now, and by the record's own words: what the write could fill — capabilities,
+        // which were empty — and nothing the record already answered for itself.
+        let (screens, _) = screens_from(&store.list().unwrap(), &cat);
+        assert_eq!(screens.len(), 1, "listed once the store holds the lesson");
         assert_eq!(
             screens[0]["plays"],
             json!(["photo"]),
             "the list promises no more than the record holds"
         );
-        for (id, caps, plays) in &writes {
-            store.learn_capabilities(id, caps, plays).unwrap();
-        }
-        // What the record holds now is exactly what was advertised, and the gate reads the
-        // record: `video` is offered by nobody.
         let after = store.get("tv").unwrap().unwrap();
         assert_eq!(after.capabilities, ["play-media"]);
         assert_eq!(after.plays, ["photo"], "a non-empty list is left alone");

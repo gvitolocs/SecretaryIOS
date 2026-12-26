@@ -1495,9 +1495,9 @@ async fn screens_play_502_is_only_for_a_screen_that_does_not_answer() {
     }
 }
 
-/// F4: the write-back a stale record owes is not the listing's problem. The screens are
-/// already built from memory, so a store that cannot be written is logged and the answer is
-/// still the list — retried by the next one.
+/// F4: the write-back a stale record owes is not the listing's problem — the answer is still a
+/// list of screens, logged once and retried by the next one. N3 says what that list may hold in
+/// the meantime: the words of the records, and nothing the catalogue could have taught.
 #[tokio::test]
 async fn screens_list_answers_when_the_store_cannot_be_written() {
     let h = harness(true).await;
@@ -1508,26 +1508,108 @@ async fn screens_list_answers_when_the_store_cannot_be_written() {
     let (status, body) = h.json(reqwest::Method::GET, "/v1/screens", None).await;
     std::fs::remove_dir(&blocked).unwrap();
     assert_eq!(status, StatusCode::OK, "a failed write is not a failed list: {body}");
-    let screens = body["screens"].as_array().cloned().unwrap_or_default();
-    assert!(
-        ids_of(&screens).contains(&"lucina-trading"),
-        "the screen is listed from memory: {body}"
+    assert_eq!(
+        body["ok"],
+        json!(true),
+        "the answer is still a list of screens: {body}"
     );
-    assert_eq!(screens[0]["plays"], json!(["video", "photo"]), "the catalogue's words");
+    let screens = body["screens"].as_array().cloned().unwrap_or_default();
     // Nothing was written, so the record is as it was seeded ...
     assert_eq!(
         h.read_plugins()[0].get("capabilities"),
         None,
         "the failed write changed nothing"
     );
-    // ... and the next listing, with the store writable again, does write it.
+    // ... and the record is what the list is built from: a screen it does not know yet is not
+    // advertised as one, because the play route would refuse it.
+    assert!(
+        !ids_of(&screens).contains(&"lucina-trading"),
+        "the catalogue's words reached the list although the store kept none: {body}"
+    );
+    // ... and the next listing, with the store writable again, writes it and lists it.
     let screens = h.screens().await;
-    assert!(ids_of(&screens).contains(&"lucina-trading"), "{screens:?}");
+    assert!(
+        ids_of(&screens).contains(&"lucina-trading"),
+        "retried, not lost: {screens:?}"
+    );
     assert_eq!(
         h.read_plugins()[0]["capabilities"],
         json!(["play-media"]),
         "retried, not lost"
     );
+    assert_eq!(screens[0]["plays"], json!(["video", "photo"]), "{screens:?}");
+}
+
+/// N3: the listing and the play gate take their words from the same records in the same request,
+/// so a store that cannot be written cannot make `GET /v1/screens` advertise what
+/// `POST /v1/screens/{id}/play` then refuses. The reviewer's sequence, with their fixture: a
+/// pre-TC-C048 `lucina-trading` record, a catalogue that names `play-media` and two kinds, and the
+/// data dir unable to hold the write.
+#[tokio::test]
+async fn an_unwritable_store_lists_no_screen_the_play_route_refuses() {
+    let stale = json!({"id":"lucina-trading","name":"Trading","version":"1","sourceKind":"lucina","sourceUrl":"lucina://lucina-trading","enabled":true,"installedAt":"2020-01-01T00:00:00Z"});
+    let h = harness(true).await;
+    h.seed(&[stale.clone()]);
+    let blocked = h.data_dir.join(".plugins.json.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+
+    // Twice, because the app retries what it cannot make work: no listing ever shows a screen
+    // that the same server refuses to play.
+    for round in 1..=2 {
+        let body = h.json(reqwest::Method::GET, "/v1/screens", None).await.1;
+        let screens = body["screens"].as_array().cloned().unwrap_or_default();
+        // Every listed screen is a screen this very server accepts, kind for kind.
+        for screen in &screens {
+            let id = screen["id"].as_str().unwrap_or_default();
+            for kind in screen["plays"]
+                .as_array()
+                .map(|k| k.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+                .unwrap_or_default()
+            {
+                let (status, ans) = h
+                    .play(id, json!({"kind": kind, "item": "mid", "scope": "films"}))
+                    .await;
+                assert_ne!(
+                    ans["error"],
+                    "not_a_screen",
+                    "round {round}: {id} was listed and then refused as no screen: {ans} / {screens:?}"
+                );
+                assert_ne!(
+                    ans["error"],
+                    "unsupported",
+                    "round {round}: {id} was listed as playing {kind} and then refused it: {ans} / {screens:?}"
+                );
+                assert_ne!(
+                    status,
+                    StatusCode::NOT_FOUND,
+                    "round {round}: {id} listed, refused 404: {ans}"
+                );
+            }
+        }
+        // And this record in particular: the catalogue calls it a screen, the store cannot be
+        // told, so it is listed as no screen at all — which is what the gate says.
+        assert!(
+            !ids_of(&screens).contains(&"lucina-trading"),
+            "round {round}: advertised from the catalogue while the record holds nothing: {screens:?}"
+        );
+        let (status, ans) = h
+            .play("lucina-trading", json!({"kind": "video", "item": "mid", "scope": "films"}))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{ans}");
+        assert_eq!(ans["error"], "not_a_screen", "{ans}");
+        assert_eq!(h.play_calls(), 0, "round {round}: a refusal was relayed");
+    }
+
+    // Once the store can be written, the same two routes agree the other way: the screen appears
+    // and plays.
+    std::fs::remove_dir(&blocked).unwrap();
+    let screens = h.screens().await;
+    assert!(ids_of(&screens).contains(&"lucina-trading"), "{screens:?}");
+    let (status, ans) = h
+        .play("lucina-trading", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{ans}");
+    assert_eq!(h.play_calls(), 1, "{ans}");
 }
 
 /// F5: the 16 KiB a play request may be, asserted on the route rather than only in the unit
