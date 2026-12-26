@@ -689,21 +689,44 @@ fn speaks_of_one_at_an_hour(text: &str) -> bool {
             || names_a_calendar_add(text))
 }
 
-/// The guards every arm of [`names_a_reminder`] reads, in one place: the length cap, the list reading, a
-/// question word opening the message, the report filter, and the veto on a turn about the entry he
-/// already has. The last two step aside for a turn that asks in its own words, which is the difference
+/// The guards every arm of [`names_a_reminder`] reads, in one place: the length cap, the refusal, the list
+/// reading, a question word opening the message, the report filter, and the veto on a turn about the entry
+/// he already has. The last two step aside for a turn that asks in its own words, which is the difference
 /// between `ho finito; promemoria per domani alle 17` and `ho scritto solo ricordare alle 09:00`, and
 /// between `fjern mødet fra kalenderen og husk at ringe bagefter` and `sposta il promemoria alle 10:00`.
+/// The refusal steps aside for nothing.
 /// Not the `?` at the end of a message: that is what a second ask looks like, and
 /// [`looks_like_question`] cannot be consulted from [`names_a_reminder`] because it asks that predicate
 /// back.
 fn passes_every_guard(text: &str) -> bool {
     let asked_by_hand = asks_to_be_reminded(text);
     utf16_len(text) <= 80
+        && !refuses_the_ask(text)
         && !looks_like_reminder_list(text)
         && !opens_a_question(text)
         && (asked_by_hand || !names_a_reminder_change(text))
         && (asked_by_hand || names_one_without_a_verb(text) || !looks_like_a_report(text))
+}
+
+/// A turn that refuses the entry instead of asking for one: a negation opening the message in front of a
+/// word for putting something in (`non aggiungere niente al calendario alle 8:00`, `don't put it in the
+/// calendar`, `non mi ricordare alle 09:00`), or a negation in front of nothing at all (`tilføj ikke
+/// noget i kalenderen`). The exemption is `non … dimenticare`/`don't forget`: negated forgetting is the
+/// ask, which is why this reads a shape and not a word list. It exempts nothing else — an ask in the
+/// message's own words is still a refusal when the message refuses it, and `ricordami` inside `non mi
+/// ricordare …` is the reading round 3 armed (2026-12-26, TC-C044 review 3 finding 5).
+fn refuses_the_ask(text: &str) -> bool {
+    let text = text.trim();
+    re!(
+        r"^(?:non|don'?t|do not|does not|never|ikke)(?![\p{L}\p{N}_])(?![^.!?\n]{0,30}?(?<![\p{L}\p{N}_])(?:forget\w*|dimentic\w*)(?![\p{L}\p{N}_]))[^.!?\n]{0,30}?(?<![\p{L}\p{N}_])(?:aggiung\w*|mett\w*|inser\w*|remind\w*|ricord\w*|avvis\w*|add\w*|put\w*|place\w*|husk\w*|påmind\w*|tilføj|føj)(?![\p{L}\p{N}_])",
+        "i"
+    )
+    .test(text)
+        || re!(
+            r"(?<![\p{L}\p{N}_])(?:non|not|no|never|don'?t|ikke)(?![\p{L}\p{N}_])[^.!?]{0,24}(?<![\p{L}\p{N}_])(?:niente|nulla|nothing|anything|noget)(?![\p{L}\p{N}_])",
+            "i"
+        )
+        .test(text)
 }
 
 /// An explicit put-it-in-the-calendar wording, in Italian, English or Danish: "aggiungi in
@@ -794,6 +817,7 @@ pub fn looks_like_reminder_request(text: &str) -> bool {
         // (review 3 Table B row 32).
         if starts_with_time {
             return utf16_len(text) <= 80
+                && !refuses_the_ask(text)
                 && !looks_like_a_report(text)
                 && !looks_like_reminder_list(text);
         }
@@ -1116,6 +1140,48 @@ mod tests {
         assert!(!looks_like_reminder_request(past), "{past}");
     }
 
+    /// TC-C044 review 3 finding 5: the file read negation in two narrow places and nowhere else, so a turn
+    /// that refuses the entry armed one whose text is the refusal. Every input is the reviewer's shape, in
+    /// the reviewer's three languages. `non aggiungere niente al calendario alle 8:00` was asserted as a
+    /// *must stay* by the last round and pinned `true` in the table of its own finding rows: the row is
+    /// moved to `false` here, which is the expectation the lead landed.
+    #[test]
+    fn a_turn_that_refuses_the_entry_arms_nothing() {
+        for t in [
+            "non aggiungere niente al calendario alle 8:00",
+            "don't add anything at 08:00",
+            "don't put it in the calendar",
+            "tilføj ikke noget i kalenderen",
+            "non mi ricordare alle 09:00",
+            "never remind me at 09:00",
+        ] {
+            assert!(refuses_the_ask(t), "{t}: the shape the veto reads");
+            assert!(!names_a_reminder(t), "{t}");
+            assert!(!looks_like_reminder_request(t), "{t}");
+        }
+        // A time-first note reads the veto too: the short-circuit is a shape, not a licence.
+        assert!(!looks_like_reminder_request(
+            "alle 09:00 non aggiungere niente"
+        ));
+        // Negated forgetting is the ask: `don't forget to call the dentist at 09:00` is a request, which is
+        // why the veto is this shape and not a list of the word `non`.
+        for t in [
+            "don't forget to call the dentist at 09:00",
+            "non dimenticare di chiamare il dentista alle 09:00",
+        ] {
+            assert!(!refuses_the_ask(t), "{t}");
+            assert!(looks_like_reminder_request(t), "{t}");
+        }
+        // A refusal that says nothing about an entry is not this veto: `non tutti i promemoria` is the list
+        // the message narrows, and it read false before this round for that reason.
+        assert!(!refuses_the_ask(
+            "non tutti i promemoria, solo quelli di oggi"
+        ));
+        assert!(!looks_like_reminder_request(
+            "non tutti i promemoria, solo quelli di oggi"
+        ));
+    }
+
     /// TC-C044 review 2 N2: the reminder the arms *infer* from a noun or a calendar wording beside an
     /// hour now passes the three guards the clock-time branch has always read. Every input is the
     /// reviewer's, is `false` on trunk, and read `true` at this tip: the turn was scheduled, its real
@@ -1148,7 +1214,6 @@ mod tests {
             "aggiungi in calendario dentista domani alle 9:30 e cosa c è in lista?",
             "add a reminder at 09:00 to log the weight?",
             "crea un reminder alle 07:00?",
-            "non aggiungere niente al calendario alle 8:00",
         ] {
             assert!(names_a_reminder(t), "{t}");
             assert!(looks_like_reminder_request(t), "{t}");
@@ -1406,6 +1471,10 @@ mod tests {
     /// requests that must keep the reminder whatever follows it. Four rows are pinned to the tree's
     /// answer rather than the review's and say so where they sit: two where the port left out the event
     /// veto (B30, B31), two that the port itself calls unreproducible (B41, B74).
+    ///
+    /// Round 4 moved rows of it to the reviewer's side, because review 3 §4's Table B is the rule the lead
+    /// landed and no row of it may arm: B11 and B12 to the list reading (finding 4) and B34 to the refusal
+    /// (finding 5), each with its reason on the row.
     #[test]
     fn the_two_review_tables_keep_the_decision_each_row_must_get() {
         const ROWS: &[(&str, bool)] = &[
@@ -1514,11 +1583,14 @@ mod tests {
                 r"aggiungi in calendario di portare il cane dal veterinario alle 19:00",
                 true,
             ), // B33
-            (r"non aggiungere niente al calendario alle 8:00", true),       // B34
-            (r"promemoria alle 9:00 pagare l'affitto", true),               // B35
-            (r"quale promemoria hai per le 9:00", false),                   // B36
-            (r"quali promemoria ho alle 9:00", false),                      // B37
-            (r"grazie per il promemoria delle 07:00", false),               // B38
+            // B34: a refusal. Round 3 pinned this `true` inside the test whose name promises the guards;
+            // review 3 finding 5 calls the row out and the lead landed the opposite expectation, so the
+            // entry the message turns down is no longer armed (see `a_turn_that_refuses_the_entry_arms_nothing`).
+            (r"non aggiungere niente al calendario alle 8:00", false), // B34
+            (r"promemoria alle 9:00 pagare l'affitto", true),          // B35
+            (r"quale promemoria hai per le 9:00", false),              // B36
+            (r"quali promemoria ho alle 9:00", false),                 // B37
+            (r"grazie per il promemoria delle 07:00", false),          // B38
             (
                 r"il promemoria che mi hai dato alle 10:00 era sbagliato, puoi rifarlo",
                 false,
