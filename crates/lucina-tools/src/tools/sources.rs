@@ -542,6 +542,11 @@ impl ResolveSourceTool {
                 "`limit` {asked} is more than one call may ask a source host for; this answer serves {limit}"
             ));
         }
+        // The loop redacts every tool result before it clips it, and a placeholder is
+        // longer than the run it masks (`pwd=abcdefgh` becomes `pwd=[secret:credential]`),
+        // so the bound is measured on the text the model reads: redact here, then fit. The
+        // loop's own pass after this one changes nothing — a placeholder is `admissible`.
+        lucina_secrets::redactor().redact_json(&mut out);
         let mut out = fit(out, MAX_ANSWER_CHARS - MATERIAL_COST);
         out["_material"] = json!(MATERIAL);
         Ok(out)
@@ -3105,9 +3110,10 @@ mod tests {
         );
     }
 
-    /// The three facts the bound must hold for, in every shape: the answer as the
-    /// model reads it is under one fixed size, it is complete valid JSON and not a
-    /// cut fragment, and the mark that its text is remote material is the first key of
+    /// The facts the bound must hold for, in every shape: the answer as the model reads it
+    /// is under one fixed size — counting the loop's own redaction, which grows the text it
+    /// masks —, it is complete valid JSON and not a cut fragment, and the mark that its text
+    /// is remote material is the first key of
     /// it — nothing the model reads comes before being told what it is reading.
     fn assert_bounded_whole_and_marked(out: &Value, shape: &str) {
         let size = serialized_len(out);
@@ -3118,6 +3124,17 @@ mod tests {
         assert!(
             size < 8_000,
             "{shape}: {size} characters, so the agent loop would clip it"
+        );
+        // What the model reads is the answer after the loop redacts it, and a placeholder is
+        // longer than the run it replaces, so this is the size that reaches the clip. The
+        // tool bounds the text it has already redacted, which is why the pass changes nothing.
+        let mut redacted = out.clone();
+        lucina_secrets::redactor().redact_json(&mut redacted);
+        let read = serialized_len(&redacted);
+        assert!(
+            read <= MAX_ANSWER_CHARS,
+            "{shape}: {size} characters, but {read} after the loop's own redaction — over the \
+             bound of {MAX_ANSWER_CHARS}, so the model reads a clipped fragment: {redacted}"
         );
         let text = out.to_string();
         let again: Value = serde_json::from_str(&text)
@@ -3944,6 +3961,76 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_readme_that_documents_keys_is_bounded_after_the_loops_redaction() {
+        // Finding 1, the reviewer's input exactly: `{"what":"repo","query":"acme/thing",
+        // "read":"readme"}` against a repository whose README documents how to set keys,
+        // written the way a setup section is written. Nothing hostile in it: the growth is
+        // the loop's own doing, because it redacts the result before it clips it and a
+        // placeholder is longer than the run it masks — `API_KEY=abcdefghijkl` costs 27
+        // characters where it was measured at 20. An answer near its bound has no room for
+        // that, and what the model then reads is `{"truncated":true,"partial":"…"}`: a
+        // fragment with its `spdx_id`, its licence and its link wherever the 8 000th
+        // character happened to fall.
+        let srv = MockServer::start().await;
+        let base = srv.uri().to_owned();
+        let line = "API_KEY=abcdefghijkl\n";
+        let readme = format!(
+            "# Setup\n\n{}\n{}\n## License\n\n{}\n## Results\n\n{}\n",
+            line.repeat(160),
+            (0..14)
+                .map(|i| format!("## {line}options for {line}run {i}\n\n{line}\n"))
+                .collect::<String>(),
+            line.repeat(40),
+            line.repeat(40),
+        );
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/thing/readme"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "name": "README.md", "path": "README.md", "content": readme,
+            })))
+            .mount(&srv)
+            .await;
+        let t = tool(&base);
+        budget_reset();
+        let out = t
+            .call(
+                json!({"what": "repo", "query": "acme/thing", "read": "readme"}),
+                &held(),
+            )
+            .await
+            .unwrap();
+        // The bound is on the text the model reads, which is the redacted one.
+        assert_bounded_whole_and_marked(&out, "a README of key lines");
+        // And bounding that text costs the answer nothing it is for: it is still the
+        // README of the repository that was asked about, with its body in it.
+        assert_eq!(out["read"], json!("readme"), "{out}");
+        assert_eq!(out["repo"], json!("acme/thing"), "{out}");
+        assert_eq!(out["url"], json!("https://github.com/acme/thing"), "{out}");
+        assert!(
+            out["readme"]["text"]
+                .as_str()
+                .is_some_and(|body| !body.is_empty()),
+            "the body the caller asked for is still there: {out}"
+        );
+        assert!(
+            serialized_len(&out) > BODY_CHARS,
+            "the fixture is an answer near its bound, not a small one: {}",
+            serialized_len(&out)
+        );
+        // The growth this test exists for, seen in the answer: the key lines reached the
+        // write whole, so the masking happened before the bound was measured, not after.
+        assert!(
+            out["readme"]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("[secret:credential]"),
+            "no credential-shaped line of this README was masked at the write, so the \
+             bound was measured on text nobody reads: {}",
+            &out["readme"]["text"]
+        );
     }
 
     #[test]
