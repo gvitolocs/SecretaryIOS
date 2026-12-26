@@ -120,7 +120,10 @@ fn refresh_gate() -> &'static tokio::sync::Mutex<()> {
 /// cannot be reached, that answers with something that is not a model list, or that
 /// sits behind a redirect keeps its previous list: the old fact is kept, not deleted.
 /// The file is only rewritten when at least one gateway came back, so a refresh that
-/// failed entirely leaves the owner's bytes and permissions alone.
+/// The file is only rewritten when at least one gateway came back, so a refresh that
+/// failed entirely leaves the owner's bytes and permissions alone. A file that marks itself
+/// `"example": true` is not this house's sheet at all: it answers with an empty report and no
+/// gateway is asked, exactly as the reader answers with no file (N2).
 pub async fn refresh(data_dir: &Path) -> Result<RefreshReport, String> {
     refresh_from(|k| std::env::var(k).ok(), data_dir, TOTAL_BUDGET).await
 }
@@ -150,6 +153,13 @@ async fn refresh_from(
         tracing::warn!(path = %path.display(), error = %fault, "house facts: the refresh will not rewrite a file that is not house facts");
         format!("{} is not house facts ({fault}); nothing was written", path.display())
     })?;
+    // A sheet that still marks itself as the example is not this house's. The reader answers
+    // "no facts file" for it, so the writer has nothing to refresh and no invented gateway to
+    // ask: the check comes before the first socket opens and before any write (N2).
+    if doc.get("example").and_then(Value::as_bool) == Some(true) {
+        tracing::warn!(path = %path.display(), "house facts: the example template is not a sheet to refresh");
+        return Ok(RefreshReport::default());
+    }
     let slots = gateway_slots(&text).ok_or_else(|| {
         tracing::warn!(path = %path.display(), "house facts: the refresh could not locate its own gateways in the file");
         format!("the gateways of {} could not be found in the file's own text; nothing was written", path.display())
@@ -1298,6 +1308,50 @@ mod tests {
         assert!(report.notes.is_empty(), "{report:?}");
         // Nothing to write: the owner's bytes stand, so the file is unchanged.
         assert_eq!(std::fs::read(dir.path().join(FACTS_FILE)).unwrap(), raw);
+    }
+
+    /// N2: a sheet that still marks itself as the example is not this house's, so the writer
+    /// treats it exactly as the reader does — nothing to refresh, no gateway of the invented
+    /// house asked, not one byte moved.
+    #[tokio::test]
+    async fn a_marked_example_is_never_refreshed() {
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"data": [{"id": "a-real-model"}]}),
+            ))
+            .mount(&srv)
+            .await;
+
+        // The reviewer's input: the example, still marked, sitting in the data directory. Its
+        // invented gateway is aimed at the mock so this test asks no real service.
+        let raw = std::fs::read_to_string(tree_facts().join("lucina-house.example.json"))
+            .unwrap()
+            .replace("http://127.0.0.1:11436", &srv.uri());
+        assert!(
+            raw.contains("\"example\": true"),
+            "the example no longer marks itself"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(FACTS_FILE), &raw).unwrap();
+
+        let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET)
+            .await
+            .unwrap();
+        assert!(report.updated.is_empty(), "{report:?}");
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert!(report.notes.is_empty(), "{report:?}");
+        assert_eq!(
+            std::fs::read(dir.path().join(FACTS_FILE)).unwrap(),
+            raw.as_bytes(),
+            "the refresh rewrote the example template"
+        );
+        assert_eq!(
+            srv.received_requests().await.unwrap_or_default().len(),
+            0,
+            "the refresh asked the example's gateway"
+        );
     }
 
     /// F10: the answer shapes a gateway can give that are not a list.
