@@ -1028,15 +1028,39 @@ fn passes_card_checksum(run: &str) -> bool {
 /// as one number leaves remainder 1 modulo 97 (ISO 13616's own check). A token shaped like one — a
 /// tracking number, an SKU, a coupon code, the `PA01…` format code of an Italian electronic invoice —
 /// almost never does.
+///
+/// A statement prints the number in the groups of four a bank writes it in, and letters are letters in
+/// whichever case the paper chose, so the shape is read case-insensitively with a printed break allowed
+/// between its groups: `IBAN DE89 3704 0044 0532 0130 00` is the same account as the same twenty-two
+/// characters unbroken. A region that runs on past the number into the next word is cut at the groups.
 fn iban_number(ocr: &str) -> bool {
     static IBAN: OnceLock<Regex> = OnceLock::new();
-    let iban = IBAN
-        .get_or_init(|| Regex::new(r"\b[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}\b").expect("iban regex"));
+    let iban = IBAN.get_or_init(|| {
+        Regex::new(r"(?i)\b[a-z]{2}[0-9]{2}(?:[ \t./-]*[a-z0-9]+)*").expect("iban regex")
+    });
     let folded = as_ascii_digits(ocr);
-    iban.find_iter(&folded)
-        .any(|m| passes_iban_check(m.as_str()))
+    iban.find_iter(&folded).any(|m| is_an_iban(m.as_str()))
 }
 
+/// One printed region, as the account number it may be. Its spacing goes, leaving the characters ISO
+/// 13616 computes over; what is left must be an IBAN's length, and every length the region ends at — a
+/// printed group's end, since that is where the number stops and the next word begins — is tried against
+/// the check. The same region is therefore read both whole and short, and a wrong check digit answers for
+/// all of its lengths the way it does for one: this is not an account number.
+fn is_an_iban(region: &str) -> bool {
+    let alnum: Vec<char> = region.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let mut ends = Vec::new();
+    let mut seen = 0;
+    for group in region.split(|c: char| !c.is_ascii_alphanumeric()) {
+        seen += group.chars().filter(|c| c.is_ascii_alphanumeric()).count();
+        ends.push(seen);
+    }
+    ends.iter().any(|&len| {
+        (15..=34).contains(&len) && passes_iban_check(&alnum[..len].iter().collect::<String>())
+    })
+}
+
+/// ISO 13616's own check over the characters of one candidate, spacing and case removed.
 fn passes_iban_check(candidate: &str) -> bool {
     let mut remainder: u32 = 0;
     // Move the four leading characters to the end, letters to their two digits (A=10 … Z=35), and read
@@ -3960,6 +3984,67 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
                 Reader::Local,
                 "{text:?} went out to the cloud"
             );
+        }
+    }
+
+    /// The fourth review's second finding: an IBAN was read as one unbroken run of capital letters and
+    /// digits, and nothing on earth prints an account that way. A statement writes it in the groups of
+    /// four its bank uses, a form prints it in lower case, and a letter puts the word `IBAN` in front of
+    /// it and a sentence after — every one of those went out to the cloud reader. The shape is read
+    /// case-insensitively across the printed groups now, and each group's end is a candidate length for
+    /// the mod-97 check.
+    #[test]
+    fn an_iban_is_read_in_the_groups_and_the_case_its_bank_prints() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = app_with_qoder(
+            &dir,
+            Path::new("/bin/false"),
+            "http://127.0.0.1:1",
+            true,
+            20,
+        );
+        let accounts = [
+            // The reviewer's four rows.
+            "IBAN DE89 3704 0044 0532 0130 00",
+            "IBAN GB82 WEST 1234 5698 7654 32",
+            "IBAN NL91 ABNA 0417 1643 00",
+            "iban: de89370400440532013000",
+            // Grouped and unbroken, in each of seven countries' shapes.
+            "IBAN FR14 2004 1010 0505 0001 3M02 606",
+            "IBAN IT60 X054 2811 1010 0000 0123 456",
+            "IBAN DK50 0040 0440 1162 43",
+            "IBAN ES91 2100 0418 4502 0005 1332",
+            "FR1420041010050500013M02606",
+            "it60x0542811101000000123456",
+            "dk50 0040 0440 1162 43",
+            // A label before it and the rest of the page after it, in mixed case.
+            "Vores konto: Dk50 0040 0440 1162 43 — overførsel inden for 2 dage",
+            "Contact us on gb82west12345698765432 for the transfer",
+            "Your reference NL91 ABNA 0417 1643 00 is on file",
+            "Bic SBISNOIT, IBAN IT60X0542811101000000123456",
+        ];
+        for text in accounts {
+            assert!(iban_number(text), "{text} is an IBAN");
+            assert!(holds_account_data(text), "{text} is an IBAN");
+            let choice = choose_reader(
+                &st,
+                Path::new("/home/nez/photos/x.png"),
+                "",
+                "statement.png",
+                text,
+                true,
+                true,
+            );
+            assert_eq!(choice.reader, Reader::Local, "{text} went out to the cloud");
+        }
+        // The same groups with a wrong check digit are no account number, and an IBAN-shaped token that
+        // fails the check is still the tracking number it is.
+        for text in [
+            "IBAN DE89 3704 0044 0532 0130 01",
+            "iban nl91 abna 0417 1643 01",
+            "Sporforsendelse TR1234567890123456",
+        ] {
+            assert!(!iban_number(text), "{text} is no IBAN");
         }
     }
 

@@ -269,8 +269,9 @@ runs, so a card printed in Persian, Devanagari, Thai or Khmer numerals is the sa
 written first on the line that goes on to print its expiry date, its security code or a total, so a run of
 digits is not taken whole: every window of 13 to 19 digits inside it is tried, and a window that passes the
 card's own Luhn check is a card. A run with no passing window is some other number, an IBAN counts only when
-its digits leave remainder 1 modulo 97, and a personal number only in the printed form `ddmmyy-nnnn` (or the
-same with a space) with a birth date that happened. A card's groups are read apart by any run of the spacing
+its digits leave remainder 1 modulo 97 — read case-insensitively, across the groups of four a bank prints,
+with a label before the number and a sentence after it — and a personal number only in the printed form
+`ddmmyy-nnnn` (or the same with a space) with a birth date that happened. A card's groups are read apart by any run of the spacing
 a picture is written with — a space, a dash, a dot, a slash, a line break, a tab, a non-breaking space —
 because that is how a card and a bank line print them and how a text layer gives them back. A shape without
 its checksum is some other number, and the ordinary screenshots this switch exists to speed up are full of
