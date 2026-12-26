@@ -903,7 +903,7 @@ pub struct HouseFactsTool {
     /// The resolved directory holding [`FACTS_FILE`] — private, because a half-resolved
     /// data directory in this field is exactly the bug (N8). Build one with
     /// [`HouseFactsTool::for_data_dir`].
-    dir: std::path::PathBuf,
+    dir: PathBuf,
 }
 
 /// Where the sheet is: `LUCINA_HOUSE_FACTS_DIR` when the getter names a non-empty directory, else
