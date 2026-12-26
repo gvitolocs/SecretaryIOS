@@ -366,6 +366,7 @@ pub async fn execute(
     // The call is told the budget it was really given (TC-C037 §2.4): a tool that waits for
     // something plans inside this number, not inside a constant of its own.
     ctx.begin_call(budget);
+    let began = Instant::now();
     let mut context = json!({"tool": name});
     if let Some(action) = args.get("action").and_then(Value::as_str) {
         context["action"] = json!(action);
@@ -377,7 +378,13 @@ pub async fn execute(
             // The call lost its race with the clock. If it had already handed work over
             // somewhere, the tool can say so from the store that holds the work: that answer
             // is the truth of the turn, and it is data, not a promise about the future.
-            match tokio::time::timeout(CUT_ANSWER_GRACE, tool.after_cut(ctx)).await {
+            //
+            // What it may spend is what the loop still has of this call's time (`timeout`), never
+            // the full grace: a call cut at the end of the turn's deadline gets no grace at all,
+            // and one cut by its own shorter limit keeps it (review N7). A report that answers from
+            // memory still arrives — a zero timeout polls the future once before it gives up.
+            let grace = CUT_ANSWER_GRACE.min(timeout.saturating_sub(began.elapsed()));
+            match tokio::time::timeout(grace, tool.after_cut(ctx)).await {
                 Ok(Some(v)) => {
                     tracing::warn!(
                         tool = name,
@@ -1454,6 +1461,55 @@ mod diag_tests {
         assert_eq!(out["status"], "running");
         assert_eq!(out["jobId"], "abcdef01");
         assert!(!out.to_string().contains("TOOL_TIMEOUT"), "{out}");
+    }
+
+    /// A tool whose cut report never returns. The grace is bounded by the same time the call was
+    /// given, so a cut report cannot stretch the loop past its deadline (review N7).
+    struct CutsAndStalls;
+    #[async_trait::async_trait]
+    impl Tool for CutsAndStalls {
+        fn name(&self) -> &'static str {
+            "diag_stalled_cut"
+        }
+        fn description(&self) -> &'static str {
+            "hangs, and hangs again when asked what it started"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn side_effect(&self) -> SideEffect {
+            SideEffect::None
+        }
+        async fn call(&self, _: Value, _: &Ctx) -> ToolResult {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(json!({}))
+        }
+        async fn after_cut(&self, _: &Ctx) -> Option<Value> {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Some(json!({"late": true}))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cut_report_that_stalls_is_not_waited_past_the_calls_time() {
+        let mut reg = Registry::new();
+        reg.register(Arc::new(CutsAndStalls)).unwrap();
+        let began = Instant::now();
+        let (ok, out, _) = execute(
+            &reg,
+            "diag_stalled_cut",
+            json!({}),
+            &ctx(),
+            Duration::from_millis(200),
+        )
+        .await;
+        let took = began.elapsed();
+        assert!(!ok, "a report that cannot arrive is not an answer: {out}");
+        assert!(out.to_string().contains("TOOL_TIMEOUT"), "{out}");
+        assert!(
+            took < Duration::from_millis(600),
+            "the cut grace ran past the 200ms the call was given: {took:?}"
+        );
     }
 
     /// The budget a call is told is the one the loop really gave it: the smaller of what the
