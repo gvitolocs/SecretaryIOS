@@ -890,7 +890,10 @@ mod picture_tests {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap_or_else(|e| {
-                panic!("write_exec {}: cannot start the writer: {e}", path.display())
+                panic!(
+                    "write_exec {}: cannot start the writer: {e}",
+                    path.display()
+                )
             });
         // An error here means the writer died on its own; its exit status says why below.
         let write_err = child
@@ -898,7 +901,10 @@ mod picture_tests {
             .take()
             .and_then(|mut stdin| stdin.write_all(contents.as_bytes()).err());
         let out = child.wait_with_output().unwrap_or_else(|e| {
-            panic!("write_exec {}: the writer did not finish: {e}", path.display())
+            panic!(
+                "write_exec {}: the writer did not finish: {e}",
+                path.display()
+            )
         });
         let why = match write_err {
             Some(e) => Some(e.to_string()),

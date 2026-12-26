@@ -45,7 +45,10 @@ const SANDBOX_MAX: u64 = 200 * 1024 * 1024;
 static NOTEBOOKS: OnceLock<Option<Notebooks>> = OnceLock::new();
 
 fn env(k: &str) -> Option<String> {
-    std::env::var(k).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+    std::env::var(k)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
 }
 
 /// The local Qwen gateway's bearer: a key file, or `QWEN_OPENAI_API_KEY` in `~/.config/qwen-openai.env`.
@@ -65,13 +68,16 @@ fn build(st: &AppState) -> anyhow::Result<Option<Notebooks>> {
     if env("LUCINA_NOTEBOOKS").as_deref() == Some("off") {
         return Ok(None);
     }
-    let dir = env("LUCINA_NOTEBOOKS_DIR").map(PathBuf::from).unwrap_or_else(|| st.cfg.data_dir.join("notebooks"));
+    let dir = env("LUCINA_NOTEBOOKS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| st.cfg.data_dir.join("notebooks"));
     let mut cfg = NbConfig::new(dir);
     cfg.ffmpeg = st.cfg.video.ffmpeg.clone();
     let deepseek = DeepSeek::new(st.cfg.deepseek.clone())?;
     let qwen = match qwen_key() {
         Some(key) => Some(DeepSeek::new(DeepSeekConfig {
-            base_url: env("LUCINA_NOTEBOOKS_QWEN_URL").unwrap_or_else(|| "http://127.0.0.1:11436/v1".into()),
+            base_url: env("LUCINA_NOTEBOOKS_QWEN_URL")
+                .unwrap_or_else(|| "http://127.0.0.1:11436/v1".into()),
             model: env("LUCINA_NOTEBOOKS_QWEN_MODEL").unwrap_or_else(|| "qwen3.8:27b-128k".into()),
             key: KeySource::Inline(key),
             // A cold start loads the model first.
@@ -80,17 +86,21 @@ fn build(st: &AppState) -> anyhow::Result<Option<Notebooks>> {
         })?),
         None => None,
     };
-    let keep_url = env("LUCINA_SECRETARY_SERVER_URL").unwrap_or_else(|| "https://getsecretary.tech".into());
+    let keep_url =
+        env("LUCINA_SECRETARY_SERVER_URL").unwrap_or_else(|| "https://getsecretary.tech".into());
     let keep_token = env("LUCINA_SECRETARY_SERVICE_TOKEN_FILE").unwrap_or_default();
     let deps = Deps {
         extractor: Arc::new(LucinaExtractor { st: st.clone() }),
         embedder: Some(Arc::new(HttpEmbedder::new(
-            env("LUCINA_NOTEBOOKS_EMBED_URL").unwrap_or_else(|| "http://127.0.0.1:8897/v1/embeddings".into()),
+            env("LUCINA_NOTEBOOKS_EMBED_URL")
+                .unwrap_or_else(|| "http://127.0.0.1:8897/v1/embeddings".into()),
             "embeddinggemma-2",
         ))),
         llm: Arc::new(Clients { deepseek, qwen }),
         keep: Arc::new(HttpKeep::new(keep_url, keep_token)),
-        tts: Arc::new(Kokoro::new(env("LUCINA_NOTEBOOKS_TTS_URL").unwrap_or_else(|| "http://127.0.0.1:18880".into()))),
+        tts: Arc::new(Kokoro::new(
+            env("LUCINA_NOTEBOOKS_TTS_URL").unwrap_or_else(|| "http://127.0.0.1:18880".into()),
+        )),
     };
     Ok(Some(Notebooks::open(cfg, deps)?))
 }
@@ -116,9 +126,16 @@ pub fn start(st: &AppState) {
 }
 
 /// `/api/secretary/notebooks/<rest>` → the crate's router.
-pub async fn route(st: &AppState, method: &Method, uri: &Uri, headers: &HeaderMap, body: Body) -> Response {
+pub async fn route(
+    st: &AppState,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: Body,
+) -> Response {
     let Some(nb) = get(st) else {
-        return crate::api::ApiError::new(503, "unavailable", "Notebooks are not available").into_response();
+        return crate::api::ApiError::new(503, "unavailable", "Notebooks are not available")
+            .into_response();
     };
     let rest = uri.path().strip_prefix(PREFIX).unwrap_or("");
     let path = if rest.is_empty() { "/" } else { rest };
@@ -145,7 +162,9 @@ struct LucinaExtractor {
     st: AppState,
 }
 
-const AV_EXT: [&str; 12] = ["mp3", "m4a", "wav", "ogg", "opus", "flac", "aac", "mp4", "mkv", "mov", "webm", "m4v"];
+const AV_EXT: [&str; 12] = [
+    "mp3", "m4a", "wav", "ogg", "opus", "flac", "aac", "mp4", "mkv", "mov", "webm", "m4v",
+];
 const OFFICE_EXT: [&str; 7] = ["docx", "pptx", "xlsx", "odt", "odp", "ods", "epub"];
 const IMAGE_EXT: [&str; 5] = ["png", "jpg", "jpeg", "webp", "tiff"];
 
@@ -154,21 +173,37 @@ impl LucinaExtractor {
         let cfg = &self.st.cfg.video;
         let meta = crate::video::fetch::metadata(cfg, url).await?;
         if meta.duration > cfg.max_duration.as_secs_f64() {
-            anyhow::bail!("the video is longer than {} minutes", cfg.max_duration.as_secs() / 60);
+            anyhow::bail!(
+                "the video is longer than {} minutes",
+                cfg.max_duration.as_secs() / 60
+            );
         }
         let files = crate::video::fetch::download(cfg, url, &meta, work).await?;
         let mut segs = Vec::new();
         if let Some(vtt) = &files.subtitles {
-            segs = crate::video::transcript::parse_vtt(&tokio::fs::read_to_string(vtt).await.unwrap_or_default());
+            segs = crate::video::transcript::parse_vtt(
+                &tokio::fs::read_to_string(vtt).await.unwrap_or_default(),
+            );
         }
         if segs.iter().map(|s| s.text.len()).sum::<usize>() < 200 {
-            segs = crate::video::transcript::whisper(cfg, &meta, &files.video, work).await?.segments;
+            segs = crate::video::transcript::whisper(cfg, &meta, &files.video, work)
+                .await?
+                .segments;
         }
         let mut parts = vec![Part {
-            text: format!("{}\n{}\n\n{}", meta.title, meta.channel, meta.description.chars().take(3000).collect::<String>()),
+            text: format!(
+                "{}\n{}\n\n{}",
+                meta.title,
+                meta.channel,
+                meta.description.chars().take(3000).collect::<String>()
+            ),
             ..Default::default()
         }];
-        parts.extend(segs.into_iter().map(|s| Part { text: s.text, page: None, start_s: Some(s.start) }));
+        parts.extend(segs.into_iter().map(|s| Part {
+            text: s.text,
+            page: None,
+            start_s: Some(s.start),
+        }));
         let _ = tokio::fs::remove_file(&files.video).await;
         Ok(Extracted {
             title: Some(meta.title.clone()),
@@ -198,16 +233,27 @@ impl LucinaExtractor {
         let secs = tokio::fs::metadata(&wav).await?.len() as f64 / 32_000.0;
         let dir = work.join("whisper");
         tokio::fs::create_dir_all(&dir).await?;
-        let t = lucina_memo::transcribe::transcribe_prompted(&cfg.whisper, &wav, &dir, secs, cfg.whisper.gpu_wait, "")
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let t = lucina_memo::transcribe::transcribe_prompted(
+            &cfg.whisper,
+            &wav,
+            &dir,
+            secs,
+            cfg.whisper.gpu_wait,
+            "",
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
         let _ = tokio::fs::remove_file(&wav).await;
         Ok(Extracted {
             kind: Some("audio".into()),
             parts: t
                 .segments
                 .into_iter()
-                .map(|s| Part { text: s.text.trim().to_owned(), page: None, start_s: Some(s.start) })
+                .map(|s| Part {
+                    text: s.text.trim().to_owned(),
+                    page: None,
+                    start_s: Some(s.start),
+                })
                 .filter(|p| !p.text.is_empty())
                 .collect(),
             duration_s: Some(secs),
@@ -240,7 +286,10 @@ impl Extractor for LucinaExtractor {
         Ok(Extracted {
             title: Some(title).filter(|t| !t.is_empty()),
             kind: Some("web".into()),
-            parts: vec![Part { text, ..Default::default() }],
+            parts: vec![Part {
+                text,
+                ..Default::default()
+            }],
             ..Default::default()
         })
     }
@@ -251,7 +300,11 @@ impl Extractor for LucinaExtractor {
             if x.kind.as_deref() == Some("pdf") && x.text().chars().count() < 200 {
                 let ocr = crate::share::extract::pdf(&self.st, path, "", false).await?;
                 if ocr.text.trim().chars().count() > x.text().chars().count() {
-                    x.parts = vec![Part { text: ocr.text, page: Some(1), start_s: None }];
+                    x.parts = vec![Part {
+                        text: ocr.text,
+                        page: Some(1),
+                        start_s: None,
+                    }];
                 }
             }
             return Ok(x);
@@ -262,12 +315,27 @@ impl Extractor for LucinaExtractor {
         }
         if OFFICE_EXT.contains(&ext.as_str()) {
             let p = path.to_owned();
-            let text = tokio::task::spawn_blocking(move || crate::share::extract::document(&p)).await??;
-            return Ok(Extracted { kind: Some("file".into()), parts: vec![Part { text, ..Default::default() }], ..Default::default() });
+            let text =
+                tokio::task::spawn_blocking(move || crate::share::extract::document(&p)).await??;
+            return Ok(Extracted {
+                kind: Some("file".into()),
+                parts: vec![Part {
+                    text,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
         }
         if IMAGE_EXT.contains(&ext.as_str()) {
             let text = crate::share::extract::ocr(path).await?;
-            return Ok(Extracted { kind: Some("file".into()), parts: vec![Part { text, ..Default::default() }], ..Default::default() });
+            return Ok(Extracted {
+                kind: Some("file".into()),
+                parts: vec![Part {
+                    text,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
         }
         anyhow::bail!("Notebooks can't read .{ext} files yet")
     }
@@ -289,9 +357,16 @@ impl Extractor for LucinaExtractor {
         tokio::fs::create_dir_all(dest_dir).await?;
         let name = path.rsplit('/').next().unwrap_or("file");
         let dest = dest_dir.join(name);
-        let out = tokio::time::timeout(Duration::from_secs(300), computer.copy(path, &dest)?.output()).await??;
+        let out = tokio::time::timeout(
+            Duration::from_secs(300),
+            computer.copy(path, &dest)?.output(),
+        )
+        .await??;
         if !out.status.success() {
-            anyhow::bail!("copying from Lucina's computer failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+            anyhow::bail!(
+                "copying from Lucina's computer failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
         }
         Ok(dest)
     }
@@ -308,7 +383,14 @@ enum Computer {
 }
 
 /// The server's own key or nothing: no password prompt, and an unknown host key is refused.
-const SSH: [&str; 6] = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=yes"];
+const SSH: [&str; 6] = [
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=10",
+    "-o",
+    "StrictHostKeyChecking=yes",
+];
 
 /// Quoted for the shell at the other end: single quotes, with nothing else interpreted.
 fn quoted(s: &str) -> String {
@@ -328,11 +410,19 @@ impl Computer {
             ));
         };
         // A destination, never an option of ssh: one word of user, host, dot, dash.
-        if host.starts_with('-') || !host.chars().all(|c| c.is_ascii_alphanumeric() || "@.-_".contains(c)) {
+        if host.starts_with('-')
+            || !host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "@.-_".contains(c))
+        {
             anyhow::bail!("LUCINA_NOTEBOOKS_SSH must be `user@host`, not {host:?}");
         }
         let home = look("LUCINA_NOTEBOOKS_HOME").unwrap_or_else(|| "/home/cua/".into());
-        let home = if home.ends_with('/') { home } else { format!("{home}/") };
+        let home = if home.ends_with('/') {
+            home
+        } else {
+            format!("{home}/")
+        };
         Ok(Self::Ssh { host, home })
     }
 
@@ -359,7 +449,9 @@ impl Computer {
             }
             Self::Ssh { host, .. } => {
                 let mut cmd = tokio::process::Command::new("ssh");
-                cmd.args(SSH).arg(host).arg(format!("stat -c '%s %F' -- {}", quoted(path)));
+                cmd.args(SSH)
+                    .arg(host)
+                    .arg(format!("stat -c '%s %F' -- {}", quoted(path)));
                 cmd
             }
         }
@@ -375,7 +467,9 @@ impl Computer {
             }
             Self::Ssh { host, .. } => {
                 let mut cmd = tokio::process::Command::new("ssh");
-                cmd.args(SSH).arg(host).arg(format!("cat -- {}", quoted(path)));
+                cmd.args(SSH)
+                    .arg(host)
+                    .arg(format!("cat -- {}", quoted(path)));
                 cmd.stdout(std::fs::File::create(dest)?);
                 Ok(cmd)
             }
@@ -389,7 +483,10 @@ mod computer_tests {
 
     #[test]
     fn her_container_is_the_default_and_its_home_is_cua_s() {
-        let c = Computer::from_lookup(|k| (k == "LUCINA_NOTEBOOKS_SANDBOX").then(|| "other-box".into())).unwrap();
+        let c = Computer::from_lookup(|k| {
+            (k == "LUCINA_NOTEBOOKS_SANDBOX").then(|| "other-box".into())
+        })
+        .unwrap();
         assert_eq!(c, Computer::Container("other-box".into()));
         assert_eq!(c.home(), "/home/cua/");
         assert_eq!(
@@ -397,7 +494,12 @@ mod computer_tests {
             Computer::Container("lucina-workspace".into())
         );
         assert!(c.holds("/home/cua/Documents/notes.pdf"));
-        for p in ["/etc/passwd", "/home/cua/../nez/.ssh/id_ed25519", "/home/cuax/file", "home/cua/file"] {
+        for p in [
+            "/etc/passwd",
+            "/home/cua/../nez/.ssh/id_ed25519",
+            "/home/cuax/file",
+            "home/cua/file",
+        ] {
             assert!(!c.holds(p), "{p}");
         }
     }
@@ -410,7 +512,13 @@ mod computer_tests {
             _ => None,
         })
         .unwrap();
-        assert_eq!(c, Computer::Ssh { host: "tetris@tetris".into(), home: "/home/tetris/".into() });
+        assert_eq!(
+            c,
+            Computer::Ssh {
+                host: "tetris@tetris".into(),
+                home: "/home/tetris/".into()
+            }
+        );
         assert!(c.holds("/home/tetris/Documents/notes.pdf"));
         // The container's home is not hers there.
         assert!(!c.holds("/home/cua/Documents/notes.pdf"));
@@ -429,7 +537,8 @@ mod computer_tests {
     fn a_destination_that_is_not_user_at_host_is_refused() {
         for bad in ["-oProxyCommand=evil", "a b", "u@h;rm", "u@h/x"] {
             assert!(
-                Computer::from_lookup(|k| (k == "LUCINA_NOTEBOOKS_SSH").then(|| bad.into())).is_err(),
+                Computer::from_lookup(|k| (k == "LUCINA_NOTEBOOKS_SSH").then(|| bad.into()))
+                    .is_err(),
                 "{bad:?}"
             );
         }
@@ -442,15 +551,32 @@ mod computer_tests {
 
     #[test]
     fn the_path_is_one_quoted_word_for_the_remote_shell() {
-        assert_eq!(quoted("/home/tetris/my notes.pdf"), "'/home/tetris/my notes.pdf'");
+        assert_eq!(
+            quoted("/home/tetris/my notes.pdf"),
+            "'/home/tetris/my notes.pdf'"
+        );
         assert_eq!(quoted("it's"), "'it'\\''s'");
         assert_eq!(quoted("a;rm -rf ~"), "'a;rm -rf ~'");
-        let c = Computer::from_lookup(|k| (k == "LUCINA_NOTEBOOKS_SSH").then(|| "u@h".into())).unwrap();
-        let said: Vec<String> = c.stat("it's").as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let c =
+            Computer::from_lookup(|k| (k == "LUCINA_NOTEBOOKS_SSH").then(|| "u@h".into())).unwrap();
+        let said: Vec<String> = c
+            .stat("it's")
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
         assert_eq!(said.last().unwrap(), "stat -c '%s %F' -- 'it'\\''s'");
         // The container route passes the path as it is: no shell reads it.
         let d = Computer::Container("box".into());
-        let said: Vec<String> = d.stat("it's").as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert_eq!(said, ["exec", "box", "stat", "-c", "%s %F", "it's"].map(String::from));
+        let said: Vec<String> = d
+            .stat("it's")
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            said,
+            ["exec", "box", "stat", "-c", "%s %F", "it's"].map(String::from)
+        );
     }
 }

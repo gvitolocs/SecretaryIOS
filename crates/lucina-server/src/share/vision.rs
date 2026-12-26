@@ -883,8 +883,15 @@ fn fold_text(text: &str) -> String {
 fn is_an_apostrophe_mark(c: char) -> bool {
     matches!(
         c,
-        '\u{b4}' | '\u{2bb}' | '\u{2bc}' | '\u{2bd}' | '\u{2be}' | '\u{2bf}' | '\u{2018}'
-            | '\u{2019}' | '\u{201b}'
+        '\u{b4}'
+            | '\u{2bb}'
+            | '\u{2bc}'
+            | '\u{2bd}'
+            | '\u{2be}'
+            | '\u{2bf}'
+            | '\u{2018}'
+            | '\u{2019}'
+            | '\u{201b}'
     )
 }
 
@@ -3712,7 +3719,10 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         // and a total are four digits each; what the same receipt looks like once it prints a date, a pair
         // of times or a second line is the next test's rows.
         for text in ["Netto 12.50", "Total 8 900"] {
-            assert!(!carries_more_than_a_caption(text), "{text} is a short number");
+            assert!(
+                !carries_more_than_a_caption(text),
+                "{text} is a short number"
+            );
             let choice = choose_reader(
                 &st,
                 source,
@@ -3878,8 +3888,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             let choice = choose_reader(&st, source, "", name, &text, true, true);
             assert_eq!(choice.reader, Reader::Local, "{name} went out to the cloud");
             assert_eq!(
-                choice.reason,
-                "its text is more than a caption",
+                choice.reason, "its text is more than a caption",
                 "{name} was kept by some other rule"
             );
         }
@@ -4012,7 +4021,10 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         }
         // A short number in foreign numerals is still a short number: the length decides, not the script.
         for text in ["Netto १२.५०", "kl. ๑๒.๐๕", "سال ۱۴۰۳"] {
-            assert!(!carries_more_than_a_caption(text), "{text} is a short number");
+            assert!(
+                !carries_more_than_a_caption(text),
+                "{text} is a short number"
+            );
             let choice = choose_reader(
                 &st,
                 Path::new("/home/nez/photos/x.png"),
@@ -4042,7 +4054,10 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             "DK५१००४००४४०११६२४३",
             "PA០១ZG১০০০০০০০০০০০০০০০",
         ] {
-            assert!(carries_more_than_a_caption(text), "{text} is an account number");
+            assert!(
+                carries_more_than_a_caption(text),
+                "{text} is an account number"
+            );
         }
     }
 
@@ -4194,7 +4209,11 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             true,
             true,
         );
-        assert_eq!(after.reader, Reader::Qoder, "a fault stuck to the next picture");
+        assert_eq!(
+            after.reader,
+            Reader::Qoder,
+            "a fault stuck to the next picture"
+        );
     }
 
     /// The third review's third finding, first half: the groups a number is printed in include the dotted
@@ -4235,7 +4254,10 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             assert_eq!(choice.reader, Reader::Local, "{text} went out to the cloud");
         }
         for text in ["Versione 1.2.3", "Netto 12.50"] {
-            assert!(!carries_more_than_a_caption(text), "{text} is a short number");
+            assert!(
+                !carries_more_than_a_caption(text),
+                "{text} is a short number"
+            );
         }
     }
 
@@ -4266,7 +4288,10 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             "4111 - 1111 . 1111/\n1111",
             "Card 5555\n5555\n5555\n4444 issued",
         ] {
-            assert!(carries_more_than_a_caption(text), "{text:?} is a long number");
+            assert!(
+                carries_more_than_a_caption(text),
+                "{text:?} is a long number"
+            );
             let choice = choose_reader(
                 &st,
                 Path::new("/home/nez/photos/x.png"),
@@ -4284,28 +4309,9 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         }
         // The marks the earlier class did not carry, each one alone between two groups of four.
         for sep in [
-            '\u{2011}',
-            '\u{2013}',
-            '\u{2014}',
-            '\u{2212}',
-            '\u{ad}',
-            '\u{200b}',
-            '\u{2060}',
-            '\u{2044}',
-            '\u{b}',
-            '\u{85}',
-            '\u{202f}',
-            '\u{2009}',
-            '\u{2007}',
-            '\u{2002}',
-            '\u{2003}',
-            '\u{3000}',
-            ',',
-            ':',
-            '.',
-            '/',
-            '-',
-            ' ',
+            '\u{2011}', '\u{2013}', '\u{2014}', '\u{2212}', '\u{ad}', '\u{200b}', '\u{2060}',
+            '\u{2044}', '\u{b}', '\u{85}', '\u{202f}', '\u{2009}', '\u{2007}', '\u{2002}',
+            '\u{2003}', '\u{3000}', ',', ':', '.', '/', '-', ' ',
         ] {
             let text = format!("4111{sep}1111{sep}1111{sep}1111");
             assert!(
@@ -4361,7 +4367,10 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             "foto.png",
             "Carta d\u{2019}imbarco n. 7KLA2"
         ));
-        assert!(names_an_identity_paper("foto.png", "CARTE D\u{2019}IDENTIT\u{e9}"));
+        assert!(names_an_identity_paper(
+            "foto.png",
+            "CARTE D\u{2019}IDENTIT\u{e9}"
+        ));
         assert!(names_an_identity_paper(
             "foto.png",
             "DRIVER\u{2019}S LICENSE Class C"
@@ -4401,7 +4410,10 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         );
         // The plain mark still works, and a word that merely ends in a quote is left alone.
         assert!(names_a_personal_document("foto.png", "carta d'imbarco"));
-        assert!(!names_an_identity_paper("foto.png", "the season\u{2019}s tickets"));
+        assert!(!names_an_identity_paper(
+            "foto.png",
+            "the season\u{2019}s tickets"
+        ));
     }
 
     /// The fifth review's fifth finding: the fold covered one code point of a class. A page prints an
@@ -4421,7 +4433,9 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             20,
         );
         // The same phrase, each time with another mark where its apostrophe was printed.
-        for mark in ['\u{b4}', '\u{2bb}', '\u{2bc}', '\u{2018}', '\u{2019}', '\u{201b}'] {
+        for mark in [
+            '\u{b4}', '\u{2bb}', '\u{2bc}', '\u{2018}', '\u{2019}', '\u{201b}',
+        ] {
             let text = format!("CARTA D{mark}IMBARCO e bagaglio a mano");
             assert!(
                 names_a_personal_document("foto.png", &text),
@@ -4436,7 +4450,11 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
                 true,
                 true,
             );
-            assert_eq!(choice.reader, Reader::Local, "{text:?} went out to the cloud");
+            assert_eq!(
+                choice.reader,
+                Reader::Local,
+                "{text:?} went out to the cloud"
+            );
         }
         // The accented spelling of a listed phrase, written without its accent, and a Danish letter read as
         // the plain one: the same paper, so the same answer.
@@ -4447,8 +4465,14 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         // The owner's note is read the same way, and a mark that only quotes a word is not an apostrophe
         // inside it: `passaporto` in quotes is still the paper it names.
         assert!(asks_to_keep_it("don\u{b4}t share this"));
-        assert!(names_an_identity_paper("foto.png", "\u{2018}passport\u{2019}"));
-        assert!(!names_an_identity_paper("foto.png", "the season\u{b4}s tickets"));
+        assert!(names_an_identity_paper(
+            "foto.png",
+            "\u{2018}passport\u{2019}"
+        ));
+        assert!(!names_an_identity_paper(
+            "foto.png",
+            "the season\u{b4}s tickets"
+        ));
     }
 
     /// The fourth review's fourth finding and the fifth review's third one together. A register prints a
@@ -4509,7 +4533,10 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         // Below six digits there is nothing to count, and a short amount is still released. The date rows
         // that were here are kept now and live in the counts' own test.
         for text in ["Netto 12.50", "Klokken 12.30"] {
-            assert!(!carries_more_than_a_caption(text), "{text} is a short number");
+            assert!(
+                !carries_more_than_a_caption(text),
+                "{text} is a short number"
+            );
         }
     }
 
@@ -4566,7 +4593,10 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             "Ref AB12\nCD34 EF56 GH78",
         ];
         for text in accounts {
-            assert!(carries_more_than_a_caption(text), "{text} is an account number");
+            assert!(
+                carries_more_than_a_caption(text),
+                "{text} is an account number"
+            );
             let choice = choose_reader(
                 &st,
                 Path::new("/home/nez/photos/x.png"),
@@ -4587,7 +4617,10 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             "Sporforsendelse TR1234567890123456",
             "Codice 0010012345678901234",
         ] {
-            assert!(carries_more_than_a_caption(text), "{text} is kept as an account number");
+            assert!(
+                carries_more_than_a_caption(text),
+                "{text} is kept as an account number"
+            );
         }
         // Shorter than a token, and the count is not there: the price and the reference an ordinary page
         // prints. `Ref AB12CD` is the eight characters that used to be too few and are now a token.
@@ -4792,7 +4825,8 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         ];
         for text in papers {
             assert!(
-                names_an_identity_paper("foto.png", text) || names_a_personal_document("foto.png", text),
+                names_an_identity_paper("foto.png", text)
+                    || names_a_personal_document("foto.png", text),
                 "{text} names no paper"
             );
             let choice = choose_reader(
@@ -4808,8 +4842,14 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         }
         // The short entries are the exception: an ordinary word that merely starts like one of them keeps
         // nothing home. `visa` is not on the lists at all any more, and neither tail nor middle matches.
-        assert!(!names_an_identity_paper("foto.png", "condivisa con gli amici"));
-        assert!(!names_a_personal_document("foto.png", "diagnostisk patientforløb"));
+        assert!(!names_an_identity_paper(
+            "foto.png",
+            "condivisa con gli amici"
+        ));
+        assert!(!names_a_personal_document(
+            "foto.png",
+            "diagnostisk patientforløb"
+        ));
         for text in [
             "Visa  Mastercard  American Express",
             "apply for a visa to visit India",
