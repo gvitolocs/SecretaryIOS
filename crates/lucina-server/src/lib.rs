@@ -259,15 +259,28 @@ impl Inner {
         if let Some(t) = lucina_llm::turn_tier() {
             t.set(tier);
         }
-        let model = match tier {
+        crate::jev_route::log_turn_tier(tier, why, confidence, &self.turn_lane(tier));
+    }
+
+    /// The name the turn's line says for this tier, asked of the client that answers (TC-C038, finding N12):
+    /// the Qoder lane file is re-read on every call, so the names computed at start-up can be a lane the turn
+    /// no longer runs. Only a turn that really runs on the free chain asks — a named paid primary answers
+    /// under its own name, with the chain behind it — and a state with no chain of its own, or no Qoder leg,
+    /// keeps the start-up name.
+    pub fn turn_lane(&self, tier: lucina_llm::Tier) -> String {
+        if self.fallback.is_none() {
+            if let Some(q) = self.free.as_ref().and_then(|f| f.qoder()) {
+                return q.model_name(tier);
+            }
+        }
+        match tier {
             lucina_llm::Tier::Hard => self
                 .turn_hard_model
                 .as_deref()
                 .unwrap_or(&self.turn_model)
                 .to_owned(),
             _ => self.turn_model.clone(),
-        };
-        crate::jev_route::log_turn_tier(tier, why, confidence, &model);
+        }
     }
 
     /// The budget of the turn in flight (TC-C038 review, finding 4): a turn JEV judged hard gets the Qoder
@@ -332,12 +345,10 @@ impl AppState {
     /// turns through the free models unless the owner names one that costs (TC-C038).
     pub fn build(cfg: Config, model: Option<Arc<dyn ChatModel>>) -> anyhow::Result<Self> {
         // The paid DeepSeek client is built only for a config that names it (TC-C038, finding 1): no turn,
-        // no notebook and no health poll builds one otherwise. `POST /try` builds its own when the owner
-        // names the provider to it, which is what that route is for (`model_try`).
-        let names_paid = matches!(
-            cfg.model_provider,
-            ModelProvider::DeepSeek | ModelProvider::Raffy
-        );
+        // no notebook, no health poll and no `POST /models/try` builds one otherwise — a try reaches the
+        // provider only through this same state (`model_try`). `raffy` names the tailnet llama-server, which
+        // is free and a leg of the chain, so it buys no paid client either (TC-C038, finding N2).
+        let names_paid = cfg.model_provider == ModelProvider::DeepSeek;
         let deepseek: Option<Arc<DeepSeek>> = names_paid
             .then(|| DeepSeek::new(cfg.deepseek.clone()).map(Arc::new))
             .transpose()?;
@@ -354,8 +365,8 @@ impl AppState {
             tracing::info!("raffy: no key");
         }
         if cfg.model_provider == ModelProvider::Raffy {
-            tracing::error!(
-                "LUCINA_MODEL_PROVIDER=raffy does not answer turns: the tailnet llama-server is reached by name, DeepSeek answers"
+            tracing::info!(
+                "LUCINA_MODEL_PROVIDER=raffy: the tailnet llama-server is a leg of the free chain, and no paid client is built"
             );
         }
         let has_test_override = model.is_some();
@@ -377,12 +388,12 @@ impl AppState {
             free_legs(&cfg, &mistral, &raffy),
         ));
         // The model the owner named that costs, which answers her turns as the primary of a fallback and
-        // not otherwise: `mistral` is the report agent already, `raffy` is reached by name and never
-        // answers a turn, so those two settings leave DeepSeek answering, as they did before the chain.
+        // not otherwise: `mistral` is the report agent already, and `raffy` names a free model on his own
+        // tailnet, which answers as a leg of the chain. Neither buys a paid answer (TC-C038, finding N2).
         let paid = match cfg.model_provider {
-            ModelProvider::Qoder => None,
+            ModelProvider::DeepSeek => deepseek.clone(),
             ModelProvider::Mistral => mistral.clone(),
-            ModelProvider::DeepSeek | ModelProvider::Raffy => deepseek.clone(),
+            ModelProvider::Qoder | ModelProvider::Raffy => None,
         };
         // `answering` is the config of the HTTP model that really answers a turn, so the loopback label
         // and the health route name the one that talks; `None` when the free chain answers.
@@ -1333,6 +1344,31 @@ mod tests {
         };
     }
 
+    /// The owner's own local gateway, standing in for `LUCINA_NOTEBOOKS_QWEN_*`: it answers with words of
+    /// its own, so the route that reached it is visible in the answer.
+    async fn local_fake() -> fake::Fake {
+        let script: fake::Script = serde_json::from_value(serde_json::json!({
+            "default": {"content": "the local gateway answered"}
+        }))
+        .unwrap();
+        fake::spawn("127.0.0.1:0".parse().unwrap(), script, None)
+            .await
+            .unwrap()
+    }
+
+    fn local_client(srv: &fake::Fake) -> Arc<dyn lucina_llm::ChatModel> {
+        Arc::new(
+            lucina_llm::DeepSeek::new(lucina_llm::DeepSeekConfig {
+                base_url: srv.base_url.clone(),
+                model: "local-lane".into(),
+                key: lucina_llm::KeySource::Inline("local-test-key".into()),
+                max_retries: 0,
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+    }
+
     /// The CLI, standing in for the free model: answers every call with `{"result": "ok", …}`.
     fn free_cli(dir: &std::path::Path) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1479,8 +1515,8 @@ mod tests {
         cfg.qoder.cwd = dir.path().to_path_buf();
         let st = AppState::build(cfg, None).unwrap();
 
-        // The client itself is not built, so no path can borrow it: `POST /try` makes one when the owner
-        // names the provider to it, and nothing else does.
+        // The client itself is not built, so no path can borrow it: not a turn, not the notebooks pipeline,
+        // and not the route that names a provider in its body (TC-C038, finding N1).
         assert!(
             st.named_models.deepseek.is_none(),
             "a default state holds a paid client"
@@ -1492,7 +1528,7 @@ mod tests {
         );
 
         // The model a turn runs on, and the one the notebooks pipeline is handed.
-        for m in [st.model.clone(), crate::notebooks::primary_client(&st)] {
+        for m in [st.model.clone(), crate::notebooks::primary_client(&st, None, None)] {
             let r = m
                 .complete(lucina_llm::ChatRequest::default())
                 .await
@@ -1504,7 +1540,7 @@ mod tests {
         // `Model::parse(None)`, which used to mean the paid DeepSeek (finding 1). Asked through the real
         // `Clients`, it answers from the free CLI and leaves the paid host untouched.
         let nb = lucina_notebooks::llm::Clients {
-            primary: crate::notebooks::primary_client(&st),
+            primary: crate::notebooks::primary_client(&st, None, None),
             qwen: None,
         };
         let ask = lucina_notebooks::llm::Ask {
@@ -1517,10 +1553,105 @@ mod tests {
             .unwrap();
         assert_eq!(text, "ok", "a notebook ask did not run on the free CLI");
         assert_eq!(model, "efficient");
+        // And the route whose whole purpose is naming a provider: a body word is not the owner's setting, so
+        // a try cannot build the paid client it would need (TC-C038, finding N1).
+        let e = crate::model_try::handle(
+            &st,
+            &serde_json::json!({"provider": "deepseek", "prompt": "what does the paid one say?"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.status.as_u16(), 403, "a default state tried the paid provider: {e:?}");
         assert!(
             srv.requests().is_empty(),
             "a path in the default configuration reached the paid host"
         );
+    }
+
+    /// TC-C038, finding N13: a notebook ask carries the owner's own documents, and the free lane is chosen
+    /// because it costs nothing — not because it promises to forget them. `LUCINA_NOTEBOOKS_MODEL=local` is
+    /// his choice to keep an ask on his own machine.
+    #[tokio::test]
+    async fn a_notebook_ask_can_be_kept_on_the_local_gateway() {
+        assert!(crate::notebooks::keeps_documents_local(Some("local")));
+        assert!(crate::notebooks::keeps_documents_local(Some(" QWEN ")));
+        assert!(!crate::notebooks::keeps_documents_local(None));
+        assert!(!crate::notebooks::keeps_documents_local(Some("")));
+        assert!(
+            !crate::notebooks::keeps_documents_local(Some("turn")),
+            "only the words the notebooks route takes for the local model mean local"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let local = local_fake().await;
+        let paid = paid_fake().await;
+        let mut cfg = Config::for_data_dir(dir.path());
+        keyed(&mut cfg, &paid);
+        cfg.qoder.enabled = true;
+        cfg.qoder.bin = free_cli(dir.path());
+        cfg.qoder.cwd = dir.path().to_path_buf();
+        let st = AppState::build(cfg, None).unwrap();
+        let here = local_client(&local);
+
+        // Nothing set: the turn's own model answers, which is the free CLI (finding 1).
+        let r = crate::notebooks::primary_client(&st, None, Some(here.clone()))
+            .complete(lucina_llm::ChatRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(r.message.text(), "ok", "the default notebook route is not the turn's model");
+        assert_eq!(r.model, "efficient");
+
+        // Set: the ask stays on the machine, and the answer says so.
+        let r = crate::notebooks::primary_client(&st, Some("local"), Some(here))
+            .complete(lucina_llm::ChatRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(r.message.text(), "the local gateway answered");
+
+        // Asked for the machine with no gateway to keep it on: the turn's model answers anyway, and the
+        // owner reads that his document is leaving.
+        let line = logged(|| {
+            crate::notebooks::primary_client(&st, Some("local"), None);
+        });
+        assert!(
+            line.contains("LUCINA_NOTEBOOKS_QWEN_KEY_FILE"),
+            "a notebook left the machine without a word: {line}"
+        );
+        assert!(paid.requests().is_empty(), "a notebook ask reached the paid host");
+    }
+
+    /// TC-C038, finding N2: `LUCINA_MODEL_PROVIDER=raffy` names the tailnet llama-server, which is free.
+    /// It must not buy the paid client, and it must not put one in front of a turn.
+    #[tokio::test]
+    async fn the_tailnet_setting_builds_no_paid_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let srv = paid_fake().await;
+        let mut cfg = Config::for_data_dir(dir.path());
+        keyed(&mut cfg, &srv);
+        cfg.model_provider = ModelProvider::Raffy;
+        let st = AppState::build(cfg, None).unwrap();
+        assert!(
+            st.named_models.deepseek.is_none(),
+            "a setting that names the tailnet model built the paid client"
+        );
+        assert!(
+            st.fallback.is_none(),
+            "the tailnet setting put a paid primary in front of the turn"
+        );
+        let e = st
+            .model
+            .complete(lucina_llm::ChatRequest::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(e, lucina_llm::LlmError::NoModel),
+            "no free model is set up here, and that is what the turn is told: {e}"
+        );
+        assert!(srv.requests().is_empty(), "the tailnet setting paid for a turn");
+        let e = crate::model_try::handle(&st, &serde_json::json!({"provider": "deepseek", "prompt": "x"}))
+            .await
+            .unwrap_err();
+        assert_eq!(e.status.as_u16(), 403, "a try reached the paid provider: {e:?}");
     }
 
     /// TC-C038: with the CLI there, it answers the turn and the paid provider — keyed, reachable,
@@ -1600,6 +1731,9 @@ mod tests {
         cfg.qoder.bin = laned_cli(dir.path(), false);
         cfg.qoder.cwd = dir.path().to_path_buf();
         cfg.qoder.hard_model = "the-hard-lane".into();
+        // The tier's lane is one the owner said is free (TC-C038, finding N4): an unlisted name is refused,
+        // and what these tests are about is the tier, not the list.
+        cfg.qoder.free_models = vec!["the-hard-lane".into()];
         let st = AppState::build(cfg.clone(), None).unwrap();
         assert!(
             lucina_llm::turn_tier().is_none(),
@@ -1648,6 +1782,7 @@ mod tests {
         cfg.qoder.bin = laned_cli(dir.path(), true);
         cfg.qoder.cwd = dir.path().to_path_buf();
         cfg.qoder.hard_model = "the-hard-lane".into();
+        cfg.qoder.free_models = vec!["the-hard-lane".into()];
         let st = AppState::build(cfg, None).unwrap();
         assert_eq!(st.turn_hard_model.as_deref(), Some("the-hard-lane"));
 
@@ -1695,5 +1830,85 @@ mod tests {
         .unwrap();
         assert_eq!(r.message.text(), "scripted answer");
         assert_eq!(turn.get(), lucina_llm::Tier::Hard);
+    }
+
+    /// The lines logged inside `run`, captured on this thread only so a parallel test cannot fill the buffer.
+    fn logged(run: impl FnOnce()) -> String {
+        use std::io::Write;
+        use std::sync::Mutex;
+
+        #[derive(Clone)]
+        struct W(Arc<Mutex<Vec<u8>>>);
+        impl Write for W {
+            fn write(&mut self, d: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(d);
+                Ok(d.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let w = W(buf.clone());
+        let sub = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || w.clone())
+            .finish();
+        tracing::subscriber::with_default(sub, run);
+        let taken = buf.lock().unwrap().clone();
+        String::from_utf8_lossy(&taken).into_owned()
+    }
+
+    /// TC-C038, finding N12: the owner switches his lane by writing the lane file while the server runs, and
+    /// the turn's line has to follow it. `/health` asks the client live, so a name kept from start-up is the
+    /// one thing that can disagree with the call the turn makes.
+    #[tokio::test]
+    async fn the_turn_line_names_the_lane_of_the_call_it_describes() {
+        let dir = tempfile::tempdir().unwrap();
+        let lane_file = dir.path().join("model");
+        std::fs::write(&lane_file, "first-lane\n").unwrap();
+        let mut cfg = Config::for_data_dir(dir.path());
+        cfg.qoder.enabled = true;
+        cfg.qoder.bin = laned_cli(dir.path(), false);
+        cfg.qoder.cwd = dir.path().to_path_buf();
+        cfg.qoder.model_file = Some(lane_file.clone());
+        cfg.qoder.free_models = vec!["first-lane".into(), "second-lane".into()];
+        let st = AppState::build(cfg, None).unwrap();
+        assert_eq!(st.turn_model, "first-lane", "the start-up snapshot");
+        assert_eq!(st.turn_lane(lucina_llm::Tier::Standard), "first-lane");
+
+        std::fs::write(&lane_file, "second-lane\n").unwrap();
+        let text = logged(|| st.set_turn_tier(lucina_llm::Tier::Standard, "not_hard", Some(0.9)));
+        let line = text
+            .lines()
+            .find(|l| l.contains(r#"event="tier""#))
+            .unwrap_or_else(|| panic!("no tier line: {text}"));
+        assert!(line.contains("second-lane"), "{line}");
+        assert!(!line.contains("first-lane"), "the line names an old lane: {line}");
+        // The call the line describes agrees with it, which is the whole point of asking the client.
+        let r = st
+            .model
+            .complete(lucina_llm::ChatRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(r.model, "second-lane", "{line}");
+
+        // A named paid primary keeps its own name: the chain behind it does not answer the turn, so the line
+        // must not start naming one of the lanes under it.
+        let dir2 = tempfile::tempdir().unwrap();
+        let srv = paid_fake().await;
+        let mut named = Config::for_data_dir(dir2.path());
+        keyed(&mut named, &srv);
+        named.model_provider = ModelProvider::DeepSeek;
+        named.qoder.enabled = true;
+        named.qoder.bin = laned_cli(dir2.path(), false);
+        named.qoder.cwd = dir2.path().to_path_buf();
+        let paid_name = named.deepseek.model.clone();
+        let st2 = AppState::build(named, None).unwrap();
+        assert_eq!(st2.turn_model, paid_name);
+        for tier in [lucina_llm::Tier::Standard, lucina_llm::Tier::Hard] {
+            assert_eq!(st2.turn_lane(tier), paid_name, "{tier:?} named a free lane");
+        }
     }
 }

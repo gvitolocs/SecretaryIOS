@@ -62,10 +62,56 @@ fn qwen_key() -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// The local gateway, when a key for it exists. Its own function because a notebook ask can be pinned to
+/// this route as well (`LUCINA_NOTEBOOKS_MODEL=local`, TC-C038 finding N13).
+fn local_client() -> Option<Arc<dyn lucina_llm::ChatModel>> {
+    let key = qwen_key()?;
+    Some(Arc::new(
+        DeepSeek::new(DeepSeekConfig {
+            base_url: env("LUCINA_NOTEBOOKS_QWEN_URL").unwrap_or_else(|| "http://127.0.0.1:11436/v1".into()),
+            model: env("LUCINA_NOTEBOOKS_QWEN_MODEL").unwrap_or_else(|| "qwen3.8:27b-128k".into()),
+            key: KeySource::Inline(key),
+            // A cold start loads the model first.
+            timeout: Duration::from_secs(600),
+            ..DeepSeekConfig::default()
+        })
+        .ok()?,
+    ))
+}
+
+/// Does the owner keep his documents on his own machine (`LUCINA_NOTEBOOKS_MODEL`, TC-C038 finding N13)?
+/// The two words the notebooks route already takes for the local model, and nothing else. Pure: the caller
+/// reads the setting and knows whether a gateway is configured.
+pub(crate) fn keeps_documents_local(want: Option<&str>) -> bool {
+    matches!(
+        want.map(str::trim).filter(|w| !w.is_empty()).map(str::to_ascii_lowercase).as_deref(),
+        Some("local") | Some("qwen")
+    )
+}
+
 /// The model a notebook ask runs on (TC-C038, finding 1): the one her turns run on, so opening a notebook
 /// with nothing set spends nothing. A paid client is never built here — the paid provider reaches a
 /// notebook only through `cfg.model_provider`, which is what put it in front of the turns.
-pub(crate) fn primary_client(st: &AppState) -> Arc<dyn lucina_llm::ChatModel> {
+///
+/// The free lane is chosen because it costs no credits; it makes no promise about how long the service keeps
+/// what it is sent, and a notebook ask sends it the owner's own documents. `LUCINA_NOTEBOOKS_MODEL=local`
+/// keeps those on the machine (finding N13), which is the choice for a private notebook; `want` and `local`
+/// are that setting and the local gateway, which `build` reads and a test hands directly. With a setting that
+/// asks for the machine and no gateway to keep it there, the turn's model answers anyway and says so.
+pub(crate) fn primary_client(
+    st: &AppState,
+    want: Option<&str>,
+    local: Option<Arc<dyn lucina_llm::ChatModel>>,
+) -> Arc<dyn lucina_llm::ChatModel> {
+    if keeps_documents_local(want) {
+        if let Some(c) = local {
+            return c;
+        }
+        tracing::warn!(
+            "LUCINA_NOTEBOOKS_MODEL=local: no local gateway is set up (LUCINA_NOTEBOOKS_QWEN_KEY_FILE), \
+             so the turn's model answers and the document leaves this machine"
+        );
+    }
     st.model.clone()
 }
 
@@ -76,17 +122,7 @@ fn build(st: &AppState) -> anyhow::Result<Option<Notebooks>> {
     let dir = env("LUCINA_NOTEBOOKS_DIR").map(PathBuf::from).unwrap_or_else(|| st.cfg.data_dir.join("notebooks"));
     let mut cfg = NbConfig::new(dir);
     cfg.ffmpeg = st.cfg.video.ffmpeg.clone();
-    let qwen: Option<Arc<dyn lucina_llm::ChatModel>> = match qwen_key() {
-        Some(key) => Some(Arc::new(DeepSeek::new(DeepSeekConfig {
-            base_url: env("LUCINA_NOTEBOOKS_QWEN_URL").unwrap_or_else(|| "http://127.0.0.1:11436/v1".into()),
-            model: env("LUCINA_NOTEBOOKS_QWEN_MODEL").unwrap_or_else(|| "qwen3.8:27b-128k".into()),
-            key: KeySource::Inline(key),
-            // A cold start loads the model first.
-            timeout: Duration::from_secs(600),
-            ..DeepSeekConfig::default()
-        })?)),
-        None => None,
-    };
+    let qwen: Option<Arc<dyn lucina_llm::ChatModel>> = local_client();
     let keep_url = env("LUCINA_SECRETARY_SERVER_URL").unwrap_or_else(|| "https://getsecretary.tech".into());
     let keep_token = env("LUCINA_SECRETARY_SERVICE_TOKEN_FILE").unwrap_or_default();
     let deps = Deps {
@@ -95,7 +131,10 @@ fn build(st: &AppState) -> anyhow::Result<Option<Notebooks>> {
             env("LUCINA_NOTEBOOKS_EMBED_URL").unwrap_or_else(|| "http://127.0.0.1:8897/v1/embeddings".into()),
             "embeddinggemma-2",
         ))),
-        llm: Arc::new(Clients { primary: primary_client(st), qwen }),
+        llm: Arc::new(Clients {
+            primary: primary_client(st, env("LUCINA_NOTEBOOKS_MODEL").as_deref(), qwen.clone()),
+            qwen,
+        }),
         keep: Arc::new(HttpKeep::new(keep_url, keep_token)),
         tts: Arc::new(Kokoro::new(env("LUCINA_NOTEBOOKS_TTS_URL").unwrap_or_else(|| "http://127.0.0.1:18880".into()))),
     };
