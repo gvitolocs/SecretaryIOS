@@ -141,15 +141,17 @@ pub(crate) fn keeps_documents_local(want: Option<&str>) -> bool {
     )
 }
 
-/// The model a notebook's documents are handed to (TC-C038, finding 1): the local gateway, which is where they
-/// stay, unless `LUCINA_NOTEBOOKS_MODEL` names a route off this machine.
+/// The model a notebook's own calls run on — an ask, a transformation, a podcast script, and the source words
+/// that arrive already written (TC-C038, finding 1): the local gateway, which is where they stay, unless
+/// `LUCINA_NOTEBOOKS_MODEL` names a route off this machine. Reading a source that has no words of its own is the
+/// extractor's work, not this client's, and `docs/design/notebooks-api.md` says where that goes.
 ///
 /// This is not about money, whatever the cost of the answer is. The free lane was picked for a notebook because
 /// it spends no credits, and it carries no promise about how long a service keeps the text it was sent
-/// (`docs/design/message-delete.md` has that as UNKNOWN); a notebook hands it the owner's own documents, so the
-/// default is the model on his machine and the paid one is only what `LUCINA_MODEL_PROVIDER` named. With a
-/// setting that asks for a cloud route her turns' model answers, which is what the owner asked for and says so
-/// in the same words as a turn.
+/// (`docs/design/message-delete.md` has that as UNKNOWN); what a notebook sends to a model is the owner's own
+/// text, so the default is the model on his machine and the paid one is only what
+/// `LUCINA_MODEL_PROVIDER` named. With a setting that asks for a cloud route her turns' model answers, which is
+/// what the owner asked for and says so in the same words as a turn.
 ///
 /// `want` is that setting and `local` the gateway, which `build` reads and a test hands directly. Nobody at that
 /// address takes the failure personally: the call says the local model is not available, and no cloud route is
