@@ -1652,19 +1652,92 @@ async fn a_lucina_base_that_is_no_url_is_refused_before_it_can_answer() {
 /// F1: the apiBase guard turning a stored address down is the same failure one step later — the
 /// screen is never reached — and its code (`bad_request`, which the contract gives to a screen for
 /// a body that does not fit the table) does not leave this route. The reason stays in the log.
+/// The screen is named `guardtv` so the log assertions below read only this test's lines: the
+/// capture is one buffer for the whole binary.
 #[tokio::test]
 async fn a_play_to_a_screen_at_an_address_the_guard_turns_down_is_screen_unreachable() {
+    // The subscriber goes in before the requests, so the lines they write are the ones read.
+    logs();
     let h = harness(true).await;
-    let mut priv_base = rec("tv", "manifest_url", true, &["play-media"], &["video"]);
+    let mut priv_base = rec("guardtv", "manifest_url", true, &["play-media"], &["video"]);
     priv_base["apiBase"] = json!("https://127.0.0.1/api/");
     h.seed(&[priv_base]);
     let (status, ans) = h
-        .play("tv", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .play("guardtv", json!({"kind": "video", "item": "mid", "scope": "films"}))
         .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{ans}");
     assert_play_refusal(&ans, "screen_unreachable", "an apiBase behind the guard");
     assert_names_no_internal_reason(&ans, "the guard turned the address down");
     assert_eq!(h.play_calls(), 0);
+
+    // N3: and the reason went somewhere the owner can actually read. The app holds the contract's
+    // sentence and nothing else, so a line below `info` is no answer at all — the deployed server
+    // emits `info` and above (`cli.rs`'s default filter is `secretary_server=info`), and so does
+    // this capture. One line for this press, naming the screen, which failure it was, and the words
+    // the relay used.
+    let lines = unreachable_lines("guardtv");
+    assert_eq!(
+        lines.len(),
+        1,
+        "no reason for this press was logged where the owner reads: {lines:?}"
+    );
+    let line = &lines[0];
+    assert!(line.contains("site=guard"), "{line}");
+    assert!(line.contains("bad_request"), "{line}");
+    assert!(line.contains("apiBase"), "{line}");
+    assert_eq!(line.lines().count(), 1, "not one line: {line}");
+}
+
+/// N3: behind every `502 screen_unreachable` of the play route there is a reason, and it is written
+/// where the owner actually reads it. The app gets one fixed sentence, so a cause logged below
+/// `info` is no cause at all: the deployed server emits `info` and above (`cli.rs`'s default filter
+/// is `secretary_server=info`), and so is this capture. One line per press, naming the screen, which
+/// of the relay's failures it was, and the code and words the relay used. The guard's own case is in
+/// `a_play_to_a_screen_at_an_address_the_guard_turns_down_is_screen_unreachable`.
+#[tokio::test]
+async fn a_screen_unreachable_names_its_reason_in_the_log() {
+    logs();
+    let h = harness(true).await;
+    // A stored `apiPrefix` that cannot carry the fixed `play` path: the request never left this
+    // server, which is one of the three failures the relay answers with before it sends. The app gets
+    // the contract's sentence, so the line has to say which failure it was and in whose words.
+    let mut prefix = rec("pathtv", "lucina", true, &["play-media"], &["video"]);
+    prefix["apiPrefix"] = json!("/tv api");
+    h.seed(&[prefix]);
+    let (status, ans) = h
+        .play("pathtv", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{ans}");
+    assert_play_refusal(&ans, "screen_unreachable", "an apiPrefix that cannot carry play");
+    assert_names_no_internal_reason(&ans, "a path this server could not build");
+    let lines = unreachable_lines("pathtv");
+    assert_eq!(
+        lines.len(),
+        1,
+        "no reason for this press was logged where the owner reads: {lines:?}"
+    );
+    let line = lines
+        .first()
+        .map(String::as_str)
+        .unwrap_or_default();
+    assert!(line.contains("screen=pathtv"), "{line}");
+    assert!(line.contains("site=path"), "{line}");
+    assert!(line.contains("not_found"), "{line}");
+    assert_eq!(line.lines().count(), 1, "not one line: {line}");
+}
+
+/// The reason lines behind the play route's `502 screen_unreachable`s, for the screen named in
+/// them: what came back or what failed, which the app never sees. The capture emits `info` and
+/// above, which is what the deployed server emits (`cli.rs` defaults to `secretary_server=info`),
+/// so a line written below that is not in here — and that is the whole point of N3.
+fn unreachable_lines(screen: &str) -> Vec<String> {
+    log_text()
+        .lines()
+        .filter(|l| {
+            l.contains(&format!("screens: play screen={screen}")) && l.contains(" reason=")
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 /// F1, the other half of the rule: a failure that is this server's own — a stored apiBase it cannot

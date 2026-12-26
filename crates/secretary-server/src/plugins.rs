@@ -1283,6 +1283,52 @@ fn refuse_play(
     resp
 }
 
+/// How much of a reason is written down. What stands at a stored address may answer megabytes; a log
+/// entry is not where they go.
+const MAX_REASON: usize = 200;
+
+/// One reason, on one line: cut to [`MAX_REASON`] characters, and every control character turned
+/// into a space — above all the line break, which would let an answer write an entry of the
+/// gateway's own log. Only a code, a message or an answer's bytes reach here, and no header value.
+fn short_reason(raw: &str) -> String {
+    let cut: String = raw.chars().take(MAX_REASON).collect();
+    let flat: String = cut
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if raw.chars().count() > MAX_REASON {
+        format!("{flat}…")
+    } else {
+        flat
+    }
+}
+
+/// Which failure a `502 screen_unreachable` was, from the code the relay answered with: the stored
+/// address cannot carry the fixed `play` path, the record went away between the two reads, or the
+/// address is one this server will not call.
+fn failure_site(code: &str) -> &'static str {
+    match code {
+        "not_found" => "path",
+        ERR_PLUGIN_NOT_FOUND => "record",
+        ERR_BAD_REQUEST => "guard",
+        _ => "relay",
+    }
+}
+
+/// The reason behind one of this route's `502 screen_unreachable`s, on the level the deployed server
+/// emits. The app gets [`SCREEN_QUIET`] and nothing else, so this line is the only place the cause is
+/// said: `cli.rs` defaults its filter to `secretary_server=info`, which `debug` never reaches. One
+/// line, the screen's own id, and nothing caller-made.
+fn log_unreachable(screen: &str, site: &str, why: &str) {
+    let name = if valid_plugin_id(screen) { screen } else { "-" };
+    tracing::warn!(
+        "screens: play screen={} site={} reason={}",
+        name,
+        site,
+        short_reason(why)
+    );
+}
+
 /// A `POST /v1/screens/{id}/play` body, validated against the contract's table. The
 /// fields are what the table allows and nothing else (`deny_unknown_fields`); the
 /// closed sets and the bounds are checked here, and only the fields the owner
@@ -1411,10 +1457,9 @@ async fn screens_list(
 }
 
 /// A failure of the play relay that was never a request to the screen, judged by the code
-/// [`api`] returns it with. `api()` answers these three before it sends anything, and nothing else
-/// can reach this arm — a screen's own answer arrives as `Ok`, and every other failure of the
-/// machinery keeps its own story (400 `plugin_api_missing`, 503 `lucina_not_configured`,
-/// 500 `internal`):
+/// [`api`] returns it with. `api()` answers these three before it sends anything, and every other
+/// failure of the machinery keeps its own story (400 `plugin_api_missing`, 503
+/// `lucina_not_configured`, 500 `internal`):
 ///
 /// - 404 `not_found` — a stored address cannot carry the fixed `play` path: a `lucina` base that is
 ///   no URL, a `manifest_url` apiBase whose path needs a percent-escape, an odd `apiPrefix`;
@@ -1434,8 +1479,9 @@ fn never_reached_the_screen(e: &ApiError) -> bool {
 /// `POST /v1/screens/{id}/play`: validate the body against the table, refuse here
 /// anything that is not a screen or not a kind it plays, and otherwise relay it to
 /// the plugin's `play` API path through the `/v1/plugins/{id}/api/…` relay, so every
-/// guard of that relay applies. The screen's answer passes through with its status;
-/// a screen that does not answer is the contract's `502 screen_unreachable`.
+/// guard of that relay applies. The screen's answer passes through with its status; a screen that
+/// does not answer is the contract's `502 screen_unreachable`, whose reason goes to the log
+/// ([`log_unreachable`]).
 async fn screen_play(
     State(st): State<AppState>,
     Extension(ident): Extension<Identity>,
@@ -1548,14 +1594,10 @@ async fn screen_play(
             screen_answer(StatusCode::BAD_GATEWAY, ERR_SCREEN_UNREACHABLE, SCREEN_QUIET)
         }
         // A failure of the gateway, not an answer of the screen: the same story for the app — this
-        // screen did not answer — and the reason stays here, in the log, where the owner can find
-        // it. Never the code the relay used, which is one of the screen's own.
+        // screen did not answer — and the reason goes to the log, where the owner reads it. Never the
+        // code the relay used, which is one of the screen's own.
         Err(e) if never_reached_the_screen(&e) => {
-            tracing::debug!(
-                code = %e.code,
-                error = %e.message,
-                "screens: the play request never reached the screen"
-            );
+            log_unreachable(screen, failure_site(&e.code), &format!("{} {}", e.code, e.message));
             screen_answer(StatusCode::BAD_GATEWAY, ERR_SCREEN_UNREACHABLE, SCREEN_QUIET)
         }
         // Any other refusal was an answer of `/v1/plugins/{id}/api…` before this route existed
