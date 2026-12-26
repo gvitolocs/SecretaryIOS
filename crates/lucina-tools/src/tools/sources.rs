@@ -2018,7 +2018,10 @@ impl GitHub<'_> {
             .unwrap_or(Value::Null);
         Ok(json!({
             "sha": commit_sha(&c["sha"]),
-            "date": c["commit"]["committer"]["date"].as_str(),
+            // A date-shaped field is no place for prose, and an unbounded one here is
+            // what the ladder pays a tag list for: `fit` tries every list before any
+            // text, so a host that answers 6 kB in `date` costs the caller its tags.
+            "date": name_field(&c["commit"]["committer"]["date"]),
         }))
     }
 }
@@ -4983,6 +4986,94 @@ mod tests {
         assert_eq!(out["head_date"], json!("2026-12-24T00:00:00Z"));
         assert_eq!(out["url"], json!("https://github.com/acme/thing/tags"));
         assert_eq!(srv.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_head_commit_date_is_a_date_and_not_what_the_tags_pay_for() {
+        // Finding 3: `head_date` was the last remote string written with no bound of its
+        // kind. `head_date` is trimmable, so it cannot cost an answer its verdict the way
+        // an unbounded `tag` can — what it costs instead is the answer itself: `fit` tries
+        // every list before any text, so one 6 kB string in a date-shaped field made the
+        // ladder shed nine of the ten tags the caller asked for, and the note beside them
+        // still read "showing 10 of 300".
+        let srv = MockServer::start().await;
+        let base = srv.uri().to_owned();
+        let head = "ffee000011112222333344445555666677778888";
+        let tags = |repo: &str| {
+            json!((0..MAX_TAGS)
+                .map(|i| json!({
+                    "ref": format!("refs/tags/0.{}.0-{}", i, repo),
+                    "object": {"sha": format!("{i:040x}")},
+                }))
+                .collect::<Vec<_>>())
+        };
+        for repo in ["busy", "blank"] {
+            Mock::given(method("GET"))
+                .and(path(format!("/repos/acme/{repo}/git/ref/tags")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(tags(repo)))
+                .mount(&srv)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/busy/commits"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"sha": head, "commit": {"committer": {"date": "d".repeat(6_000)}}}
+            ])))
+            .mount(&srv)
+            .await;
+        // A date the host left empty is no date, the same as every other name-shaped
+        // field this file writes.
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/blank/commits"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"sha": head, "commit": {"committer": {"date": "   "}}}
+            ])))
+            .mount(&srv)
+            .await;
+
+        let out = tool(&base)
+            .call(
+                json!({"what": "repo", "query": "acme/busy", "read": "tags"}),
+                &held(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            out["head_date"]
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .count()
+                <= MAX_NAME_CHARS,
+            "a date-shaped field carried {} characters of remote prose: {out}",
+            out["head_date"]
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .count()
+        );
+        assert_eq!(
+            out["tags"].as_array().unwrap().len(),
+            MAX_TAGS,
+            "the tags are not what a long date pays for: {out}"
+        );
+        assert_eq!(out["tags_shown"], json!(MAX_TAGS), "and its count is true");
+        assert_eq!(out["partial"], Value::Null, "nothing had to be left out");
+        assert_bounded_whole_and_marked(&out, "tags read of a 6 kB head_date");
+
+        let blank = tool(&base)
+            .call(
+                json!({"what": "repo", "query": "acme/blank", "read": "tags"}),
+                &held(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            blank["head_date"],
+            Value::Null,
+            "an empty date is absent, not an empty string: {blank}"
+        );
+        assert_eq!(blank["head_commit"], json!(head));
     }
 
     #[tokio::test]
