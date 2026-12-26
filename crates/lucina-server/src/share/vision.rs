@@ -814,8 +814,8 @@ const ID_PAPER_WORDS: &[&str] = &[
 ];
 
 /// The words of a picture's name and text, lower-cased, one space between them and padded at both
-/// ends: a list entry then matches whole words, and `visa` is not the tail of `condivisa` nor `payslip`
-/// the head of `payslips`. An apostrophe stays inside a word, because `carta d'imbarco` is one phrase.
+/// ends: a list entry is then matched at a word's start, so `visa` is not the tail of `condivisa`. An
+/// apostrophe stays inside a word, because `carta d'imbarco` is one phrase.
 fn words_of(name: &str, ocr: &str) -> String {
     // A file name hyphenates what a sentence writes apart: `codice-fiscale.png` names the same paper.
     let words = format!("{name} {ocr}")
@@ -827,12 +827,28 @@ fn words_of(name: &str, ocr: &str) -> String {
     format!(" {words} ")
 }
 
-/// Whether a padded [`words_of`] text says an entry as whole words: the hit has to have a word edge on
-/// both sides, so `passport` is not in `passporting` and `payslip` is not in `payslips`.
+/// Whether a padded [`words_of`] text says a list entry. The left edge is a word's start, so a list word
+/// is not found inside another one: `visa` is not the tail of `condivisa`, and neither is it the head of a
+/// longer word that only looks like it. The right edge is open, because a paper is written in more than the
+/// one form on the list — `bank statements`, `residence permits`, `Kørekortet`, `Lønsedlen`, `Cedolini` name
+/// the same paper as their entry, and a whole-word edge let every one of them out to the cloud reader. An
+/// entry short enough to be the beginning of an unrelated word is the exception, and takes only a plural on
+/// its end: `payslips` and `two passports` protect, `passporting` is a verb about goods crossing a border.
 fn says_a_word(text: &str, entry: &str) -> bool {
-    text.match_indices(entry)
-        .any(|(at, _)| text.as_bytes()[at - 1] == b' ' && text.as_bytes()[at + entry.len()] == b' ')
+    let strict = SHORT_ENTRIES.contains(&entry);
+    text.match_indices(entry).any(|(at, _)| {
+        if text.as_bytes()[at - 1] != b' ' {
+            return false;
+        }
+        let after = &text[at + entry.len()..];
+        !strict || after.starts_with(' ') || after.starts_with("s ") || after.starts_with("es ")
+    })
 }
+
+/// The entries whose right edge stays closed: the reviews' own short list, each one a prefix an ordinary
+/// word of the same language starts with (`passporting`, `diagnostisk`). A plural or a definite on the end
+/// of any other entry is the same paper, so no other entry is here.
+const SHORT_ENTRIES: &[&str] = &["passport", "payslip", "patente", "diagnosi", "id06"];
 
 fn names_an_identity_paper(name: &str, ocr: &str) -> bool {
     let text = words_of(name, ocr);
@@ -869,6 +885,10 @@ const PERSONAL_DOC_WORDS: &[&str] = &[
     // Payslip.
     "payslip",
     "lønseddel",
+    // The stem, because the Danish definite and plural drop its `e`, and Italian turns its `o` to `i`:
+    // `lønsedlen`, `lønsedler`, `cedolini`.
+    "lønsedl",
+    "cedolin",
     "lønopgørelse",
     "busta paga",
     "cedolino",
@@ -4099,8 +4119,9 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         }
     }
 
-    /// The same finding's other half: an identity word matches a whole word, and `visa` is not the name
-    /// of a paper — it is a card brand a checkout page lists and the tail of an Italian one.
+    /// The same finding's other half: a list word is not found inside another one, and `visa` is not the
+    /// name of a paper — it is a card brand a checkout page lists and the tail of an Italian one. The forms
+    /// a protected paper is written in are the other test's rows.
     #[test]
     fn an_identity_word_matches_a_whole_word_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -4115,7 +4136,6 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             "Visa  Mastercard  American Express",
             "apply for a visa to visit India",
             "the passporting of goods across borders",
-            "payslips of the last three years",
             "condivisa con gli amici",
         ] {
             assert!(!names_an_identity_paper("foto.png", text), "{text}");
@@ -4144,6 +4164,75 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         assert!(names_an_identity_paper("identity-card.png", ""));
         assert!(names_a_personal_document("foto.png", "Busta paga gennaio"));
         assert!(names_a_personal_document("foto.png", "Card number ****"));
+    }
+
+    /// The fourth review's third finding, which is a regression: the whole-word edge added by the last
+    /// round matched a list entry exactly, and a paper is not written exactly once. `bank statements`,
+    /// `medical records`, `payslips`, `tax returns`, `boarding passes`, `residence permits`, `passports`,
+    /// `identity documents` and `card numbers` all sent their picture to the cloud reader, where the round
+    /// before that they had kept it home. The left edge stays a word's start — a list word is not found in
+    /// the middle of another one — and the right edge opens, so the plural, the definite, the compound and
+    /// the inflected form of what the lists hold all protect as the entry itself does.
+    #[test]
+    fn a_protected_paper_protects_in_the_forms_it_is_written_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = app_with_qoder(
+            &dir,
+            Path::new("/bin/false"),
+            "http://127.0.0.1:1",
+            true,
+            20,
+        );
+        let papers = [
+            // English plurals, each one of the review's rows.
+            "Your bank statements from March",
+            "medical records from the GP portal",
+            "payslips of the last three years",
+            "tax returns for 2024 and 2025",
+            "two boarding passes for the flight",
+            "residence permits and entry visas",
+            "two passports in the drawer",
+            "identity documents were scanned",
+            "card numbers are masked here",
+            // Danish: the same nouns with the article written on the end of them.
+            "Kørekortet skal fornyes",
+            "Sundhedskortet er tabt",
+            "Lønsedlen for marts",
+            "Personnummeret står på kortet",
+            // Italian: the plural the entry's own ending makes.
+            "Cedolini di marzo e aprile",
+            "Patente e libretto in borsa",
+            "Carta d'imbarco e bagaglio",
+        ];
+        for text in papers {
+            assert!(
+                names_an_identity_paper("foto.png", text) || names_a_personal_document("foto.png", text),
+                "{text} names no paper"
+            );
+            let choice = choose_reader(
+                &st,
+                Path::new("/home/nez/photos/x.png"),
+                "",
+                "foto.png",
+                text,
+                true,
+                true,
+            );
+            assert_eq!(choice.reader, Reader::Local, "{text} went out to the cloud");
+        }
+        // The short entries are the exception: an ordinary word that merely starts like one of them keeps
+        // nothing home. `visa` is not on the lists at all any more, and neither tail nor middle matches.
+        assert!(!names_an_identity_paper("foto.png", "condivisa con gli amici"));
+        assert!(!names_a_personal_document("foto.png", "diagnostisk patientforløb"));
+        for text in [
+            "Visa  Mastercard  American Express",
+            "apply for a visa to visit India",
+            "the passporting of goods across borders",
+            "a payslipper is not a paper",
+        ] {
+            assert!(!names_an_identity_paper("foto.png", text), "{text}");
+            assert!(!names_a_personal_document("foto.png", text), "{text}");
+        }
     }
 
     /// Finding 6: the phrases the owner actually writes when he means this one stays here.
