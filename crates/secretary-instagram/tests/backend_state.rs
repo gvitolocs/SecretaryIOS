@@ -22,6 +22,21 @@ async fn refuse(server: &MockServer, body: Value) {
         .await;
 }
 
+/// The same refusal, answered at most `n` times and then forgotten. What one account is answered by is
+/// not a matter of mounting the narrower mock afterwards: `wiremock` 0.6.5 sorts its mocks by priority
+/// and, at the equal default priority, by insertion order, so the refusal mounted *first* keeps answering
+/// a request another mock was mounted for later. A test that goes on to give one account a different
+/// answer therefore replaces the refusal — spends it — instead of stacking an answer under it
+/// (TC-C052, N6(a)).
+async fn refuse_n(server: &MockServer, body: Value, n: u64) {
+    Mock::given(method("GET"))
+        .and(path_regex(r"/api/v1/users/[^/]+/stories"))
+        .respond_with(ResponseTemplate::new(503).set_body_json(body))
+        .up_to_n_times(n)
+        .mount(server)
+        .await;
+}
+
 /// The same in plain text: an older backend that names no state.
 async fn refuse_in_words(server: &MockServer, words: &str) {
     Mock::given(method("GET"))
@@ -288,7 +303,9 @@ async fn requests_resume_when_health_says_the_backend_is_ready() {
     })
     .await;
     parked(&e, "natgeo").await;
-    refuse(&e.server, json!({"state": "no_session", "since": 1})).await;
+    // One refusal, and that is the end of it: the answer mounted for `ready` below is the mock that
+    // has to hold, whichever order the fake server matches them in.
+    refuse_n(&e.server, json!({"state": "no_session", "since": 1}), 1).await;
     health(&e.server, json!({"state": "ok"})).await;
     // A refusal from another account puts the backend in `no_session`.
     assert_eq!(stories(&e, "hold").await.status, StatusCode::BAD_GATEWAY);
@@ -305,7 +322,9 @@ async fn requests_resume_when_health_says_the_backend_is_ready() {
 #[tokio::test]
 async fn an_answer_sets_the_state_back_to_ok() {
     let e = env().await;
-    refuse(&e.server, json!({"state": "session_expired", "since": 1})).await;
+    // The refusal is what the first request meets; after that it is spent, and the answer mounted for
+    // `back` is the only mock left for a stories path.
+    refuse_n(&e.server, json!({"state": "session_expired", "since": 1}), 1).await;
     assert_eq!(stories(&e, "natgeo").await.status, StatusCode::BAD_GATEWAY);
     assert_eq!(backend(&e).await["state"], "session_expired");
     mount_json(
@@ -377,7 +396,14 @@ async fn the_profile_answer_carries_it_too_and_the_field_goes_with_the_state() {
     // the state under the test.
     settled(&e.app, "natgeo").await;
     parked(&e, "natgeo").await;
-    refuse(&e.server, json!({"state": "session_expired", "since": 1_700_000_000})).await;
+    // The one refusal that puts the backend in `session_expired`; spent after it, so the answer mounted
+    // for `back` below is what the fake server has to offer that request.
+    refuse_n(
+        &e.server,
+        json!({"state": "session_expired", "since": 1_700_000_000}),
+        1,
+    )
+    .await;
     assert_eq!(stories(&e, "hold").await.status, StatusCode::BAD_GATEWAY);
 
     let b = get(&e.app, "/v1/instagram/profile/natgeo").await;
@@ -416,7 +442,10 @@ async fn the_owner_hears_once_after_ten_minutes_and_once_more_when_it_ends() {
     .await;
     mount_notify(&e).await;
     let ago = chrono::Utc::now().timestamp() - 660;
-    refuse(&e.server, json!({"state": "needs_account_check", "since": ago})).await;
+    // It keeps refusing for the stretch — four requests: the one that finds the outage and the three
+    // "nothing more is told" passes. Then it is spent, because the answer mounted for `back` at the end
+    // has to be the one that holds, whatever order the fake server matches its mocks in.
+    refuse_n(&e.server, json!({"state": "needs_account_check", "since": ago}), 4).await;
     let svc = &e.st.service;
     // Nothing has been heard yet, so there is nothing to tell.
     svc.watch_tick().await;
@@ -688,15 +717,17 @@ async fn a_429_during_a_not_ok_stretch_is_still_a_rate_limit() {
     })
     .await;
     // A wordless 503 puts the backend in `unknown`; with no readable `/health`, one request per
-    // interval is let through to try.
+    // interval is let through to try. Three answers: the ordinary retries of the request that finds the
+    // outage, and then it is spent so the `429` mounted for `b` is the mock that answers `b`.
     Mock::given(method("GET"))
         .and(path_regex(r"/api/v1/users/[^/]+/stories"))
         .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(3)
         .mount(&e.server)
         .await;
     assert_eq!(stories(&e, "a").await.status, StatusCode::BAD_GATEWAY);
-    // The next request the gate lets through is answered `429` with a `Retry-After`. The short wait
-    // re-arms the health slot the request behind `a` spent, so `b` really reaches the backend.
+    // The next request the gate lets through is answered `429` with a `Retry-After`; the wait past the
+    // health interval is what re-arms the slot the request behind `a` spent.
     Mock::given(method("GET"))
         .and(path("/api/v1/users/b/stories"))
         .respond_with(
@@ -802,18 +833,27 @@ async fn a_refusal_that_names_ok_does_not_clear_a_waiting_state() {
         ..Default::default()
     })
     .await;
-    // It names a real problem first.
-    refuse(&e.server, json!({"state": "needs_account_check", "since": 1})).await;
-    assert_eq!(stories(&e, "a").await.status, StatusCode::BAD_GATEWAY);
-    assert_eq!(backend(&e).await["state"], "needs_account_check");
-    // `/health` is unreadable (no such route), so the gate lets one request per interval through to
-    // try. The next one is a contradictory `503` that claims `ok`.
+    // It names a real problem — on `a`'s own path, with the contradictory refusal of `b` mounted beside
+    // it from here rather than over the top of it. Two mocks that both match one request would leave
+    // the outcome to the fake server's order of preference, and the test would hold for the wrong
+    // reason either way (N6(a)).
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/a/stories"))
+        .respond_with(
+            ResponseTemplate::new(503).set_body_json(json!({"state": "needs_account_check", "since": 1})),
+        )
+        .mount(&e.server)
+        .await;
     let now = chrono::Utc::now().timestamp();
     Mock::given(method("GET"))
         .and(path("/api/v1/users/b/stories"))
         .respond_with(ResponseTemplate::new(503).set_body_json(json!({"state": "ok", "since": now})))
         .mount(&e.server)
         .await;
+    assert_eq!(stories(&e, "a").await.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(backend(&e).await["state"], "needs_account_check");
+    // `/health` is unreadable (no such route), so the gate lets one request per interval through to
+    // try. The next one is that contradictory `503` claiming `ok`.
     tokio::time::sleep(Duration::from_millis(40)).await;
     let r = stories(&e, "b").await;
     assert_eq!(r.status, StatusCode::BAD_GATEWAY);
