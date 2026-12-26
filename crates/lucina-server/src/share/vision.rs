@@ -1000,31 +1000,44 @@ fn names_a_personal_document(name: &str, ocr: &str) -> bool {
     PERSONAL_DOC_WORDS.iter().any(|w| says_a_word(&text, w))
 }
 
-/// A payment card, an IBAN or a Danish personal number: the shapes [`lucina_secrets::redact`] does not
-/// know (it only knows token shapes and `password=…`), so a picture of a card or a bank line used to
-/// reach the cloud. Each of the three is its own printed number, and each carries a checksum that says
-/// it is one — a shape alone is a timestamp, a phone number, a tracking code or a long constant, and
-/// those are the ordinary screenshots this change exists to send to the cloud reader.
+/// A number that could be somebody's card, account or personal number: the shapes
+/// [`lucina_secrets::redact`] does not know (it only knows token shapes and `password=…`), so a picture of
+/// a card or a bank line used to reach the cloud.
+///
+/// The rule is a shape and not an identity. No checksum is asked, because a checksum can only tell one
+/// printed number from another and every ordinary number is the shape of one of these: with nine digits to
+/// work on, a card, an account, a personal number, a phone number, a timestamp and an order id are the
+/// same text. All of them stay on this machine. A picture kept here by mistake costs the owner a slower
+/// answer and nothing else, and a picture read in the cloud cannot be taken back.
 fn holds_account_data(ocr: &str) -> bool {
-    card_number(ocr) || iban_number(ocr) || personal_number(ocr)
+    let folded = fold_text(ocr);
+    a_long_number_is_printed(&folded) || iban_number(ocr)
 }
 
-/// Every Unicode decimal digit written as its ASCII value, which is what a check of a printed number
-/// has to do with one: `۴` is a four, wherever the card was printed. Text that holds only ASCII digits
-/// comes back borrowed.
-fn as_ascii_digits(text: &str) -> Cow<'_, str> {
-    if text.chars().all(|c| !c.is_numeric() || c.is_ascii_digit()) {
-        return Cow::Borrowed(text);
-    }
-    Cow::Owned(
-        text.chars()
-            .map(|c| {
-                decimal_value(c)
-                    .and_then(|d| char::from_digit(d, 10))
-                    .unwrap_or(c)
-            })
-            .collect(),
-    )
+/// The separators that may stand between two digits of one printed number, and nothing else: any
+/// whitespace — the ordinary one, the non-breaking, narrow and figure spaces a table and a word processor
+/// write, a tab, a line break — a dot, a slash, a colon, a comma, a dash (every dash-like mark folds to
+/// one, including the non-breaking hyphen whose only job is to stop a group wrapping and the soft hyphen a
+/// page holds without showing it), the fraction slash, and the zero-width marks a layout leaves inside a
+/// number. A word between two digits is the sign that they are two numbers.
+const NUMBER_SEPARATORS: &str = r"[\s.,:/\u{200b}\u{2044}\u{2060}-]";
+
+/// Rule 1 of the picture gate: nine or more digits that belong together. Below it the ordinary print of a
+/// picture stays releasable — a year, a price, a time, a date, a small chart — and at it the number is long
+/// enough to be an account, a card, a personal number or a phone number, which is all the gate needs to
+/// know. Up to four separators join what a page wrote apart: the groups of four a bank prints, a wrapped
+/// line, a padded column.
+fn a_long_number_is_printed(folded: &str) -> bool {
+    static RUN: OnceLock<Regex> = OnceLock::new();
+    let run = RUN.get_or_init(|| {
+        // The first digit and eight more, each of them behind up to four separators.
+        Regex::new(&format!(
+            r"[0-9](?:{seps}{{0,4}}[0-9]){{8,}}",
+            seps = NUMBER_SEPARATORS
+        ))
+        .expect("digit run regex")
+    });
+    run.is_match(folded)
 }
 
 /// A digit's value in whichever script wrote it. The decimal digits of a script — the `Nd` category,
@@ -1063,66 +1076,6 @@ fn decimal_value(c: char) -> Option<u32> {
     Some(back % 10)
 }
 
-/// 13–19 digits — ISO 13606's range for a payment card — printed plain or in the groups a card or a
-/// bank line writes them in, and passing the card's own checksum. A card is written first on the line
-/// that goes on to print its expiry, its security code, its phone number or a total, so the digits
-/// around it on the line say nothing about it: every window of 13 to 19 digits of a printed run is
-/// tried, and the one that passes the checksum is the card. A run with no passing window inside it is
-/// the id, the tracking number or the constant it looks like. Groups are read apart by any run of the
-/// spacing a picture is written with: a text layer breaks a wrapped number with a line, a table pads one
-/// with a tab, and a word processor writes a non-breaking space where a plain one was typed.
-fn card_number(ocr: &str) -> bool {
-    static PAN: OnceLock<Regex> = OnceLock::new();
-    let pan = PAN
-        .get_or_init(|| Regex::new(r"[0-9](?:[ \t\r\n\u{a0}./-]*[0-9])*").expect("pan regex"));
-    let folded = as_ascii_digits(ocr);
-    pan.find_iter(&folded).any(|m| {
-        let run: Vec<u32> = m.as_str().chars().filter_map(|c| c.to_digit(10)).collect();
-        a_card_is_written_in(&run)
-    })
-}
-
-/// Any window of 13 to 19 digits of one printed run is a card candidate. The windows of a run are not
-/// independent, so a long ordinary number can hold a passing one by chance and keep a picture home;
-/// that is the slow direction, and a card missed is not.
-fn a_card_is_written_in(run: &[u32]) -> bool {
-    (0..run.len()).any(|from| {
-        (13..=19)
-            .filter(|width| from + width <= run.len())
-            .any(|width| passes_luhn(&run[from..from + width]))
-    })
-}
-
-/// The Luhn check a card number ends with: double every second digit from the right, and the total is
-/// a multiple of ten.
-fn passes_luhn(digits: &[u32]) -> bool {
-    digits
-        .iter()
-        .rev()
-        .enumerate()
-        .map(|(i, d)| {
-            if i % 2 == 1 {
-                let doubled = d * 2;
-                if doubled > 9 {
-                    doubled - 9
-                } else {
-                    doubled
-                }
-            } else {
-                *d
-            }
-        })
-        .sum::<u32>()
-        % 10
-        == 0
-}
-
-/// One number on its own: exactly a card's length, and passing the card's checksum.
-fn passes_card_checksum(run: &str) -> bool {
-    let digits: Vec<u32> = run.chars().filter_map(decimal_value).collect();
-    (13..=19).contains(&digits.len()) && passes_luhn(&digits)
-}
-
 /// An IBAN: the country's two letters, its two check digits and the account, and the whole thing read
 /// as one number leaves remainder 1 modulo 97 (ISO 13616's own check). A token shaped like one — a
 /// tracking number, an SKU, a coupon code, the `PA01…` format code of an Italian electronic invoice —
@@ -1137,7 +1090,7 @@ fn iban_number(ocr: &str) -> bool {
     let iban = IBAN.get_or_init(|| {
         Regex::new(r"(?i)\b[a-z]{2}[0-9]{2}(?:[ \t./-]*[a-z0-9]+)*").expect("iban regex")
     });
-    let folded = as_ascii_digits(ocr);
+    let folded = fold_text(ocr);
     iban.find_iter(&folded).any(|m| is_an_iban(m.as_str()))
 }
 
@@ -1175,51 +1128,6 @@ fn passes_iban_check(candidate: &str) -> bool {
         }
     }
     remainder == 1
-}
-
-/// A Danish or Norwegian personal number, in the form a paper prints it: six birth digits, a separator,
-/// four serial digits — and the six are a date that happened. A bare ten-digit run is a Unix timestamp or
-/// a phone number and is not kept for looking like one. The registers print the date itself out
-/// (`12.07.90 1234`), so that shape is read too, and a dot or a slash separates the halves as well as a
-/// dash or a space: the card class reads both, and a number is not less a personal number for the
-/// punctuation its register chose.
-fn personal_number(ocr: &str) -> bool {
-    static CPR: OnceLock<Regex> = OnceLock::new();
-    let cpr = CPR.get_or_init(|| {
-        let shape = concat!(
-            r"\b[0-9]{6}[-\s./]+[0-9]{4}\b",
-            r"|\b[0-9]{2}[./][0-9]{2}[./][0-9]{2}[-\s./]+[0-9]{4}\b",
-        );
-        Regex::new(shape).expect("cpr regex")
-    });
-    let folded = as_ascii_digits(ocr);
-    // The whole match, read by characters: a number a picture printed in another script's numerals
-    // holds characters of more than one byte, and a slice by byte offset into it is a panic.
-    cpr.find_iter(&folded).any(|m| is_a_birth_date(m.as_str()))
-}
-
-/// `ddmmyy`, day first, as the register writes it — the six digits a match leads with, whatever else
-/// the printed number carries after its separator. The century is not in the number, so a 29 February
-/// is a date whoever the year is.
-fn is_a_birth_date(six: &str) -> bool {
-    let digits: Vec<u32> = six.chars().filter_map(decimal_value).collect();
-    if digits.len() < 6 {
-        return false;
-    }
-    let day = digits[0] * 10 + digits[1];
-    let month = digits[2] * 10 + digits[3];
-    let year = digits[4] * 10 + digits[5];
-    if !(1..=12).contains(&month) {
-        return false;
-    }
-    let leap = year % 4 == 0;
-    let last = match month {
-        2 if leap => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    };
-    (1..=last).contains(&day)
 }
 
 /// How long a failed picture reader is left alone (finding 4). Long enough that the rest of a share's
@@ -2770,11 +2678,10 @@ mod picture_tests {
         app_with_qoder, cli_line, fake_cli, kept, local_reader, marker_line, picture, QODER_ANSWER,
     };
     use super::{
-        asks_to_keep_it, card_number, choose_reader, close_marker, decimal_value, holds_account_data,
-        iban_number, in_a_secret_tree, is_a_birth_date, names_a_personal_document,
-        names_an_identity_paper, passes_card_checksum, passes_iban_check, personal_number, pictures_are_down,
-        privacy, read_picture, split_qoder, PrivatePicture, Reader, ShareTiming,
-        PICTURES_DOWN_FOR, PRIVACY_FAULT, PROMPT,
+        a_long_number_is_printed, asks_to_keep_it, choose_reader, close_marker, decimal_value,
+        fold_text, holds_account_data, iban_number, in_a_secret_tree, names_a_personal_document,
+        names_an_identity_paper, passes_iban_check, pictures_are_down, privacy, read_picture,
+        split_qoder, PrivatePicture, Reader, ShareTiming, PICTURES_DOWN_FOR, PRIVACY_FAULT, PROMPT,
     };
     use crate::AppState;
     use lucina_llm::ScriptedModel;
@@ -3722,12 +3629,17 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         assert_eq!(go.reader, Reader::Qoder);
     }
 
-    /// The second review's table of ordinary screenshots: the numbers on them — a Unix timestamp, a
-    /// phone number, a tracking number, an invoice number, a long constant in source code — are shapes
-    /// the three account numbers share, and the account numbers all carry a checksum that ordinary
-    /// numbers fail. Each row here is one of the review's classes, and each one is read in the cloud.
+    /// The numbers the earlier rounds released are the rows this rule keeps. A Unix timestamp in seconds
+    /// and in milliseconds, a phone number in an address book, an order or invoice number, a parcel
+    /// tracking number, a long constant in a screenshot of source code, the format code of an Italian
+    /// electronic invoice, a personal number: each of them holds nine digits that belong together, and a
+    /// check that does not already know which of these it is looking at cannot tell any one of them from a
+    /// card, an account or a register's number. So the gate stopped asking which one it is. Every row here
+    /// is one an earlier review asked the cloud reader to keep and now reads on this machine — those rows
+    /// pinned this branch's own rule of a passing checksum, not trunk's, and the cost of the change is
+    /// time, never a picture. What still goes out is a picture whose numbers stay short.
     #[test]
-    fn an_ordinary_number_is_not_an_account_number() {
+    fn a_long_number_stays_on_this_machine_whatever_it_turns_out_to_be() {
         let dir = tempfile::tempdir().unwrap();
         let st = app_with_qoder(
             &dir,
@@ -3737,7 +3649,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             20,
         );
         let source = Path::new("/home/nez/photos/x.png");
-        let ordinary = [
+        let long_numbers = [
             // A news or shop page that prints its own update time as Unix seconds.
             ("page.png", "Kurs 1 USD = 0,87 EUR. Oppdatert 1766025600"),
             // The same instant in milliseconds, or any other thirteen-digit id.
@@ -3746,39 +3658,21 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             ("contact.png", "Mario Rossi +39 3351234567"),
             // An order or invoice number, thirteen digits or more.
             ("order.png", "Order 20260001234567 shipped"),
-            // A coupon code or an SKU, in the shape of an IBAN.
-            ("shop.png", "Kupong AB12CD34EF56GH78"),
-        ];
-        for (name, ocr) in ordinary {
-            assert!(
-                !holds_account_data(ocr),
-                "{name}: {ocr} is no account number"
-            );
-            let choice = choose_reader(&st, source, "", name, ocr, true, true);
-            assert_eq!(
-                choice.reader,
-                Reader::Qoder,
-                "{name}: {ocr} stayed home for {}",
-                choice.reason
-            );
-        }
-
-        // The card check now tries every window of thirteen to nineteen digits of a printed run, so a
-        // long ordinary number whose digits happen to pass the checksum in one of them is read as a card
-        // and keeps the picture home. Each row here is a number the earlier rounds released and a window
-        // of it does pass: the direction the rule says to accept, since the only cost is the slower
-        // reader. Its IBAN is still no IBAN, which is what the row is really made of.
-        let windows_that_pass = [
             // A parcel's tracking number, in the shape of an IBAN.
             ("parcel.png", "Sporforsendelse TR1234567890123456"),
             // A long decimal constant in a screenshot of source code.
             ("screen.png", "let limit: u64 = 18446744073709551615;"),
             // The format code an Italian electronic invoice carries.
             ("invoice.png", "Formato PA01ZG1000000000000000"),
+            // The timestamp and the personal number, alone on the line.
+            ("stamp.png", "1766025600"),
+            ("cpr.png", "139999-1234"),
         ];
-        for (name, ocr) in windows_that_pass {
-            assert!(card_number(ocr), "{name}: a window of {ocr} passes the card checksum");
-            assert!(!iban_number(ocr), "{name}: {ocr} is no IBAN");
+        for (name, ocr) in long_numbers {
+            assert!(
+                holds_account_data(ocr),
+                "{name}: {ocr} is nine digits to no rule"
+            );
             let choice = choose_reader(&st, source, "", name, ocr, true, true);
             assert_eq!(
                 choice.reader,
@@ -3787,7 +3681,8 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             );
         }
 
-        // And the three shapes the rule exists for, each one passing its own checksum, still stay home.
+        // The shapes the rule exists for, and the ones it now swallows with them: a card in any of the
+        // groupings it is printed in, an account of any country, a personal number of any register.
         let accounts = [
             ("wallet.png", "4111 1111 1111 1111"),
             ("mastercard.png", "5555555555554444"),
@@ -3801,7 +3696,6 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             ("nl.png", "NL91ABNA0417164300"),
             ("it.png", "IT60X0542811101000000123456"),
             ("fr.png", "FR1420041010050500013M02606"),
-            ("cpr.png", "120790-1234"),
             ("cprline.png", "Borger 010269 4599, flyttet"),
         ];
         for (name, ocr) in accounts {
@@ -3816,29 +3710,26 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
                 "{name}: {ocr} went out to the cloud"
             );
         }
-        // A ten-digit run that is not even a date keeps nothing home: the shape alone was never enough.
-        assert!(!holds_account_data("1766025600"));
-        assert!(!holds_account_data("139999-1234"));
-    }
-
-    /// The checksums themselves, one row for each rule: the printed number passes, and the same shape
-    /// with one digit wrong does not.
-    #[test]
-    fn each_account_number_is_read_by_its_own_checksum() {
-        assert!(passes_card_checksum("4532015112830366"));
-        assert!(!passes_card_checksum("4532015112830367"));
-        // Only a card's length: twelve digits is an amount, twenty is an id.
-        assert!(!passes_card_checksum("411111111111"));
-        assert!(!passes_card_checksum("41111111111111"));
-        assert!(passes_card_checksum("6221261234567890129"));
-        assert!(passes_iban_check("DK5000400440116243"));
-        assert!(!passes_iban_check("DK5100400440116243"));
-        assert!(!passes_iban_check("PA01ZG1000000000000000"));
-        assert!(is_a_birth_date("290200"));
-        assert!(is_a_birth_date("301198"));
-        assert!(!is_a_birth_date("310221"));
-        assert!(!is_a_birth_date("121390"));
-        assert!(!is_a_birth_date("000790"));
+        // Below nine digits there is no number to know, and the cloud reader still gets the picture.
+        for text in [
+            "Netto 12.50",
+            "2026-10-01",
+            "Orario 12.50/13.50",
+            "Total 8 900",
+            "12.13.90 12",
+        ] {
+            assert!(!holds_account_data(text), "{text} is a short number");
+            let choice = choose_reader(
+                &st,
+                source,
+                "what did I spend",
+                "kvittering.png",
+                text,
+                true,
+                true,
+            );
+            assert_eq!(choice.reader, Reader::Qoder, "{text} stayed home");
+        }
     }
 
     /// The fourth review's eighth finding, first half: Unicode stacks fifty consecutive digit code points
@@ -3868,14 +3759,24 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
                 );
             }
         }
+        // Every shape is folded to ASCII digits before the rules read the text, so a number printed in any
+        // row of them is the same number the gate has to keep.
         for base in [0x1D7CEu32, 0x1D7D8, 0x1D7E2, 0x1D7EC, 0x1D7F6] {
             let text = shaped(base, "4111 1111 1111 1111 12/28");
-            assert!(card_number(&text), "a card in U+{base:X} shapes is a card");
-            assert!(holds_account_data(&text), "a card in U+{base:X} shapes is a card");
+            assert!(
+                holds_account_data(&text),
+                "a card in U+{base:X} shapes is a long number"
+            );
             let iban = shaped(base, "DE89 3704 0044 0532 0130 00");
-            assert!(iban_number(&iban), "an IBAN in U+{base:X} shapes is an IBAN");
+            assert!(
+                holds_account_data(&iban),
+                "an IBAN in U+{base:X} shapes is a long number"
+            );
             let cpr = shaped(base, "120790-1234");
-            assert!(personal_number(&cpr), "a CPR in U+{base:X} shapes is a CPR");
+            assert!(
+                holds_account_data(&cpr),
+                "a CPR in U+{base:X} shapes is a long number"
+            );
         }
         // The other half of the finding: what the fold now says, and no more than that. A fraction and a
         // superscript are refused — their neighbours are not ten code points in a row. A run that IS ten
@@ -3887,78 +3788,51 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         assert_eq!(decimal_value('²'), None);
         assert_eq!(decimal_value('①'), Some(0));
         assert_eq!(decimal_value('⑪'), Some(0));
-        assert!(!card_number("Ⅰ Ⅲ Ⅴ Ⅹ Ⅹ Ⅹ Ⅿ Ⅿ Ⅿ Ⅿ Ⅿ Ⅿ"));
+        // A row of Roman numerals folds to twelve digits by position, which is a long number to the gate:
+        // the list that round four released as no card now stays on this machine, and nothing was ever
+        // lost by a picture the cloud reader did not read.
+        assert!(holds_account_data("Ⅰ Ⅲ Ⅴ Ⅹ Ⅹ Ⅹ Ⅿ Ⅿ Ⅿ Ⅿ Ⅿ Ⅿ"));
     }
 
     /// The third review's first finding: a digit is a digit in every script. The owner's card, printed in
-    /// Persian, Devanagari, Thai, Khmer or Bengali numerals, is the same card, and the check that only
-    /// read ASCII let it out to the cloud — the one direction the rule says never to answer.
+    /// Persian, Devanagari, Thai, Khmer or Bengali numerals, is the same card, and the check that only read
+    /// ASCII let it out to the cloud — the one direction the rule says never to answer. Under this round's
+    /// rule the script decides nothing at all: the marks fold to ASCII first and nine digits that belong
+    /// together stay on this machine whatever script they were written in, so a personal number in the same
+    /// shapes is kept by the same line of code.
     #[test]
-    fn a_card_in_any_numerals_is_still_a_card() {
-        // The same valid PAN (4111 1111 1111 1111), in five scripts' digits, plain and grouped.
-        let cards = [
+    fn a_long_number_in_any_numerals_is_one_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = app_with_qoder(
+            &dir,
+            Path::new("/bin/false"),
+            "http://127.0.0.1:1",
+            true,
+            20,
+        );
+        let numbers = [
+            // The same valid PAN (4111 1111 1111 1111), in five scripts' digits, plain and grouped.
             "۴۱۱۱ ۱۱۱۱ ۱۱۱۱ ۱۱۱۱",
             "४१११११११११११११११",
             "๔๑๑๑ ๑๑๑๑ ๑๑๑๑ ๑๑๑๑",
             "៤១១១១១១១១១១១១១១១",
             "৪১১১ ১১১১ ১১১১ ১১১১",
             "Card ٤١١١ ١١١١ ١١١١ ١١١١ exp ١٢/٢٨",
-        ];
-        for text in cards {
-            assert!(card_number(text), "{text} is a payment card");
-            assert!(holds_account_data(text), "{text} is a payment card");
-        }
-        // An ordinary number in foreign numerals is still an ordinary number: shape alone is not enough.
-        for text in ["১৭৬৬০২৫৬০০", "๑๗๖๖๐๒๕๖๐๐", "Netto १२.५०"]
-        {
-            assert!(!holds_account_data(text), "{text} is no account number");
-        }
-    }
-
-    /// The same for the IBAN: its country's letters, its check digits and its account, in any numerals,
-    /// read by the same mod-97 remainder.
-    #[test]
-    fn an_iban_in_any_numerals_is_still_an_iban() {
-        let ibans = [
-            "DK५०००४००४४०११६२४३",
-            "DK๕๐๐๐๔๐๐๔๔๐๑๑๖๒๔๓ Nordea",
-            "DK۵۰۰۰۴۰۰۴۴۰۱۱۶۲۴۳",
-            "DE៨៩៣៧០៤០០៤៤០៥៣២០១៣០០០",
-            "GB৮২WEST১২৩৪৫৬৯৮৭৬৫৪৩২",
-        ];
-        for text in ibans {
-            assert!(iban_number(text), "{text} is an IBAN");
-            assert!(holds_account_data(text), "{text} is an IBAN");
-        }
-        // The same shapes with their check digits wrong are no IBAN in any script. Each does carry a
-        // window of digits that passes the card checksum, so the picture still stays home — which is the
-        // direction the rule accepts, not a claim that either number is a card.
-        for text in ["DK५१००४००४४०११६२४३", "PA០១ZG১০০০০০০০০০০০০০০০"]
-        {
-            assert!(!iban_number(text), "{text} is no IBAN");
-        }
-    }
-
-    /// And for the personal number, whose six leading digits are a date that happened — read in any
-    /// numerals, with either of the separators a paper prints.
-    #[test]
-    fn a_personal_number_in_any_numerals_is_still_one() {
-        let cprs = [
+            // A personal number in the same shapes, with either of the separators a paper prints.
             "๑๒๐๗๙๐ ๑๒๓๔",
             "१२०७९०-१२३४",
             "Personnummer ۰۱۰۲۶۹ ۴۵۹۹",
             "០១០២៦៩-៤៥៩៩",
+            // An ordinary number of nine digits or more in foreign numerals: the timestamp and the
+            // tracking number, which an earlier round released, and which this rule keeps.
+            "১৭৬৬০২৫৬০০",
+            "๑๗๖๖๐๒๕๖๐๐",
+            "๑๓๙๙๙๙ ๑๒๓๔",
         ];
-        for text in cprs {
-            assert!(personal_number(text), "{text} is a personal number");
-            assert!(holds_account_data(text), "{text} is a personal number");
-            let dir = tempfile::tempdir().unwrap();
-            let st = app_with_qoder(
-                &dir,
-                Path::new("/bin/false"),
-                "http://127.0.0.1:1",
-                true,
-                20,
+        for text in numbers {
+            assert!(
+                holds_account_data(text),
+                "{text} is nine digits to no rule"
             );
             let choice = choose_reader(
                 &st,
@@ -3971,9 +3845,40 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             );
             assert_eq!(choice.reader, Reader::Local, "{text} went out to the cloud");
         }
-        // A ten-digit run in foreign numerals is the same timestamp it is in ASCII.
-        assert!(!personal_number("๑๓๙๙๙๙ ๑๒๓๔"));
-        assert!(!holds_account_data("๑๗๖๖๐๒๕๖๐๐"));
+        // A short number in foreign numerals is still a short number: the length decides, not the script.
+        for text in ["Netto १२.५०", "kl. ๑๒.๐๕", "سال ۱۴۰۳"] {
+            assert!(!holds_account_data(text), "{text} is a short number");
+            let choice = choose_reader(
+                &st,
+                Path::new("/home/nez/photos/x.png"),
+                "what did I spend",
+                "betaling.png",
+                text,
+                true,
+                true,
+            );
+            assert_eq!(choice.reader, Reader::Qoder, "{text} stayed home");
+        }
+    }
+
+    /// The IBAN in the same shapes: its country's letters, its check digits and its account written in a
+    /// script whose digits are not ASCII. What the gate asks now is only how long the number is, so the
+    /// rows the mod-97 check used to sort into accounts and non-accounts — a tracking number, an invoice
+    /// format code, an IBAN with a wrong check digit — are all one answer: kept.
+    #[test]
+    fn an_iban_in_any_numerals_is_a_long_number() {
+        for text in [
+            "DK५०००४००४४०११६२४३",
+            "DK๕๐๐๐๔๐๐๔๔๐๑๑๖๒๔๓ Nordea",
+            "DK۵۰۰۰۴۰۰۴۴۰۱۱۶۲۴۳",
+            "DE៨៩៣៧០៤០០៤៤០៥៣២០១៣០០០",
+            "GB৮২WEST১২৩৪৫৬৯৮৭৬৫৪৩২",
+            // The check digits wrong, and the token that was never an account but has the shape of one.
+            "DK५१००४००४४०११६२४३",
+            "PA០១ZG১০০০০০০০০০০০০০০০",
+        ] {
+            assert!(holds_account_data(text), "{text} is an account number");
+        }
     }
 
     /// The third review's second finding: no text a picture can produce gets these checks to panic. A
@@ -3997,13 +3902,11 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             mega.as_str(),
         ];
         for text in texts {
-            let _ = card_number(text);
+            let _ = fold_text(text);
+            let _ = a_long_number_is_printed(&fold_text(text));
             let _ = iban_number(text);
-            let _ = personal_number(text);
             let _ = holds_account_data(text);
-            let _ = passes_card_checksum(text);
             let _ = passes_iban_check(text);
-            let _ = is_a_birth_date(text);
         }
     }
 
@@ -4129,10 +4032,13 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         assert_eq!(after.reader, Reader::Qoder, "a fault stuck to the next picture");
     }
 
-    /// The third review's third finding, first half: the groups a card is printed in include the dotted
-    /// and slashed ones, and a number that only *looks* long in those groups is still ordinary.
+    /// The third review's third finding, first half: the groups a number is printed in include the dotted
+    /// and the slashed ones. A card written `4111.1111.1111.1111` and an update time written
+    /// `1766.0256.00` are the same nine digits apart from each other, and under this round's rule the same
+    /// answer: a dot, a colon or a slash between two digits is a separator, so the run goes on and the
+    /// picture stays here. What is short is still released — an amount, and a time.
     #[test]
-    fn a_card_grouped_with_dots_or_slashes_is_still_a_card() {
+    fn a_number_grouped_with_dots_or_slashes_is_one_number() {
         let dir = tempfile::tempdir().unwrap();
         let st = app_with_qoder(
             &dir,
@@ -4146,8 +4052,12 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             "4111/1111/1111/1111",
             "Karte 4532.0151.1283.0366 Gültig bis 12/28",
             "Carta 5555/5555/5555/4444 scadenza 12/28",
+            // These three an earlier round released as ordinary; each holds ten digits and a separator.
+            "Fattura 2026.0001234567",
+            "Versione 1.2.3.4.5.6.7.8.9.0.1.2.3.4",
+            "Oppdatert 1766.0256.00",
         ] {
-            assert!(card_number(text), "{text} is a payment card");
+            assert!(holds_account_data(text), "{text} is a long number");
             let choice = choose_reader(
                 &st,
                 Path::new("/home/nez/photos/x.png"),
@@ -4159,23 +4069,20 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             );
             assert_eq!(choice.reader, Reader::Local, "{text} went out to the cloud");
         }
-        for text in [
-            "Fattura 2026.0001234567",
-            "Versione 1.2.3.4.5.6.7.8.9.0.1.2.3.4",
-            "Oppdatert 1766.0256.00",
-            "Orario 12.50/13.50",
-        ] {
-            assert!(!holds_account_data(text), "{text} is no account number");
+        for text in ["Orario 12.50/13.50", "Versione 1.2.3", "Netto 12.50"] {
+            assert!(!holds_account_data(text), "{text} is a short number");
         }
     }
 
-    /// The fourth review's fifth finding: the separators a card's groups are written apart by are not
-    /// only the ones a Latin keyboard types. OCR of a picture whose number wraps gives a line break, a
-    /// table gives a tab or a run of spaces, and a page laid out with a word processor gives the
-    /// non-breaking space a program writes instead of one. Each of those ended the run early and left the
-    /// card short of its length, and the picture went out.
+    /// The fourth review's fifth finding and the fifth review's sixth one together: the separators a
+    /// number's groups are written apart by are not only the ones a Latin keyboard types. OCR of a picture
+    /// whose number wraps gives a line break, a table gives a tab or a run of spaces, a page laid out with
+    /// a word processor gives the non-breaking space a program writes instead of one, and a typeset or
+    /// right-to-left document gives an en dash, a minus sign, a soft hyphen, a zero-width space or a
+    /// fraction slash. The old card class knew seven of them and this round's rule knows the whole class:
+    /// any whitespace, a dot, a comma, a colon, a slash or a dash, up to four of them in a row.
     #[test]
-    fn a_card_split_across_lines_or_padded_is_still_a_card() {
+    fn a_number_split_across_lines_or_padded_is_one_number() {
         let dir = tempfile::tempdir().unwrap();
         let st = app_with_qoder(
             &dir,
@@ -4184,7 +4091,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             true,
             20,
         );
-        let cards = [
+        for text in [
             "4111\n1111\n1111\n1111",
             "4532\r\n0151\r\n1283\r\n0366",
             "4111  1111  1111  1111",
@@ -4192,10 +4099,8 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             "4111\u{a0}1111\u{a0}1111\u{a0}1111",
             "4111 - 1111  .  1111/\n1111",
             "Card 5555\n5555\n5555\n4444 issued",
-        ];
-        for text in cards {
-            assert!(card_number(text), "{text:?} is a payment card");
-            assert!(holds_account_data(text), "{text:?} is a payment card");
+        ] {
+            assert!(holds_account_data(text), "{text:?} is a long number");
             let choice = choose_reader(
                 &st,
                 Path::new("/home/nez/photos/x.png"),
@@ -4209,6 +4114,38 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
                 choice.reader,
                 Reader::Local,
                 "{text:?} went out to the cloud"
+            );
+        }
+        // The marks the earlier class did not carry, each one alone between two groups of four.
+        for sep in [
+            '\u{2011}',
+            '\u{2013}',
+            '\u{2014}',
+            '\u{2212}',
+            '\u{ad}',
+            '\u{200b}',
+            '\u{2060}',
+            '\u{2044}',
+            '\u{b}',
+            '\u{85}',
+            '\u{202f}',
+            '\u{2009}',
+            '\u{2007}',
+            '\u{2002}',
+            '\u{2003}',
+            '\u{3000}',
+            ',',
+            ':',
+            '.',
+            '/',
+            '-',
+            ' ',
+        ] {
+            let text = format!("4111{sep}1111{sep}1111{sep}1111");
+            assert!(
+                holds_account_data(&text),
+                "four groups apart by U+{:04X} are one long number",
+                sep as u32
             );
         }
     }
@@ -4327,12 +4264,14 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         assert!(!names_an_identity_paper("foto.png", "the season\u{b4}s tickets"));
     }
 
-    /// The fourth review's fourth finding: a personal number was read with a dash or a space between its
-    /// halves, and the registers print a dot and a slash too — the Norwegian form writes the date itself
-    /// out, `12.07.90 1234`. The card class had gained both separators in this very round and this one did
-    /// not, so a dotted personal number was read as less of a number than a dotted card.
+    /// The fourth review's fourth finding and the fifth review's third one together. A register prints a
+    /// personal number with a dash, a dot, a slash or a space between its halves and writes the date out; a
+    /// form field and a copy-paste print it with nothing between them at all, and a Finnish one ends in a
+    /// letter. The old rule needed the separator to be one of its own and needed six of the digits to be a
+    /// date that happened; this one counts digits, so every row below is the same case: an unbroken or a
+    /// broken run of nine digits or more, kept.
     #[test]
-    fn a_personal_number_in_the_separators_a_register_prints_is_still_one() {
+    fn a_personal_number_in_the_shape_a_register_prints_is_a_long_number() {
         let dir = tempfile::tempdir().unwrap();
         let st = app_with_qoder(
             &dir,
@@ -4342,6 +4281,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             20,
         );
         for text in [
+            // The separators the last round gained, and the ones it still missed.
             "120790.1234",
             "120790/1234",
             "12.07.90 1234",
@@ -4349,9 +4289,17 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             "Personnummer 12.07.90/1234",
             "12/07/90 1234",
             "fødselsnummer 120790 . 1234",
+            // The reviewer's rows: no separator, a check character on the end, a label before the number.
+            "Personnr 90120745999",
+            "fodselsnummer 01026945999",
+            "010269-45999",
+            "personnummer 6501063424",
+            "henkilotunnus 010281-950P",
+            // A date that is not anybody's number, but eleven digits to a rule that cannot tell.
+            "139999.1234",
+            "12.13.90 1234",
         ] {
-            assert!(personal_number(text), "{text} is a personal number");
-            assert!(holds_account_data(text), "{text} is a personal number");
+            assert!(holds_account_data(text), "{text} is a long number");
             let choice = choose_reader(
                 &st,
                 Path::new("/home/nez/photos/x.png"),
@@ -4363,10 +4311,9 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             );
             assert_eq!(choice.reader, Reader::Local, "{text} went out to the cloud");
         }
-        // The dot is a separator, not a licence: the six digits still have to be a date that happened, and
-        // an amount or an invoice number written with dots stays released.
-        for text in ["139999.1234", "12.13.90 1234", "Netto 12.50", "Fattura 2026.0001234567"] {
-            assert!(!personal_number(text), "{text} is no personal number");
+        // Below nine digits there is nothing to tell, and a date written as a date is still released.
+        for text in ["01.02.69", "12.13.90 12", "Netto 12.50"] {
+            assert!(!holds_account_data(text), "{text} is a short number");
         }
     }
 
@@ -4432,11 +4379,12 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
     }
 
     /// The fourth review's first finding: a card is photographed with the rest of its face on the same
-    /// line, and one greedy window over the whole of it is the card *and* its expiry — a run that is not
-    /// a card, and the card inside it was never tried. The window is the card; what stands beside it on
-    /// the line decides nothing.
+    /// line, and one greedy window over the whole of it is the card *and* its expiry — a run that is not a
+    /// card, and the card inside it was never tried. The window was the problem, and the rule that replaces
+    /// the checksums has none: it counts the digits and the separators between them and lets whatever
+    /// stands beside them alone, so the card and its expiry are one long number.
     #[test]
-    fn a_card_with_the_rest_of_its_face_after_it_is_still_a_card() {
+    fn a_card_with_the_rest_of_its_face_after_it_is_still_one_number() {
         let dir = tempfile::tempdir().unwrap();
         let st = app_with_qoder(
             &dir,
@@ -4467,8 +4415,10 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             "Card ٤١١١ ١١١١ ١١١١ ١١١١ ١٢/٢٨ ١٢٣",
         ];
         for text in cards {
-            assert!(card_number(text), "{text} is a payment card");
-            assert!(holds_account_data(text), "{text} is a payment card");
+            assert!(
+                holds_account_data(text),
+                "{text} is a card with its face still on the line"
+            );
             let choice = choose_reader(
                 &st,
                 Path::new("/home/nez/photos/x.png"),
