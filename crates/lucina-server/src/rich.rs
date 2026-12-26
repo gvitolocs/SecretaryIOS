@@ -172,6 +172,12 @@ fn parse_json_object(content: &str) -> Result<Value, String> {
     }
 }
 
+/// The shortest wall a compose request is started under at all (review N9): below it the request
+/// is only ever abandoned, and what the journal says is "rich compose timed out" — the outcome this
+/// piece exists to replace with a recorded skip. A model answers a composer prompt in seconds, so
+/// two of them is not a promise anyone keeps by starting anyway.
+pub const MIN_ANSWERABLE_WALL: Duration = Duration::from_secs(2);
+
 /// What a turn's agent loop says about the composer, in the one place its rules are written
 /// (TC-C037 §2.10, reviews F4, F5): the turn is over budget when its loop stopped at its own
 /// deadline, and the ceiling of every compose attempt is what that loop had left of it. `spent`
@@ -222,8 +228,12 @@ pub async fn compose_with_model(
             None => c.timeout,
             Some(left) => left.saturating_sub(began.elapsed()).min(c.timeout),
         };
-        if wall.is_zero() {
-            tracing::info!(attempt, "rich compose skipped: no turn time left for it");
+        if wall < MIN_ANSWERABLE_WALL {
+            tracing::info!(
+                attempt,
+                wall_ms = wall.as_millis(),
+                "rich compose skipped: no turn time left for it"
+            );
             return None;
         }
         let request = ChatRequest {
@@ -346,8 +356,8 @@ pub async fn compose(model: &Arc<dyn ChatModel>, d: Draft<'_>, c: Composer) -> O
         Some("the turn is over its own budget")
     } else if !d.use_model {
         Some("the wording is fixed")
-    } else if c.turn_left == Some(Duration::ZERO) {
-        Some("the turn has no time left")
+    } else if c.turn_left.is_some_and(|left| left < MIN_ANSWERABLE_WALL) {
+        Some("the turn has no time left to compose in")
     } else {
         None
     };
@@ -852,6 +862,72 @@ mod tests {
             msgs.iter()
                 .any(|m| m.starts_with("INFO rich compose skipped")),
             "the skip is in the journal: {msgs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_turn_with_seconds_left_is_skipped_before_a_doomed_request() {
+        // Review N9: a `turn_left` of one second is not zero, so the ladder let the request start
+        // with a 1 s wall. A model answers a compose prompt in seconds: that request was only ever
+        // going to be abandoned, and what the journal got was "rich compose timed out" — the thing
+        // this piece exists to replace. A wall under the floor is a recorded skip instead.
+        let s = Arc::new(ScriptedModel::new());
+        s.push_text(r#"{"bubbles":["ricco"]}"#);
+        let m: Arc<dyn ChatModel> = s.clone();
+        let capture = Capture::default();
+        let guard = tracing::subscriber::set_default(capture.clone());
+        let r = compose(
+            &m,
+            draft(WALL),
+            Composer {
+                timeout: Duration::from_secs(5),
+                turn_left: Some(Duration::from_secs(1)),
+                one_attempt_over: 1500,
+            },
+        )
+        .await;
+        drop(guard);
+        assert!(r.is_some(), "the draft still goes out as plain bubbles");
+        assert_eq!(s.request_count(), 0, "a 1s wall cannot be met");
+        let msgs = capture.messages();
+        assert!(
+            msgs.iter()
+                .any(|m| m.starts_with("INFO rich compose skipped")),
+            "the skip is in the journal: {msgs:?}"
+        );
+        assert!(
+            !msgs.iter().any(|m| m.contains("rich compose timed out")),
+            "a request that cannot answer is not started to fail: {msgs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_floor_holds_for_an_attempt_asked_directly_too() {
+        // The same floor inside `compose_with_model`, where a call site that bounds itself by the
+        // turn still arrives (review N9).
+        let s = Arc::new(ScriptedModel::new());
+        s.push_text(r#"{"bubbles":["ricco"]}"#);
+        let m: Arc<dyn ChatModel> = s.clone();
+        let capture = Capture::default();
+        let guard = tracing::subscriber::set_default(capture.clone());
+        let c = Composer {
+            timeout: Duration::from_secs(5),
+            turn_left: Some(Duration::from_millis(900)),
+            one_attempt_over: 1500,
+        };
+        let r = compose_with_model(&m, WALL, "inventario", "en", &[], &c, 2).await;
+        drop(guard);
+        assert!(r.is_none(), "nothing was asked, so nothing was composed");
+        assert_eq!(s.request_count(), 0, "900ms cannot answer a compose call");
+        let msgs = capture.messages();
+        assert!(
+            msgs.iter()
+                .any(|m| m.starts_with("INFO rich compose skipped")),
+            "the skip is recorded, not a timeout: {msgs:?}"
+        );
+        assert!(
+            !msgs.iter().any(|m| m.contains("rich compose timed out")),
+            "{msgs:?}"
         );
     }
 }
