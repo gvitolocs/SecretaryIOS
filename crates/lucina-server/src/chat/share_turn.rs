@@ -17,7 +17,9 @@ use super::{Finish, Turn};
 use crate::prompts::Prompts;
 
 /// A share with a request may use her computer (a task runs for minutes): it is a background job.
-const REQUEST_DEADLINE: Duration = Duration::from_secs(480);
+/// The turn itself is built under this deadline too, so its composer is bounded by it and not by
+/// the ordinary 90 s (`Turn::deadline`, review N3).
+pub(super) const REQUEST_DEADLINE: Duration = Duration::from_secs(480);
 /// Her calendar, her computer and a few direct steps fit; the focused set keeps its 6.
 const REQUEST_ROUNDS: usize = 12;
 

@@ -184,6 +184,7 @@ mod tests {
         Turn {
             st,
             began: std::time::Instant::now(),
+            deadline: st.cfg.turn_deadline,
             message: message.into(),
             session: session.into(),
             channel: channel.into(),

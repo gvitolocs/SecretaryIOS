@@ -661,8 +661,9 @@ struct Finish {
     /// The agent turn ran past its own deadline (`agent::Stop::Deadline`): the
     /// rich composer is skipped, not timed out (TC-C037 §2.10).
     over_budget: bool,
-    /// What the agent loop had left of its own deadline when it ended (`None`: this reply
-    /// did not come out of a loop). The composer bounds itself by it (§2.10, review F4).
+    /// What the agent loop that answered had left of its deadline (`None`: this reply did not come
+    /// out of a loop). An override of the turn's own clock, not the only source: see
+    /// [`composer_clock`] (TC-C037 §2.10, reviews F4, N3).
     turn_left: Option<Duration>,
 }
 
@@ -699,21 +700,31 @@ impl Finish {
 }
 
 /// What an agent loop leaves for the composer, said in the one place that reads it (reviews F4,
-/// F5): `over_budget` when the loop ran past its own deadline, and `turn_left` — what was still
+/// F5, N4): `over_budget` when the loop ran past its own deadline, and `turn_left` — what was still
 /// inside that same deadline — which is the ceiling of every composer attempt. A loop with a
 /// longer deadline of its own (a share turn, a media turn) therefore gets the ceiling of *its*
 /// budget, not the ordinary turn's, and a turn that has its answer never pays
 /// 2 × `rich_compose_timeout` for a richer version that runs past its time and fails
-/// (TC-C037 §2.10).
-fn loop_clock(
-    f: &mut Finish,
-    out: &agent::AgentOutcome,
-    began: Instant,
-    budget: Duration,
-) {
-    let spent = began.elapsed();
-    f.over_budget = out.stop == agent::Stop::Deadline || spent > budget;
-    f.turn_left = Some(budget.saturating_sub(spent));
+/// (TC-C037 §2.10). The arithmetic is `crate::rich::turn_budget`, the function §2.10's tests of
+/// the rule assert, so there is one copy of it (review N4).
+fn loop_clock(f: &mut Finish, out: &agent::AgentOutcome, began: Instant, budget: Duration) {
+    let (over, left) =
+        crate::rich::turn_budget(began.elapsed(), budget, out.stop == agent::Stop::Deadline);
+    f.over_budget = over;
+    f.turn_left = Some(left);
+}
+
+/// The composer's ceiling for a reply that is settled (reviews N2, N3): one clock, the turn's own
+/// start. A loop that reported through [`loop_clock`] overrides it — it knows the deadline it ran
+/// under and whether it stopped at it. Every other reply gets what the turn has left of the
+/// deadline it was given: the live planner path, a reply after a sub-turn whose loop timed out and
+/// whose outcome the turn dropped, a deterministic answer. None of them carries a loop's `Finish`,
+/// and none of them is exempt (TC-C037 §2.10).
+fn composer_clock(f: &Finish, began: Instant, deadline: Duration) -> (bool, Duration) {
+    match f.turn_left {
+        Some(left) => (f.over_budget, left),
+        None => crate::rich::turn_budget(began.elapsed(), deadline, false),
+    }
 }
 
 /// `action` does not run for this turn: an agent's consult turn gets a plain answer in Lucina's words
@@ -846,9 +857,12 @@ struct Turn<'a> {
     share_note: String,
     /// `None`: the Secretary app.
     origin: Option<Arc<ChannelOrigin>>,
-    /// When this turn began: every loop under it reads its clocks from here (see
-    /// [`loop_clock`], TC-C037 §2.10).
+    /// When this turn began: one clock for the whole turn, and every place that asks "is this turn
+    /// over its budget" reads it (see [`loop_clock`], [`composer_clock`], TC-C037 §2.10, review N2).
     began: Instant,
+    /// What this turn was given: `LUCINA_TURN_DEADLINE_MS`, or the share's own wait for a share
+    /// turn, whose pipeline runs before the turn's loops (`chat::share_turn`).
+    deadline: Duration,
 }
 
 impl Turn<'_> {
@@ -856,6 +870,15 @@ impl Turn<'_> {
     /// loop that can reach the composer says so here, with the deadline it ran under).
     pub(super) fn note_loop(&self, f: &mut Finish, out: &agent::AgentOutcome, budget: Duration) {
         loop_clock(f, out, self.began, budget);
+    }
+
+    /// What the composer may still spend for this turn's settled reply (review N3): the loop that
+    /// answered said it (`note_loop`, `loop_clock`), otherwise the turn's own clock — so a reply
+    /// that came from the planner, or from a loop whose outcome the turn dropped when it timed out,
+    /// is bounded too. `None, false` only ever means a reply no turn's clock runs under (a job
+    /// result), which is `How::default()` at its own call site, never this one.
+    pub(super) fn composer_clock(&self, f: &Finish) -> (bool, Duration) {
+        composer_clock(f, self.began, self.deadline)
     }
     /// The meta that marks this turn's items as an agent's (none for the owner's own turn).
     fn agent_mark(&self) -> Meta {
@@ -1276,6 +1299,13 @@ async fn run_turn_scoped(
         share_note,
         origin,
         began: Instant::now(),
+        // A share's wait is the owner's wait, and it runs under the share's own deadline: the
+        // composer of a reply that no loop timed is bounded by that, not by the ordinary 90 s.
+        deadline: if share {
+            st.cfg.turn_deadline.max(share_turn::REQUEST_DEADLINE)
+        } else {
+            st.cfg.turn_deadline
+        },
     };
     // Secrets first, without the model: a fixed refusal for reveal requests
     // (MCP included), status and audit for the owner.
@@ -1447,6 +1477,10 @@ async fn run_turn_scoped(
         let reply = finish.reply.trim().to_owned();
         (None, reply.clone(), reply)
     } else {
+        // The composer's ceiling from the turn's one clock (reviews N2, N3): the loop that answered
+        // reported it, and every other reply — the live planner path above all, which is what most
+        // owner turns answer from — gets what the turn has left of its own deadline.
+        let (over_budget, turn_left) = t.composer_clock(&finish);
         rich_reply(
             &st,
             finish.reply.trim(),
@@ -1460,9 +1494,9 @@ async fn run_turn_scoped(
                     && finish.action != au_turn::ACTION
                     && finish.action != callers_turn::ACTION
                     && finish.action != crate::jev_yesno::ACTION,
-                over_budget: finish.over_budget,
+                over_budget,
                 mcp: is_mcp,
-                turn_left: finish.turn_left,
+                turn_left: Some(turn_left),
             },
             &finish.calendar_events,
             finish.agenda.as_ref(),
@@ -3716,6 +3750,10 @@ async fn tools_turn(
     reply_to: Option<String>,
     device_meta: Meta,
 ) -> Result<Value, ApiError> {
+    // The turn's one clock (review N2), taken where the turn begins rather than where its loop
+    // does: the tool set, the timeline and the memory built below are time the owner waits under
+    // the same deadline. `tools_turn` has no `Turn` before its loop, so this is that start.
+    let began = Instant::now();
     // The tool set and the origin follow the same authorization as the JSON planner: an agent's
     // consultation is guarded even when the relay itself is trusted, so trust opens the owner's own
     // apps only. Memory reads and writes follow `surface`.
@@ -3972,7 +4010,6 @@ async fn tools_turn(
             Message::system(system),
             Message::user(Prompts::user_block(USER_LABEL, &memory_context, &message)),
         ];
-        let began = Instant::now();
         match agent::run(
             st.model.as_ref(),
             &registry,
@@ -4040,6 +4077,10 @@ async fn tools_turn(
     };
     // LucinaVoice: settled before rich-reply (see run_turn_scoped).
     crate::voice::settle(&reply, false);
+    // The composer's ceiling, from the turn's one clock: the loop reported it when it ended in a
+    // stop or an answer, and the turn's start measures it; a loop that only errored leaves the
+    // turn's own budget minus what the turn has taken (reviews N2, N3).
+    let (over_budget, turn_left) = composer_clock(&finish, began, st.cfg.turn_deadline);
     let (rich_msg, reply, remembered) = rich_reply(
         &st,
         &reply,
@@ -4052,9 +4093,9 @@ async fn tools_turn(
                 && finish.action != au_turn::ACTION
                 && finish.action != callers_turn::ACTION
                 && finish.action != crate::jev_yesno::ACTION,
-            over_budget: finish.over_budget,
+            over_budget,
             mcp,
-            turn_left: finish.turn_left,
+            turn_left: Some(turn_left),
         },
         &finish.calendar_events,
         finish.agenda.as_ref(),
@@ -4095,7 +4136,8 @@ async fn tools_turn(
         share: false,
         share_note: String::new(),
         origin: None,
-        began: Instant::now(),
+        began,
+        deadline: st.cfg.turn_deadline,
     };
     remember_turn(&st, &t2, &finish.action, &remembered, &finish.action_result);
     let lucina_item = turn.record_lucina(
@@ -4519,5 +4561,122 @@ mod composer_clock_tests {
         assert!(f.over_budget);
         assert_eq!(f.turn_left, Some(Duration::ZERO));
         assert_eq!(composed(&f).await, 0);
+    }
+
+    /// The same settled reply, with the ceiling one site would have handed the composer.
+    fn bounded_by(f: &Finish, over: bool, left: Duration) -> Finish {
+        let mut g = Finish::reply(f.reply.clone(), f.action.as_str());
+        g.over_budget = over;
+        g.turn_left = Some(left);
+        g
+    }
+
+    #[tokio::test]
+    async fn a_reply_with_no_loops_clock_is_bounded_by_the_turn_itself() {
+        // Review N3's input: an about-me loop hits its 90 s deadline, the arm that drops an empty
+        // outcome takes the turn on to the planner, and the planner's reply carries no loop clock
+        // (`turn_left: None`, the `Finish` default). Untouched, that is §2.10 still standing: the
+        // ceiling was `None`, which `compose_with_model` reads as no ceiling, so a turn that had
+        // spent 95 s of the owner's patience paid up to 2 × 25 s more for a richer version of the
+        // answer he already had. The turn's own clock bounds it now, and every other reply that
+        // never went through a loop — the live `LUCINA_PLANNER=json` path above all — with it.
+        let began = Instant::now() - Duration::from_secs(95);
+        let f = Finish::reply("Fatto.", "reply");
+        assert_eq!(f.turn_left, None, "a planner reply reports no loop clock");
+        // What that meant at the site: no ceiling at all, so the composer asked.
+        assert_eq!(composed(&f).await, 1, "with no ceiling the ladder asks");
+        let (over, left) = composer_clock(&f, began, Duration::from_secs(90));
+        assert!(over, "the turn as a whole is over its budget");
+        assert_eq!(left, Duration::ZERO, "and has nothing of it left");
+        assert_eq!(composed(&bounded_by(&f, over, left)).await, 0);
+        // The control that makes the bound a clock and not a ban: the same reply 20 s into the
+        // same turn is still formatted, once.
+        let (over, left) = composer_clock(
+            &f,
+            Instant::now() - Duration::from_secs(20),
+            Duration::from_secs(90),
+        );
+        assert!(!over);
+        assert!(left > Duration::from_secs(60) && left < Duration::from_secs(71));
+        assert_eq!(composed(&bounded_by(&f, over, left)).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_loops_own_report_is_the_ceiling_and_the_turns_is_the_fallback() {
+        // The other half of reviews N2 and N3: the loop that answered knows the deadline it ran
+        // under — a share's 480 s, a picture's 420 — and its report wins. The turn's clock is what
+        // a reply with no report is bounded by, never a second ceiling on top of the loop's.
+        let mut f = Finish::reply("Fatto.", "reply");
+        let turn_began = Instant::now() - Duration::from_secs(300);
+        loop_clock(
+            &mut f,
+            &outcome(agent::Stop::Answered),
+            turn_began,
+            Duration::from_secs(480),
+        );
+        let (over, left) = composer_clock(&f, turn_began, Duration::from_secs(90));
+        assert!(
+            !over,
+            "the share's loop finished inside the share's own budget"
+        );
+        assert!(
+            left > Duration::from_secs(170) && left < Duration::from_secs(181),
+            "the loop's remainder of its own 480 s, not the ordinary turn's: {left:?}"
+        );
+        assert_eq!(composed(&f).await, 1);
+    }
+
+    #[test]
+    fn one_start_is_the_clock_of_every_loops_report() {
+        // Review N2: the same turn was over budget in a sub-turn, which measures from the turn's
+        // start, and in time in `tools_turn`, which measured from the start of its own loop — so a
+        // turn that spent 20 s building its context and 75 s in the loop was formatted in one mode
+        // and not in the other. One origin: the turn's start, against the deadline it was given.
+        let began = Instant::now() - Duration::from_secs(95);
+        let mut f = Finish::reply("Fatto.", "reply");
+        loop_clock(
+            &mut f,
+            &outcome(agent::Stop::Answered),
+            began,
+            Duration::from_secs(90),
+        );
+        assert!(
+            f.over_budget,
+            "a loop inside its own run does not make an over-long turn an in-time one"
+        );
+        assert_eq!(f.turn_left, Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn the_loops_report_and_the_shared_rule_agree() {
+        // Review N4: `chat::loop_clock` had its own copy of §2.10's arithmetic and
+        // `rich::turn_budget` — the function the rule's own tests assert — was dead code, so the
+        // two could drift apart in silence. One copy now; this is what keeps it one.
+        for (spent, budget, stop) in [
+            (10, 90, agent::Stop::Answered),
+            (95, 90, agent::Stop::Answered),
+            (10, 90, agent::Stop::Deadline),
+            (91, 90, agent::Stop::MaxRounds),
+            (210, 480, agent::Stop::Deadline),
+        ] {
+            let began = Instant::now() - Duration::from_secs(spent);
+            let mut f = Finish::reply("Fatto.", "reply");
+            loop_clock(&mut f, &outcome(stop), began, Duration::from_secs(budget));
+            let (over, left) = crate::rich::turn_budget(
+                began.elapsed(),
+                Duration::from_secs(budget),
+                stop == agent::Stop::Deadline,
+            );
+            assert_eq!(
+                f.over_budget, over,
+                "{spent}s of a {budget}s turn, {stop:?}"
+            );
+            let measured = f.turn_left.expect("a loop always leaves its clock");
+            let (a, b) = (measured.min(left), measured.max(left));
+            assert!(
+                b - a < Duration::from_millis(50),
+                "{spent}s of a {budget}s turn, {stop:?}: {measured:?} against {left:?}"
+            );
+        }
     }
 }
