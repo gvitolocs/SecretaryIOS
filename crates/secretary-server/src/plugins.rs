@@ -101,6 +101,14 @@ const MAX_PLAY_FIELD: usize = 512;
 const MAX_POSITION_MS: i64 = 100 * 366 * 24 * 60 * 60 * 1000;
 /// The play request body: a handful of short fields, never a large one.
 const MAX_PLAY_BODY: usize = 16 * 1024;
+/// The relay's own code for a plugin that does not answer ([`unreachable`]) — the only
+/// failure of the relay that means the screen is out of reach.
+const PLUGIN_UNAVAILABLE: &str = "plugin_unavailable";
+/// What a `502 screen_unreachable` says: the contract's own sentence, never a reason
+/// from inside the gateway.
+const SCREEN_QUIET: &str = "the screen is not answering";
+/// What a refusal of an id that is not an installed, enabled screen says.
+const NOT_A_SCREEN: &str = "no screen with that id plays media";
 
 // ------------------------------------------------------------------ the store
 
@@ -409,7 +417,7 @@ fn unreachable(e: &reqwest::Error) -> ApiError {
     );
     ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
-        "plugin_unavailable",
+        PLUGIN_UNAVAILABLE,
         "the plugin's service is not answering",
     )
 }
@@ -1102,11 +1110,18 @@ fn enabled(st: &AppState, id: &str) -> Result<InstalledPlugin, ApiError> {
 
 // ------------------------------------------------------------------ screens
 
+/// A screen is a plugin whose capabilities name `play-media`. The listing filters on
+/// this and the play route gates on it: one rule, so a listed screen is never refused
+/// for not being a screen.
+fn is_screen(capabilities: &[String]) -> bool {
+    capabilities.iter().any(|c| c == CAP_PLAY_MEDIA)
+}
+
 /// A screen's entry in `GET /v1/screens`, or `None` if this plugin is not one: it
 /// must declare `play-media`. `plays` is what it can play; `online` is supplied by
 /// the caller (the catalogue's `online` for a Lucina-hosted plugin, else `true`).
 fn screen_json(p: &InstalledPlugin, caps: &[String], plays: &[String], online: bool) -> Option<Value> {
-    caps.iter().any(|c| c == CAP_PLAY_MEDIA).then(|| {
+    is_screen(caps).then(|| {
         json!({
             "id": p.id,
             "name": p.name,
@@ -1133,6 +1148,24 @@ fn learn_from(p: &InstalledPlugin, catalog: Option<&Value>) -> Option<(Vec<Strin
     (!caps.is_empty()).then(|| (caps, word_list(e.get("plays"))))
 }
 
+/// The words a plugin is a screen by and plays: the record's own, with the catalogue
+/// filling only a field the record has none of. This mirrors what
+/// [`PluginStore::learn_capabilities`] will store on the write-back it queues — it sets a
+/// field only while it is empty — so what `GET /v1/screens` advertises is exactly what
+/// `POST /v1/screens/{id}/play` will accept: the listing cannot promise a kind the record
+/// does not hold. Pass `None` for the catalogue where there is nothing to learn from.
+fn screen_words(p: &InstalledPlugin, entry: Option<&Value>) -> (Vec<String>, Vec<String>) {
+    let learned = learn_from(p, entry).unwrap_or_else(|| (Vec::new(), Vec::new()));
+    (
+        if p.capabilities.is_empty() {
+            learned.0
+        } else {
+            p.capabilities.clone()
+        },
+        if p.plays.is_empty() { learned.1 } else { p.plays.clone() },
+    )
+}
+
 /// `GET /v1/screens`, the pure part: which installed plugins are screens and what a
 /// stale record should be taught. The first output is the screens list; the second
 /// is the `(id, capabilities, plays)` the caller writes back once. One pass, one
@@ -1149,13 +1182,12 @@ fn screens_from(
     let mut writes = Vec::new();
     for p in installed {
         let entry = by_id.get(p.id.as_str()).copied();
-        let (caps, plays) = match learn_from(p, entry) {
-            Some((ca, pl)) => {
-                writes.push((p.id.clone(), ca.clone(), pl.clone()));
-                (ca, pl)
-            }
-            None => (p.capabilities.clone(), p.plays.clone()),
-        };
+        let (caps, plays) = screen_words(p, entry);
+        // A stale record is taught the very words this listing advertises, so the next
+        // listing says the same thing from the record alone.
+        if learn_from(p, entry).is_some() {
+            writes.push((p.id.clone(), caps.clone(), plays.clone()));
+        }
         if !p.enabled {
             continue;
         }
@@ -1177,11 +1209,31 @@ fn screens_from(
 
 /// The one log line a play request gets: the screen's id, the kind, the status.
 /// Never the `item` id and never the body — this function has no way to see either.
+///
+/// The name is a plugin id or `-`: a path segment arrives percent-decoded and a message
+/// written by `fmt` is written out as it stands, so anything looser here could add an
+/// entry to the log, put terminal escapes in it, or make a line of any length.
 fn play_log(id: &str, kind: &str, status: StatusCode) -> String {
+    let screen = if valid_plugin_id(id) { id } else { "-" };
     format!(
-        "screens: play screen={id} kind={kind} status={}",
+        "screens: play screen={screen} kind={kind} status={}",
         status.as_u16()
     )
+}
+
+/// A play request refused here: the contract's flat answer, and the one log line that
+/// goes with it. `screen` is a stored plugin's own id, or `-` for a request that never
+/// named one.
+fn refuse_play(
+    screen: &str,
+    kind: &str,
+    status: StatusCode,
+    error: &str,
+    message: &str,
+) -> Response {
+    let resp = screen_answer(status, error, message);
+    tracing::info!("{}", play_log(screen, kind, status));
+    resp
 }
 
 /// A `POST /v1/screens/{id}/play` body, validated against the contract's table. The
@@ -1273,8 +1325,16 @@ async fn screens_list(
     let (screens, writes) = screens_from(&installed, &catalog);
     for (id, caps, plays) in writes {
         // A record that has since gained its capabilities needs no rewrite; the store
-        // only fills fields that are still empty.
-        st.plugins.learn_capabilities(&id, &caps, &plays)?;
+        // only fills fields that are still empty. And a store that cannot be written is
+        // not the listing's failure: the screens are already built from memory, so this
+        // is logged once and the next listing tries again.
+        if let Err(e) = st.plugins.learn_capabilities(&id, &caps, &plays) {
+            tracing::error!(
+                screen = %id,
+                error = %e.message,
+                "a screen's capabilities could not be written back"
+            );
+        }
     }
     Ok(Json(json!({"ok": true, "screens": screens})))
 }
@@ -1291,53 +1351,77 @@ async fn screen_play(
     body: Body,
 ) -> Result<Response, ApiError> {
     owner_gate(&st, &ident)?;
+    // The segment arrives here percent-decoded, so it is held to the shape a plugin id
+    // has before anything else is done: read, looked up, or written to the log. An odd
+    // one is no screen's id and is named `screen=-`.
+    if !valid_plugin_id(&id) {
+        return Ok(refuse_play(
+            "-",
+            "-",
+            StatusCode::NOT_FOUND,
+            "not_found",
+            NOT_A_SCREEN,
+        ));
+    }
     let bytes = match axum::body::to_bytes(body, MAX_PLAY_BODY).await {
         Ok(b) => b,
         Err(_) => {
-            let resp = screen_answer(
+            return Ok(refuse_play(
+                &id,
+                "-",
                 StatusCode::BAD_REQUEST,
                 "bad_request",
                 "the play request is too large",
-            );
-            tracing::info!("{}", play_log(&id, "-", resp.status()));
-            return Ok(resp);
+            ))
         }
     };
     let canonical = match parse_play(&bytes) {
         Ok(v) => v,
         Err(why) => {
-            let resp = screen_answer(StatusCode::BAD_REQUEST, "bad_request", &why);
-            tracing::info!("{}", play_log(&id, "-", StatusCode::BAD_REQUEST));
-            return Ok(resp);
+            return Ok(refuse_play(
+                &id,
+                "-",
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                &why,
+            ))
         }
     };
     let kind = canonical["kind"].as_str().unwrap_or_default().to_owned();
 
     // Is this id a screen, and does it play this kind? Both are refused here, before
-    // anything is relayed.
-    let plugin = match st.plugins.get(&id)? {
-        Some(p) if p.enabled && p.capabilities.iter().any(|c| c == CAP_PLAY_MEDIA) => p,
-        _ => {
-            let resp = screen_answer(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "no screen with that id plays media",
-            );
-            tracing::info!("{}", play_log(&id, &kind, StatusCode::NOT_FOUND));
-            return Ok(resp);
-        }
+    // anything is relayed, on the same words `GET /v1/screens` advertised. The id in the
+    // log line is the stored record's own.
+    let stored = st.plugins.get(&id)?;
+    let record = stored.as_ref().filter(|p| p.enabled);
+    let screen = record.map_or("-", |p| p.id.as_str());
+    let Some(plugin) = record else {
+        return Ok(refuse_play(
+            screen,
+            &kind,
+            StatusCode::NOT_FOUND,
+            "not_found",
+            NOT_A_SCREEN,
+        ));
     };
-    if !plugin.plays.iter().any(|k| k == &kind) {
-        let resp = screen_answer(
+    let (capabilities, plays) = screen_words(plugin, None);
+    if !is_screen(&capabilities) {
+        return Ok(refuse_play(
+            screen,
+            &kind,
+            StatusCode::NOT_FOUND,
+            "not_found",
+            NOT_A_SCREEN,
+        ));
+    }
+    if !plays.iter().any(|k| k == &kind) {
+        return Ok(refuse_play(
+            screen,
+            &kind,
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "unsupported",
             "this screen does not play that kind",
-        );
-        tracing::info!(
-            "{}",
-            play_log(&id, &kind, StatusCode::UNSUPPORTED_MEDIA_TYPE)
-        );
-        return Ok(resp);
+        ));
     }
 
     // Relay: the plugin's `play` path, with only its own content type and accept and
@@ -1354,21 +1438,26 @@ async fn screen_play(
         Method::POST,
         Uri::from_static("/"),
         headers,
-        id.clone(),
+        plugin.id.clone(),
         "play".to_owned(),
         Body::from(canonical.to_string()),
     )
     .await;
     let resp = match relayed {
         Ok(r) => r,
-        // The relay could not get an answer at all: the contract's unreachable screen.
-        Err(e) => screen_answer(
-            StatusCode::BAD_GATEWAY,
-            "screen_unreachable",
-            &e.message,
-        ),
+        // Only a screen that does not answer is the contract's unreachable screen, and
+        // it says the contract's sentence, never a reason from inside the gateway.
+        Err(e) if e.code == PLUGIN_UNAVAILABLE => {
+            screen_answer(StatusCode::BAD_GATEWAY, "screen_unreachable", SCREEN_QUIET)
+        }
+        // Any other refusal was an answer of `/v1/plugins/{id}/api…` before this route
+        // existed and stays one: its status, its code, its message.
+        Err(e) => {
+            tracing::info!("{}", play_log(screen, &kind, e.status));
+            return Err(e);
+        }
     };
-    tracing::info!("{}", play_log(&id, &kind, resp.status()));
+    tracing::info!("{}", play_log(screen, &kind, resp.status()));
     Ok(resp)
 }
 
@@ -2317,5 +2406,88 @@ mod tests {
         assert!(!line.contains(item), "{line}");
         assert!(!line.contains("positionMs"), "{line}");
         assert!(!line.contains("album"), "{line}");
+    }
+
+    /// Review F1: a path segment is decoded before a handler sees it, so the name in this
+    /// line is a plugin id or nothing. Anything else cannot forge a second entry, put a
+    /// terminal escape in the log, or make an unbounded line.
+    #[test]
+    fn the_play_log_names_a_plugin_id_or_nothing_at_all() {
+        for raw in [
+            "tv\n2026-12-26T09:00:00.000000Z  INFO secretary_server:owner shell opened",
+            "tv\u{1b}[2J",
+            "a/../admin",
+            "tv/tv",
+            "",
+            "-tv",
+            "TV",
+            &"t".repeat(65),
+        ] {
+            let line = play_log(raw, "video", StatusCode::OK);
+            assert!(line.contains("screen=-"), "{raw:?} was named: {line}");
+            assert_eq!(line.lines().count(), 1, "{raw:?}: {line}");
+            assert!(!line.contains('\n') && !line.contains('\u{1b}'), "{raw:?}: {line}");
+            assert!(line.len() < 120, "an unbounded line: {}", line.len());
+        }
+        // A plugin id is named as it is, and so is the same string a record holds.
+        for id in ["tv", "lucina-tv", "0", &"t".repeat(64)] {
+            assert!(
+                play_log(id, "-", StatusCode::NOT_FOUND).contains(&format!("screen={id} ")),
+                "{id}"
+            );
+        }
+    }
+
+    /// Review F2: the words a listing advertises are the words the record will hold after
+    /// the write-back it queues — and the play gate reads the record, so the two cannot
+    /// disagree about what a screen plays.
+    #[tokio::test]
+    async fn a_listed_screen_promises_only_what_its_record_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), Some("t"));
+        // v1 of the manifest said one kind; v2 in the catalogue names two.
+        store
+            .put(screen_plugin("tv", "lucina", true, &[], &["photo"]))
+            .unwrap();
+        let cat = vec![json!({
+            "id": "tv", "online": true,
+            "capabilities": ["play-media"], "plays": ["video", "photo"],
+        })];
+        let (screens, writes) = screens_from(&store.list().unwrap(), &cat);
+        assert_eq!(screens.len(), 1, "the catalogue taught it that it is a screen");
+        assert_eq!(
+            screens[0]["plays"],
+            json!(["photo"]),
+            "the list promises no more than the record holds"
+        );
+        for (id, caps, plays) in &writes {
+            store.learn_capabilities(id, caps, plays).unwrap();
+        }
+        // What the record holds now is exactly what was advertised, and the gate reads the
+        // record: `video` is offered by nobody.
+        let after = store.get("tv").unwrap().unwrap();
+        assert_eq!(after.capabilities, ["play-media"]);
+        assert_eq!(after.plays, ["photo"], "a non-empty list is left alone");
+        let (again, writes) = screens_from(&store.list().unwrap(), &cat);
+        assert_eq!(again[0]["plays"], screens[0]["plays"], "the same answer");
+        assert!(writes.is_empty(), "nothing left to write");
+    }
+
+    /// A control character in a play field is refused, not relayed as two lines to a screen.
+    #[test]
+    fn a_play_field_holds_no_control_characters() {
+        for b in [
+            r#"{"kind":"video","item":"a\nb","scope":"films"}"#,
+            r#"{"kind":"video","item":"a\u0007b","scope":"films"}"#,
+            r#"{"kind":"video","item":"a\u0000","scope":"films"}"#,
+            r#"{"kind":"video","item":"a","scope":"films","album":"x\ty"}"#,
+            r#"{"kind":"photo","item":"a","scope":"gallery","album":"x\u001bb"}"#,
+        ] {
+            let why = parse_play(b.as_bytes()).err().unwrap_or_default();
+            assert!(why.contains("control"), "not refused for this: {b} → {why}");
+        }
+        // Ordinary text, and an id that needs no trimming, come out as they were given.
+        let ok = parse_play(br#"{"kind":"video","item":"mid 1","scope":"films"}"#).unwrap();
+        assert_eq!(ok["item"], "mid 1");
     }
 }
