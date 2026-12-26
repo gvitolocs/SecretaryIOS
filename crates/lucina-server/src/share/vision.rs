@@ -969,10 +969,13 @@ fn decimal_value(c: char) -> Option<u32> {
 /// that goes on to print its expiry, its security code, its phone number or a total, so the digits
 /// around it on the line say nothing about it: every window of 13 to 19 digits of a printed run is
 /// tried, and the one that passes the checksum is the card. A run with no passing window inside it is
-/// the id, the tracking number or the constant it looks like.
+/// the id, the tracking number or the constant it looks like. Groups are read apart by any run of the
+/// spacing a picture is written with: a text layer breaks a wrapped number with a line, a table pads one
+/// with a tab, and a word processor writes a non-breaking space where a plain one was typed.
 fn card_number(ocr: &str) -> bool {
     static PAN: OnceLock<Regex> = OnceLock::new();
-    let pan = PAN.get_or_init(|| Regex::new(r"[0-9](?:[ \t./-]?[0-9])*").expect("pan regex"));
+    let pan = PAN
+        .get_or_init(|| Regex::new(r"[0-9](?:[ \t\r\n\u{a0}./-]*[0-9])*").expect("pan regex"));
     let folded = as_ascii_digits(ocr);
     pan.find_iter(&folded).any(|m| {
         let run: Vec<u32> = m.as_str().chars().filter_map(|c| c.to_digit(10)).collect();
@@ -3913,6 +3916,50 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             "Orario 12.50/13.50",
         ] {
             assert!(!holds_account_data(text), "{text} is no account number");
+        }
+    }
+
+    /// The fourth review's fifth finding: the separators a card's groups are written apart by are not
+    /// only the ones a Latin keyboard types. OCR of a picture whose number wraps gives a line break, a
+    /// table gives a tab or a run of spaces, and a page laid out with a word processor gives the
+    /// non-breaking space a program writes instead of one. Each of those ended the run early and left the
+    /// card short of its length, and the picture went out.
+    #[test]
+    fn a_card_split_across_lines_or_padded_is_still_a_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = app_with_qoder(
+            &dir,
+            Path::new("/bin/false"),
+            "http://127.0.0.1:1",
+            true,
+            20,
+        );
+        let cards = [
+            "4111\n1111\n1111\n1111",
+            "4532\r\n0151\r\n1283\r\n0366",
+            "4111  1111  1111  1111",
+            "4111\t1111\t1111\t1111",
+            "4111\u{a0}1111\u{a0}1111\u{a0}1111",
+            "4111 - 1111  .  1111/\n1111",
+            "Card 5555\n5555\n5555\n4444 issued",
+        ];
+        for text in cards {
+            assert!(card_number(text), "{text:?} is a payment card");
+            assert!(holds_account_data(text), "{text:?} is a payment card");
+            let choice = choose_reader(
+                &st,
+                Path::new("/home/nez/photos/x.png"),
+                "",
+                "wallet.png",
+                text,
+                true,
+                true,
+            );
+            assert_eq!(
+                choice.reader,
+                Reader::Local,
+                "{text:?} went out to the cloud"
+            );
         }
     }
 

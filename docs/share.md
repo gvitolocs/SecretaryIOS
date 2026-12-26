@@ -265,12 +265,14 @@ machine and nothing is handed to Qoder.
 
 The three numbers are each read by the checksum they carry, not by their shape alone. A digit is a digit
 in every script: the numerals a picture holds are folded to their values before any of the three checks
-runs, so a card printed in Persian, Devanagari, Thai or Khmer numerals is the same card to them. A card is written first on the line that goes on to print its expiry date, its security code or a total, so
-a run of digits is not taken whole: every window of 13 to 19 digits inside it is tried, and a window that
-passes the card's own Luhn check is a card. A run with no passing window is some other number, and an IBAN
-counts only when its digits leave remainder 1 modulo 97, and a personal number only in the printed form
-`ddmmyy-nnnn` (or the same with a space) with a birth date that happened. A card's groups are read apart by
-a space, a dash, a dot or a slash, because that is how a card and a bank line print them. A shape without
+runs, so a card printed in Persian, Devanagari, Thai or Khmer numerals is the same card to them. A card is
+written first on the line that goes on to print its expiry date, its security code or a total, so a run of
+digits is not taken whole: every window of 13 to 19 digits inside it is tried, and a window that passes the
+card's own Luhn check is a card. A run with no passing window is some other number, an IBAN counts only when
+its digits leave remainder 1 modulo 97, and a personal number only in the printed form `ddmmyy-nnnn` (or the
+same with a space) with a birth date that happened. A card's groups are read apart by any run of the spacing
+a picture is written with — a space, a dash, a dot, a slash, a line break, a tab, a non-breaking space —
+because that is how a card and a bank line print them and how a text layer gives them back. A shape without
 its checksum is some other number, and the ordinary screenshots this switch exists to speed up are full of
 them: a Unix timestamp in seconds or milliseconds, a phone number, a parcel tracking number, an order or
 invoice number, a coupon or SKU token, an Italian electronic-invoice format code, a long constant in a
