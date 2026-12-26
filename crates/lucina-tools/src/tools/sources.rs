@@ -1353,9 +1353,14 @@ fn guarded(v: Value, budget: usize) -> Value {
         "doi",
         "id",
         // The verdict of a single read survives with it: an answer that still says
-        // `"read": "license"` has to say what the licence is.
+        // `"read": "license"` has to say what the licence is, and one that still says
+        // `"read": "release"` which release. Both are names `fit` may not trim, so
+        // their length is settled at the write — this list is what they arrive at
+        // however the answer got here.
         "spdx_id",
         "name",
+        "tag",
+        "sha",
     ] {
         if let Some(x) = keep(&v[k]) {
             out.insert(k.to_owned(), x);
@@ -1793,7 +1798,17 @@ impl Provider for GitHub<'_> {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
-                let tag = v["tag_name"].as_str().filter(|t| safe_ident(t));
+                // Bounded like every other field the bound may not trim, and by the
+                // rule of its kind — one label. `safe_ident` alone bounds the segments
+                // of a `/`-separated identifier and never their count, so a host could
+                // answer a tag of any length here; `fit` may not trim it (`tag` is a
+                // [`PROVENANCE_KEYS`] name) and this arm writes it into `url` besides,
+                // which is how one long tag cost a legal read its whole verdict. A tag
+                // longer than one label is not a tag this tool can use, and the arm
+                // already answers `tag: null` with the page that lists the releases.
+                let tag = v["tag_name"]
+                    .as_str()
+                    .filter(|t| safe_ident(t) && t.chars().count() <= MAX_LABEL_CHARS);
                 Ok(json!({
                     "source": "github",
                     "read": "release",
@@ -3113,7 +3128,13 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/repos/acme/thing/releases/latest"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "tag_name": format!("v1-{}", words(200)), "name": words(900),
+                // Finding 1: the tag used to be illegal-shaped (it held spaces), so
+                // `safe_ident` rejected it and this shape never carried a tag at all.
+                // A host answer of that shape is the one that matters here: legal
+                // labels, longer than any tag the answer may hold.
+                "tag_name": (0..59).map(|_| "a".repeat(MAX_LABEL_CHARS) + "/").collect::<String>()
+                    + &"a".repeat(MAX_LABEL_CHARS),
+                "name": words(900),
                 "published_at": words(300), "target_commitish": "main",
                 "body": words(12_000),
                 "assets": (0..60).map(|i| json!({"name": format!("a{i}-{}", "x".repeat(500))}))
@@ -3279,6 +3300,16 @@ mod tests {
                     "{shape}: an unbounded remote string survived: {text}"
                 );
             }
+            // Findings 1 and 3, the whole class in one assert: no shape is ever
+            // *substituted* because of one long field. The fallback is the answer that
+            // loses a verdict, and once every remote field carries a bound of its kind
+            // at the write, the ladder can always reach the budget without it.
+            let note = out["note"].as_str().unwrap_or_default();
+            assert!(
+                !note.contains("too large to send"),
+                "{shape}: one remote field was long enough to force the fallback, which \
+                 is the answer that loses a verdict: {out}"
+            );
             // Finding 2: the fields the bound may not cut are bounded at the write, so
             // an oversized remote value cannot make the answer untrimmable — and cannot
             // cost it the verdict the caller asked for.
@@ -3413,6 +3444,51 @@ mod tests {
             out["name"].as_str().is_some(),
             "and so does its display name: {out}"
         );
+    }
+
+    #[test]
+    fn a_substituted_answer_keeps_the_release_it_was_asked_for() {
+        // Finding 1, the fallback's half: the same argument the licence test above makes
+        // about `spdx_id` holds for a release. `tag` and `sha` are the verdict of
+        // `read: "release"`, and both are [`PROVENANCE_KEYS`] names the bound may not
+        // trim, so an answer that ends up substituted still has to name the version it
+        // was asked for — otherwise it says `"read": "release"` and carries no release.
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let huge = json!({
+            "source": "github",
+            "read": "release",
+            "repo": "acme/thing",
+            "tag": "v9.9.9",
+            "sha": sha,
+            "name": "Thing 9.9.9",
+            "assets": (0..MAX_ASSETS)
+                .map(|i| json!(format!("a{i}.zip")))
+                .collect::<Vec<_>>(),
+            "notes": "n".repeat(NOTES_CHARS),
+            "url": format!(
+                "https://github.com/acme/thing/releases/tag/{}",
+                "a".repeat(9_000)
+            ),
+            "source_host": "api.github.com",
+            "fetched_at": "2026-12-26T09:00:00Z",
+        });
+        let budget = MAX_ANSWER_CHARS - MATERIAL_COST;
+        let out = fit(huge, budget);
+        assert!(
+            serialized_len(&out) <= budget,
+            "{} is over the bound",
+            serialized_len(&out)
+        );
+        let again: Value =
+            serde_json::from_str(&out.to_string()).expect("the substituted answer is whole JSON");
+        assert_eq!(again, out, "and not a cut fragment");
+        assert_eq!(out["partial"], json!(true), "{out}");
+        assert_eq!(
+            out["tag"],
+            json!("v9.9.9"),
+            "the version survives the substitution: {out}"
+        );
+        assert_eq!(out["sha"], json!(sha), "and so does its commit: {out}");
     }
 
     #[test]
@@ -4769,6 +4845,87 @@ mod tests {
         );
         assert_eq!(commit_sha(&json!("deadbeef")), None);
         assert_eq!(commit_sha(&Value::Null), None);
+    }
+
+    #[tokio::test]
+    async fn a_release_tag_longer_than_one_label_is_refused_at_the_write() {
+        // Finding 1: `tag` sits under a [`PROVENANCE_KEYS`] name, so `fit` may neither
+        // trim it nor pay for it, and it is written into `url` besides. `safe_ident`
+        // bounds each segment of a `/`-separated identifier and never their count, so a
+        // host could answer a tag of any length and cost a legal read its verdict. One
+        // label is the bound: a tag longer than that is not a tag this tool can use, and
+        // the arm already answers `tag: null` with the page that lists the releases.
+        let srv = MockServer::start().await;
+        let base = srv.uri().to_owned();
+        // The reviewer's input: 7 739 characters, every one of them a legal label.
+        let long_tag = (0..59)
+            .map(|_| "a".repeat(MAX_LABEL_CHARS) + "/")
+            .collect::<String>()
+            + &"a".repeat(MAX_LABEL_CHARS);
+        let at_the_cap = format!("v{}", "a".repeat(MAX_LABEL_CHARS - 1));
+        let releases = |tag: &str| {
+            json!({
+                "tag_name": tag,
+                "name": "Thing",
+                "published_at": "2026-01-01T00:00:00Z",
+                "target_commitish": "main",
+                "body": "w".repeat(NOTES_CHARS),
+                "assets": (0..MAX_ASSETS)
+                    .map(|i| json!({"name": format!("a{i}.zip")}))
+                    .collect::<Vec<_>>(),
+            })
+        };
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/long/releases/latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(releases(&long_tag)))
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/thing/releases/latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(releases(&at_the_cap)))
+            .mount(&srv)
+            .await;
+        let read = |repo: &str| {
+            let args = json!({"what": "repo", "query": repo, "read": "release"});
+            async { tool(&base).call(args, &held()).await }
+        };
+
+        let out = read("acme/long").await.unwrap();
+        assert_eq!(out["tag"], Value::Null, "an over-long tag is not carried: {out}");
+        assert_eq!(
+            out["url"],
+            json!("https://github.com/acme/long/releases"),
+            "and the answer points at the list of them instead: {out}"
+        );
+        let text = out.to_string();
+        assert!(
+            !text.contains(&"a".repeat(200)),
+            "nothing of the rejected tag survived in the answer: {text}"
+        );
+        assert!(
+            out["assets"].is_array(),
+            "the answer is the release the caller asked for, not the fallback: {out}"
+        );
+        assert!(
+            !out["note"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("too large to send"),
+            "one long field did not cost the answer its verdict: {out}"
+        );
+        assert_bounded_whole_and_marked(&out, "release with a 7 739-character tag");
+
+        // The bound is one label, not one character less: a tag this file can put in a
+        // link is carried whole, and `url` with it.
+        let kept = read("acme/thing").await.unwrap();
+        assert_eq!(kept["tag"], json!(at_the_cap), "one label is what a tag may be");
+        assert_eq!(
+            kept["url"],
+            json!(format!(
+                "https://github.com/acme/thing/releases/tag/{at_the_cap}"
+            )),
+            "and the link is built from the tag that was kept, whole"
+        );
     }
 
     #[tokio::test]
