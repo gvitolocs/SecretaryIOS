@@ -194,6 +194,30 @@ pub fn turn_budget(
     )
 }
 
+/// The wall one compose attempt really gets (review M3): the turn's remaining *and* the configured
+/// timeout, since the request is cut by whichever is smaller. `spent` is what the attempts before it
+/// took — zero for the ladder's first look at the draft, which is why the ladder and the attempt
+/// cannot disagree about whether the floor is met.
+fn attempt_wall(turn_left: Option<Duration>, timeout: Duration, spent: Duration) -> Duration {
+    match turn_left {
+        None => timeout,
+        Some(left) => left.saturating_sub(spent).min(timeout),
+    }
+}
+
+/// Which bound is the one too small to start under (review M3): an operator who sets
+/// `LUCINA_RICH_COMPOSE_TIMEOUT_MS` under [`MIN_ANSWERABLE_WALL`] turns rich replies off on every
+/// bounded turn, and the journal must not tell him it was his turn that had no time.
+fn wall_below_floor(c: &Composer) -> Option<&'static str> {
+    (attempt_wall(c.turn_left, c.timeout, Duration::ZERO) < MIN_ANSWERABLE_WALL).then(|| {
+        if c.turn_left.is_some_and(|left| left < MIN_ANSWERABLE_WALL) {
+            "the turn has no time left to compose in"
+        } else {
+            "the configured compose timeout is under the shortest answerable wall"
+        }
+    })
+}
+
 /// What the composer may spend. `timeout` is one attempt's wall; `turn_left` is what the turn
 /// this reply belongs to has left of its own budget, so the composer is bounded by the turn and
 /// not by a wall (§2.10, review F4); `one_attempt_over` is the draft length at or above which a
@@ -224,15 +248,13 @@ pub async fn compose_with_model(
     for attempt in 1..=attempts.max(1) {
         // The turn's remaining time caps the attempt: a composer that starts when the turn has
         // nothing left does not run at all (review F4).
-        let wall = match c.turn_left {
-            None => c.timeout,
-            Some(left) => left.saturating_sub(began.elapsed()).min(c.timeout),
-        };
+        let wall = attempt_wall(c.turn_left, c.timeout, began.elapsed());
         if wall < MIN_ANSWERABLE_WALL {
             tracing::info!(
                 attempt,
                 wall_ms = wall.as_millis(),
-                "rich compose skipped: no turn time left for it"
+                why = wall_below_floor(c).unwrap_or("the attempts before it took the turn's time"),
+                "rich compose skipped: no wall an attempt can meet"
             );
             return None;
         }
@@ -356,10 +378,8 @@ pub async fn compose(model: &Arc<dyn ChatModel>, d: Draft<'_>, c: Composer) -> O
         Some("the turn is over its own budget")
     } else if !d.use_model {
         Some("the wording is fixed")
-    } else if c.turn_left.is_some_and(|left| left < MIN_ANSWERABLE_WALL) {
-        Some("the turn has no time left to compose in")
     } else {
-        None
+        wall_below_floor(&c)
     };
     if let Some(why) = skip {
         tracing::info!(
@@ -610,7 +630,8 @@ mod tests {
     use tracing::field::{Field, Visit};
     use tracing::{Event, Metadata, Subscriber};
 
-    /// Every `lucina_server::rich` line written while it runs.
+    /// Every `lucina_server::rich` line written while it runs: level, message, then the event's
+    /// fields — which bound the composer blamed is in a field, not in the message (review M3).
     #[derive(Clone, Default)]
     struct Capture(Arc<Mutex<Vec<String>>>);
 
@@ -618,20 +639,47 @@ mod tests {
         fn messages(&self) -> Vec<String> {
             self.0.lock().unwrap().clone()
         }
+
+        fn lines_about(&self, what: &str) -> Vec<String> {
+            self.messages()
+                .into_iter()
+                .filter(|m| m.contains(what))
+                .collect()
+        }
     }
 
-    struct Push(Arc<Mutex<Vec<String>>>, &'static str);
+    #[derive(Default)]
+    struct Push {
+        level: &'static str,
+        message: String,
+        fields: Vec<String>,
+    }
+
+    impl Push {
+        fn finish(self, out: &Arc<Mutex<Vec<String>>>) {
+            let line = if self.fields.is_empty() {
+                self.message
+            } else {
+                format!("{} {}", self.message, self.fields.join(" "))
+            };
+            out.lock().unwrap().push(format!("{} {}", self.level, line));
+        }
+    }
 
     impl Visit for Push {
         fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
             if field.name() == "message" {
-                self.0.lock().unwrap().push(format!("{} {value:?}", self.1));
+                self.message = format!("{value:?}");
+            } else {
+                self.fields.push(format!("{}={value:?}", field.name()));
             }
         }
 
         fn record_str(&mut self, field: &Field, value: &str) {
             if field.name() == "message" {
-                self.0.lock().unwrap().push(format!("{} {}", self.1, value));
+                self.message = value.to_owned();
+            } else {
+                self.fields.push(format!("{}={value:?}", field.name()));
             }
         }
     }
@@ -652,7 +700,12 @@ mod tests {
             if !event.metadata().target().starts_with("lucina_server") {
                 return;
             }
-            event.record(&mut Push(self.0.clone(), event.metadata().level().as_str()));
+            let mut push = Push {
+                level: event.metadata().level().as_str(),
+                ..Default::default()
+            };
+            event.record(&mut push);
+            push.finish(&self.0);
         }
     }
 
@@ -928,6 +981,97 @@ mod tests {
         assert!(
             !msgs.iter().any(|m| m.contains("rich compose timed out")),
             "{msgs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_compose_timeout_under_the_floor_is_skipped_and_blames_the_setting() {
+        // Review M3, with the reviewer's input: an operator who thinks 25 s is too generous sets
+        // `LUCINA_RICH_COMPOSE_TIMEOUT_MS=1500` (config.rs allows 1000). Rich replies are off on
+        // every bounded turn, and before this fix the ladder — which read only the turn — let each
+        // one fall through to the attempt's gate, which printed "no turn time left for it" on a
+        // turn that had 60 s. The floor is now read where both numbers meet, and the journal says
+        // which bound bit.
+        let s = Arc::new(ScriptedModel::new());
+        s.push_text(r#"{"bubbles":["ricco"]}"#);
+        let m: Arc<dyn ChatModel> = s.clone();
+        let capture = Capture::default();
+        let guard = tracing::subscriber::set_default(capture.clone());
+        let r = compose(
+            &m,
+            draft(WALL),
+            Composer {
+                timeout: Duration::from_millis(1500),
+                turn_left: Some(Duration::from_secs(60)),
+                one_attempt_over: 1500,
+            },
+        )
+        .await;
+        drop(guard);
+        assert!(r.is_some(), "the draft still goes out as plain bubbles");
+        assert_eq!(s.request_count(), 0, "a 1500ms wall cannot be met");
+        let lines = capture.lines_about("rich compose skipped");
+        assert_eq!(lines.len(), 1, "the skip is in the journal: {lines:?}");
+        assert!(
+            lines[0].starts_with("INFO rich compose skipped"),
+            "recorded where the journal prints: {lines:?}"
+        );
+        assert!(
+            lines[0].contains("configured compose timeout"),
+            "the setting is what bit: {lines:?}"
+        );
+        assert!(
+            !lines[0].contains("the turn has no time left"),
+            "the turn had 60 s: {lines:?}"
+        );
+        assert!(
+            !capture
+                .messages()
+                .iter()
+                .any(|m| m.contains("rich compose timed out")),
+            "{:?}",
+            capture.messages()
+        );
+    }
+
+    #[test]
+    fn the_floor_names_whichever_bound_is_too_small() {
+        // The one place both numbers are read, at the three inputs where they disagree (review M3).
+        let c = |timeout: u64, turn: Option<u64>| Composer {
+            timeout: Duration::from_millis(timeout),
+            turn_left: turn.map(Duration::from_secs),
+            one_attempt_over: 1500,
+        };
+        let why = |timeout, turn| {
+            wall_below_floor(&c(timeout, turn))
+                .unwrap_or("started")
+                .to_owned()
+        };
+        assert_eq!(
+            why(1500, Some(60)).as_str(),
+            "the configured compose timeout is under the shortest answerable wall",
+            "a turn with time and a setting without it"
+        );
+        assert_eq!(
+            why(25000, Some(1)).as_str(),
+            "the turn has no time left to compose in",
+            "a generous setting cannot promise a wall the turn will not fund"
+        );
+        assert_eq!(why(25000, Some(60)), "started");
+        assert_eq!(why(25000, None), "started");
+        // An unbounded turn is capped by the setting alone, and the attempt's wall is the smaller.
+        assert_eq!(
+            attempt_wall(None, Duration::from_millis(1500), Duration::ZERO),
+            Duration::from_millis(1500)
+        );
+        assert_eq!(
+            attempt_wall(
+                Some(Duration::from_secs(9)),
+                Duration::from_secs(25),
+                Duration::from_secs(8)
+            ),
+            Duration::from_secs(1),
+            "what the earlier attempts spent is gone"
         );
     }
 }
