@@ -750,6 +750,30 @@ impl TurnDeadline {
     }
 }
 
+/// One of the turn's model calls, inside what is left of the turn's own clock (review 4, finding 2):
+/// the same rule §2.4 gives a doomed request — a call the turn can no longer answer in the time it
+/// has is never sent, and one that runs past it is dropped here rather than on the provider's own
+/// 90 s per attempt, its retries and its wait for the GPU card (`lucina-llm`, `busy_wait`). `None` is
+/// that miss, which is what a model that refuses already gives the caller: the site's fixed sentence.
+/// This is how the planner path's answer calls join the waits the delegation's start and wait, the
+/// agent loops and the compose attempts were put inside.
+async fn asked_in_time<T>(left: Duration, call: impl std::future::Future<Output = T>) -> Option<T> {
+    if left.is_zero() {
+        tracing::warn!("turn: no time left for its model call, which is therefore not sent");
+        return None;
+    }
+    match tokio::time::timeout(left, call).await {
+        Ok(out) => Some(out),
+        Err(_) => {
+            tracing::warn!(
+                seconds = left.as_secs_f64(),
+                "turn: its model call outlasted the turn"
+            );
+            None
+        }
+    }
+}
+
 /// What an agent loop leaves for the composer, said in the one place that reads it (reviews F4,
 /// F5, N4): `over_budget` when the loop ran past its own deadline, and `turn_left` — what was still
 /// inside that same deadline — which is the ceiling of every composer attempt. A loop with a
@@ -789,11 +813,14 @@ async fn not_run(t: &Turn<'_>, memory: &str, action: &str) -> Finish {
         "{} The agent's message reads like a request for \"{action}\": do not claim you started, scheduled or ran anything. Answer it as a consultation, briefly.",
         t.extra_system
     );
-    let text =
+    let text = asked_in_time(
+        t.turn_left(),
         t.st.planner
-            .generate_reply(&t.input(memory, t.platform_label()), &extra, "", "reply")
-            .await
-            .unwrap_or_default();
+            .generate_reply(&t.input(memory, t.platform_label()), &extra, "", "reply"),
+    )
+    .await
+    .and_then(|r| r.ok())
+    .unwrap_or_default();
     let text = if text.trim().is_empty() {
         "I only answer agents here: I did not start anything.".to_owned()
     } else {
@@ -927,7 +954,19 @@ impl Turn<'_> {
     /// a fresh one, and `turn_left` says what the owner really has left.
     pub(super) fn loop_clock_at(&self, cap: Duration) -> (Duration, Duration) {
         let budget = self.deadline.get().min(cap);
-        (budget, loop_budget(self.began, budget))
+        let left = loop_budget(self.began, budget);
+        // A loop handed nothing is not a loop that ran short: it never ran (review 4, finding 2).
+        // Time an earlier await of the turn took — one the turn's own clock bounds but which could
+        // still have eaten the whole of it — says so here, or the journal holds nothing at all and
+        // the owner only sees the fall-through answer.
+        if left.is_zero() && !budget.is_zero() {
+            tracing::warn!(
+                budget_seconds = budget.as_secs_f64(),
+                spent_seconds = self.began.elapsed().as_secs_f64(),
+                "turn: a loop starts with nothing left of its budget"
+            );
+        }
+        (budget, left)
     }
 
     /// A sub-turn whose loop may run past the ordinary deadline records it here *before* it bounds
@@ -1687,15 +1726,17 @@ fn calendar_caller(t: &Turn<'_>) -> crate::bridges::CalendarCaller {
 }
 
 /// The full planner for a turn whose tier-0 plan carries no fields: `(plan, action)`, the
-/// original ones when planning fails.
+/// original ones when planning fails — or when the turn has no time left for the call, which is
+/// the same answer and the same reason (review 4, finding 2).
 async fn replan(t: &Turn<'_>, memory: &str, plan: Value, action: String) -> (Value, String) {
-    match t
-        .st
-        .planner
-        .plan_response(&t.input(memory, t.planner_platform()))
-        .await
+    match asked_in_time(
+        t.turn_left(),
+        t.st.planner
+            .plan_response(&t.input(memory, t.planner_platform())),
+    )
+    .await
     {
-        Ok(p) => {
+        Some(Ok(p)) => {
             let a = p["action"]
                 .as_str()
                 .filter(|a| !a.is_empty())
@@ -1704,8 +1745,12 @@ async fn replan(t: &Turn<'_>, memory: &str, plan: Value, action: String) -> (Val
             tracing::info!(from = %action, to = %a, "replanned a tier-0 plan without fields");
             (p, a)
         }
-        Err(e) => {
+        Some(Err(e)) => {
             tracing::warn!(error = %e, "replanning failed");
+            (plan, action)
+        }
+        None => {
+            tracing::warn!("replanning not sent: the turn has no time left");
             (plan, action)
         }
     }
@@ -2253,20 +2298,23 @@ async fn json_turn(
     if t.share {
         if t.guarded {
             // Not the owner: no tools, an answer from the extracted content only.
-            let reply = match st
-                .planner
-                .generate_reply(
+            let reply = match asked_in_time(
+                t.turn_left(),
+                st.planner.generate_reply(
                     &t.input(memory, t.platform_label()),
                     &t.extra_system,
                     "",
                     "reply",
-                )
-                .await
+                ),
+            )
+            .await
             {
-                Ok(reply) => reply,
+                // The turn had no time for its answer: the fixed line, not a blame on the share.
+                None => NO_TEXT_REPLY.to_owned(),
+                Some(Ok(reply)) => reply,
                 // A failed call used to answer him with an empty string. The class of the refusal is
                 // said instead; what the provider wrote stays in the log.
-                Err(e) => {
+                Some(Err(e)) => {
                     tracing::error!(surface = "share", error = %e, "guarded share reply failed");
                     crate::planner::model_error_text_with(
                         &e,
@@ -2564,11 +2612,14 @@ async fn json_turn_planner(
             "Use only that data: never invent items, events, reminders or note content.".into(),
         ]
         .join(" ");
-        let reply = st
-            .planner
-            .generate_reply(&t.input(&context, t.platform_label()), &extra, "", "reply")
-            .await
-            .unwrap_or_default();
+        let reply = asked_in_time(
+            t.turn_left(),
+            st.planner
+                .generate_reply(&t.input(&context, t.platform_label()), &extra, "", "reply"),
+        )
+        .await
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
         let reply = match reply.trim() {
             "" => {
                 let raw: String = blocks.join("\n\n").chars().take(1500).collect();
@@ -2629,11 +2680,18 @@ async fn json_turn_planner(
                     "Say that the whole note is in the Secretary app under Notes. Never invent content that is not in the note.".into(),
                 ]
                 .join(" ");
-                reply = st
-                    .planner
-                    .generate_reply(&t.input(&context, t.platform_label()), &extra, "", "reply")
-                    .await
-                    .unwrap_or_default();
+                reply = asked_in_time(
+                    t.turn_left(),
+                    st.planner.generate_reply(
+                        &t.input(&context, t.platform_label()),
+                        &extra,
+                        "",
+                        "reply",
+                    ),
+                )
+                .await
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
                 if reply.trim().is_empty() {
                     reply = format!(
                         "{}\n\n{}",
@@ -2759,23 +2817,36 @@ async fn json_turn_planner(
     // finished), owner turns skip the casual chat shortcut (which clips the context and cannot choose actions)
     // so she reasons over the game state and can pass advice to her playing self (game_hint).
     let game_live = !t.guarded && prepared.game_live;
+    // The plan is one of the turn's calls too (review 4, finding 2): it gets what the turn has left,
+    // and a turn with nothing left does not ask at all.
     let routed = if game_live {
-        st.planner
-            .plan_response(&t.input(memory, t.planner_platform()))
-            .await
+        asked_in_time(
+            t.turn_left(),
+            st.planner
+                .plan_response(&t.input(memory, t.planner_platform())),
+        )
+        .await
     } else {
-        st.planner
-            .route_classified(
+        asked_in_time(
+            t.turn_left(),
+            st.planner.route_classified(
                 &t.input(memory, t.planner_platform()),
                 &prepared.classification,
                 &st.cfg.intent,
                 st.cfg.capability_hints,
-            )
-            .await
+            ),
+        )
+        .await
     };
     let plan = match routed {
-        Ok(p) => p,
-        Err(e) => {
+        // No time left of the turn for its plan: the brief sentence a plan that failed twice gets,
+        // and the composer is judged by the same clock as always.
+        None => {
+            tracing::warn!("turn: its plan is not sent, the turn has no time left");
+            json!({"action": "reply", "text": crate::planner::plan_failed_text()})
+        }
+        Some(Ok(p)) => p,
+        Some(Err(e)) => {
             tracing::error!(surface = "secretary", error = %e, "response planning failed");
             // Planning failed twice (JSON mode, then one repair retry): say so briefly instead of a
             // tool-less guess that may answer the wrong thing. A model that refused (no credit, a
@@ -2832,19 +2903,22 @@ async fn json_turn_planner(
                     instruction,
                     memo,
                 } => {
-                    let text = match st
-                        .planner
-                        .generate_skill_reply(
+                    let text = match asked_in_time(
+                        t.turn_left(),
+                        st.planner.generate_skill_reply(
                             &t.input(memory, t.platform_label()),
                             &name,
                             &result,
                             &instruction,
-                        )
-                        .await
+                        ),
+                    )
+                    .await
                     {
-                        Ok(text) => text,
+                        // The turn had no time for the relay: its fixed line, not a blame on the tool.
+                        None => NO_TEXT_REPLY.to_owned(),
+                        Some(Ok(text)) => text,
                         // A model that refused is named by its class, whatever the action was.
-                        Err(e) => crate::planner::model_refusal_or_with(
+                        Some(Err(e)) => crate::planner::model_refusal_or_with(
                             &e,
                             NO_TEXT_REPLY,
                             crate::planner::CardHolder::read(st),
@@ -3060,18 +3134,21 @@ async fn json_turn_planner(
         {
             Some(text) => text.to_owned(),
             // The writer call: with the model refusing, its class is what the owner hears.
-            None => match st
-                .planner
-                .generate_reply(
+            None => match asked_in_time(
+                t.turn_left(),
+                st.planner.generate_reply(
                     &t.input(memory, t.platform_label()),
                     &t.extra_system,
                     "",
                     "reply",
-                )
-                .await
+                ),
+            )
+            .await
             {
-                Ok(text) => text,
-                Err(e) => crate::planner::model_refusal_or_with(
+                // No time left of the turn for the writer call: the fixed line.
+                None => NO_TEXT_REPLY.to_owned(),
+                Some(Ok(text)) => text,
+                Some(Err(e)) => crate::planner::model_refusal_or_with(
                     &e,
                     NO_TEXT_REPLY,
                     crate::planner::CardHolder::read(st),
@@ -3107,15 +3184,19 @@ async fn json_turn_planner(
     } else {
         "I cannot do that from the app yet. Ask me on Telegram."
     };
-    let text = match st
-        .planner
-        .generate_reply(&t.input(memory, t.platform_label()), &extra, "", "reply")
-        .await
+    let text = match asked_in_time(
+        t.turn_left(),
+        st.planner
+            .generate_reply(&t.input(memory, t.platform_label()), &extra, "", "reply"),
+    )
+    .await
     {
-        Ok(text) => text,
+        // No time left of the turn to write the answer: say that, and not that the tool ran.
+        None => NO_TEXT_REPLY.to_owned(),
+        Some(Ok(text)) => text,
         // Blaming the tool here would be the wrong story: with the model refusing, nothing was written
         // at all. The class of the refusal is said, what the provider wrote goes to the log.
-        Err(e) => {
+        Some(Err(e)) => {
             tracing::error!(surface = "secretary", error = %e, "unavailable tool reply failed");
             return Finish::reply(
                 crate::planner::model_error_text_with(
@@ -3243,17 +3324,19 @@ async fn delegated_finish(
                 "Relay this answer to Giuseppe in English (Danish when he writes Danish; never Italian): 1-4 short sentences, saying it comes from {}. If it says the full answer is in Notes, say so. Do not add facts that are not in it.",
                 job.agent.label()
             );
-            t.st.planner
-                .generate_skill_reply(
+            asked_in_time(
+                t.turn_left(),
+                t.st.planner.generate_skill_reply(
                     &t.input(memory, t.platform_label()),
                     &format!("{} (asked by Lucina)", job.agent.label()),
                     &dg::answer_text(job),
                     &instruction,
-                )
-                .await
-                .ok()
-                .filter(|r| !r.trim().is_empty())
-                .unwrap_or(fallback)
+                ),
+            )
+            .await
+            .and_then(|r| r.ok())
+            .filter(|r| !r.trim().is_empty())
+            .unwrap_or(fallback)
         }
         _ => fallback,
     };
@@ -4082,7 +4165,20 @@ async fn tools_turn(
     } else if let Some(o) = calendar {
         calendar_finish(o)
     } else if let Some(result) = settled {
-        let reply = st.planner.generate_skill_reply(&t, "pending action", &result, "Tell the owner what happened in one or two sentences, in English (Danish when he writes Danish; never Italian).").await.unwrap_or_else(|e| fallback(&e));
+        // The relay carries the turn's own clock (review 4, finding 2): what the loop was bounded by
+        // bounds this call too, and a turn with nothing left sends it not at all — the fixed line.
+        let reply = match asked_in_time(
+            loop_budget(began, deadline),
+            st.planner.generate_skill_reply(&t, "pending action", &result, "Tell the owner what happened in one or two sentences, in English (Danish when he writes Danish; never Italian)."),
+        )
+        .await
+        {
+            // Nothing left of the turn to write the relay with: the fixed line, the loop's bound said
+            // in the log. A model that refused still says its own class (review 4, finding 2).
+            None => NO_TEXT_REPLY.to_owned(),
+            Some(Ok(text)) => text,
+            Some(Err(e)) => fallback(&e),
+        };
         effects_to_finish(&ctx.effects(), reply)
     } else {
         let extra = format!(
@@ -4132,9 +4228,12 @@ async fn tools_turn(
             Ok(out) => {
                 // The loop ran out of its own time: skip the composer rather
                 // than spend its 25 s after the turn was already over budget.
-                let reply = st
-                    .planner
-                    .generate_reply(
+                // The answer it falls through to is the turn's last call, so it is asked under the
+                // same clock as the loop before it (review 4, finding 2): nothing left of the turn
+                // sends it not at all, and the fixed line is what a miss already gave.
+                let reply = match asked_in_time(
+                    loop_budget(began, deadline),
+                    st.planner.generate_reply(
                         &t,
                         &format!(
                             "{SECRETARY_EXTRA_SYSTEM} {voice_system} {}",
@@ -4142,17 +4241,24 @@ async fn tools_turn(
                         ),
                         "",
                         "reply",
-                    )
-                    .await
-                    .unwrap_or_else(|e| fallback(&e));
+                    ),
+                )
+                .await
+                {
+                    None => NO_TEXT_REPLY.to_owned(),
+                    Some(Err(e)) => fallback(&e),
+                    Some(Ok(text)) => text,
+                };
                 let mut f = effects_to_finish(&ctx.effects(), reply);
                 loop_clock(&mut f, &out, began, deadline);
                 f
             }
             Err(_) => {
-                let reply = st
-                    .planner
-                    .generate_reply(
+                // The loop failed and this is the turn's answer in its place: the turn's clock, not
+                // the provider's, says how long it may take (review 4, finding 2).
+                let reply = match asked_in_time(
+                    loop_budget(began, deadline),
+                    st.planner.generate_reply(
                         &t,
                         &format!(
                             "{SECRETARY_EXTRA_SYSTEM} {voice_system} {}",
@@ -4906,27 +5012,62 @@ mod composer_clock_tests {
             tools.contains("composer_clock(&finish, began, deadline)"),
             "with the same deadline the composer is judged by"
         );
-        for (site, body) in [
-            ("about_turn", include_str!("chat/about_turn.rs")),
-            ("drive_turn", include_str!("chat/drive_turn.rs")),
-            ("juno_turn", include_str!("chat/juno_turn.rs")),
-            ("memo_turn", include_str!("chat/memo_turn.rs")),
-            ("meshy_turn", include_str!("chat/meshy_turn.rs")),
-            ("plugin_turn", include_str!("chat/plugin_turn.rs")),
-            ("reach_turn", include_str!("chat/reach_turn.rs")),
-            ("secret_turn", include_str!("chat/secret_turn.rs")),
-            ("media_turn", include_str!("chat/media_turn.rs")),
-            ("share_turn", include_str!("chat/share_turn.rs")),
+        for (site, body, loops) in [
+            ("about_turn", include_str!("chat/about_turn.rs"), 1),
+            ("drive_turn", include_str!("chat/drive_turn.rs"), 1),
+            ("memo_turn", include_str!("chat/memo_turn.rs"), 1),
+            ("meshy_turn", include_str!("chat/meshy_turn.rs"), 1),
+            ("plugin_turn", include_str!("chat/plugin_turn.rs"), 1),
+            ("reach_turn", include_str!("chat/reach_turn.rs"), 1),
+            ("secret_turn", include_str!("chat/secret_turn.rs"), 1),
+            ("media_turn", include_str!("chat/media_turn.rs"), 1),
+            // The share's two arms: the asked one waits on the share, the other does not, and both
+            // loops are the turn's.
+            ("share_turn", include_str!("chat/share_turn.rs"), 2),
         ] {
+            // The shape of one clock, not the spelling of one call (review 4, finding 3). Two rules,
+            // counted so a second loop cannot hide: every loop config of the site takes the
+            // remainder the turn handed it, and every loop is reported against the `budget` of that
+            // same call. The needles this replaces only checked that a name was typed, so writing
+            // `deadline: t.st.cfg.turn_deadline.max(REQUEST_DEADLINE)` back at `share_turn.rs:302`
+            // kept `t.loop_clock_at(` where it stood, matched nothing, and stayed green.
             assert!(
-                body.contains("t.loop_clock_at("),
-                "{site}'s loop takes the turn's clock"
+                body.contains("(budget, left) = ") && body.contains("t.loop_clock_at("),
+                "{site} takes both ends of its loop's clock from the turn"
             );
-            assert!(
-                !body.contains("deadline: st.cfg.turn_deadline"),
-                "{site} no longer hands its loop a fresh turn budget"
+            assert_eq!(
+                body.matches("deadline: left").count(),
+                loops,
+                "{site} bounds {loops} loop(s) with what the turn has left"
+            );
+            assert_eq!(
+                body.matches("deadline: ").count(),
+                loops,
+                "{site} leaves no loop config to a budget of its own"
+            );
+            assert_eq!(
+                body.matches("note_loop(&mut f, &out, budget)").count(),
+                loops,
+                "{site} reports its loops against the budget it bounded them with"
             );
         }
+        // Juno builds its config through a helper of its own, so its remainder goes in as the
+        // argument; the one `deadline:` of that file is the helper's own parameter.
+        let juno = include_str!("chat/juno_turn.rs");
+        assert!(
+            juno.contains("(budget, left) = ") && juno.contains("t.loop_clock_at("),
+            "juno takes both ends of its loop's clock from the turn"
+        );
+        assert_eq!(
+            juno.matches("loop_config(left)").count(),
+            1,
+            "and hands its loop what the turn has left"
+        );
+        assert_eq!(
+            juno.matches("note_loop(&mut f, &out, budget)").count(),
+            1,
+            "juno reports its loop against the budget it bounded it with"
+        );
     }
 
     #[tokio::test]
@@ -4986,6 +5127,150 @@ mod composer_clock_tests {
             !finish.contains("dg::run(d, req)"),
             "the call that took no clock is gone"
         );
+    }
+
+    /// Review 4, finding 2, with the reviewer's input: a 20 s turn whose job answers inside the wait,
+    /// so the turn writes its own relay — a model call on a busy card, which `lucina-llm` bounds at
+    /// 90 s per attempt with three retries and up to 45 s of waiting for the GPU card in front of it.
+    /// The owner's turn answered past two minutes. The turn's clock bounds the call now, and a call
+    /// the turn can no longer answer is never sent.
+    #[tokio::test]
+    async fn a_turn_with_no_time_left_sends_no_answer_call() {
+        let (st, _dir) = state();
+        let mut t = turn(&st);
+        // The reviewer's late turn: the deadline is gone before the relay would be asked.
+        t.began = Instant::now() - st.cfg.turn_deadline - Duration::from_secs(1);
+        assert_eq!(
+            t.turn_left(),
+            Duration::ZERO,
+            "the turn has nothing of itself left"
+        );
+        let sent = std::rc::Rc::new(std::cell::Cell::new(false));
+        let was_sent = sent.clone();
+        let out = asked_in_time(t.turn_left(), async move {
+            was_sent.set(true);
+            Ok::<&str, lucina_llm::LlmError>("the relay")
+        })
+        .await;
+        assert!(out.is_none(), "a turn with no time left gets no answer");
+        assert!(
+            !sent.get(),
+            "the call that could not be answered in the time left is not sent"
+        );
+        // A call that outlasts what the turn has is dropped at the turn's bound, not at the
+        // provider's: 200 ms of a turn, a call that never returns.
+        let began = Instant::now();
+        let out = asked_in_time(
+            Duration::from_millis(200),
+            std::future::pending::<Result<&str, lucina_llm::LlmError>>(),
+        )
+        .await;
+        assert!(
+            out.is_none(),
+            "a call past the turn's bound is the caller's miss"
+        );
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "the bound was the turn's, not the client's: {:?}",
+            began.elapsed()
+        );
+    }
+
+    /// The wiring of the same finding: every answer and plan call the turn makes is asked *through*
+    /// the turn's clock, and the bound it is asked under is the turn's own number — not a constant
+    /// that would keep the spelling and drop the rule.
+    #[test]
+    fn the_turns_answer_and_plan_calls_ask_through_its_clock() {
+        let src = include_str!("chat.rs");
+        for (site, body) in [
+            ("not_run", source_body(src, "async fn not_run(")),
+            ("json_turn", source_body(src, "async fn json_turn(")),
+            (
+                "json_turn_planner",
+                source_body(src, "async fn json_turn_planner("),
+            ),
+            ("replan", source_body(src, "async fn replan(")),
+            (
+                "delegated_finish",
+                source_body(src, "async fn delegated_finish("),
+            ),
+            // The tools path: its loop was put inside the turn's clock by review M4, and the calls
+            // after it are the turn's last words of its own (review 4, finding 2).
+            ("tools_turn", source_body(src, "async fn tools_turn(")),
+            // The two relays of a confirmed action, each in its sub-turn's file.
+            (
+                "juno_turn::try_turn",
+                source_body(include_str!("chat/juno_turn.rs"), "async fn try_turn("),
+            ),
+            (
+                "meshy_turn::try_turn",
+                source_body(include_str!("chat/meshy_turn.rs"), "async fn try_turn("),
+            ),
+        ] {
+            for name in [
+                ".generate_reply(",
+                ".generate_skill_reply(",
+                ".plan_response(",
+                ".route_classified(",
+            ] {
+                let mut from = 0;
+                while let Some(h) = body[from..].find(name) {
+                    let at = from + h;
+                    from = at + name.len();
+                    assert!(
+                        body[at.saturating_sub(400)..at].contains("asked_in_time("),
+                        "{site}'s {name} is a turn model call outside the turn's clock"
+                    );
+                }
+            }
+        }
+        // The bound each wrapper hands over is read from the turn: its own remainder, or the loop's
+        // (`tools_turn` has no `Turn` before its loop, review M2). A literal here would bound the
+        // call with someone else's clock. Only the code above the tests is scanned: what a test
+        // passes to the helper proves nothing about a turn.
+        let head = src.find("async fn asked_in_time").expect("the helper");
+        let stop = src
+            .find("mod composer_clock_tests")
+            .expect("the clock tests");
+        let mut from = head;
+        let mut wrapped = 0;
+        while let Some(h) = src[from..stop].find("asked_in_time(") {
+            let at = from + h;
+            from = at + 1;
+            let arg = &src[at..stop.min(at + 90)];
+            assert!(
+                arg.contains("t.turn_left()") || arg.contains("loop_budget(began, deadline)"),
+                "a turn model call bounded by something other than the turn's clock: {arg}"
+            );
+            wrapped += 1;
+        }
+        // Not_run, replan, the guarded share, the two read-out replies, the plan and its classifier,
+        // the skill relay, the writer, the unavailable tool, the hand-over relay, the tools loop and
+        // its two fall-through answers.
+        assert!(
+            wrapped >= 14,
+            "the planner path's answer calls are the ones bounded here, and there are fewer: {wrapped}"
+        );
+        // The two relays of a confirmed action are the same helper, and their only clock is the
+        // turn's: they have no loop budget of their own to borrow.
+        let mut relays = 0;
+        for (name, code) in [
+            ("juno_turn.rs", include_str!("chat/juno_turn.rs")),
+            ("meshy_turn.rs", include_str!("chat/meshy_turn.rs")),
+        ] {
+            let mut from = 0;
+            while let Some(h) = code[from..].find("asked_in_time(") {
+                let at = from + h;
+                from = at + 1;
+                let arg = &code[at..code.len().min(at + 90)];
+                assert!(
+                    arg.contains("t.turn_left()"),
+                    "{name} bounds its relay with something other than the turn's clock: {arg}"
+                );
+                relays += 1;
+            }
+        }
+        assert_eq!(relays, 2, "one relay of a confirmed action per file");
     }
 
     /// A state on a temp dir, and a turn built the way `run_turn_scoped` builds one: enough for the

@@ -210,6 +210,26 @@ pub struct Ran {
 /// wait was the flat setting on top of that. The turn's clock now reaches both — a start that cannot
 /// fit inside it is refused before a job exists, and the wait is capped by the same rule the tool
 /// hand-over plans with, from the same function (review M1).
+///
+/// Every await of this path, with the bound that holds it (review 4, finding 2 — the planner-path
+/// rows of the list of a turn's awaits):
+///
+/// - the self-review and `agent.backend()` inside the start: only the caller's wall, twice over — the
+///   outer `timeout(turn_left)` here and `turn_left` as `start_within`'s own (`engine.rs:618`,
+///   `:626`; neither is handed `within` itself);
+/// - the sandbox clone inside the start: `turn_left` minus what the start had already spent
+///   (`engine.rs:683`), and refused before git runs when nothing is left (`engine.rs:799`);
+/// - the inline wait: `handover_wait(turn_left, …)` from the tool hand-over's own function, so the
+///   wait ends with that number;
+/// - the answer the turn writes with what `run` returns: the relay of a job that answered, inside the
+///   turn's remaining clock at its call site (`chat::delegated_finish`, `chat.rs`); with no job that
+///   answered there is no call at all, only the fixed sentence.
+///
+/// Bounded at its own call sites, not here: the plan this turn is asked with, through
+/// `asked_in_time(t.turn_left(), …)` in `chat::json_turn_planner` (`chat.rs`, the `plan_response` and
+/// `route_classified` calls). Not bounded anywhere on this branch: the intent classification that
+/// comes before them, whose model calls live in files this change may not touch (`planner.rs:614`,
+/// `:540`, `context.rs:188`, `jev_route.rs:153`).
 pub async fn run(d: &Arc<Delegator>, req: Request, turn_left: Option<Duration>) -> Ran {
     let began = Instant::now();
     let lang = req
@@ -261,9 +281,13 @@ pub async fn run(d: &Arc<Delegator>, req: Request, turn_left: Option<Duration>) 
             finished: true,
         },
         StartOutcome::Started(mut s) => {
-            // The wait the tool hand-over would plan, planned here (review M1): `wait` ends with this
-            // number, so the reply the turn writes after it is still inside the clock it was given.
-            // With no turn behind it, the inline wait is the setting, as it has always been.
+            // The wait the tool hand-over would plan, planned here (review M1): the wait ends with
+            // this number, and the answer after it is the fixed sentence unless the job answered
+            // inside it. What the turn writes when a job *did* answer is a model call of its own,
+            // bounded by that call site and not by this number (review 4, finding 2: the claim that
+            // it was inside this clock is what the code did not do; `chat::delegated_finish` now
+            // puts the relay inside the turn's remaining clock). With no turn behind it, the inline
+            // wait is the setting, as it has always been.
             let wait = match turn_left {
                 None => d.inline_wait(),
                 Some(turn) => lucina_tools::tools::delegate::handover_wait(

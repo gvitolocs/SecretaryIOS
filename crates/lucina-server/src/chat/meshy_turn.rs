@@ -22,7 +22,7 @@ use lucina_tools::pending::{classify_reply, PendingAction, Reply};
 use lucina_tools::{Ctx, Origin, Registry};
 use serde_json::{json, Value};
 
-use super::{Finish, Turn};
+use super::{asked_in_time, Finish, Turn};
 use crate::api::{PLATFORM_LABEL, USER_LABEL};
 use crate::planner::TurnInput;
 use crate::prompts::Prompts;
@@ -274,11 +274,16 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
                     platform: PLATFORM_LABEL,
                     device: "",
                 };
-                let reply = st
-                    .planner
-                    .generate_skill_reply(&input, "Meshy 3D", &result, "Say in one or two sentences that the 3D job started (or why not), that it runs in the background and that he will be notified. Reply in English, or in Danish when he writes Danish; never Italian.")
-                    .await
-                    .unwrap_or_else(|_| if ok { "Started: I'll tell you when the 3D model is ready.".into() } else { "I couldn't start it.".into() });
+                // The same relay as Juno's: one of the turn's model calls, under the turn's clock,
+                // and the fixed sentence it already falls back to when it is not answered
+                // (review 4, finding 2).
+                let reply = asked_in_time(
+                    t.turn_left(),
+                    st.planner.generate_skill_reply(&input, "Meshy 3D", &result, "Say in one or two sentences that the 3D job started (or why not), that it runs in the background and that he will be notified. Reply in English, or in Danish when he writes Danish; never Italian."),
+                )
+                .await
+                .and_then(|r| r.ok())
+                .unwrap_or_else(|| if ok { "Started: I'll tell you when the 3D model is ready.".into() } else { "I couldn't start it.".into() });
                 let mut f = Finish::reply(reply, "meshy");
                 f.action_result = format!("[meshy {}]", if ok { "started" } else { "refused" });
                 if let Some(job) = output["jobId"].as_str() {

@@ -39,7 +39,7 @@ use lucina_tools::pending::{classify_reply, Reply};
 use lucina_tools::tools::juno::{device_of_session, fetch_lists, known_lists, BROWSER, NAMES};
 use lucina_tools::{Ctx, Origin, Registry};
 
-use super::{effects_to_finish, Finish, Turn, JUNO_SYSTEM};
+use super::{asked_in_time, effects_to_finish, Finish, Turn, JUNO_SYSTEM};
 use crate::api::{PLATFORM_LABEL, USER_LABEL};
 use crate::jev_route::TopTool;
 use crate::planner::TurnInput;
@@ -466,11 +466,16 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
                     platform: PLATFORM_LABEL,
                     device: "",
                 };
-                let reply = st
-                    .planner
-                    .generate_skill_reply(&input, "Juno", &result, "Tell the owner what happened on his laptop in one or two sentences, in English (Danish when he writes Danish; never Italian).")
-                    .await
-                    .unwrap_or_else(|_| if ok { format!("Done: {summary}.") } else { format!("That did not work: {summary}.") });
+                // The relay of what the confirmed action did is one of the turn's model calls, so it
+                // gets what the turn has left and not a 90 s attempt of its own (review 4, finding 2);
+                // a miss is the fixed sentence this arm already fell back to.
+                let reply = asked_in_time(
+                    t.turn_left(),
+                    st.planner.generate_skill_reply(&input, "Juno", &result, "Tell the owner what happened on his laptop in one or two sentences, in English (Danish when he writes Danish; never Italian)."),
+                )
+                .await
+                .and_then(|r| r.ok())
+                .unwrap_or_else(|| if ok { format!("Done: {summary}.") } else { format!("That did not work: {summary}.") });
                 return Some(effects_to_finish(&ctx.effects(), reply));
             }
             Reply::No => {
