@@ -852,14 +852,77 @@ impl ChatModel for QoderFree {
 #[cfg(test)]
 mod picture_tests {
     use super::*;
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Installs a stand-in program at `path` that is executable the moment this returns.
+    ///
+    /// `lucina-agentd`'s tests use a shared helper of this shape; it is private to that crate, so the
+    /// technique is written out here rather than depended on. A file any process holds open for writing
+    /// cannot be executed: `execve` answers ETXTBSY and the shell exits 126 (`/bin/sh: bad interpreter:
+    /// Text file busy`). `std::fs::write` opens the file in *this* process, and the other threads of a
+    /// test binary are forking children all the time; a child forked while that write fd is open
+    /// inherits it and keeps it until its own exec, which is exactly when the test that wrote a script
+    /// wants to run it. That is the failure this suite showed on a busy machine and not on an idle one.
+    ///
+    /// So the write is done by a child that is reaped here: this process never holds a write fd on the
+    /// file, no thread's fork can carry one, and once the writer has been waited for nothing holds the
+    /// script. The temp name keeps a half-written script out of the executed path.
+    fn write_exec(path: &Path, contents: &str) {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let leaf = path
+            .file_name()
+            .map(|l| l.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".into());
+        let tmp = path.with_file_name(format!(
+            ".{leaf}.{}.{n}.new",
+            std::process::id(),
+            n = SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#"cat >"$1" && chmod 755 "$1" && mv -f -- "$1" "$2""#)
+            .arg("write_exec")
+            .arg(&tmp)
+            .arg(path)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| {
+                panic!("write_exec {}: cannot start the writer: {e}", path.display())
+            });
+        // An error here means the writer died on its own; its exit status says why below.
+        let write_err = child
+            .stdin
+            .take()
+            .and_then(|mut stdin| stdin.write_all(contents.as_bytes()).err());
+        let out = child.wait_with_output().unwrap_or_else(|e| {
+            panic!("write_exec {}: the writer did not finish: {e}", path.display())
+        });
+        let why = match write_err {
+            Some(e) => Some(e.to_string()),
+            None if !out.status.success() => Some(format!(
+                "the writer exited {}: {}",
+                out.status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "on a signal".into()),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+            None => None,
+        };
+        if let Some(why) = why {
+            let _ = std::fs::remove_file(&tmp);
+            panic!("write_exec {}: {why}", path.display());
+        }
+    }
 
     /// A fake `qodercli` (a `/bin/sh` script, never Python: the lane refuses Python) that answers
     /// whatever `body` prints.
     fn fake(dir: &Path, body: &str) -> QoderFree {
         let bin = dir.join("qodercli");
-        std::fs::write(&bin, format!("#!/bin/sh\nset -e\n{body}\n")).unwrap();
-        std::fs::set_permissions(&bin, PermissionsExt::from_mode(0o755)).unwrap();
+        write_exec(&bin, &format!("#!/bin/sh\nset -e\n{body}\n"));
         QoderFree::new(QoderConfig {
             enabled: true,
             bin,
@@ -1279,12 +1342,10 @@ cat >/dev/null; printf '{{"result":"ok","is_error":false,"total_credits":0}}'"#,
         let model_file = d.path().join("lane-model");
         std::fs::write(&model_file, "lane-model\n").unwrap();
         let bin = d.path().join("qodercli");
-        std::fs::write(
+        write_exec(
             &bin,
             "#!/bin/sh\ncat >/dev/null; echo '{\"result\":\"read it\",\"is_error\":false,\"total_credits\":0.4}'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&bin, PermissionsExt::from_mode(0o755)).unwrap();
+        );
         let q = QoderFree::new(QoderConfig {
             enabled: true,
             bin,
