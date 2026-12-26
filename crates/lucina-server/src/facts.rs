@@ -68,6 +68,8 @@ fn facts_dir_from(get: impl Fn(&str) -> Option<String>, data_dir: &Path) -> Path
 /// The sheet's full path: [`facts_dir`] for the directory and [`FACTS_FILE`] for the
 /// name. One function decides where the file is, and both [`load`] and [`refresh`] go
 /// through it — the read path and the only writer never disagree on the location (N6).
+/// The `house_facts` tool resolves the same way inside its own constructor, so the data
+/// directory a server is built with is the whole answer: no call site resolves twice (N8).
 pub fn facts_file(data_dir: &Path) -> PathBuf {
     facts_file_from(|k| std::env::var(k).ok(), data_dir)
 }
