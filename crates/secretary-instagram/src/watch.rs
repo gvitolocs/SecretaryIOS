@@ -32,7 +32,9 @@ pub struct Account {
     pub is_private: Option<bool>,
     /// The username answered 404 after it had answered before.
     pub gone: bool,
-    /// The last check's problem, if any (`not_found`, `rate_limited`, `error`).
+    /// The last check's problem, if any. `not_found`/`private` are about the account and keep the
+    /// ordinary interval; a check that could not be made because the backend was not ready is kept
+    /// short and reads `backend_unavailable`; a 429 reads `rate_limited` (TC-C052, fix 5).
     pub status: Option<String>,
     /// The first check only records what is there; later ones report what is new.
     pub baselined: bool,
@@ -226,6 +228,53 @@ pub fn rescheduled_due(acc: &Account, interval: i64, jitter: i64, offset: i64) -
         return acc.next_due;
     }
     last + interval + offset.clamp(-jitter, jitter)
+}
+
+/// The accounts to check now, in catch-up order: the one the owner opened most recently first, then
+/// the longest overdue (smallest `next_due`). Only overdue accounts (`next_due <= now`) are offered;
+/// a never-opened account sorts last on the opening key.
+fn overdue_sorted(accounts: &[Account], now: i64) -> Vec<&Account> {
+    let mut v: Vec<&Account> = accounts.iter().filter(|a| a.next_due <= now).collect();
+    v.sort_by(|a, b| {
+        b.last_opened
+            .unwrap_or(i64::MIN)
+            .cmp(&a.last_opened.unwrap_or(i64::MIN))
+            .then(a.next_due.cmp(&b.next_due))
+            .then(a.username.cmp(&b.username))
+    });
+    v
+}
+
+/// Which overdue account, if any, the warmer may check this pass, and whether it is one of a burst.
+///
+/// The account is `(username, was_catch_up)`, where `was_catch_up` is `true` when two or more are
+/// overdue — the check that just ran was part of a catch-up, so the caller arms the next gap. When only
+/// one is overdue it is a check on that account's own schedule and arms nothing: a service catching up
+/// on nothing never waits for this gate.
+///
+/// Spacing: when `last_catch_up` names a check made less than `gap_ms` ago, nothing is offered — at
+/// most one overdue account is worked off per gap, so a backend that comes back after a long outage,
+/// a restart, or a changed interval never checks its accounts back to back (TC-C052, fix 5). While a
+/// catch-up is in progress that holds a lone due account as well, since in a backlog the next account
+/// due and the next one catching up are the same account.
+///
+/// The clock here is milliseconds, not the seconds `next_due` lives in: a gap measured in seconds would
+/// let two checks out on either side of a second boundary, 0.0 s apart, and a queue that is meant to be
+/// the opposite of a burst must not depend on where the seconds fall.
+pub fn next_catch_up(
+    accounts: &[Account],
+    now_ms: i64,
+    last_catch_up_ms: Option<i64>,
+    gap_ms: i64,
+) -> Option<(String, bool)> {
+    let overdue = overdue_sorted(accounts, now_ms.div_euclid(1000));
+    if overdue.is_empty() {
+        return None;
+    }
+    if last_catch_up_ms.is_some_and(|at| now_ms - at < gap_ms) {
+        return None;
+    }
+    Some((overdue[0].username.clone(), overdue.len() >= 2))
 }
 
 /// The username answered 404. `Some(Gone)` the first time after it had answered before.
@@ -487,6 +536,27 @@ impl WatchStore {
         g.accounts.values().map(|a| a.next_due).min()
     }
 
+    /// [`next_catch_up`] over the whole list under one lock: the overdue account the warmer may check
+    /// now, and whether it is one of a burst that arms the next gap. `now_ms` and `gap_ms` are
+    /// milliseconds, as the gate is; `next_due` is compared in the seconds it is stored in.
+    pub fn catch_up(
+        &self,
+        now_ms: i64,
+        last_catch_up_ms: Option<i64>,
+        gap_ms: i64,
+    ) -> Option<(String, bool)> {
+        let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let accounts: Vec<Account> = g.accounts.values().cloned().collect();
+        drop(g);
+        next_catch_up(&accounts, now_ms, last_catch_up_ms, gap_ms)
+    }
+
+    /// How many watched accounts are overdue (waiting to be caught up), for `GET /backend`.
+    pub fn overdue_count(&self, now: i64) -> usize {
+        let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.accounts.values().filter(|a| a.next_due <= now).count()
+    }
+
     pub fn queue_notice(&self, user: &str, change: &Change, now: i64) {
         self.with(|s| {
             s.notices.push(Notice {
@@ -737,6 +807,144 @@ mod tests {
         // One due before the window is moved like any other.
         a.next_due = t + 30 * 60;
         assert_eq!(rescheduled_due(&a, DAY, J, 0), t + DAY);
+    }
+
+    // ---- catching overdue accounts up after the backend comes back (TC-C052, fix 5) --------------
+
+    /// The default catch-up gap, in seconds; the gate is measured in milliseconds, so this converts.
+    const GAP: i64 = 300;
+    fn ms(secs: i64) -> i64 {
+        secs * 1000
+    }
+
+    fn overdue(name: &str, opened: Option<i64>, due: i64) -> Account {
+        Account {
+            username: name.into(),
+            last_opened: opened,
+            next_due: due,
+            last_check: Some(due - DAY),
+            ..Account::new(name, 0)
+        }
+    }
+
+    #[test]
+    fn a_single_overdue_account_is_caught_up_at_once_and_is_not_a_burst() {
+        let now = 1_000_000;
+        let accs = [overdue("only", None, now - 5)];
+        // Nothing caught up yet: it goes now, and it is not one of a burst, so no gap is armed.
+        assert_eq!(
+            next_catch_up(&accs, ms(now), None, ms(GAP)),
+            Some(("only".into(), false))
+        );
+        // A stale gap (the last catch-up was more than a gap ago) does not hold a normal check back.
+        assert_eq!(
+            next_catch_up(&accs, ms(now), Some(ms(now - GAP)), ms(GAP)),
+            Some(("only".into(), false))
+        );
+    }
+
+    #[test]
+    fn the_most_recently_opened_account_is_caught_up_first_then_the_longest_overdue() {
+        let now = 1_000_000;
+        // "opened" is the most recently opened but the *least* overdue; it still goes first. Then the
+        // never-opened accounts by how long they have been overdue. An unopened account sorts last.
+        let mut accs = vec![
+            overdue("z", None, now - 5),
+            overdue("mid", None, now - 500),
+            overdue("opened", Some(now - 10), now - 1),
+            overdue("old", None, now - 900),
+        ];
+        // One gap between the first (a burst) and the next offer.
+        let (first, burst) = next_catch_up(&accs, ms(now), None, ms(GAP)).unwrap();
+        assert_eq!(first, "opened", "the account the owner opened most recently");
+        assert!(burst, "four are overdue: this is a catch-up");
+        assert_eq!(
+            next_catch_up(&accs, ms(now) + 1, Some(ms(now)), ms(GAP)),
+            None,
+            "one per gap, and a millisecond inside it is still inside it"
+        );
+        // It was checked and rescheduled a whole interval ahead; the next gap opens on the stalest.
+        accs.iter_mut()
+            .find(|a| a.username == "opened")
+            .unwrap()
+            .next_due = now + DAY;
+        assert_eq!(
+            next_catch_up(&accs, ms(now + GAP), Some(ms(now)), ms(GAP))
+                .unwrap()
+                .0,
+            "old",
+            "then the longest overdue"
+        );
+    }
+
+    #[test]
+    fn ten_overdue_accounts_are_worked_off_one_per_gap_in_ten_gaps() {
+        let now = 1_000_000;
+        let mut accs: Vec<Account> = (0..10)
+            .map(|i| {
+                // "a" was opened most recently and is the *least* overdue, so the order below can only
+                // come from the rule: a first, then b, c, … by how long each has been overdue.
+                let opened = (i == 0).then_some(now - 5);
+                let stale = if i == 0 { 0 } else { (11 - i) * 100 };
+                overdue(&format!("{}", b'a' + i as u8), opened, now - stale)
+            })
+            .collect();
+        let mut last: Option<i64> = None;
+        let mut order: Vec<String> = Vec::new();
+        let mut t = now;
+        let mut in_first_20_min = 0;
+        while let Some((name, burst)) = next_catch_up(&accs, ms(t), last, ms(GAP)) {
+            order.push(name.clone());
+            if t - now <= 20 * 60 {
+                in_first_20_min += 1;
+            }
+            if burst {
+                last = Some(ms(t));
+            }
+            // A successful catch-up reschedules that account a whole interval ahead.
+            if let Some(a) = accs.iter_mut().find(|a| a.username == name) {
+                a.next_due = t + DAY;
+            }
+            t += GAP;
+        }
+        assert_eq!(order.len(), 10, "all ten are caught up");
+        assert_eq!(
+            order.join(","),
+            "a,b,c,d,e,f,g,h,i,j",
+            "the one opened first, then the longest overdue"
+        );
+        assert!(
+            in_first_20_min <= 5,
+            "at most one per gap: {in_first_20_min} in 20 minutes"
+        );
+        // All ten land within ten gaps of the start.
+        assert!(t - now <= 11 * GAP, "spread {}", t - now);
+    }
+
+    #[test]
+    fn the_store_offers_the_catch_up_account_and_counts_the_backlog() {
+        let s = WatchStore::open(None).unwrap();
+        let now = 1_000_000;
+        s.put("fresh", None, now, now + DAY);
+        s.put("due1", None, now, now - 100);
+        s.put("due2", None, now, now - 500);
+        assert_eq!(s.overdue_count(now), 2);
+        // Two overdue: a burst, and the longest-overdue one (due2) goes first.
+        let (who, burst) = s.catch_up(ms(now), None, ms(GAP)).unwrap();
+        assert_eq!(who, "due2");
+        assert!(burst);
+        assert_eq!(
+            s.catch_up(ms(now + 10), Some(ms(now)), ms(GAP)),
+            None,
+            "spaced by the gap"
+        );
+        // due2 was checked and rescheduled; the next gap opens on the one still overdue.
+        s.update("due2", |a| a.next_due = now + DAY);
+        assert_eq!(
+            s.catch_up(ms(now + GAP), Some(ms(now)), ms(GAP)).unwrap().0,
+            "due1"
+        );
+        assert_eq!(s.overdue_count(now), 1, "due1 still waits");
     }
 
     #[test]
