@@ -995,23 +995,25 @@ impl Tool for MediaTool {
     }
     fn description(&self) -> &'static str {
         "Giuseppe's own library (his server), in three places: scope gallery (the default: the photos and videos his \
-         phones backed up, the app's Gallery), films (his films: Film, Dansk film) and drive (his folders of files: \
-         documents, PDFs, lecture slides and notes, spreadsheets, code and projects, old archives, audio; e.g. the \
-         folder Lezioni holds his university lectures, one subfolder per course). \"Le foto di ieri\" → gallery; \
-         \"il film Up\" → films, query Up; a document, lecture, slides, notes or code → drive. \
-         search: by date (from/to: YYYY, YYYY-MM, YYYY-MM-DD), place (near: coordinates + km; you know the coordinates of \
-         cities), words (query: place names, country, \"July 2025\", album, title; in the drive query matches folder \
-         names, file names and paths, and the text inside documents) and kind (photo/video/audio); in the drive also \
-         type (pdf, document, spreadsheet, presentation, text, code, archive, image, video, audio, other). \
+         phones backed up, the app's Gallery), films (his film albums: Film, Dansk film — their videos are all the \
+         films he has) and drive (his folders of files: documents, slides, notes, spreadsheets, code and projects, \
+         archives, audio; Lezioni, say, holds his university lectures, one subfolder per course). \
+         \"Le foto di ieri\" → gallery; \"il film Up\" → films, query Up; a document, lecture, slides, notes \
+         or code → drive. A film that search does not find was most likely never imported: say so, and never tell him \
+         a film is in the library before a search found it. \
+         search: by date (from/to: YYYY, YYYY-MM, YYYY-MM-DD), place (near: coordinates + km, and you know cities'), \
+         words (query: place names, country, \"July 2025\", album, title; in the drive query \
+         matches folder names, file names and paths, and the text inside documents) and kind (photo/video/audio); in \
+         the drive also by type. \
          \"Photos from Copenhagen last summer\" → near {lat:55.676, lon:12.568, km:30}, from 2026-06, to 2026-08, kind photo. \
          \"The slides from the last Digital Forensics lecture\" → scope drive, query \"Digital Forensics\" (add \
          type presentation or pdf only if he says which). Drive results are newest first by modified (the file's \
          last change), so \"last\"/\"latest\"/\"ultima\"/\"sidste\" is the first result; each has folder, path, type, \
-         modified and a snippet of the matching text. \
+         modified and a text snippet. \
          Photos found go into the album \"Lucina's picks\" and Drive files get an \"Open in Drive\" button; say what you \
          found (how many, when, where, which file) rather than listing ids. \
-         read: item_id (from a search) and question: the document's content (PDF, Word, slides, spreadsheet, text, \
-         code) to answer questions about what it says; search first, then read the right file. A photo too, but only \
+         read: item_id (from a search) and question: a document's content (PDF, Word, slides, spreadsheet, text, \
+         code); search first, then read the right file. A photo too, but only \
          when the question needs what is in it (what it shows, text or numbers on it): read gives you that, one item \
          at a time, and can take a minute. \"The last photo\" or a date needs no read: search with no query and show=false \
          gives its name, date, place and category. \
