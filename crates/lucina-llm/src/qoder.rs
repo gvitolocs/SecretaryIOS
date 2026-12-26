@@ -54,9 +54,25 @@ pub fn paid_qoder_model(m: &str) -> bool {
 /// lane its tier picked and not on one whoever wrote the request named.
 const REQUEST_LANE: &str = "the request";
 
-/// The lanes this crate hands to the CLI without being told: the default, which is also the hard
-/// tier's, and the lane wrapper's name for it. Nothing else is free until the owner writes it down.
-const KNOWN_FREE_QODER_MODELS: [&str; 2] = [QODER_DEFAULT_MODEL, "auto-free"];
+/// The lanes this crate hands to the CLI without being told. Every one of them is a name `qodercli`
+/// itself has, which is what the argument builder passes through unchanged; the lane wrapper's word for
+/// the default lane is no such name, so it is mapped before the list is asked (`known_lane_word`,
+/// TC-C038 finding 3) and not carried on it. Nothing else is free until the owner writes it down.
+pub const KNOWN_FREE_QODER_MODELS: &[&str] = &[QODER_DEFAULT_MODEL];
+
+/// The lane wrapper's word for the default lane, `auto-free`, as the lane itself: `qodercli` has no model
+/// of that name, so a turn that handed it over met an error from the CLI and had its leg benched for 30 s
+/// while the agents daemon on the same machine, reading the same file, worked — the daemon maps it
+/// (`lucina-agentd/src/hosts.rs:384`, asserted at `:1044`). Mapped here, where the name is chosen, so one
+/// `qoder-lane` file answers both routes the same way (TC-C038, finding 3).
+fn known_lane_word(name: &str) -> &str {
+    let name = name.trim();
+    if name.eq_ignore_ascii_case("auto-free") {
+        QODER_DEFAULT_MODEL
+    } else {
+        name
+    }
+}
 
 /// `LUCINA_QODER_FREE_MODELS`: lane names the owner says cost no credits, beyond the two above — the
 /// only way a lane this crate has never heard of (`qodercli` adds them on its own schedule) can be run.
@@ -101,10 +117,9 @@ pub fn qoder_lane_refused(name: &str, from: &str) -> bool {
 /// the paid one. The paid list wins, so an owner who writes `auto` into `LUCINA_QODER_FREE_MODELS` is
 /// refused like any other name.
 fn free_qoder_model_with(name: &str, extra: &[String]) -> bool {
-    let name = name.trim();
+    let name = known_lane_word(name);
     !paid_qoder_model(name)
-        && (KNOWN_FREE_QODER_MODELS.contains(&name)
-            || extra.iter().any(|f| f.trim() == name))
+        && (KNOWN_FREE_QODER_MODELS.contains(&name) || extra.iter().any(|f| f.trim() == name))
 }
 
 /// `name` as a lane the CLI may run: `Some` when it is on the free list, `None` when it is not — a
@@ -112,7 +127,9 @@ fn free_qoder_model_with(name: &str, extra: &[String]) -> bool {
 /// (`from`), with the list the owner would add the name to.
 fn free_lane_named(name: &str, from: &str, extra: &[String]) -> Option<String> {
     if free_qoder_model_with(name, extra) {
-        return Some(name.trim().to_owned());
+        // The lane as the CLI knows it, which is not always the word that was asked: handing back what came
+        // in is how the wrapper's `auto-free` reached `qodercli -m` and failed there (TC-C038, finding 3).
+        return Some(known_lane_word(name).to_owned());
     }
     if refused_once(name, from) {
         tracing::warn!(
@@ -128,7 +145,9 @@ fn free_lane_named(name: &str, from: &str, extra: &[String]) -> Option<String> {
 
 /// Which paid lane names have been refused and said aloud already, by where the name came from: a lane
 /// file that still names one is read on every turn, and the owner needs to hear it once per place (and
-/// the place is what he has to fix).
+/// the place is what he has to fix). Every `from` this set is keyed by is a setting the owner wrote, so
+/// the set holds one entry per name he can name — a name out of a request body is not one of those, which is
+/// why that one is remembered on the client instead (TC-C038, finding 5).
 static REFUSED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::OnceLock::new();
 
@@ -284,7 +303,10 @@ pub const DEFAULT_HARD_TIMEOUT: Duration = Duration::from_secs(180);
 /// `HOME`, or an npm global install under `/usr/local/bin`, has the same CLI as the one under the owner's
 /// home directory; treating it as missing leaves the free chain without its first leg, quietly.
 fn configured_cli(set: Option<&str>, home: Option<&Path>, path: &str) -> PathBuf {
-    let asked = set.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("qodercli");
+    let asked = set
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("qodercli");
     if asked.contains('/') {
         return PathBuf::from(asked);
     }
@@ -425,6 +447,12 @@ pub struct QoderFree {
     /// One permit per live `qodercli` process: a model call used to be one HTTPS request and is now a
     /// Node process start, on a machine that also runs the local gateway (TC-C038, finding N11).
     live: Arc<tokio::sync::Semaphore>,
+    /// Whether the line a request's own model name earns has been said, per kind of name: `[paid, other]`.
+    /// Once per kind and not once per name, because a name out of a request body is nobody's setting and
+    /// nothing ever clears it — `POST /models/try` copies `body["model"]` into the request, so the per-name
+    /// memory `REFUSED` keeps for the owner's settings would gain a permanent entry for every name a caller
+    /// invented (TC-C038, finding 5). Per client, like the credit guard.
+    request_lane_said: [AtomicBool; 2],
 }
 
 impl std::fmt::Debug for QoderFree {
@@ -440,6 +468,7 @@ impl QoderFree {
             usage: Arc::new(UsageTotals::default()),
             force_efficient: AtomicBool::new(false),
             live: Arc::new(tokio::sync::Semaphore::new(MAX_LIVE_CLI_PROCESSES)),
+            request_lane_said: [AtomicBool::new(false), AtomicBool::new(false)],
         }
     }
 
@@ -468,22 +497,31 @@ impl QoderFree {
         if tier == Tier::Hard {
             // The hard lane passes the same filter as the other two, so a hand-built config cannot
             // smuggle past it a lane the free list does not hold (fix 3, N9).
-            if let Some(m) = self.cfg.free_lane(&self.cfg.hard_model, "LUCINA_QODER_HARD_MODEL") {
+            if let Some(m) = self
+                .cfg
+                .free_lane(&self.cfg.hard_model, "LUCINA_QODER_HARD_MODEL")
+            {
                 return m;
             }
         }
         self.cfg.active_model_name()
     }
 
-    /// The line a request's own model name earns, said once per name: what it costs decides the wording,
-    /// because the owner has a different thing to fix for a paid lane than for a caller that thinks it
-    /// may pick one.
+    /// The line a request's own model name earns, said once per *kind* of name and not once per name: what it
+    /// costs decides the wording, because the owner has a different thing to fix for a paid lane than for a
+    /// caller that thinks it may pick one. Not keyed by the name, which is what a request body carries:
+    /// `POST /models/try` copies `body["model"]` into the request, so a caller that kept sending new names
+    /// would grow a permanent entry for each (TC-C038, finding 5). `REQUEST_LANE` has no setting for the
+    /// owner to fix, so the one sentence per kind is all the memory the rule needs.
     fn say_request_lane(&self, asked: &str, tier: Tier) {
-        if !refused_once(asked, REQUEST_LANE) {
+        let paid = paid_qoder_model(asked);
+        if self.request_lane_said[usize::from(paid)]
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
             return;
         }
         let lane = self.resolve_model(tier);
-        if paid_qoder_model(asked) {
+        if paid {
             tracing::warn!(
                 asked = %asked,
                 lane = %lane,
@@ -949,10 +987,7 @@ impl ChatModel for QoderFree {
         // which sends the turn to the next free model instead of benching this one over a thing it was
         // never asked to do.
         if tools_enabled
-            && message
-                .tool_calls
-                .as_ref()
-                .is_none_or(|c| c.is_empty())
+            && message.tool_calls.as_ref().is_none_or(|c| c.is_empty())
             && message
                 .content
                 .as_deref()

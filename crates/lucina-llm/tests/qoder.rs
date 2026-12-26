@@ -2,15 +2,14 @@
 //!
 //! No test ever calls the real `qodercli` or the network.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use lucina_llm::{
-    paid_qoder_model, turn_tier, with_turn_tier, ChatModel, ChatRequest, FunctionCall, LlmError,
-    Message, QoderConfig, QoderFree, Role, Tier, Tool, ToolCall, TurnTier, DEFAULT_HARD_TIMEOUT,
-    QODER_DEFAULT_MODEL,
+    free_qoder_model, paid_qoder_model, turn_tier, with_turn_tier, ChatModel, ChatRequest,
+    FunctionCall, LlmError, Message, QoderConfig, QoderFree, Role, Tier, Tool, ToolCall, TurnTier,
+    DEFAULT_HARD_TIMEOUT, QODER_DEFAULT_MODEL,
 };
 
 mod support;
@@ -36,8 +35,7 @@ fn cfg(dir: &Path, bin: std::path::PathBuf) -> QoderConfig {
 /// Write a script to `dir/qodercli`, make it executable, and return a `QoderFree` pointed at it.
 fn qoder(dir: &Path, body: &str) -> QoderFree {
     let bin = dir.join("qodercli");
-    std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_exec(&bin, &format!("#!/bin/sh\n{body}\n"));
     QoderFree::new(cfg(dir, bin))
 }
 
@@ -46,8 +44,7 @@ fn qoder(dir: &Path, body: &str) -> QoderFree {
 /// work changes — anything new here is written in `sh` so it runs.
 fn qoder_py(dir: &Path, body: &str) -> QoderFree {
     let bin = dir.join("qodercli");
-    std::fs::write(&bin, format!("#!/usr/bin/env python3\n{body}\n")).unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_exec(&bin, &format!("#!/usr/bin/env python3\n{body}\n"));
     QoderFree::new(cfg(dir, bin))
 }
 
@@ -58,8 +55,7 @@ fn qoder_py(dir: &Path, body: &str) -> QoderFree {
 /// test that cannot run says nothing about the code it wraps.
 fn qoder_cfg_sh(dir: &Path, body: &str) -> QoderConfig {
     let bin = dir.join("qodercli");
-    std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_exec(&bin, &format!("#!/bin/sh\n{body}\n"));
     cfg(dir, bin)
 }
 
@@ -677,6 +673,83 @@ sys.stdout.write(json.dumps({"result": model, "is_error": False, "total_credits"
     let _ = std::fs::remove_file(&mf);
 }
 
+/// TC-C038, finding 3: the lane wrapper writes its own word `auto-free` into `$HOME/.config/qoder-lane/model`,
+/// the file this leg reads by default. `qodercli` has no model of that name — the daemon maps it to the lane
+/// itself (`hosts.rs:1044`) — so the server's leg has to map it too, or one file makes her turns fail with a
+/// CLI error and bench the leg for 30 s while the daemon's runs on the same machine work.
+#[tokio::test]
+async fn a_lane_file_saying_auto_free_hands_the_cli_the_lane_itself() {
+    let d = tempfile::tempdir().unwrap();
+    let mf = d.path().join("model");
+    std::fs::write(&mf, "  auto-free  \n").unwrap();
+    let mut c = qoder_cfg_sh(d.path(), &echo_model("0"));
+    c.model_file = Some(mf);
+    let q = QoderFree::new(c);
+    let turn = ChatRequest {
+        messages: vec![Message::user("hi")],
+        ..ChatRequest::default()
+    };
+    let (answers, lines) = support::with_log_lines(async {
+        let mut v = Vec::new();
+        for _ in 0..3 {
+            v.push(
+                q.complete(turn.clone())
+                    .await
+                    .unwrap()
+                    .message
+                    .text()
+                    .to_owned(),
+            );
+        }
+        v
+    })
+    .await;
+    // What the CLI was really handed on `-m`, echoed back: the default lane, and not the wrapper's word.
+    assert_eq!(
+        answers, ["efficient"; 3],
+        "the wrapper's word reached the CLI, which has no such model"
+    );
+    assert_eq!(q.model_name(Tier::Standard), "efficient");
+    // And it is not refused on the way: the word means the free lane, so there is nothing for the owner to
+    // add to `LUCINA_QODER_FREE_MODELS`.
+    assert!(free_qoder_model("auto-free"), "the word stopped being free");
+    assert!(
+        !lines.iter().any(|l| l.contains("not on the free list")),
+        "the word was refused instead of mapped: {lines:?}"
+    );
+}
+
+/// TC-C038, finding 3: the list this crate hands the CLI without being told holds names the CLI has, so the
+/// argument builder passes each one through unchanged — a name on it that had to be rewritten first was a
+/// name no caller of the list could run.
+#[tokio::test]
+async fn every_lane_on_the_free_list_is_handed_over_as_written() {
+    for name in lucina_llm::KNOWN_FREE_QODER_MODELS {
+        let d = tempfile::tempdir().unwrap();
+        // Pinned by name, which is the one way every name of the list reaches the builder at once.
+        let mut c = qoder_cfg_sh(d.path(), &echo_model("0"));
+        c.model = Some((*name).into());
+        let q = QoderFree::new(c);
+        assert_eq!(
+            q.model_name(Tier::Standard),
+            *name,
+            "{name} is on the free list and was rewritten before the call"
+        );
+        let r = q
+            .complete(ChatRequest {
+                messages: vec![Message::user("hi")],
+                ..ChatRequest::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            r.message.text(),
+            *name,
+            "{name} is not the model the CLI was started with"
+        );
+    }
+}
+
 // ---------------------------------------------------------------- credit guard
 
 #[tokio::test]
@@ -685,7 +758,7 @@ async fn credit_guard_switches_to_efficient_after_first_paying_call() {
     let mf = d.path().join("model");
     std::fs::write(&mf, "premium-lane\n").unwrap();
     let bin = d.path().join("qodercli");
-    std::fs::write(
+    support::write_exec(
         &bin,
         r#"#!/usr/bin/env python3
 import sys, json
@@ -697,9 +770,7 @@ for i, a in enumerate(args):
         model = args[i + 1]
 sys.stdout.write(json.dumps({"result": model, "is_error": False, "total_credits": 0.01}))
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let req = || ChatRequest {
         messages: vec![Message::user("hi")],
         ..ChatRequest::default()
@@ -787,8 +858,7 @@ async fn credit_guard_outranks_the_hard_tier_and_logs_once() {
     })
     .await;
     assert_eq!(
-        answers,
-        ["efficient"; 3],
+        answers, ["efficient"; 3],
         "a lane nothing says is free ran on the CLI"
     );
     assert_eq!(
@@ -937,6 +1007,69 @@ async fn a_paid_lane_name_is_refused_wherever_it_is_written() {
     );
 }
 
+/// TC-C038, finding 5: a name out of a request body is nobody's setting and nothing clears it, so the line a
+/// request's own lane earns is said once per *kind* and not once per name. `POST /models/try` copies
+/// `body["model"]` into the request, so once-per-name meant one permanent entry for every name a caller
+/// chose to invent.
+#[tokio::test]
+async fn a_request_that_names_lanes_is_said_once_per_kind() {
+    let d = tempfile::tempdir().unwrap();
+    let c = qoder_cfg_sh(d.path(), &echo_model("0"));
+    let q = QoderFree::new(c);
+    let turn = |model: &str| ChatRequest {
+        model: Some(model.to_owned()),
+        messages: vec![Message::user("hi")],
+        ..ChatRequest::default()
+    };
+    let (answers, lines) = support::with_log_lines(async {
+        let mut v = Vec::new();
+        // Three names a caller thinks it may pick, then two that cost credits: five names, and one line
+        // for each of the two kinds the request lane has.
+        for name in ["lane-one", "lane-two", "lane-three"] {
+            v.push(
+                q.complete(turn(name))
+                    .await
+                    .unwrap()
+                    .message
+                    .text()
+                    .to_owned(),
+            );
+        }
+        for name in ["ultimate", "performance"] {
+            v.push(
+                q.complete(turn(name))
+                    .await
+                    .unwrap()
+                    .message
+                    .text()
+                    .to_owned(),
+            );
+        }
+        v
+    })
+    .await;
+    assert_eq!(
+        answers, ["efficient"; 5],
+        "a request picked a lane and it ran"
+    );
+    let unpicked = lines
+        .iter()
+        .filter(|l| l.contains("does not pick the Qoder lane"))
+        .count();
+    let paid = lines
+        .iter()
+        .filter(|l| l.contains("a request asked for a Qoder lane that costs credits"))
+        .count();
+    assert_eq!(
+        unpicked, 1,
+        "the line for a lane nobody picked was said once per name: {lines:?}"
+    );
+    assert_eq!(
+        paid, 1,
+        "the line for a lane that costs was said once per name: {lines:?}"
+    );
+}
+
 // ---------------------------------------------------------------- the turn's tier
 
 /// `Tier::Hard` picks `hard_model`; every other tier picks the lane it always picked.
@@ -1041,12 +1174,10 @@ async fn a_hard_lane_outside_the_free_list_never_reaches_the_cli() {
 async fn a_refused_hard_lane_keeps_the_hard_deadline() {
     let d = tempfile::tempdir().unwrap();
     let bin = d.path().join("qodercli");
-    std::fs::write(
+    support::write_exec(
         &bin,
         "#!/bin/sh\ncat >/dev/null; sleep 1; echo '{\"result\":\"the free lane, in time\",\"is_error\":false,\"total_credits\":0}'\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let mut c = cfg(d.path(), bin);
     c.timeout = Duration::from_millis(300);
     c.hard_timeout = Duration::from_secs(30);
@@ -1103,8 +1234,15 @@ async fn a_request_never_names_the_lane_the_cli_is_handed() {
         v
     })
     .await;
-    assert_eq!(answers, ["efficient"; 2], "a caller named a lane and it ran");
-    assert_eq!(lines.iter().filter(|l| l.contains("mystery-9")).count(), 1, "{lines:?}");
+    assert_eq!(
+        answers, ["efficient"; 2],
+        "a caller named a lane and it ran"
+    );
+    assert_eq!(
+        lines.iter().filter(|l| l.contains("mystery-9")).count(),
+        1,
+        "{lines:?}"
+    );
 
     // A name the free list holds does not move a hard turn off its lane either: the tier is what
     // picks, which is the whole rule (N11).
@@ -1131,7 +1269,9 @@ async fn a_request_never_names_the_lane_the_cli_is_handed() {
     .await;
     assert_eq!(answer, "efficient");
     assert!(
-        lines.iter().any(|l| l.contains("performance") && l.contains("costs credits")),
+        lines
+            .iter()
+            .any(|l| l.contains("performance") && l.contains("costs credits")),
         "a paid lane name is refused without saying it costs: {lines:?}"
     );
 }
@@ -1165,8 +1305,7 @@ async fn a_lane_file_naming_an_unlisted_lane_is_not_a_lane() {
     })
     .await;
     assert_eq!(
-        answers,
-        ["efficient"; 3],
+        answers, ["efficient"; 3],
         "the lane file's unlisted lane ran"
     );
     assert_eq!(
@@ -1251,8 +1390,7 @@ async fn hard_tier_runs_under_the_longer_deadline() {
     let d = tempfile::tempdir().unwrap();
     let body = "cat >/dev/null; sleep 1; echo '{\"result\":\"late but fine\",\"is_error\":false,\"total_credits\":0}'";
     let bin = d.path().join("qodercli");
-    std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_exec(&bin, &format!("#!/bin/sh\n{body}\n"));
     let c = QoderConfig {
         timeout: Duration::from_millis(300),
         hard_timeout: Duration::from_secs(30),
@@ -1375,8 +1513,7 @@ async fn non_zero_exit_with_unknown_text_is_transport() {
 async fn timeout_maps_to_llm_error_timeout() {
     let d = tempfile::tempdir().unwrap();
     let bin = d.path().join("qodercli");
-    std::fs::write(&bin, "#!/bin/sh\ncat >/dev/null; sleep 10\n").unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_exec(&bin, "#!/bin/sh\ncat >/dev/null; sleep 10\n");
     // The hard deadline is longer than the fake's sleep: only the standard one may cut this off.
     let cfg = QoderConfig {
         timeout: Duration::from_secs(1),
@@ -1416,11 +1553,9 @@ fn from_lookup_defaults() {
 /// takes the first leg out of every turn, and a config that is switched on and finds nothing says so.
 #[tokio::test]
 async fn a_cli_on_path_is_found_and_a_missing_one_is_said() {
-    use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("qodercli");
-    std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_exec(&bin, "#!/bin/sh\nexit 0\n");
     let path = dir.path().to_string_lossy().into_owned();
     let cfg = QoderConfig::from_lookup(&|k| match k {
         "LUCINA_QODER_BIN" => Some("qodercli".to_owned()),
@@ -1430,7 +1565,10 @@ async fn a_cli_on_path_is_found_and_a_missing_one_is_said() {
     assert_eq!(cfg.bin, bin, "the CLI on PATH was not the one found");
     let (found, lines) = support::with_log_lines(async { cfg.is_available() }).await;
     assert!(found, "{lines:?}");
-    assert!(lines.is_empty(), "a CLI that was found is not a warning: {lines:?}");
+    assert!(
+        lines.is_empty(),
+        "a CLI that was found is not a warning: {lines:?}"
+    );
 
     // A name, nowhere to be found: the leg is off, and the owner reads which path was tried.
     let empty = tempfile::tempdir().unwrap();
@@ -1443,7 +1581,9 @@ async fn a_cli_on_path_is_found_and_a_missing_one_is_said() {
     let (found, lines) = support::with_log_lines(async { cfg.is_available() }).await;
     assert!(!found, "a CLI that does not exist counted as available");
     assert!(
-        lines.iter().any(|l| l.contains("qodercli") && l.contains("not found")),
+        lines
+            .iter()
+            .any(|l| l.contains("qodercli") && l.contains("not found")),
         "the free chain lost its first leg without a word: {lines:?}"
     );
 

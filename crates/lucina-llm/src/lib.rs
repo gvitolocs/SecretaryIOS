@@ -38,7 +38,7 @@ pub use fallback::{should_fallback, FallbackModel, FallbackSnapshot, PAYMENT_COO
 pub use qoder::{
     free_qoder_model, free_qoder_model_on, listed_free_models, paid_qoder_model, qoder_lane_refused,
     turn_tier, with_turn_tier, QoderConfig, QoderFree, Tier, TurnTier, DEFAULT_HARD_TIMEOUT,
-    QODER_DEFAULT_MODEL,
+    KNOWN_FREE_QODER_MODELS, QODER_DEFAULT_MODEL,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com/v1";
@@ -641,6 +641,8 @@ pub struct DeepSeek {
     http: reqwest::Client,
     key_cache: Mutex<KeyCache>,
     pub usage: Arc<UsageTotals>,
+    /// Whether a call may go out with no credential. See [`DeepSeek::key_optional`].
+    key_optional: bool,
 }
 
 impl std::fmt::Debug for DeepSeek {
@@ -708,7 +710,19 @@ impl DeepSeek {
                 checked: None,
             }),
             usage: Arc::new(UsageTotals::default()),
+            key_optional: false,
         })
+    }
+
+    /// This address is asked whether or not a key is configured: the call goes out with no credential, and
+    /// whatever the endpoint says is the answer. A model on the owner's own machine usually takes none —
+    /// `llama-server` and `ollama` answer without one — so whether it is there is something only asking it can
+    /// tell, and a key file cannot stand in for the question (`notebooks.rs`, TC-C038, finding 1). Every
+    /// client built for a provider that does hold a key keeps [`LlmError::NoKey`], which is what the free
+    /// chain's legs and `/health` read.
+    pub fn key_optional(mut self) -> Self {
+        self.key_optional = true;
+        self
     }
 
     pub fn config(&self) -> &DeepSeekConfig {
@@ -778,16 +792,19 @@ impl DeepSeek {
         model: &str,
         stream: bool,
     ) -> Result<reqwest::Response, (LlmError, Option<Duration>)> {
-        let key = self.api_key().ok_or((LlmError::NoKey, None))?;
+        let key = match (self.api_key(), self.key_optional) {
+            (Some(k), _) => Some(k),
+            (None, true) => None,
+            (None, false) => return Err((LlmError::NoKey, None)),
+        };
         let url = format!(
             "{}/chat/completions",
             self.cfg.base_url.trim_end_matches('/')
         );
-        let mut builder = self
-            .http
-            .post(url)
-            .bearer_auth(key)
-            .json(&self.body(req, model, stream));
+        let mut builder = self.http.post(url).json(&self.body(req, model, stream));
+        if let Some(key) = key {
+            builder = builder.bearer_auth(key);
+        }
         if !stream {
             builder = builder.timeout(self.cfg.timeout);
         }

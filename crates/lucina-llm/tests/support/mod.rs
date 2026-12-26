@@ -164,3 +164,20 @@ pub async fn with_log_lines<F: std::future::Future>(f: F) -> (F::Output, Vec<Str
     let (out, found) = captured(f).await;
     (out, found.lines)
 }
+
+/// The agents daemon's own helper for writing a fake command-line tool, included by path rather than
+/// copied — the same way `lucina-agentd`'s integration tests reach it
+/// (`crates/lucina-agentd/tests/devices.rs:40`).
+///
+/// This is the method the lead's round-4 decision asks for everywhere a test writes one. A `write` plus a
+/// `chmod` leaves a window in which the name exists but is not yet executable, and a test that spawns in it
+/// sees `ETXTBSY` (`/bin/sh: bad interpreter: Text file busy`): `TC-C038-FIX3-BRIEF.md` measured one red run
+/// of `the_tier_lands_on_the_turn_and_not_on_the_chain` in eight on the host, and the helper exists because
+/// that race was measured rather than imagined — 110 busy results in 1500 rounds for `fs::write` +
+/// `set_permissions`, 0 for this. Every fake tool in these tests comes through it now.
+#[allow(dead_code)]
+#[path = "../../../lucina-agentd/src/testutil.rs"]
+mod agentd;
+
+#[allow(dead_code)]
+pub use agentd::write_exec;
