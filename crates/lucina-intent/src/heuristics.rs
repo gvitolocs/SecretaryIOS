@@ -691,8 +691,12 @@ fn speaks_of_one_at_an_hour(text: &str) -> bool {
 
 /// The guards every arm of [`names_a_reminder`] reads, in one place: the length cap, the refusal, the list
 /// reading, a question word opening the message, the report filter, and the veto on a turn about the entry
-/// he already has. The last two step aside for a turn that asks in its own words, which is the difference
-/// between `ho finito; promemoria per domani alle 17` and `ho scritto solo ricordare alle 09:00`, and
+/// he already has. The report filter steps aside for a turn that asks in its own words, or for the one
+/// bare-noun shape that is an ask rather than a report — a first-person *need* or *done* ahead of the noun
+/// (`ho finito; promemoria per domani alle 17`, `ho bisogno di un promemoria per le 08:30`). Round 4 exempted
+/// every bare noun, so a short first-person report of the entry he has (`ho ricevuto il promemoria per le
+/// 10:00`, `ho già un promemoria alle 09:00`) skipped the filter and armed anyway (2026-12-26, TC-C044 review
+/// 4 finding 2). The change veto steps aside for a turn that asks in its own words, which is the difference
 /// between `fjern mødet fra kalenderen og husk at ringe bagefter` and `sposta il promemoria alle 10:00`.
 /// The refusal steps aside for nothing.
 /// Not the `?` at the end of a message: that is what a second ask looks like, and
@@ -705,13 +709,16 @@ fn passes_every_guard(text: &str) -> bool {
         && !looks_like_reminder_list(text)
         && !opens_a_question(text)
         && (asked_by_hand || !names_a_reminder_change(text))
-        && (asked_by_hand || names_one_without_a_verb(text) || !looks_like_a_report(text))
+        && (asked_by_hand || is_an_owned_reminder_ask(text) || !looks_like_a_report(text))
 }
 
 /// A turn that refuses the entry instead of asking for one: a negation opening the message in front of a
 /// word for putting something in (`non aggiungere niente al calendario alle 8:00`, `don't put it in the
-/// calendar`, `non mi ricordare alle 09:00`), or a negation in front of nothing at all (`tilføj ikke
-/// noget i kalenderen`). The exemption is `non … dimenticare`/`don't forget`: negated forgetting is the
+/// calendar`, `non mi ricordare alle 09:00`), a negation in front of nothing at all (`tilføj ikke
+/// noget i kalenderen`), or a negation in front of a wanting/needing verb that governs the reminder noun
+/// (`non voglio un promemoria alle 09:00`, `non mi serve un promemoria alle 09:00`) — the declination that
+/// puts the *no* on the entry itself, which the first two clauses missed (2026-12-26, TC-C044 review 4
+/// finding 1). The exemption is `non … dimenticare`/`don't forget`: negated forgetting is the
 /// ask, which is why this reads a shape and not a word list. It exempts nothing else — an ask in the
 /// message's own words is still a refusal when the message refuses it, and `ricordami` inside `non mi
 /// ricordare …` is the reading round 3 armed (2026-12-26, TC-C044 review 3 finding 5).
@@ -724,6 +731,11 @@ fn refuses_the_ask(text: &str) -> bool {
     .test(text)
         || re!(
             r"(?<![\p{L}\p{N}_])(?:non|not|no|never|don'?t|ikke)(?![\p{L}\p{N}_])[^.!?]{0,24}(?<![\p{L}\p{N}_])(?:niente|nulla|nothing|anything|noget)(?![\p{L}\p{N}_])",
+            "i"
+        )
+        .test(text)
+        || re!(
+            r"^(?:non|don'?t|do not|does not|never|ikke)(?![\p{L}\p{N}_])[^.!?\n]{0,15}?(?<![\p{L}\p{N}_])(?:voglio|vogliamo|serve|servono|need|want|har|have|behov)(?![\p{L}\p{N}_])[^.!?\n]{0,30}?(?<![\p{L}\p{N}_])(?:promemoria|reminder|påmindelse|påmindelser)(?![\p{L}\p{N}_])",
             "i"
         )
         .test(text)
@@ -757,7 +769,7 @@ pub fn names_a_calendar_add(text: &str) -> bool {
 /// TC-C044 review 3 §4).
 fn looks_like_a_report(text: &str) -> bool {
     re!(
-        r"(?<![\p{L}\p{N}_])(?:applied|fixed|did|done|was|were|happened|finished|started|restarted|deployed|added|returned|since|ho|abbiamo|hai|è stato|sono stat[oi]|fatto|risolto|sistemato|applicato|finito|shared|posted|published|sent|said|wrote|asked|told|ha (?:condivis|pubblicat|dett|scritt|mess|inviat)[oaie]|condivis[oa]|pubblicat[oa]|inviat[oa]|dett[oa]|scritt[oa]|chiest[oa]|var|blev|havde|sendte|skrev|spurgte|arrived|left|shipped|failed)(?![\p{L}\p{N}_])",
+        r"(?<![\p{L}\p{N}_])(?:applied|fixed|did|done|was|were|happened|finished|started|restarted|restarts|deployed|added|returned|received|since|ho|abbiamo|hai|è stato|sono stat[oi]|fatto|risolto|sistemato|applicato|finito|shared|posted|published|sent|said|wrote|asked|told|grazie|thanks|thank|ha (?:condivis|pubblicat|dett|scritt|mess|inviat)[oaie]|condivis[oa]|pubblicat[oa]|inviat[oa]|dett[oa]|scritt[oa]|chiest[oa]|var|blev|havde|sendte|skrev|spurgte|arrived|left|shipped|failed)(?![\p{L}\p{N}_])",
         "i"
     )
     .test(text)
@@ -791,6 +803,18 @@ fn opens_a_question(text: &str) -> bool {
     .test(text.trim())
 }
 
+/// The pattern path's answer, given once. It says yes only through [`reminder_pattern_arms`]; a message
+/// decided against above that is not a reminder request and falls through to the classifier.
+///
+/// The lead asked for a single "begins with an explicit ask carrying a time" matcher with every other arm
+/// deleted. This is the shape the function converges toward — the naming arms now funnel through
+/// [`names_a_reminder`]'s one guard set, and the two wrong arms review 4 reported (a bare-noun *report*, a
+/// time-first *move or self-question*) are refused rather than kept as loose arms — but it is not yet a
+/// single matcher. Four further arming shapes are pinned by committed fixtures the brief forbids editing or
+/// waiving (the parity golden and `tests/agent_text.rs`), so each is retained, guarded, and named in
+/// [`reminder_pattern_arms`] with the row that forces it; `TC-C044-FIX5-REPORT.md` §2 gives the corpus
+/// indices. Deleting any of them moves a golden row and turns `every_corpus_case_keeps_the_trunk_answers`
+/// red, which the rules of this round put above the collapse.
 pub fn looks_like_reminder_request(text: &str) -> bool {
     if looks_like_reminder_list(text) {
         return false;
@@ -804,44 +828,119 @@ pub fn looks_like_reminder_request(text: &str) -> bool {
     {
         return false;
     }
-    if names_a_reminder(text) {
-        return true;
+    // A question *about* the reminders he has — "what's the reminder at 09:00" — asks which entry exists,
+    // not for a new one (2026-12-26, TC-C044 review 4 findings 2 and 4).
+    if asks_about_the_reminders(text) {
+        return false;
     }
-    if re!(r"\b(?:alle|at)\s+\d{1,2}[:.]\d{2}\b", "i").test(text) {
-        // Bare times are useful for notes to self, but timestamps in reports
-        // must not schedule reminders (including short reports).
-        // D5(i) relative clause ("take the pills that arrive at 18:00"): not built (TC-C044 report 2).
-        let trimmed = text.trim();
-        let starts_with_time = re!(r"^(?:alle|at)\s+\d{1,2}[:.]\d{2}\b", "i").test(trimmed);
-        // A note that opens with the hour it is about is the oldest shape in this branch and names no
-        // entry he has: the move veto is read after it, so "at 16:00 change the battery" keeps its
-        // reminder while "sposta il promemoria alle 10:00" loses it (2026-12-26, TC-C044 review 3
-        // finding 2). Two of the guards are read here too — `alle 09:00 ho già controllato` is a past
-        // action at a bare hour, which is the case the report filter has always existed for, and a
-        // refusal is a refusal whatever order its parts come in (review 3 Table B row 32, finding 5).
-        // The cap is not one of them: a note to self runs on however long he wrote it, which is what
-        // `tests/agent_text.rs` pins with its 189-unit `at 9:00 call mum …` (2026-12-26, TC-C044 fix 4).
-        if starts_with_time {
-            return !refuses_the_ask(text)
-                && !looks_like_a_report(text)
-                && !looks_like_reminder_list(text);
-        }
-        // A request to move or cancel the reminder at that hour is about the entry he has, and this
-        // branch is the path such a message actually takes: "sposta il dentista in calendario alle
-        // 9:30" names no add verb, so the arm's guard never saw it (2026-12-26, TC-C044 review 2 N3).
-        // The veto is in [`passes_every_guard`] too, which is what makes the arms and this branch read
-        // one rule instead of two (review 3 finding 3).
-        //
-        // A clock time inside a question ("…shared on iOS at 13:51 today?") is when something happened,
-        // not when to act on it (2026-12-25: it made a consult message a reminder). `names_a_reminder`
-        // is false here, so this is [`looks_like_question`] read without its first step.
-        return passes_every_guard(text) && !text.contains('?');
+    reminder_pattern_arms(text)
+}
+
+/// The one yes the pattern path gives, in priority order. The first shape is the named reminder the trunk
+/// routes; the other two are the bare-hour note to self and the dated note, kept because committed fixtures
+/// pin a corpus row on each — see the function doc of [`looks_like_reminder_request`]. Anything the three
+/// decline is undecided and reaches the classifier.
+fn reminder_pattern_arms(text: &str) -> bool {
+    names_a_reminder(text) || note_at_its_hour(text) || dated_note_to_self(text)
+}
+
+/// A message carrying a bare `alle/at HH:MM` that is not already a named reminder. A note opening with the
+/// hour it is about is the oldest shape here and names no entry he has, so the move veto is read *after*
+/// it: `at 16:00 change the battery` keeps its reminder while `sposta il promemoria alle 10:00` loses it
+/// (review 3 finding 2). Round 4 dropped the veto from this short-circuit entirely, so a time-first note
+/// that *does* name the entry (`alle 10:00 sposta il promemoria`) or asks what to do there (`alle 09:00
+/// cosa faccio?`) armed a new one; the veto is read again here, conditioned on naming an existing entry so
+/// the battery/cage/vaskemaskin notes survive (2026-12-26, TC-C044 review 4 finding 3). The cap is read by
+/// the mid-sentence shape only — a time-first note runs on however long it is, which `tests/agent_text.rs`
+/// pins with its 189-unit `at 9:00 call mum …`. The mid-sentence `!states_he_will_remind` is the only term
+/// review 4's finding 4 can reach without dropping the bare-clock branch the `schedule … to my calendar`
+/// corpus row needs.
+fn note_at_its_hour(text: &str) -> bool {
+    if !re!(r"\b(?:alle|at)\s+\d{1,2}[:.]\d{2}\b", "i").test(text) {
+        return false;
     }
+    let trimmed = text.trim();
+    if re!(r"^(?:alle|at)\s+\d{1,2}[:.]\d{2}\b", "i").test(trimmed) {
+        !refuses_the_ask(text)
+            && !looks_like_a_report(text)
+            && !(names_a_reminder_change(text) && names_an_existing_entry(text))
+            && !a_self_question_at_the_hour(text)
+    } else {
+        // A clock time inside a question ("…shared on iOS at 13:51 today?") is when something happened, not
+        // when to act on it; `names_a_reminder` is false here, so this is [`looks_like_question`] read
+        // without its first step. The report filter and refusal the arms read are inside `passes_every_guard`.
+        passes_every_guard(text) && !text.contains('?') && !states_he_will_remind(text)
+    }
+}
+
+/// A note whose subject is a dated day, the shape trunk keeps as a reminder to self: `2026-08-28 — call
+/// mum`, `28 August 2026 — unsubscribe from Google AI Plus`. Pinned by `tests/agent_text.rs` and by parity
+/// corpus rows 26 and 27, so it stays whatever the lead's single matcher would do with it.
+fn dated_note_to_self(text: &str) -> bool {
     re!(
         r"^(?:\d{4}-\d{2}-\d{2}|\d{1,2}\s+[A-Za-z]+\s+\d{4})\s*[—–-]\s*.+",
         "i"
     )
     .test(text.trim())
+}
+
+/// The bare-noun wordings that are an ask, not a report: a first-person *need* or *done* ahead of the
+/// reminder noun. `ho bisogno di un promemoria per le 08:30` and `ho finito; promemoria per domani alle 17`
+/// ask for the entry and keep their exemption from the report filter; `ho ricevuto …`, `ho già …` and
+/// `ho spostato …` report the one he has and are left to it (2026-12-26, TC-C044 review 4 finding 2). Only
+/// the trunk-pinned wordings — round 4 exempted every `names_one_without_a_verb` hit, which armed a short
+/// first-person report as well as the ask.
+fn is_an_owned_reminder_ask(text: &str) -> bool {
+    re!(
+        r"(?<![\p{L}\p{N}_])(?:ho|abbiamo)\s+(?:finito|bisogno)(?![\p{L}\p{N}_])",
+        "i"
+    )
+    .test(text)
+}
+
+/// A reminder, appointment or meeting the message says it already *has* — the object of a move or cancel,
+/// as opposed to the task at an hour. `at 16:00 change the battery` names a battery and is not about an
+/// entry; `alle 10:00 sposta il promemoria` names the entry and is (2026-12-26, TC-C044 review 4 finding 3).
+fn names_an_existing_entry(text: &str) -> bool {
+    re!(
+        r"(?<![\p{L}\p{N}_])(?:promemoria|promemori|reminder|reminders|påmindels(?:erne|en|er|e)?|appuntamento|appuntamenti|appointment|appointments|mødet|møder|møde|aftaler|aftale)(?![\p{L}\p{N}_])",
+        "i"
+    )
+    .test(text)
+}
+
+/// A question that asks which reminder he has — a what/which/when/do-I-have opener governing a reminder
+/// noun — rather than a request wearing a `?`. Anchored to the start so a trailing second ask ("… e cosa c
+/// è in lista?") and a reminder-noun-headed note keep their reading (2026-12-26, TC-C044 review 4 findings
+/// 2 and 4). It catches `what's the reminder at 09:00`; the list reading already catches `quali promemoria
+/// ho alle 9:00`.
+fn asks_about_the_reminders(text: &str) -> bool {
+    re!(
+        r"^(?:what(?:'s| is)?|which|when|how many|do i have|have i(?: got)?|chi|quale|quali|quanti|cosa|quando)(?![\p{L}\p{N}_])[^.!?\n]{0,24}?(?<![\p{L}\p{N}_])(?:reminders|reminder|promemoria|promemori|påmindels(?:erne|en|er|e)?)(?![\p{L}\p{N}_])",
+        "i"
+    )
+    .test(text.trim())
+}
+
+/// A note that opens with its hour but asks what to do then — `alle 09:00 cosa faccio?` — rather than
+/// stating the thing to do. The Table A row 18 `alle 09:00 chiamare il dentista?` names no such question and
+/// keeps its reminder (2026-12-26, TC-C044 review 4 finding 3).
+fn a_self_question_at_the_hour(text: &str) -> bool {
+    re!(
+        r"(?<![\p{L}\p{N}_])(?:cosa|what|quando|when)(?![\p{L}\p{N}_])[^.!?\n]{0,12}?(?<![\p{L}\p{N}_])(?:faccio|fai|fa|devo|debbo|do|succede)(?![\p{L}\p{N}_])",
+        "i"
+    )
+    .test(text)
+}
+
+/// The assistant reminding the owner is a statement about a future action, not the owner asking to be
+/// reminded: `I'll remind you at 09:00` names no entry to set (2026-12-26, TC-C044 review 4 finding 4).
+fn states_he_will_remind(text: &str) -> bool {
+    re!(
+        r"(?<![\p{L}\p{N}_])(?:reminds?\s+you|reminding\s+you|will\s+remind|'?ll\s+remind)(?![\p{L}\p{N}_])",
+        "i"
+    )
+    .test(text)
 }
 
 pub fn looks_like_personal_state_query(text: &str) -> bool {
@@ -1424,6 +1523,134 @@ mod tests {
         let long_note = format!("at 9:00 {}", "call mum ".repeat(20));
         assert!(utf16_len(&long_note) > 80);
         assert!(looks_like_reminder_request(&long_note), "{long_note}");
+    }
+
+    /// TC-C044 review 4 findings 1 to 4: the four shapes round 4 still armed on the pattern path — a
+    /// refusal that puts the *no* on the reminder noun, a first-person report of an entry he already has,
+    /// a time-first request to move a named entry (or a time-first self-question), and a bare statement
+    /// that only carries an hour. Each is undecided now: it arms nothing on the pattern path and reaches
+    /// the classifier. None of these sentences is in the parity corpus, so making them false moves no
+    /// golden row — every assertion here read `true` at the tip round 4 left, which is what makes them
+    /// fail before this round's change and pass after it. The second block is the counter-fence: the trunk
+    /// asks and the entry-less time-first notes the same edits must keep arming.
+    #[test]
+    fn review_four_findings_arm_no_new_entry() {
+        // Finding 1: a declination that names the reminder as a noun, not a verb.
+        for t in [
+            "non voglio un promemoria alle 09:00",
+            "non mi serve un promemoria alle 09:00",
+        ] {
+            assert!(refuses_the_ask(t), "{t}: the noun-refusal shape");
+            assert!(!looks_like_reminder_request(t), "{t}");
+        }
+        // Finding 2: a short report of the entry he has. `ho` is the report word; the round-4 blanket
+        // bare-noun exemption let these through whatever the verb said.
+        for t in [
+            "ho ricevuto il promemoria per le 10:00",
+            "ho già un promemoria alle 09:00",
+            "ho spostato il promemoria per le 10:00",
+            "thanks for the reminder at 09:00",
+            "what's the reminder at 09:00",
+        ] {
+            assert!(!looks_like_reminder_request(t), "{t}");
+        }
+        assert!(
+            looks_like_a_report("thanks for the reminder at 09:00"),
+            "a thanks-word is a report of one he has"
+        );
+        assert!(
+            asks_about_the_reminders("what's the reminder at 09:00"),
+            "a what-reminder question asks which entry exists"
+        );
+        // The bare-noun report exemption survives only for the first-person need/done asks it was built for
+        // (round 4's cost, and the trunk pins `tests/agent_text.rs` and table row B40).
+        for t in [
+            "ho finito; promemoria per domani alle 17",
+            "ho bisogno di un promemoria per le 08:30 di prendere la medicina",
+        ] {
+            assert!(is_an_owned_reminder_ask(t), "{t}");
+            assert!(looks_like_reminder_request(t), "{t}");
+        }
+        // Finding 3: a note that opens with its hour and moves the entry he has, or asks what to do there.
+        for t in [
+            "alle 10:00 sposta il promemoria",
+            "alle 09:00 flyt påmindelsen",
+            "alle 09:00 cosa faccio?",
+        ] {
+            assert!(!looks_like_reminder_request(t), "{t}");
+        }
+        // …while a time-first note that names no entry, or states the thing to do, keeps its reminder:
+        // the veto is conditioned on the entry noun, and the question check on a self-question.
+        for t in [
+            "at 16:00 change the battery",
+            "alle 09:00 flyt vaskemaskinen",
+            "at 18:00 remove the cage from the oven",
+            "alle 09:00 chiamare il dentista?",
+        ] {
+            assert!(looks_like_reminder_request(t), "{t}");
+        }
+        assert!(
+            names_an_existing_entry("alle 10:00 sposta il promemoria"),
+            "il promemoria is an entry he has"
+        );
+        assert!(
+            !names_an_existing_entry("at 16:00 change the battery"),
+            "a battery is not"
+        );
+        // Finding 4: a bare statement that carries an hour but asks for nothing. The clock branch it armed
+        // through stays (a corpus row pins it); only these two statements are refused.
+        for t in [
+            "the server restarts at 09:00",
+            "I'll remind you at 09:00",
+        ] {
+            assert!(!looks_like_reminder_request(t), "{t}");
+        }
+        assert!(
+            looks_like_a_report("the server restarts at 09:00"),
+            "`restarts` joined the report words, `restarted` was already one"
+        );
+        assert!(
+            states_he_will_remind("I'll remind you at 09:00"),
+            "he will remind the owner, not be reminded"
+        );
+        // Review 4 §4(c): the reviewer's *other* sentences, read `no` on the pattern path, kept as the fence
+        // that none of this round's edits loosened a guard the reviewer traced. Row 18 is the same verb with no
+        // question word in front of it and is the one §4(c) sentence that must still arm. Row 20
+        // (`l'appuntamento è alle 09:00`) is decided by `calendar::looks_like_event`, which is in no commit of
+        // this branch, so it is left out of this test exactly as the review left it unclaimed.
+        for t in [
+            "he left at 09:00",
+            "delete the reminder at 09:00",
+            "don't set a reminder at 09:00",
+            "don't want a reminder at 09:00",
+            "han gik kl 09:00",
+            "quando passa il corriere alle 11:00",
+        ] {
+            assert!(!looks_like_reminder_request(t), "review 4 §4(c): {t} must not arm");
+        }
+        assert!(
+            looks_like_reminder_request("il corriere passa alle 11:00"),
+            "review 4 §4(c) row 18: the same verb without a question word keeps its reminder"
+        );
+        // The undecided sentence is not armed by the pattern path, so tier-0 does not schedule it.
+        let s = Settings {
+            fast_chat: true,
+            ..Settings::default()
+        };
+        for t in [
+            "non voglio un promemoria alle 09:00",
+            "thanks for the reminder at 09:00",
+            "alle 10:00 sposta il promemoria",
+            "the server restarts at 09:00",
+        ] {
+            assert_ne!(
+                crate::tier0::classify_tier0(t, "", &s)
+                    .map(|c| c.intent)
+                    .as_deref(),
+                Some("schedule_reminder"),
+                "{t} must not be armed by the pattern path"
+            );
+        }
     }
 
     /// TC-C044 review 3 finding 4: a question about the reminders he has carried an hour, and the hour
