@@ -994,13 +994,20 @@ pub fn dir_size_bytes(dir: &Path) -> Result<u64, ()> {
     Ok(total)
 }
 
-/// A job directory that sits on a path the locked fence **mounts over** — its own sized
-/// tmpfs at `/tmp`, the sized tmpfs at `/dev/shm`, the host's runtime directory at `/run`.
-/// Bound at the same path inside, such a directory would be covered by the tmpfs (or cover
-/// it), so the run's writes would land on a host tree the disk meter never walks and the
-/// `--size` cap never bounds (finding 4). Compared component-wise, so `/tmpx` is fine.
+/// A job directory that sits on a path the locked fence **mounts over**: its own sized
+/// tmpfs at `/tmp`, and the run's fresh device view at `/dev` (which carries the sized
+/// tmpfs at `/dev/shm`). Bound at the same path inside, such a directory would be covered
+/// by the tmpfs (or cover it), so the run's writes would land on a tree the disk meter
+/// never walks and the `--size` cap never bounds (finding 4). Compared component-wise, so
+/// `/tmpx` is fine.
+///
+/// `/run` is deliberately **not** here: a locked run has no `/run` at all —
+/// [`pilot_bwrap_args`] binds no runtime directory and mounts no tmpfs there, unlike the
+/// `Bwrap` kind, which tmpfses `/run/user` — so a job directory under the owner's runtime
+/// tree is bound at its own path, walked and capped like any other, and refusing it here
+/// would blame a mount the builder never makes (finding N6).
 fn fence_occupied_dir(p: &Path) -> Option<&'static str> {
-    ["/tmp", "/dev/shm", "/run"]
+    ["/tmp", "/dev"]
         .into_iter()
         .find(|special| p.starts_with(special))
 }
@@ -1271,9 +1278,9 @@ pub async fn run_with_caps(
             // refusal does not depend on this host having a user manager to reach.
             if let Some(special) = fence_occupied_dir(writable) {
                 return Err(format!(
-                    "the locked run's job directory {} is under {special}, which the fence \
-                     fills with its own sized tmpfs: refusing to start a run whose only \
-                     writable place the fence itself mounts over",
+                    "the locked run's job directory {} is under {special}, which the fence covers \
+                     with a tmpfs of its own: refusing to start a run whose writable place the \
+                     fence itself mounts over",
                     writable.display()
                 ));
             }
@@ -1307,9 +1314,9 @@ pub async fn run_with_caps(
                 .map_err(|e| format!("the locked run's job directory: {e}"))?;
             if let Some(special) = fence_occupied_dir(&job_dir) {
                 return Err(format!(
-                    "the locked run's job directory {} resolves under {special}, which the \
-                     fence fills with its own sized tmpfs: refusing to start a run whose only \
-                     writable place the fence itself mounts over",
+                    "the locked run's job directory {} resolves under {special}, which the fence \
+                     covers with a tmpfs of its own: refusing to start a run whose writable place \
+                     the fence itself mounts over",
                     job_dir.display()
                 ));
             }
@@ -2427,17 +2434,40 @@ mod tests {
     /// Finding 4: a job directory the fence would mount over is refused **before anything
     /// starts**, with a reason that names the fence path. The paths are ones that do not exist:
     /// the refusal must not need to touch them, and a test must not write on the host's `/tmp`.
+    /// Finding N6: only paths the builder really covers are in the refused set. `/run` is not one
+    /// of them — a locked run has no `/run`, so the reviewer's
+    /// `sandbox_root = "/run/user/1000/lucina-delegate"` is an ordinary, measured, capped job
+    /// directory and must not be refused with a sentence about a tmpfs the fence never mounts.
+    ///
+    /// The predicate is asserted on every lane; the product's refusal only where nothing more
+    /// fundamental answers first here (finding N4 put the fence pieces and the user manager ahead
+    /// of it), which a host told to prove the fence must reach.
     #[tokio::test]
     async fn a_job_directory_the_fence_mounts_over_is_refused() {
         let t = tempfile::tempdir().unwrap();
+        if fence_required() {
+            assert!(
+                fence_gates_clear(),
+                "LUCINA_REQUIRE_FENCE=1, but a gate ahead of the job-directory check refuses \
+                 this host, so its refusal message is never reached"
+            );
+        }
         for (special, refused) in [
             ("/tmp/lucina-no-job", true),
+            // The device view `--dev` puts at `/dev`, and the sized `/dev/shm` inside it.
+            ("/dev/lucina-no-job", true),
             ("/dev/shm/lucina-no-job", true),
-            ("/run/lucina-no-job", true),
+            // Not a path the locked fence mounts over: it is bound, walked and capped as-is.
+            ("/run/user/1000/lucina-delegate/job-1", false),
             // A name that merely starts like one of them is an ordinary directory: the run's
             // own, which must not be refused.
             ("/tmpx/lucina-job", false),
         ] {
+            assert_eq!(
+                fence_occupied_dir(Path::new(special)).is_some(),
+                refused,
+                "the fence mounts over {special} in the builder's own argv, or does not"
+            );
             let e = run_with_caps(
                 Isolation::Locked,
                 Path::new("/bin/true"),
@@ -2452,14 +2482,19 @@ mod tests {
             )
             .await
             .unwrap_err();
+            if !fence_gates_clear() {
+                // A more fundamental gate on this host answered first; the predicate above is
+                // the oracle here, and the refusal below is the lead's host's.
+                continue;
+            }
             if refused {
                 assert!(
-                    e.contains(special) && e.contains("tmpfs"),
+                    e.contains(special) && e.contains("the fence covers"),
                     "the refusal does not name the fence path {special}: {e}"
                 );
             } else {
                 assert!(
-                    !e.contains("the fence fills"),
+                    !e.contains("the fence covers"),
                     "an ordinary path was refused as a fence path: {e}"
                 );
             }
@@ -3136,6 +3171,15 @@ mod tests {
     /// skipping). The lead sets this on a host that can actually run the fence.
     fn fence_required() -> bool {
         std::env::var("LUCINA_REQUIRE_FENCE").as_deref() == Ok("1")
+    }
+
+    /// Whether this host has everything the locked arm asks for *before* it looks at the job
+    /// directory's path: the fence's pieces and a user manager to hold the scope. Only when this
+    /// is true does a job-directory refusal reach the test that asserts its wording (finding N4:
+    /// the fundamental gates are answered first, so a lane with neither sees their message).
+    fn fence_gates_clear() -> bool {
+        pilot_fence_pieces(&std::env::var("PATH").unwrap_or_default(), GIT_PINNED_PATH).is_empty()
+            && pilot_scope_available()
     }
 
     /// Why the live bubblewrap fence cannot run here, or `None` when it can. Probes the
