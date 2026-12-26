@@ -15,7 +15,9 @@
 //!   TC-C043): `prepare_pinned` clones one full commit over `https` from a public host
 //!   into `<job>/repo` and leaves no remote behind. This fence is **built for the run**
 //!   rather than the host's tree with pieces hidden: no `/` is bound at all, only the
-//!   read-only system directories, their recreated `/usr` symlinks and a closed
+//!   read-only system directories, the classic `/bin`, `/lib`, `/lib64`, `/sbin` carried
+//!   over as the host has them (a merged-`/usr` symlink recreated, a real directory bound
+//!   read-only) and a closed
 //!   configuration allowlist (the three lists in [`pilot_bwrap_args`]), the run's own
 //!   `/proc` and a read-only `/dev` that keeps only its device nodes, and four bounded
 //!   writable places with the root remounted read-only behind them: the job directory
@@ -658,9 +660,12 @@ fn home() -> PathBuf {
 /// `/mnt`, `/media`, `/opt`, `/srv`, `/sys` or `/run`. Named in ONE place.
 pub const PILOT_SYSTEM_RO: &[&str] = &["/usr"];
 
-/// The classic directories that are symlinks onto the merged `/usr` (relative target,
-/// absolute link), recreated in the run's own root so a hard-coded `/bin/sh` or `/lib`
-/// path still resolves. A symlink is created, never bound, so no host file is read.
+/// The classic top-level directories a locked run needs by name, with the merged-`/usr` target each
+/// one has on this kind of host (relative target, absolute link), so a hard-coded `/bin/sh` or
+/// `/lib` path still resolves. What the fence *does* with a name depends on what the host has there
+/// — see [`HostClassicDir`] and [`pilot_classic_dir_args`]: the symlink is recreated where the host
+/// has a symlink, the directory is bound read-only where the host has a real directory, and neither
+/// where the host has nothing. The names are pinned; the treatment follows the host.
 pub const PILOT_SYSTEM_SYMLINKS: &[(&str, &str)] = &[
     ("usr/lib", "/lib"),
     ("usr/lib64", "/lib64"),
@@ -710,7 +715,8 @@ pub fn bwrap_args(workdir: &Path, writable: &Path, mounts: &Mounts) -> Vec<Strin
 /// for the run**, not the host's with pieces hidden. In order it gets — the private
 /// namespaces (`--unshare-{user,ipc,pid,uts,cgroup,net}`, `--cap-drop ALL`,
 /// `--disable-userns`), the read-only system tree [`PILOT_SYSTEM_RO`] with the
-/// merged-`/usr` symlinks [`PILOT_SYSTEM_SYMLINKS`] recreated in its own root, a fresh
+/// classic directories [`PILOT_SYSTEM_SYMLINKS`] carried over as the host has them (see
+/// [`HostClassicDir`]), a fresh
 /// `/proc` and a fresh `/dev`, the closed configuration allowlist [`PILOT_ETC_RO`] (and nothing
 /// else in `/etc`), one fresh **size-capped** empty `/tmp`, and its own job directory as
 /// `HOME`. The run's root is then remounted read-only, so the writable set is **four places
@@ -753,16 +759,22 @@ pub fn pilot_bwrap_args(
         "--cap-drop".into(),
         "ALL".into(),
     ];
-    // The read-only system tree (only what a program needs to run a build or test), then
-    // the merged-`/usr` symlinks recreated in the run's own root — created, never bound,
-    // so no host file behind a classic path (`/bin`, `/lib`) is read.
+    // The read-only system tree (only what a program needs to run a build or test), then the
+    // classic top-level directories **as the host has them** (finding N2): where `/bin` is one of
+    // the merged-`/usr` symlinks it is recreated, so a hard-coded `/bin/sh` resolves into the tree
+    // that is already bound, and where it is a real directory it is bound read-only, because
+    // nothing else in the run reaches it. A name the host does not have is not created.
     for d in PILOT_SYSTEM_RO {
         if real(Path::new(d)).is_some_and(|p| p.is_dir()) {
             a.extend(["--ro-bind".into(), (*d).into(), (*d).into()]);
         }
     }
     for (target, link) in PILOT_SYSTEM_SYMLINKS {
-        a.extend(["--symlink".into(), (*target).into(), (*link).into()]);
+        a.extend(pilot_classic_dir_args(
+            target,
+            link,
+            &host_classic_dir(target, link),
+        ));
     }
     // Fresh process and device views of the run's own.
     a.extend([
@@ -927,11 +939,13 @@ fn bwrap_args_trunk(workdir: &Path, writable: &Path, mounts: &Mounts) -> Vec<Str
 /// process-count and CPU bounds are **not**
 /// here — they are cgroup limits enforced on the run as a group by the transient
 /// systemd scope in [`pilot_scope_args`], because an rlimit is per-process and a
-/// fork bomb escapes it (findings 5/6). The prefix ends in `--`, so the caller
-/// appends the program and its args.
-pub fn pilot_rlimit_args(caps: &PilotCaps) -> Vec<String> {
+/// fork bomb escapes it (findings 5/6). `prlimit` is the absolute path [`PilotTools::resolve`]
+/// found, which is a path the run can reach from inside the fence: a bare name here would be
+/// searched on the fence's `PATH` and found, or not, by whatever the host has in `/bin` (finding
+/// N2). The prefix ends in `--`, so the caller appends the program and its args.
+pub fn pilot_rlimit_args(prlimit: &Path, caps: &PilotCaps) -> Vec<String> {
     vec![
-        "prlimit".into(),
+        prlimit.to_string_lossy().into_owned(),
         format!("--fsize={}", caps.fsize_bytes()),
         "--".into(),
     ]
@@ -946,10 +960,17 @@ pub fn pilot_rlimit_args(caps: &PilotCaps) -> Vec<String> {
 /// so it can be stopped through the user manager, and `run_time` becomes the scope's own
 /// `RuntimeMaxSec` so the run cannot outlive its job even if the delegate dies before it
 /// can stop the scope (finding 3). The prefix ends in `--`, so the caller appends the
-/// sandbox command.
-pub fn pilot_scope_args(unit: &str, run_time: Duration, caps: &PilotCaps) -> Vec<String> {
+/// sandbox command, and its first element is `systemd_run`: the **absolute path** the delegate execs,
+/// resolved once by [`PilotTools::resolve`]. The delegate clears the launcher's environment, so a bare
+/// name would be looked up in no `PATH` at all (finding N2).
+pub fn pilot_scope_args(
+    systemd_run: &Path,
+    unit: &str,
+    run_time: Duration,
+    caps: &PilotCaps,
+) -> Vec<String> {
     vec![
-        "systemd-run".into(),
+        systemd_run.to_string_lossy().into_owned(),
         "--user".into(),
         "--scope".into(),
         format!("--unit={unit}"),
@@ -1062,16 +1083,30 @@ pub fn scope_run_time(deadline: Duration) -> Duration {
     deadline.saturating_add(SCOPE_TIME_MARGIN)
 }
 
-/// Whether `name` is an executable file in some directory of `path` (a `PATH`-shaped string).
-/// Checked as a file with an execute bit, not by running something: the answer must not depend
-/// on the tool working, only on it being there to build the fence from (finding 8).
-fn resolves_in_path(name: &str, path: &str) -> bool {
+/// Whether `name` is an executable file in some directory of `path` (a `PATH`-shaped string), and
+/// **which** file that is: the first directory that holds it, in order. Checked as a file with an
+/// execute bit, not by running something: the answer must not depend on the tool working, only on
+/// it being there to build the fence from (finding 8). A relative entry in `path` is not an answer,
+/// because the argv has to carry the absolute path the exec uses (finding N2).
+fn first_in_path(name: &str, path: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    std::env::split_paths(path).any(|d| {
-        std::fs::metadata(d.join(name))
-            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
+    std::env::split_paths(path).find_map(|d| {
+        if !d.is_absolute() {
+            return None;
+        }
+        let p = d.join(name);
+        std::fs::metadata(&p)
+            .ok()
+            .filter(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .map(|_| p)
     })
+}
+
+/// Whether `name` is an executable file somewhere in `path`. See [`first_in_path`]. The product asks
+/// for the file itself, so this is the tests' shorthand for "the check would find it".
+#[cfg(test)]
+fn resolves_in_path(name: &str, path: &str) -> bool {
+    first_in_path(name, path).is_some()
 }
 
 /// Does any directory of the read-only system tree [`PILOT_SYSTEM_RO`] exist? If none does, the
@@ -1083,32 +1118,155 @@ fn system_tree_present(dirs: &[&str]) -> bool {
         .any(|d| std::fs::metadata(d).is_ok_and(|m| m.is_dir()))
 }
 
-/// The pieces the locked argv assumes this host has, in the order a run needs them, as the names
-/// an operator can check: the launcher (`systemd-run`), the fence (`bwrap`), the tool that sets
-/// the per-file cap **inside** the fence (`prlimit`, found on the fence's own `PATH` because
-/// nothing else is visible there), and a program tree to bind. Empty means the argv a pilot runs
-/// can actually be built here (finding 8).
-fn pilot_fence_pieces(host_path: &str, fence_path: &str) -> Vec<&'static str> {
-    let mut missing = Vec::new();
-    for (name, path) in [
-        ("systemd-run", host_path),
-        ("bwrap", host_path),
-        ("prlimit", fence_path),
-    ] {
-        if !resolves_in_path(name, path) {
-            missing.push(name);
+/// What the host has where a merged-`/usr` layout keeps its classic directories, asked of one name
+/// against the target [`PILOT_SYSTEM_SYMLINKS`] pins for it. The fence has to know, because the two
+/// layouts differ: on the merged one `/bin` is a link to `usr/bin` and the run needs the **link** —
+/// the tree behind it is already bound read-only — while on a host where `/bin` is a real directory
+/// the run needs that **directory bound**, or the program the caller named as `/bin/sh` does not
+/// exist inside it at all (finding N2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostClassicDir {
+    /// A link to the pinned target: the run gets the same name, pointing into the tree it is given.
+    Symlink,
+    /// A real directory of its own, which has to be bound for the run to see it.
+    Dir,
+    /// Nothing the fence can hand over: no name there, or a link out of the system tree the run is
+    /// built from, which the run could follow to nothing.
+    Absent,
+}
+
+/// How the host's `/bin` (or `/lib`, `/lib64`, `/sbin`) looks, given the merged-`/usr` target that
+/// name is expected to have. `symlink_metadata`, so a link is seen as a link and not as whatever it
+/// points at, and the link text compared with `target`: `/bin -> usr/bin` is the name this fence
+/// holds, `/bin -> /opt/bin` is a path into a tree the run never gets, which is `Absent` rather than
+/// a link the run can follow (finding N2).
+pub fn host_classic_dir(target: &str, link: &str) -> HostClassicDir {
+    let p = Path::new(link);
+    match std::fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_symlink() => match std::fs::read_link(p) {
+            Ok(t) if t == Path::new(target) => HostClassicDir::Symlink,
+            _ => HostClassicDir::Absent,
+        },
+        Ok(m) if m.is_dir() => HostClassicDir::Dir,
+        _ => HostClassicDir::Absent,
+    }
+}
+
+/// The arguments that give the run one classic directory of the host, given what the host has there
+/// (see [`HostClassicDir`]). Public so the three answers are written out as literals in
+/// `tests/pilot_argv.rs`: the merged-`/usr` link `target` is recreated when the host's name is that
+/// link, the host's real directory is bound read-only when it has one, and a name the host does not
+/// have is not created.
+pub fn pilot_classic_dir_args(target: &str, link: &str, host: &HostClassicDir) -> Vec<String> {
+    match host {
+        HostClassicDir::Symlink => vec!["--symlink".into(), target.into(), link.into()],
+        HostClassicDir::Dir => vec!["--ro-bind".into(), link.into(), link.into()],
+        HostClassicDir::Absent => Vec::new(),
+    }
+}
+
+/// Is `p` a path the **run** can exec, not merely the delegate? The fence binds no `/`: only the
+/// trees of [`PILOT_SYSTEM_RO`] and the classic directories [`pilot_bwrap_args`] carries over are
+/// in it. A helper found on the host but outside those is a tool the run cannot reach, which is the
+/// same failure the check exists to prevent (finding N2).
+fn pilot_run_reaches(p: &Path) -> bool {
+    PILOT_SYSTEM_RO.iter().any(|d| p.starts_with(d))
+        || PILOT_SYSTEM_SYMLINKS.iter().any(|(target, link)| {
+            p.starts_with(link) && host_classic_dir(target, link) != HostClassicDir::Absent
+        })
+}
+
+/// The helpers a locked run execs, each by the **absolute path the exec really uses**: resolved once,
+/// here, and put in the argv as it was found. The delegate starts the scope with an emptied
+/// environment, so nothing in the chain has the agent's `PATH` to fall back on, and a bare name in
+/// the argv would be looked up on a search path that this exec never consults (finding N2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PilotTools {
+    /// The launcher, run by the delegate.
+    pub systemd_run: PathBuf,
+    /// The fence builder, run by the launcher inside the scope.
+    pub bwrap: PathBuf,
+    /// The per-file cap, run **inside** the fence, so it must also be reachable from within it.
+    pub prlimit: PathBuf,
+    /// The tool that ends a run from **outside** it (`systemctl --user stop <unit>`), which is the
+    /// only way to reach a process that `setsid`s out of its group (finding 3), so it is resolved by
+    /// the same rule as the rest (finding N2).
+    pub systemctl: PathBuf,
+}
+
+impl PilotTools {
+    /// Resolve the helpers. `launcher_path` is the `PATH` **the delegate's own exec searches** for
+    /// the tools that run outside the fence — it is the environment `Command::new` consults for a
+    /// bare name — and `fence_path` is the `PATH` the fence sets, which is the only search path the
+    /// tool inside it has. Each found file is put in the argv as an absolute path, so nothing is
+    /// resolved twice and the check cannot approve a place the exec would not look (finding N2).
+    /// `Err` names the pieces an operator can check, in the order a run needs them (finding 8).
+    pub fn resolve(launcher_path: &str, fence_path: &str) -> Result<Self, Vec<&'static str>> {
+        let systemd_run = first_in_path("systemd-run", launcher_path);
+        let bwrap = first_in_path("bwrap", launcher_path);
+        let systemctl = first_in_path("systemctl", launcher_path);
+        let prlimit = first_in_path("prlimit", fence_path).filter(|p| pilot_run_reaches(p));
+        let mut missing = Vec::new();
+        for (name, got) in [
+            ("systemd-run", &systemd_run),
+            ("bwrap", &bwrap),
+            ("prlimit", &prlimit),
+            ("systemctl", &systemctl),
+        ] {
+            if got.is_none() {
+                missing.push(name);
+            }
+        }
+        match (systemd_run, bwrap, prlimit, systemctl) {
+            (Some(systemd_run), Some(bwrap), Some(prlimit), Some(systemctl)) => Ok(Self {
+                systemd_run,
+                bwrap,
+                prlimit,
+                systemctl,
+            }),
+            _ => Err(missing),
         }
     }
-    if !system_tree_present(&PILOT_SYSTEM_RO) {
-        missing.push(PILOT_SYSTEM_RO[0]);
+
+    /// The tools, or **every** piece a locked run needs from this host: the four helpers and a
+    /// program tree to bind. `Ok` means the argument list can be built from paths the exec chain
+    /// itself holds (findings 8, N2).
+    pub fn check(launcher_path: &str, fence_path: &str) -> Result<Self, Vec<&'static str>> {
+        let tools = Self::resolve(launcher_path, fence_path);
+        if system_tree_present(&PILOT_SYSTEM_RO) {
+            tools
+        } else {
+            Err(match tools {
+                Ok(_) => vec![PILOT_SYSTEM_RO[0]],
+                Err(mut m) => {
+                    m.push(PILOT_SYSTEM_RO[0]);
+                    m
+                }
+            })
+        }
     }
-    missing
+}
+
+/// The pieces the locked argv assumes this host has, in the order a run needs them, as the names
+/// an operator can check: the launcher (`systemd-run`), the fence (`bwrap`), the tool that sets
+/// the per-file cap **inside** the fence (`prlimit`, reachable from within it, not merely from the
+/// delegate), the tool that ends a runaway scope from outside it (`systemctl`), and a program tree
+/// to bind. Empty means the argv a pilot runs can actually be built here (finding 8). The product
+/// reports the same list from [`PilotTools::check`] in the refusal it gives the caller.
+#[cfg(test)]
+fn pilot_fence_pieces(host_path: &str, fence_path: &str) -> Vec<&'static str> {
+    PilotTools::check(host_path, fence_path).err().unwrap_or_default()
 }
 
 /// The whole command line a locked pilot run executes, in order:
 ///
-/// `systemd-run --user --scope --unit=<unit> [-p MemoryMax=… -p TasksMax=… -p CPUQuota=… -p RuntimeMaxSec=…] --`
-/// `bwrap <pilot fence> -- prlimit --fsize=… -- <program> <args…>`
+/// `<systemd-run> --user --scope --unit=<unit> [-p MemoryMax=… -p TasksMax=… -p CPUQuota=… -p RuntimeMaxSec=…] --`
+/// `<bwrap> <pilot fence> -- <prlimit> --fsize=… -- <program> <args…>`
+///
+/// The three helpers come from `tools` and are **absolute paths**, because the exec chain that runs
+/// them has no search path of the agent's to consult: the delegate clears the launcher's environment,
+/// the launcher passes that cleared environment to the fence, and the fence's own `PATH` is the fixed
+/// one [`pilot_bwrap_args`] sets (finding N2).
 ///
 /// The group caps are the scope's, the network and the filesystem fence are bwrap's,
 /// the per-file cap is the rlimit, and the run's lifetime is the scope's own
@@ -1128,17 +1286,152 @@ pub fn pilot_command(
     unit: &str,
     deadline: Duration,
     caps: &PilotCaps,
+    tools: &PilotTools,
 ) -> Vec<String> {
     // The scope outlives the caller's own timer by [`SCOPE_TIME_MARGIN`], so the caller ends a
     // run it is watching and the scope only ends one it cannot reach (finding 2).
-    let mut a = pilot_scope_args(unit, scope_run_time(deadline), caps);
-    a.push("bwrap".into());
+    let mut a = pilot_scope_args(&tools.systemd_run, unit, scope_run_time(deadline), caps);
+    a.push(tools.bwrap.to_string_lossy().into_owned());
     a.extend(pilot_bwrap_args(workdir, writable, mounts, caps));
     a.push("--".into());
-    a.extend(pilot_rlimit_args(caps));
+    a.extend(pilot_rlimit_args(&tools.prlimit, caps));
     a.push(program.to_string_lossy().into_owned());
     a.extend(args.iter().cloned());
     a
+}
+
+/// The program the host-acceptance probe starts: a shell, by an absolute path the fence reaches,
+/// for the one trivial command. It is found by the same rule the run's own program is held to
+/// below — an absolute path inside a tree the fence mounts — so the probe asks whether *this*
+/// argument list runs here, not whether some other program would (finding N3).
+pub const PILOT_PROBE_PROGRAM: &str = "/bin/sh";
+
+/// The command the probe runs in it: exit successfully, write nothing, read nothing.
+pub const PILOT_PROBE_ARGS: &str = "exit 0";
+
+/// How long the host-acceptance probe may take before it is answered as a failure. The scope's own
+/// clock is what ends the process; this is the backstop for the delegate that asked, which would
+/// otherwise hold every locked run of its life behind one static.
+pub const PILOT_PROBE_LIMIT: Duration = Duration::from_secs(45);
+
+/// Why this host does **not** accept the locked fence, in the tool's own words, or `None` when it
+/// does. The answer is not inferred from files being present: the real argument list
+/// ([`pilot_command`], with the same helpers, the same caps and the same job directory the run will
+/// use) is started once with [`PILOT_PROBE_PROGRAM`] in it, so a bubblewrap that rejects an option,
+/// a user manager that refuses a scope property, and a fence whose `PATH` does not hold the tool
+/// argv names all answer here rather than as a failed run whose empty stdout the caller files as
+/// a verdict on the repository (finding N3).
+///
+/// The launcher is started with the environment the run's launcher gets, because a probe that
+/// cleared `XDG_RUNTIME_DIR` would answer "no" on a host where the fence works (finding 11).
+fn pilot_fence_refusal(argv: &[String], tools: &PilotTools, unit: &str) -> Option<String> {
+    let why = |e: String| {
+        stop_scope(&tools.systemctl, unit);
+        Some(e)
+    };
+    let mut c = std::process::Command::new(&argv[0]);
+    c.args(&argv[1..]).env_clear();
+    for k in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+        if let Some(v) = std::env::var_os(k) {
+            c.env(k, v);
+        }
+    }
+    let child = match c
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return why(format!("{}: {e}", argv[0])),
+    };
+    // Bounded by the scope's own clock (`RuntimeMaxSec` of the probe is [`SCOPE_TIME_MARGIN`]), so
+    // the process cannot outlive the question; this wait cannot, either, and a manager that never
+    // answers is itself the answer (finding N3).
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    let out = match rx.recv_timeout(PILOT_PROBE_LIMIT) {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return why(format!("waiting for the probe of the locked fence: {e}")),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            return why(format!(
+                "the probe of the locked fence did not answer within {} s",
+                PILOT_PROBE_LIMIT.as_secs()
+            ))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            return why("the probe of the locked fence ended without an answer".to_owned())
+        }
+    };
+    if out.status.success() {
+        return None;
+    }
+    why(format!(
+        "exited {}: {}",
+        out.status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "on a signal".to_owned()),
+        String::from_utf8_lossy(&out.stderr).trim()
+    ))
+}
+
+/// The memoised answer of [`pilot_fence_refusal`] for this process: `None` means the fence has been
+/// proven here, so the question is asked of the host **once** no matter how many runs start.
+static PILOT_FENCE_ANSWER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Ask the host the question `memo` holds: the first caller starts the scoped shell and every later
+/// one reads the same answer. Split out from [`pilot_fence_accepts`], which passes the process static,
+/// so the "asked **once**" half of finding N3 is provable without asking a real host.
+fn pilot_fence_answer_once(
+    memo: &std::sync::OnceLock<Option<String>>,
+    argv: &[String],
+    tools: &PilotTools,
+    unit: &str,
+) -> Option<String> {
+    memo.get_or_init(|| pilot_fence_refusal(argv, tools, unit))
+        .clone()
+}
+
+/// Ask this host whether it accepts the locked fence, once per process, by starting
+/// [`PILOT_PROBE_PROGRAM`] in the real argument list (see [`pilot_fence_refusal`]). `Some(text)` is
+/// the reason a locked run must be refused here, in the tool's own words; `None` is a host that ran
+/// it.
+///
+/// `job_dir` is the directory the run would get — already canonicalised and already cleared of the
+/// paths the fence mounts over — so the probe builds the *same* binds and the same `--chdir`, and a
+/// fence that starts for one job directory starts for the next. Its own scope unit, so stopping it
+/// touches nothing else.
+pub fn pilot_fence_accepts(job_dir: &Path, caps: &PilotCaps, tools: &PilotTools) -> Option<String> {
+    // Asked with a program the run itself could exec, by the rule the run's program is held to: on a
+    // host where even `/bin/sh` is not a path the fence holds, there is no fence, and that is the
+    // answer rather than a spawn error from a helper the run cannot name.
+    let program = Path::new(PILOT_PROBE_PROGRAM);
+    if !pilot_run_reaches(program) {
+        return Some(format!(
+            "{PILOT_PROBE_PROGRAM}, the program the host is asked with, is not a path this fence holds"
+        ));
+    }
+    // The probe writes nothing, so its working directory is the job directory itself; the clone's
+    // subdirectory it will really run in is created by the pin, later. Only the first caller's argv is
+    // ever started: building it is a few `stat`s, and the answer is the host's, not the directory's.
+    let unit = pilot_unit_name();
+    let argv = pilot_command(
+        program,
+        &[("-c".to_owned()), PILOT_PROBE_ARGS.to_owned()],
+        job_dir,
+        job_dir,
+        &Mounts::default(),
+        &unit,
+        // The scope's own clock bounds the probe: zero deadline, so `RuntimeMaxSec` is the margin, and
+        // a manager that never ran the property is itself the answer.
+        Duration::ZERO,
+        caps,
+        tools,
+    );
+    pilot_fence_answer_once(&PILOT_FENCE_ANSWER, &argv, tools, &unit)
 }
 
 /// A finished process.
@@ -1176,17 +1469,17 @@ async fn read_all<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>) -> String {
 /// manager, so a process that `setsid`s out of the group cannot keep running (finding 3).
 struct RunKill {
     pid: Option<u32>,
-    unit: Option<String>,
+    unit: Option<(String, PathBuf)>,
 }
 
 impl RunKill {
     fn group(pid: Option<u32>) -> Self {
         Self { pid, unit: None }
     }
-    fn scope(pid: Option<u32>, unit: String) -> Self {
+    fn scope(pid: Option<u32>, unit: String, systemctl: PathBuf) -> Self {
         Self {
             pid,
-            unit: Some(unit),
+            unit: Some((unit, systemctl)),
         }
     }
 }
@@ -1194,8 +1487,8 @@ impl RunKill {
 impl Drop for RunKill {
     fn drop(&mut self) {
         // Best-effort: a cancelled future must not leak the whole tree past its job.
-        if let Some(unit) = self.unit.take() {
-            stop_scope(&unit);
+        if let Some((unit, systemctl)) = self.unit.take() {
+            stop_scope(&systemctl, &unit);
         }
         if let Some(pid) = self.pid.take() {
             let _ = std::process::Command::new("kill")
@@ -1212,8 +1505,8 @@ impl Drop for RunKill {
 /// its cgroup (a `setsid`/daemonised escape a bare group signal misses) and retires the
 /// unit (finding 3). Best-effort and non-blocking; the scope's own `RuntimeMaxSec` is the
 /// backstop if the manager cannot be reached.
-fn stop_scope(unit: &str) {
-    let _ = std::process::Command::new("systemctl")
+fn stop_scope(systemctl: &Path, unit: &str) {
+    let _ = std::process::Command::new(systemctl)
         .args(["--user", "stop", "--no-block", unit])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1288,6 +1581,7 @@ pub async fn run_with_caps(
     // so no other isolation kind ever canonicalises a path or clears the environment
     // it did not before (finding 12).
     let mut unit: Option<String> = None;
+    let mut systemctl: Option<PathBuf> = None;
     let mut police: Option<(PathBuf, u64)> = None;
     let mut cmd = match isolation {
         Isolation::Bwrap => {
@@ -1311,28 +1605,29 @@ pub async fn run_with_caps(
                         .to_owned(),
                 );
             }
-            // Finding 8: every piece the argument list assumes is here before anything starts.
-            // A missing `prlimit` inside the fence, a missing `bwrap`/`systemd-run` outside it,
-            // or a host with no `/usr` to bind all end in a non-zero exit and an empty stdout,
-            // which the server files as a result about the stranger's repository. This is a
-            // refusal about *this host*, and it says so.
+            // Finding 8: every piece the argument list assumes is here before anything starts, and
+            // each one is the **absolute path its own exec holds** rather than a bare name resolved
+            // on a search path the exec never consults (finding N2). A missing `prlimit` inside the
+            // fence, a missing `bwrap`/`systemd-run` outside it, or a host with no `/usr` to bind all
+            // end in a non-zero exit and an empty stdout, which the server files as a result about
+            // the stranger's repository. This is a refusal about *this host*, and it says so.
             //
             // These two gates come **first** (finding N4): a lane with no user manager or no
             // bubblewrap has a broken fence, and that is the sentence an operator needs, whatever
             // the job directory is named. A `/tmp`-rooted `TMPDIR` — a container's default — must
             // not pre-empt it.
-            let missing = pilot_fence_pieces(
-                &std::env::var("PATH").unwrap_or_default(),
-                GIT_PINNED_PATH,
-            );
-            if !missing.is_empty() {
-                return Err(format!(
-                    "the locked pilot's fence cannot be built here: {} is missing or not \
-                     executable. Refusing to start a run whose failure would read as a verdict \
-                     on the repository",
-                    missing.join(", ")
-                ));
-            }
+            let launcher_path = std::env::var("PATH").unwrap_or_default();
+            let tools = match PilotTools::check(&launcher_path, GIT_PINNED_PATH) {
+                Ok(t) => t,
+                Err(missing) => {
+                    return Err(format!(
+                        "the locked pilot's fence cannot be built here: {} is missing or not \
+                         executable. Refusing to start a run whose failure would read as a verdict \
+                         on the repository",
+                        missing.join(", ")
+                    ));
+                }
+            };
             if !pilot_scope_available() {
                 return Err(
                     "no user manager to run the locked pilot in (systemd --user is not \
@@ -1363,13 +1658,36 @@ pub async fn run_with_caps(
                     job_dir.display()
                 ));
             }
-            police = Some((job_dir, caps.total_disk_bytes()));
+            // The program is exec'd **inside** the fence, where the only trees are the ones the argv
+            // mounts: a relative name, or an absolute one outside them, is a 127 the caller would
+            // read as the repository failing (finding N2). The probe below uses the same rule.
+            if !program.is_absolute() || !pilot_run_reaches(program) {
+                return Err(format!(
+                    "the locked run's program {} is not a path its fence holds: a locked pilot is \
+                     started by an absolute path under the system tree the run is given, because \
+                     nothing outside it exists inside",
+                    program.display()
+                ));
+            }
+            police = Some((job_dir.clone(), caps.total_disk_bytes()));
             // A unique scope per run, so two concurrent pilots are stopped separately
             // and one run's lifetime cannot be shared with another's (finding 3).
             let u = pilot_unit_name();
+            // Finding N3: the host is asked in the argument list itself, once per process, before
+            // the run whose verdict a failure would explain. Files being present is not the
+            // question; this bubblewrap taking these options and this manager taking this scope is.
+            if let Some(why) = pilot_fence_accepts(&job_dir, caps, &tools) {
+                return Err(format!(
+                    "the locked pilot's fence does not run on this host: {why}. Refusing to start a \
+                     run whose failure would read as a verdict on the repository"
+                ));
+            }
+            systemctl = Some(tools.systemctl.clone());
             // The group caps and the run's own lifetime come from a transient scope of
             // the user manager; the per-file one from `prlimit` inside the sandbox.
-            let argv = pilot_command(program, args, workdir, writable, mounts, &u, timeout, caps);
+            let argv = pilot_command(
+                program, args, workdir, writable, mounts, &u, timeout, caps, &tools,
+            );
             let mut c = tokio::process::Command::new(&argv[0]);
             c.args(&argv[1..]);
             // Empty the *launcher's* environment (finding 2, finding 11). The delegate
@@ -1416,9 +1734,9 @@ pub async fn run_with_caps(
         }
     };
     let pid = child.id();
-    let mut group = match unit {
-        Some(u) => RunKill::scope(pid, u),
-        None => RunKill::group(pid),
+    let mut group = match (unit, systemctl) {
+        (Some(u), Some(s)) => RunKill::scope(pid, u, s),
+        _ => RunKill::group(pid),
     };
     if let Some(mut si) = child.stdin.take() {
         let input = stdin.to_owned();
@@ -1635,8 +1953,10 @@ async fn wait_run(
 /// process group, then the direct child (the fence itself). The scope's own
 /// `RuntimeMaxSec` is the backstop if the manager is unreachable (finding 3).
 async fn stop_run(child: &mut tokio::process::Child, group: &mut RunKill) {
-    if let Some(unit) = group.unit.take() {
-        let _ = tokio::process::Command::new("systemctl")
+    if let Some((unit, systemctl)) = group.unit.take() {
+        // The absolute path the run's check resolved, for the same reason (finding N2): a bare
+        // `systemctl` here is a lookup this exec may not answer.
+        let _ = tokio::process::Command::new(&systemctl)
             .args(["--user", "stop", "--no-block", &unit])
             .kill_on_drop(true)
             .status()
@@ -2307,9 +2627,14 @@ mod tests {
             cpu_percent: 150,
         };
         assert_eq!(
-            pilot_scope_args("lucina-pilot-1-0.scope", Duration::from_secs(120), &caps),
+            pilot_scope_args(
+                Path::new("/usr/bin/systemd-run"),
+                "lucina-pilot-1-0.scope",
+                Duration::from_secs(120),
+                &caps
+            ),
             vec![
-                "systemd-run".to_owned(),
+                "/usr/bin/systemd-run".to_owned(),
                 "--user".into(),
                 "--scope".into(),
                 "--unit=lucina-pilot-1-0.scope".into(),
@@ -2326,8 +2651,18 @@ mod tests {
         );
         // Not silently the defaults.
         assert_ne!(
-            pilot_scope_args("u.scope", Duration::from_secs(1), &caps),
-            pilot_scope_args("u.scope", Duration::from_secs(1), &PilotCaps::default())
+            pilot_scope_args(
+                Path::new("/usr/bin/systemd-run"),
+                "u.scope",
+                Duration::from_secs(1),
+                &caps
+            ),
+            pilot_scope_args(
+                Path::new("/usr/bin/systemd-run"),
+                "u.scope",
+                Duration::from_secs(1),
+                &PilotCaps::default()
+            )
         );
         // Every unit name the pilot uses is distinct, so a stop reaches exactly one run.
         assert_ne!(pilot_unit_name(), pilot_unit_name());
@@ -2346,9 +2681,25 @@ mod tests {
             cpu_percent: 150,
         };
         assert_eq!(
-            pilot_rlimit_args(&caps),
-            vec!["prlimit".to_owned(), "--fsize=67108864".into(), "--".into()]
+            pilot_rlimit_args(Path::new("/usr/bin/prlimit"), &caps),
+            vec![
+                "/usr/bin/prlimit".to_owned(),
+                "--fsize=67108864".into(),
+                "--".into()
+            ]
         );
+    }
+
+    /// The helpers, as the argv tests name them: absolute, distinct from the bare names, and not
+    /// the paths this host happens to hold — a test that read the host's real tools would pass on a
+    /// host that has them and say nothing about the argv (finding N2).
+    fn test_tools() -> PilotTools {
+        PilotTools {
+            systemd_run: PathBuf::from("/pin/bin/systemd-run"),
+            bwrap: PathBuf::from("/pin/bin/bwrap"),
+            prlimit: PathBuf::from("/usr/bin/prlimit"),
+            systemctl: PathBuf::from("/pin/bin/systemctl"),
+        }
     }
 
     /// The command a locked run really executes, in order: scope, fence, rlimit, program.
@@ -2363,6 +2714,7 @@ mod tests {
             scratch_total_mib: 48,
             cpu_percent: 150,
         };
+        let tools = test_tools();
         let argv = pilot_command(
             Path::new("/bin/sh"),
             &["-c".into(), "make test".into()],
@@ -2372,20 +2724,22 @@ mod tests {
             "lucina-pilot-1-0.scope",
             Duration::from_secs(120),
             &caps,
+            &tools,
         );
         let j: Vec<&str> = argv.iter().map(String::as_str).collect();
         // The scope's clock is the caller's deadline plus the margin, not the deadline itself
         // (finding 2).
         let scope = pilot_scope_args(
+            &tools.systemd_run,
             "lucina-pilot-1-0.scope",
             scope_run_time(Duration::from_secs(120)),
             &caps,
         );
         assert_eq!(&j[..scope.len()], &scope[..], "the scope comes first");
-        assert_eq!(j[scope.len()], "bwrap", "inside it, bubblewrap");
+        assert_eq!(j[scope.len()], "/pin/bin/bwrap", "inside it, bubblewrap");
         assert!(j.ends_with(&[
             "--",
-            "prlimit",
+            "/usr/bin/prlimit",
             "--fsize=67108864",
             "--",
             "/bin/sh",
@@ -2435,6 +2789,7 @@ mod tests {
             "lucina-pilot-1-0.scope",
             Duration::from_secs(120),
             &caps,
+            &test_tools(),
         );
         let at = argv
             .iter()
@@ -2496,7 +2851,8 @@ mod tests {
         assert!(
             missing.contains(&"systemd-run")
                 && missing.contains(&"bwrap")
-                && missing.contains(&"prlimit"),
+                && missing.contains(&"prlimit")
+                && missing.contains(&"systemctl"),
             "an empty PATH hid a tool the locked argv runs: {missing:?}"
         );
         // `prlimit` runs *inside* the fence, so it is looked for on the fence's `PATH`.
@@ -2551,7 +2907,406 @@ mod tests {
         }
     }
 
-    /// Finding 4: a job directory the fence would mount over is refused **before anything
+    /// Finding N2: the tools are **found once and handed over as paths**, so the argv runs the file
+    /// the check looked at. The host of the finding is one whose bubblewrap was built by hand into
+    /// `/usr/local/bin` — present on the `PATH` the check searched, absent from the fallback the
+    /// cleared launcher actually execs through — and the failure was an exit 1 with empty stdout,
+    /// filed as a verdict on the repository. A relative entry is not a path, a file without an
+    /// execute bit is not a tool, and a tool the *run* has to exec (`prlimit`) must be inside the
+    /// fence, not merely on this host.
+    #[test]
+    fn the_locked_argv_carries_the_paths_the_check_found() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let bin = t.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let tool = |name: &str, mode: u32| {
+            let p = bin.join(name);
+            std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            p
+        };
+        tool("systemd-run", 0o755);
+        tool("bwrap", 0o755);
+        tool("systemctl", 0o755);
+        tool("prlimit", 0o644);
+        let path = bin.display().to_string();
+        // Not executable, so not a tool: an entry the exec would refuse is no answer to a check.
+        assert!(
+            first_in_path("prlimit", &path).is_none(),
+            "a file without an execute bit resolved as a tool"
+        );
+        std::fs::set_permissions(bin.join("prlimit"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        assert_eq!(first_in_path("prlimit", &path), Some(bin.join("prlimit")));
+        // It is a tool now, but the run cannot reach it: it lives outside every tree the
+        // fence mounts, so exec'ing it inside the namespace is the 127 this check exists to prevent.
+        let e = PilotTools::resolve(&path, &path).err().unwrap();
+        assert_eq!(
+            e,
+            ["prlimit"],
+            "a helper the run cannot reach was taken as one of its tools: {e:?}"
+        );
+        // The fence's own `PATH` answers for it, and the launcher's three come from where they were
+        // given.
+        let tools = PilotTools::resolve(&path, GIT_PINNED_PATH)
+            .expect("the launcher tools are in the PATH the delegate searches");
+        assert_eq!(tools.systemd_run, bin.join("systemd-run"));
+        assert_eq!(tools.bwrap, bin.join("bwrap"));
+        assert_eq!(tools.systemctl, bin.join("systemctl"));
+        assert!(tools.prlimit.is_absolute() && pilot_run_reaches(&tools.prlimit));
+        // The host of the finding: two installs, and the first directory of the `PATH` wins. The
+        // delegate's check and the launcher's exec must land on the same file, so an operator who
+        // puts a hand-built bubblewrap in front of the distro's one gets *that* one in the argv —
+        // never the name, and never the other file.
+        let second = t.path().join("usr-bin");
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join("bwrap"), "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(second.join("bwrap"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let two = format!("{}:{}", bin.display(), second.display());
+        let chosen = PilotTools::resolve(&two, GIT_PINNED_PATH).expect("both directories hold a bwrap");
+        assert_eq!(
+            chosen.bwrap,
+            bin.join("bwrap"),
+            "the check answered with a directory the `PATH` did not name first"
+        );
+        // A `PATH` of relative or absent entries resolves nothing, because the argv may not carry a
+        // name whose meaning depends on the working directory.
+        assert!(PilotTools::resolve("bin:.", GIT_PINNED_PATH).is_err());
+        // And the command built from these tools names no bare helper anywhere: the file found is
+        // the file exec'd.
+        let caps = PilotCaps::default();
+        let job = t.path().join("job");
+        std::fs::create_dir_all(&job).unwrap();
+        let argv = pilot_command(
+            Path::new("/bin/sh"),
+            &["-c".into(), "make test".into()],
+            &job,
+            &job,
+            &Mounts::default(),
+            "u.scope",
+            Duration::from_secs(120),
+            &caps,
+            &tools,
+        );
+        assert_eq!(argv[0], tools.systemd_run.to_string_lossy(), "argv[0]");
+        assert!(
+            argv.iter().any(|a| a == &tools.bwrap.to_string_lossy()),
+            "the fence builder is not the path that was found: {argv:?}"
+        );
+        assert!(
+            argv.windows(4).any(|w| w[2] == tools.prlimit.to_string_lossy()
+                && w[1] == "--"
+                && w[3].starts_with("--fsize=")),
+            "the per-file cap is not the path that was found: {argv:?}"
+        );
+        for bare in ["systemd-run", "bwrap", "prlimit", "systemctl"] {
+            assert!(
+                !argv.iter().any(|a| a == bare),
+                "the locked argv runs the bare name {bare}: {argv:?}"
+            );
+        }
+    }
+
+    /// Finding N2: the classic directories are carried over **as this host has them**. Where `/bin`
+    /// is the merged-`/usr` link the run needs the link, because the tree behind it is bound; where
+    /// it is a real directory the run needs that directory bound, or the program named `/bin/sh` is
+    /// simply not there; where it is a link into a tree the run never gets, it is neither. The three
+    /// answers are pinned on any host because the builder is pure, and the argv is checked against
+    /// what this host really has.
+    #[test]
+    fn the_classic_directories_are_carried_as_the_host_has_them() {
+        use HostClassicDir as H;
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        assert_eq!(
+            pilot_classic_dir_args("usr/bin", "/bin", &H::Symlink),
+            s(&["--symlink", "usr/bin", "/bin"])
+        );
+        assert_eq!(
+            pilot_classic_dir_args("usr/bin", "/bin", &H::Dir),
+            s(&["--ro-bind", "/bin", "/bin"])
+        );
+        assert_eq!(pilot_classic_dir_args("usr/bin", "/bin", &H::Absent), s(&[]));
+        let t = tempfile::tempdir().unwrap();
+        // How the host is read, on paths this test owns: the merged-`/usr` link is the one the
+        // pinned target names, a real directory is a directory, and anything else — a link out of
+        // the system tree, a plain file, nothing — is a name the fence does not create.
+        let h = t.path().join("classic");
+        std::fs::create_dir_all(&h).unwrap();
+        let merged = h.join("bin");
+        std::os::unix::fs::symlink("usr/bin", &merged).unwrap();
+        assert_eq!(
+            host_classic_dir("usr/bin", &merged.to_string_lossy()),
+            H::Symlink,
+            "the merged-`/usr` link was not read as one"
+        );
+        let elsewhere = h.join("elsewhere");
+        std::os::unix::fs::symlink("/opt/bin", &elsewhere).unwrap();
+        assert_eq!(
+            host_classic_dir("usr/bin", &elsewhere.to_string_lossy()),
+            H::Absent,
+            "a link into a tree the run is never given was taken for the system's own"
+        );
+        let real = h.join("real");
+        std::fs::create_dir(&real).unwrap();
+        assert_eq!(
+            host_classic_dir("usr/bin", &real.to_string_lossy()),
+            H::Dir,
+            "a real directory was not read as one"
+        );
+        let file = h.join("file");
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(
+            host_classic_dir("usr/bin", &file.to_string_lossy()),
+            H::Absent,
+            "a plain file where a directory should be was taken for one"
+        );
+        assert_eq!(
+            host_classic_dir("usr/bin", &h.join("nothing").to_string_lossy()),
+            H::Absent,
+            "a name the host does not have was taken for one it does"
+        );
+        // The builder asks the host for every name it carries, and the argv says the same thing.
+        let a = pilot_bwrap_args(t.path(), t.path(), &Mounts::default(), &PilotCaps::default());
+        let seen = |want: &[&str]| -> usize {
+            a.windows(want.len())
+                .filter(|g| g.iter().map(String::as_str).eq(want.iter().copied()))
+                .count()
+        };
+        // The builder is checked against the host **read here**, not through the crate's own answer,
+        // so a builder that ignores the host cannot agree with itself: this is the same transcription
+        // `tests/pilot_argv.rs` makes, and on a host whose `/bin` is a real directory it is the
+        // nezopt failure written out (`--symlink` for a name that has to be bound).
+        for (target, link) in PILOT_SYSTEM_SYMLINKS {
+            let host = match std::fs::symlink_metadata(link) {
+                Ok(m) if m.file_type().is_symlink() => match std::fs::read_link(link) {
+                    Ok(tk) if tk == PathBuf::from(target) => H::Symlink,
+                    _ => H::Absent,
+                },
+                Ok(m) if m.is_dir() => H::Dir,
+                _ => H::Absent,
+            };
+            let built = pilot_classic_dir_args(target, link, &host);
+            let want: Vec<&str> = built.iter().map(String::as_str).collect();
+            if want.is_empty() {
+                // A name this host does not have is created by neither answer.
+                assert_eq!(
+                    seen(&["--symlink", target, link]),
+                    0,
+                    "{link} was linked although this host has no such name: {a:?}"
+                );
+                assert_eq!(
+                    seen(&["--ro-bind", link, link]),
+                    0,
+                    "{link} was bound although this host has no such name: {a:?}"
+                );
+            } else {
+                assert_eq!(
+                    seen(&want),
+                    1,
+                    "{link} is not carried as this host has it ({host:?}): {a:?}"
+                );
+                // The answer this host did not get must not appear for the same name.
+                for other in [
+                    ["--symlink", target, link].as_slice(),
+                    ["--ro-bind", link, link].as_slice(),
+                ] {
+                    if other != want.as_slice() {
+                        assert_eq!(
+                            seen(other),
+                            0,
+                            "{link} is carried twice, once as a host that is not this one: {a:?}"
+                        );
+                    }
+                }
+            }
+            // The rule a program or an in-fence helper is held to follows the same answer: a name
+            // under a classic directory this fence carries is reachable, one under a name it does not
+            // carry is not. On a host whose `/bin` is a real directory `/bin/sh` is reachable because
+            // the directory is bound; on one where the name does not exist it is not, and the run is
+            // refused rather than started into a 127.
+            assert_eq!(
+                pilot_run_reaches(Path::new(&format!("{link}/program"))),
+                host != H::Absent,
+                "{link}/program is not judged by what this host has at {link} ({host:?})"
+            );
+        }
+        assert!(
+            pilot_run_reaches(Path::new("/usr/bin/program")),
+            "the system tree the run is built from is not reachable"
+        );
+        assert!(
+            !pilot_run_reaches(Path::new("/opt/lucina/program")),
+            "a path in no tree the fence binds was taken for one the run could exec"
+        );
+        // And the tool the run execs inside it is reachable by the path the argv carries.
+        if let Some(p) = first_in_path("prlimit", GIT_PINNED_PATH) {
+            assert!(
+                pilot_run_reaches(&p),
+                "the fence's own PATH hands out {p:?}, which is not inside the fence it builds"
+            );
+        }
+    }
+
+    /// Finding N3: the answer to "does this host take the fence" comes from **starting it**. A
+    /// probe that reports success for a command that failed is the hole this closes: whatever did
+    /// not start is refused with the tool's own words, and only a run of the trivial program that
+    /// exits successfully is taken as a host that can run a stranger's code.
+    #[test]
+    fn a_fence_that_does_not_start_is_answered_with_the_tool_s_words() {
+        let tools = PilotTools {
+            systemd_run: PathBuf::from("/bin/true"),
+            bwrap: PathBuf::from("/bin/true"),
+            prlimit: PathBuf::from("/bin/true"),
+            systemctl: PathBuf::from("/bin/true"),
+        };
+        let run = |script: &str| {
+            pilot_fence_refusal(
+                &[
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    script.to_owned(),
+                ],
+                &tools,
+                "lucina-probe-test.scope",
+            )
+        };
+        assert_eq!(run("exit 0"), None, "a fence that ran was reported broken");
+        let why = run("echo 'bwrap: unknown option --size' >&2; exit 3")
+            .expect("a fence that failed its start was reported as working");
+        assert!(
+            why.contains("3") && why.contains("unknown option --size"),
+            "the refusal lost the tool's own message: {why}"
+        );
+        // A helper that cannot be exec'd at all is the same case, and the refusal says which one.
+        let why = pilot_fence_refusal(
+            &[("/nonexistent/lucina-helper".to_owned())],
+            &tools,
+            "lucina-probe-test.scope",
+        )
+        .expect("a helper that does not exist was reported as working");
+        assert!(
+            why.contains("/nonexistent/lucina-helper") && !why.contains("exit 0"),
+            "the refusal does not name the helper that failed: {why}"
+        );
+    }
+
+    /// Finding N3, the other half: the host is asked **once**. A probe per run would pay for a scope
+    /// every job and let two runs on an unchanged host disagree about it. The launcher here is a
+    /// stand-in that counts the times it is started, so the number of questions asked is the tool's
+    /// answer and not the test's opinion: one start, one refusal text, handed to every caller.
+    #[test]
+    fn the_fence_answer_is_asked_of_the_host_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let log = t.path().join("starts");
+        let helper = t.path().join("systemd-run");
+        std::fs::write(
+            &helper,
+            format!("#!/bin/sh\necho x >> '{}'\nexit 1\n", log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tools = PilotTools {
+            systemd_run: helper.clone(),
+            bwrap: helper.clone(),
+            prlimit: helper,
+            systemctl: PathBuf::from("/bin/true"),
+        };
+        let unit = "lucina-probe-once.scope";
+        let argv: Vec<String> = vec![
+            tools.systemd_run.to_string_lossy().into_owned(),
+            "--user".into(),
+            "--scope".into(),
+            format!("--unit={unit}"),
+            "--".into(),
+            PILOT_PROBE_PROGRAM.into(),
+            "-c".into(),
+            PILOT_PROBE_ARGS.into(),
+        ];
+        let memo = std::sync::OnceLock::new();
+        let first = pilot_fence_answer_once(&memo, &argv, &tools, unit)
+            .expect("a launcher that failed its start is a refusal, not a host that works");
+        let second = pilot_fence_answer_once(&memo, &argv, &tools, unit);
+        assert_eq!(
+            second.as_deref(),
+            Some(first.as_str()),
+            "the second caller got a different answer than the first"
+        );
+        assert!(
+            first.contains("exited 1"),
+            "the refusal is not the tool's own answer: {first}"
+        );
+        // The count is the stand-in's own: the launcher was started once, and the caller that got the
+        // memoised second answer never asked again.
+        let asked = std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(asked, 1, "the host was asked {asked} times about one fact");
+    }
+
+    /// Finding N2, at the product's door: a program the run could not exec **inside its own fence** —
+    /// a bare name, or an absolute path outside every tree the argv binds — is refused before anything
+    /// starts, and the refusal names it. Nothing here depends on a namespace: the gate is ahead of the
+    /// probe. Where a more fundamental gate answers first (finding N4) the predicate below is the
+    /// oracle on this lane and the refusal is the lead's host's.
+    #[tokio::test]
+    async fn a_program_the_fence_does_not_hold_is_refused_by_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        // An absolute path the fence binds no tree containing: the delegate can exec it, the run
+        // cannot. A real file, so the refusal is about the fence and not about the name resolving.
+        let outside = t.path().join("make");
+        std::fs::write(&outside, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for program in [outside.clone(), PathBuf::from("make")] {
+            let e = run_with_caps(
+                Isolation::Locked,
+                &program,
+                &[],
+                t.path(),
+                t.path(),
+                &Mounts::default(),
+                &[],
+                "",
+                Duration::from_secs(5),
+                Some(&PilotCaps::default()),
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| format!("the locked run started with {program:?} in it"));
+            if !fence_gates_clear() {
+                assert!(
+                    !fence_required(),
+                    "LUCINA_REQUIRE_FENCE=1 but the run's program is never reached here: {e}"
+                );
+                // A more fundamental gate answered first, which is what finding N4 ordered. The
+                // program's own refusal is the lead's host's, and the predicate below is the one
+                // every lane sees.
+                assert!(
+                    e.contains("fence cannot be built here")
+                        || e.contains("no user manager")
+                        || e.contains("is not a path its fence holds"),
+                    "the run was refused for a reason that is neither the fence's, the manager's nor \
+                     the program's: {e}"
+                );
+                assert!(
+                    !pilot_run_reaches(Path::new(&program)),
+                    "{program:?} was refused although the fence does hold it"
+                );
+                continue;
+            }
+            assert!(
+                e.contains("is not a path its fence holds") && e.contains(&program.display().to_string()),
+                "the run's program was not the answer: {e}"
+            );
+        }
+    }
+
+
+    /// A job directory that sits under a path the fence covers with a tmpfs is **refused before it
     /// starts**, with a reason that names the fence path. The paths are ones that do not exist:
     /// the refusal must not need to touch them, and a test must not write on the host's `/tmp`.
     /// Finding N6: only paths the builder really covers are in the refused set. `/run` is not one
@@ -3302,39 +4057,30 @@ mod tests {
             && pilot_scope_available()
     }
 
-    /// Why the live bubblewrap fence cannot run here, or `None` when it can. Probes the
-    /// namespaces a real run needs — not merely that `bwrap` is on PATH, which is true on a
-    /// lane that still cannot create a namespace (ENOSPC). Every fence-proving test skips on
-    /// `Some` and, under `LUCINA_REQUIRE_FENCE=1`, fails instead.
+    /// Why the live bubblewrap fence cannot run here, or `None` when it can: whether this host can
+    /// build the **agents'** fence. Probes the namespaces a real run needs — not merely that `bwrap`
+    /// is on PATH, which is true on a lane that still cannot create a namespace (ENOSPC); every
+    /// fence-proving test skips on `Some` and, under `LUCINA_REQUIRE_FENCE=1`, fails instead. It used
+    /// to be a hand-written short list that also demanded `--remount-ro`, an option only the *locked*
+    /// argv uses — so on a bubblewrap that runs the agents' sandbox perfectly, every ordinary test
+    /// skipped anyway and a green one proved nothing about the kind it tested (finding N7). What the
+    /// locked list needs — `--size`, `--disable-userns`, `--remount-ro`, the scope, `prlimit` — is
+    /// answered by the locked probes, [`pilot_fence_refusal`] above and [`pilot_argv_runs`] below.
     fn bwrap_namespaces_ok() -> Option<String> {
+        let t = match tempfile::tempdir() {
+            Ok(t) => t,
+            Err(e) => return Some(format!("no job directory for the fence probe: {e}")),
+        };
         let probe = std::process::Command::new("bwrap")
-            .args([
-                "--unshare-user",
-                "--disable-userns",
-                "--unshare-net",
-                "--unshare-pid",
-                "--cap-drop",
-                "ALL",
-                "--dev",
-                "/dev",
-                "--proc",
-                "/proc",
-                "--ro-bind",
-                "/usr",
-                "/usr",
-                // Finding 4: the locked argv ends by making the run's own root read-only, so
-                // a bubblewrap without that option cannot build the fence the argv describes
-                // and the live tests must not pretend otherwise.
-                "--remount-ro",
-                "/",
-                "--",
-                "/bin/true",
-            ])
+            .args(bwrap_args(t.path(), t.path(), &Mounts::default()))
+            .arg("--")
+            .arg("/bin/true")
+            .stdin(Stdio::null())
             .output();
         match probe {
             Err(e) => Some(format!("bubblewrap is unavailable: {e}")),
             Ok(o) if !o.status.success() => Some(format!(
-                "bubblewrap cannot build the pilot namespaces: {}",
+                "bubblewrap cannot build the agents' fence: {}",
                 String::from_utf8_lossy(&o.stderr).trim()
             )),
             Ok(_) => None,
@@ -3355,53 +4101,51 @@ mod tests {
             .is_ok_and(|s| s.success())
     }
 
-    /// Runs the **real** locked argv against `/bin/true` (finding 8): the reduced probe above
-    /// passes options this host's bubblewrap may still reject — `--size`, `--disable-userns`,
-    /// `--remount-ro` — and never touches the scope or `prlimit`, so a "the fence can run here"
-    /// answer that is wrong is worse than a stated gap. `Some` means the product itself does not
-    /// start here.
-    fn pilot_argv_runs() -> Option<String> {
+    /// Whether the **product** starts a locked run here, by asking it to (finding N7): this used to
+    /// build an argv of its own and spawn it directly, so it reported "the fence runs here" for a job
+    /// directory the product refuses (§N4's `TMPDIR=/tmp` lane) and for helper names the product's
+    /// cleared launcher could not exec (§N2's hand-built bubblewrap). `run_with_caps` is the thing
+    /// under test, and its answer — refusal, failure or success — is the answer here.
+    async fn pilot_argv_runs() -> Option<String> {
         let t = match tempfile::tempdir() {
             Ok(t) => t,
             Err(e) => return Some(format!("no job directory for the probe: {e}")),
         };
-        let caps = PilotCaps::default();
-        let argv = pilot_command(
-            Path::new("/bin/true"),
-            &[],
+        match run_with_caps(
+            Isolation::Locked,
+            Path::new(PILOT_PROBE_PROGRAM),
+            &["-c".to_owned(), PILOT_PROBE_ARGS.to_owned()],
             t.path(),
             t.path(),
             &Mounts::default(),
-            &pilot_unit_name(),
+            &[],
+            "",
             Duration::from_secs(20),
-            &caps,
-        );
-        match std::process::Command::new(&argv[0])
-            .args(&argv[1..])
-            .stdin(Stdio::null())
-            .output()
+            Some(&PilotCaps::default()),
+        )
+        .await
         {
-            Err(e) => Some(format!("the locked command does not start here: {e}")),
-            Ok(o) if !o.status.success() => Some(format!(
-                "the locked command failed here ({}): {}",
+            Err(e) => Some(e),
+            Ok(o) if o.status != Some(0) || !o.stderr.trim().is_empty() => Some(format!(
+                "the locked run did not start clean here: status {:?}, stderr {:?}",
                 o.status,
-                String::from_utf8_lossy(&o.stderr).trim()
+                o.stderr.trim()
             )),
             Ok(_) => None,
         }
     }
 
-    /// Why the live *locked pilot* fence cannot run here, or `None` when it can: the
-    /// namespaces, the user manager that holds the scope, and the argument list a run really
-    /// executes. A green skip never hides a broken fence (finding 2); the last probe is the
-    /// product, not a copy of it (finding 8).
-    fn fence_gap() -> Option<String> {
+    /// Why the live *locked pilot* fence cannot run here, or `None` when it can: the agents'
+    /// namespaces, the user manager that holds the scope, and the product's own answer for a locked
+    /// run. A green skip never hides a broken fence (finding 2); the last probe is the product, not a
+    /// copy of it (findings 8, N7).
+    async fn fence_gap() -> Option<String> {
         match bwrap_namespaces_ok() {
             Some(why) => Some(why),
             None if !pilot_scope_available() => {
                 Some("no user manager for the pilot scope".to_owned())
             }
-            None => pilot_argv_runs(),
+            None => pilot_argv_runs().await,
         }
     }
 
@@ -3419,7 +4163,7 @@ mod tests {
     /// and failed there when `LUCINA_REQUIRE_FENCE=1` is set (round 2's finding 2).
     #[tokio::test]
     async fn bwrap_pilot_run_has_no_network() {
-        if let Some(gap) = fence_gap() {
+        if let Some(gap) = fence_gap().await {
             assert!(
                 !fence_required(),
                 "LUCINA_REQUIRE_FENCE=1 but the live fence cannot run: {gap}"
@@ -3428,8 +4172,18 @@ mod tests {
             return;
         }
         // Outside every home directory: the run's own ancestors then hold only the run, which is
-        // what the assertions below can honestly claim (finding 1).
-        let t = tempfile::tempdir_in("/var/tmp").unwrap();
+        // what the assertions below can honestly claim (finding 1). Where the host has no writable
+        // `/var/tmp` this is a gap in the *proof*, and it is stated as one — a panic here would turn
+        // a lane without that directory into a red test that says nothing about the fence (N7).
+        let t = match tempfile::tempdir_in("/var/tmp") {
+            Ok(t) => t,
+            Err(e) => {
+                let why = format!("no job directory outside the home directories (/var/tmp): {e}");
+                assert!(!fence_required(), "LUCINA_REQUIRE_FENCE=1 but {why}");
+                eprintln!("{why}: skipped");
+                return;
+            }
+        };
         let own = t
             .path()
             .file_name()
@@ -3570,9 +4324,38 @@ mod tests {
             "setsid sh -c 'trap \"\" TERM; while :; do printf x >> {}; sleep 0.2; done' & sleep 30",
             probe.display()
         );
-        let mut child = tokio::process::Command::new("systemd-run")
-            .args(pilot_scope_args(&unit, Duration::from_secs(2), &caps))
-            .args(["--", "/bin/sh", "-c", &payload])
+        let tools = match PilotTools::check(&std::env::var("PATH").unwrap_or_default(), GIT_PINNED_PATH)
+        {
+            Ok(t) => t,
+            Err(missing) => {
+                let why = format!("no fence to scope here: {} is missing", missing.join(", "));
+                assert!(!fence_required(), "LUCINA_REQUIRE_FENCE=1 but {why}");
+                eprintln!("{why}: skipped");
+                return;
+            }
+        };
+        // The scope argv is built by the product and handed over the way the product hands it over:
+        // element 0 is the program, the rest its arguments. Passing the whole vector as the
+        // *arguments* of a second `systemd-run` made the nested launcher die at once, which is the
+        // failure the lead saw on nezopt and this test reported as a manager that refuses
+        // `RuntimeMaxSec` (host failure 2: the test's own arithmetic, not the fence's).
+        let mut scope = pilot_scope_args(&tools.systemd_run, &unit, Duration::from_secs(2), &caps);
+        assert_eq!(
+            scope.iter().filter(|t| t.as_str() == "--").count(),
+            1,
+            "the scope names its separator twice, so the payload starts a second launcher: {scope:?}"
+        );
+        assert!(
+            !scope.iter().skip(1).any(|t| t == "systemd-run"),
+            "the launcher is handed to itself as an argument: {scope:?}"
+        );
+        scope.extend([
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            payload.clone(),
+        ]);
+        let mut child = tokio::process::Command::new(&scope[0])
+            .args(&scope[1..])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -3582,17 +4365,17 @@ mod tests {
         let status = match tokio::time::timeout(Duration::from_secs(20), child.wait()).await {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
-                stop_scope(&unit);
+                stop_scope(&tools.systemctl, &unit);
                 panic!("waiting for the scope's process: {e}");
             }
             Err(_) => {
-                stop_scope(&unit);
+                stop_scope(&tools.systemctl, &unit);
                 panic!("the scope's own clock did not end the run within 20 s");
             }
         };
         // The scope is gone whatever the assertions below decide, and the detached child can
         // only have died with it if the beat stops.
-        stop_scope(&unit);
+        stop_scope(&tools.systemctl, &unit);
         let took = started.elapsed();
         // Long enough that the manager really ran the clock, short enough that `sleep 30` did
         // not finish: a manager that refused the property exits at once, and that is the failure

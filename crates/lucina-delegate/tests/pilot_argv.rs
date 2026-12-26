@@ -7,8 +7,9 @@
 //! rule needs: for the two kinds that existed before this change the arguments, the
 //! mounts and the environment are this list, token for token, in this order. And for
 //! the locked kind the list is what a stranger's run really gets — no agent state
-//! directory, a cleared environment, no network — and the three allowlists it is built from are
-//! pinned here as literals too, so widening one has to be done twice, in two files (finding 6).
+//! directory, a cleared environment, no network — and the allowlists it is built from, plus
+//! the paths of its helpers, are pinned here as literals too, so widening one has to be done
+//! twice, in two files (findings 6, N1, N2).
 //!
 //! One test in this binary owns `HOME`, the way `tests/sandbox_parity.rs` does, so
 //! nothing else reads it concurrently.
@@ -20,8 +21,9 @@ use std::time::Duration;
 
 use lucina_delegate::config::PilotCaps;
 use lucina_delegate::sandbox::{
-    bwrap_args, pilot_bwrap_args, pilot_command, Mounts, PILOT_DEV_NODES, PILOT_DEV_NODES_TRY,
-    PILOT_ETC_RO, PILOT_SYSTEM_RO, PILOT_SYSTEM_SYMLINKS,
+    bwrap_args, pilot_bwrap_args, pilot_classic_dir_args, pilot_command, HostClassicDir, Mounts,
+    PilotTools, PILOT_DEV_NODES, PILOT_DEV_NODES_TRY, PILOT_ETC_RO, PILOT_SYSTEM_RO,
+    PILOT_SYSTEM_SYMLINKS,
 };
 
 /// The home directories a run never sees, in the order `bwrap_args` hides them.
@@ -259,11 +261,21 @@ fn the_argv_of_every_isolation_kind_is_exact() {
         }
     }
     for (target, link) in SYSTEM_SYMLINKS {
-        fence.extend([
-            "--symlink".into(),
-            target.to_string(),
-            link.to_string(),
-        ]);
+        // Finding N2: what the fence does with a classic name depends on what this host has there.
+        // The host is read here, not asked of the crate, and the treatment is the literal one pinned
+        // by `the_classic_directory_answers_are_literals` below: the merged-`/usr` link is recreated,
+        // a real directory of the host's own is bound, a name the host lacks is not made.
+        let host = match std::fs::symlink_metadata(link) {
+            Ok(m) if m.file_type().is_symlink() => match std::fs::read_link(link) {
+                // Only the link into the tree the run is built from counts: a link elsewhere is a
+                // path the run cannot follow inside a fence that binds no `/`.
+                Ok(t) if t == PathBuf::from(target) => HostClassicDir::Symlink,
+                _ => HostClassicDir::Absent,
+            },
+            Ok(m) if m.is_dir() => HostClassicDir::Dir,
+            _ => HostClassicDir::Absent,
+        };
+        fence.extend(pilot_classic_dir_args(target, link, &host));
     }
     fence.extend([
         "--proc".into(),
@@ -384,8 +396,21 @@ fn the_argv_of_every_isolation_kind_is_exact() {
     );
 
     // ---- The whole locked command: scope, fence, per-file cap, program ----
+    //
+    // Finding N2: the three helpers are **paths**, the ones the delegate resolved, not names for a
+    // search path the cleared launcher never consults. They are synthetic here so this file pins the
+    // shape of the argv rather than the state of one machine, and so the list below cannot quietly
+    // return to a bare `bwrap`: on nezopt that was a hand-built bubblewrap in `/usr/local/bin`,
+    // found by the check, unfindable by the exec, and an exit 1 with empty stdout filed as a
+    // verdict on the repository.
+    let tools = PilotTools {
+        systemd_run: PathBuf::from("/usr/bin/systemd-run"),
+        bwrap: PathBuf::from("/usr/bin/bwrap"),
+        prlimit: PathBuf::from("/usr/bin/prlimit"),
+        systemctl: PathBuf::from("/usr/bin/systemctl"),
+    };
     let mut full = vec![
-        "systemd-run".to_owned(),
+        "/usr/bin/systemd-run".to_owned(),
         "--user".into(),
         "--scope".into(),
         // A unique unit so a stop reaches exactly this run, and its own wall clock so the
@@ -402,12 +427,12 @@ fn the_argv_of_every_isolation_kind_is_exact() {
         "-p".into(),
         "RuntimeMaxSec=150".into(),
         "--".into(),
-        "bwrap".into(),
+        "/usr/bin/bwrap".into(),
     ];
     full.extend(fence);
     full.extend([
         "--".into(),
-        "prlimit".into(),
+        "/usr/bin/prlimit".into(),
         "--fsize=67108864".into(),
         "--".into(),
         "/bin/sh".into(),
@@ -423,6 +448,7 @@ fn the_argv_of_every_isolation_kind_is_exact() {
         "lucina-pilot-1-0.scope",
         Duration::from_secs(120),
         &caps,
+        &tools,
     );
     assert_eq!(argv, full);
     // The agent's own state appears nowhere in it, and the network is off.
@@ -435,6 +461,40 @@ fn the_argv_of_every_isolation_kind_is_exact() {
         );
     }
     assert!(joined.contains("--unshare-net"), "{joined}");
+    // Finding N2, counted rather than compared: no helper is handed over as a bare name, and the
+    // program the run execs is the path the caller gave.
+    assert_eq!(
+        argv[0], "/usr/bin/systemd-run",
+        "argv[0] is not the launcher's path: {argv:?}"
+    );
+    for bare in ["systemd-run", "bwrap", "prlimit", "systemctl"] {
+        assert!(
+            !argv.iter().any(|a| a == bare),
+            "the locked argv runs the bare name {bare}: {argv:?}"
+        );
+    }
+}
+
+/// Finding N2, written out rather than derived: the three answers the fence can give for a classic
+/// top-level directory. The test above builds its expectation from what this host has, so all three
+/// answers are stated here as literals — a change to any of them has to be made in two places.
+#[test]
+fn the_classic_directory_answers_are_literals() {
+    assert_eq!(
+        pilot_classic_dir_args("usr/bin", "/bin", &HostClassicDir::Symlink),
+        ["--symlink", "usr/bin", "/bin"],
+        "a merged-`/usr` host's classic name is no longer recreated as a link"
+    );
+    assert_eq!(
+        pilot_classic_dir_args("usr/bin", "/bin", &HostClassicDir::Dir),
+        ["--ro-bind", "/bin", "/bin"],
+        "a host whose classic name is a real directory no longer binds it read-only"
+    );
+    assert_eq!(
+        pilot_classic_dir_args("usr/bin", "/bin", &HostClassicDir::Absent),
+        Vec::<String>::new(),
+        "a name this host does not have is still being made"
+    );
 }
 
 /// The per-file cap is real, not argv text: `prlimit --fsize` sets `RLIMIT_FSIZE`
