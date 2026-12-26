@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use common::*;
 use secretary_instagram::archive::Saved;
 use secretary_instagram::media::cache_key;
-use secretary_instagram::service::{TickOutcome, WatchConfig};
+use secretary_instagram::service::{Service, ServiceConfig, TickOutcome, WatchConfig};
 use serde_json::{json, Value};
 use wiremock::matchers::{header, method, path, path_regex};
 use wiremock::{Mock, Request as MockRequest, Respond, ResponseTemplate};
@@ -1267,5 +1267,427 @@ async fn a_saved_item_on_another_machine_is_fetched_over_http_and_cached() {
         count(&e.server, "/v1/media/items/").await,
         1,
         "what is cached is not fetched a second time"
+    );
+}
+
+// ---- catching the backlog up after the backend comes back (TC-C052, fix 5) ----------------------
+
+/// The gap between two catch-up checks these tests run on.
+const GAP: Duration = Duration::from_millis(500);
+
+/// The warmer with a catch-up that can be waited out inside a test: `catch_up_gap` half a second, a
+/// check the backend could not answer retried two seconds later, and `GET /health` askable every
+/// 200 ms — while an account's own interval stays a day, so what was checked is not due again mid-test.
+///
+/// Both short numbers are read in whole seconds by the warmer, which adds its own jitter to them, and
+/// the shipped floors (never under a minute on either) are applied where the environment is read, in
+/// main.rs: a test that hands `WatchConfig` these numbers is not a deployment that ever spaced two
+/// accounts this close together.
+fn catch_up_opts() -> Opts {
+    Opts {
+        health_interval: Duration::from_millis(200),
+        watch: WatchConfig {
+            interval: Duration::from_secs(24 * 3600),
+            jitter: Duration::ZERO,
+            backend_retry: Duration::from_secs(2),
+            catch_up_gap: GAP,
+            ..Opts::default().watch
+        },
+        ..Default::default()
+    }
+}
+
+/// `GET /health` and `GET /api/v1/users/{u}/bundle` both answer 503 with the backend's own reason: it
+/// is waiting for its owner to check the account, and has been since `since`.
+async fn mount_not_ready(e: &Env, since: i64) {
+    let said = json!({"state": "needs_account_check", "since": since});
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(ResponseTemplate::new(503).set_body_json(said.clone()))
+        .mount(&e.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex("^/api/v1/users/[^/]+/bundle$"))
+        .respond_with(ResponseTemplate::new(503).set_body_json(said))
+        .mount(&e.server)
+        .await;
+}
+
+/// @`user`'s bundle, with no posts in it: a check of this account asks for no media at all.
+fn bundle_of(user: &str) -> Value {
+    let mut b = bundle();
+    b["profile"]["username"] = json!(user);
+    b["profile"]["user_id"] = json!(format!("id-{user}"));
+    b["posts"] = page(vec![], None);
+    b
+}
+
+/// The backend answers again: `GET /health` says `ok`, and for every one of these accounts its
+/// `GET /api/v1/users/{u}/bundle`, `GET /api/v1/users/{u}/stories` and
+/// `GET /api/v1/users/{u}/highlights` are there.
+async fn mount_ready<'a>(e: &Env, users: impl IntoIterator<Item = &'a str>) {
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"state": "ok"})))
+        .mount(&e.server)
+        .await;
+    for u in users {
+        mount_json(&e.server, &format!("/api/v1/users/{u}/bundle"), bundle_of(u)).await;
+        mount_json(&e.server, &format!("/api/v1/users/{u}/stories"), page(vec![], None)).await;
+        mount_json(&e.server, &format!("/api/v1/users/{u}/highlights"), json!([])).await;
+    }
+}
+
+/// Ten watched accounts, every one of them last checked `stale` seconds ago and overdue ever since.
+/// `u0` is the account the owner opened most recently; the others were never opened and have been
+/// overdue longest in the order u1, u2, … — so there is exactly one right catch-up order here:
+/// u0 first, then u1 through u9.
+async fn ten_overdue(e: &Env, stale: i64) -> Vec<String> {
+    let now = chrono::Utc::now().timestamp();
+    let mut names = Vec::new();
+    for i in 0..10 {
+        let u = format!("u{i}");
+        assert_eq!(watch(e, &u, json!({})).await.status, StatusCode::OK, "{u}");
+        e.st.service.watch.update(&u, |a| {
+            a.last_check = Some(now - stale);
+            a.next_due = now - stale + i64::from(i);
+            a.last_opened = (i == 0).then_some(now);
+        });
+        names.push(u);
+    }
+    names
+}
+
+/// What a catch-up of ten accounts has to look like: `checked` is each `Checked` of the warmer with how
+/// long after the backend became ready the pass that made it started.
+fn assert_caught_up(names: &[String], checked: &[(String, Duration)], gap: Duration) {
+    let order: Vec<&str> = checked.iter().map(|(u, _)| u.as_str()).collect();
+    let want: Vec<&str> = names.iter().map(String::as_str).collect();
+    assert_eq!(order, want, "the one opened most recently, then the longest overdue");
+    assert_eq!(checked.len(), names.len(), "every account was caught up");
+    // The gate is armed at the end of a catch-up check and no later pass may pick before it opens, so two
+    // recorded passes are a gap apart — give or take the work a pass does before it asks the gate (the
+    // notices it flushes). A burst would be milliseconds apart, which is what this is looking for.
+    for w in checked.windows(2) {
+        assert!(
+            w[1].1 - w[0].1 >= gap - Duration::from_millis(80),
+            "{} at {:?} and {} at {:?}: two catch-up checks inside one gap",
+            w[0].0,
+            w[0].1,
+            w[1].0,
+            w[1].1
+        );
+    }
+    // The brief's arithmetic at this gap: four gaps' worth of time holds at most five checks.
+    let early = checked.iter().filter(|(_, at)| *at <= gap * 4).count();
+    assert!(early <= 5, "{early} checks inside the first four gaps");
+    // The drain is bounded by ten gaps of spacing plus the request work of ten checks: a burst would
+    // finish inside one gap, and the old "a failed check waits a whole interval" never finished at all.
+    // The deterministic "all ten in ten gaps" claim is the pure-logic test in `watch.rs`.
+    assert!(
+        checked.last().is_some_and(|(_, at)| *at <= gap * 11 + Duration::from_secs(6)),
+        "the backlog took far more than ten gaps: {:?}",
+        checked.last().map(|(_, at)| *at)
+    );
+}
+
+/// While the backend is not ready the warmer checks nothing, and no account's schedule moves: the
+/// outage is not written off as a failed check of each account in turn, which is what left seventeen of
+/// twenty-six a week stale (TC-C052, fix 5, point 2).
+#[tokio::test]
+async fn while_the_backend_is_not_ready_the_warmer_checks_nothing_and_moves_nothing() {
+    let e = env_with(catch_up_opts()).await;
+    mount_notify(&e).await;
+    let stale = 2 * 86_400;
+    mount_not_ready(&e, chrono::Utc::now().timestamp() - stale).await;
+    let names = ten_overdue(&e, stale).await;
+    let svc = &e.st.service;
+    let before: Vec<(i64, i64)> = names
+        .iter()
+        .map(|u| {
+            let a = svc.watch.get(u).unwrap();
+            (a.last_check.unwrap(), a.next_due)
+        })
+        .collect();
+
+    // A simulated two days of the warmer running over the outage.
+    for _ in 0..8 {
+        assert_eq!(svc.watch_tick().await, TickOutcome::Idle);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+
+    assert_eq!(
+        requests_to(&e, "/api/v1/users/").await.len(),
+        0,
+        "not one account was asked while the backend was not ready"
+    );
+    for (u, (last, due)) in names.iter().zip(&before) {
+        let a = svc.watch.get(u).unwrap();
+        assert_eq!(a.last_check, Some(*last), "{u} still shows when it was last checked");
+        assert_eq!(a.next_due, *due, "{u} is still overdue: nothing was pushed a day away");
+        assert_eq!(a.status, None, "{u} has nothing to report about itself");
+    }
+    assert_eq!(
+        get(&e.app, "/v1/instagram/backend").await.json["data"]["catch_up"],
+        10,
+        "and the whole backlog is still there to be worked off"
+    );
+}
+
+/// The outage ends: the ten are caught up a gap at a time, in the order the rule gives, and none of
+/// them was moved while the backend could not answer (TC-C052, fix 5, points 1-3).
+#[tokio::test]
+async fn the_backlog_of_an_outage_is_caught_up_one_per_gap_in_the_right_order() {
+    let e = env_with(catch_up_opts()).await;
+    mount_notify(&e).await;
+    let stale = 2 * 86_400;
+    mount_not_ready(&e, chrono::Utc::now().timestamp() - stale).await;
+    let names = ten_overdue(&e, stale).await;
+    let svc = &e.st.service;
+    for _ in 0..3 {
+        assert_eq!(svc.watch_tick().await, TickOutcome::Idle);
+    }
+    assert_eq!(requests_to(&e, "/api/v1/users/").await.len(), 0);
+    let during: Vec<i64> = names
+        .iter()
+        .map(|u| svc.watch.get(u).unwrap().next_due)
+        .collect();
+
+    // The backend can refresh again. The outage's health minute has to be waited out first: that is
+    // the one ask per interval every caller shares.
+    e.server.reset().await;
+    mount_notify(&e).await;
+    mount_ready(&e, names.iter().map(String::as_str)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let started = Instant::now();
+    let mut checked: Vec<(String, Duration)> = Vec::new();
+    while checked.len() < names.len() && started.elapsed() < Duration::from_secs(25) {
+        let at = started.elapsed();
+        if let TickOutcome::Checked(u) = svc.watch_tick().await {
+            checked.push((u, at));
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(
+        checked.len(),
+        names.len(),
+        "only {} of the ten were caught up in {:?}",
+        checked.len(),
+        started.elapsed()
+    );
+    assert_caught_up(&names, &checked, GAP);
+    let now = chrono::Utc::now().timestamp();
+    for (u, due) in names.iter().zip(&during) {
+        let a = svc.watch.get(u).unwrap();
+        assert!(a.last_check.unwrap() > now - stale, "{u} is checked afresh");
+        assert!(a.next_due > due, "{u} was overdue all through the outage");
+        assert!(a.next_due > now + 86_000, "{u} is a full interval ahead now");
+        assert_eq!(a.status, None, "{u} answers well: nothing is owed about it");
+    }
+}
+
+/// What a restart does with ten accounts a week stale — one per line, at this test's gap of half a
+/// second, starting from the service reading the schedule it just computed for itself:
+///
+/// | after the start | caught up |
+/// |---|---|
+/// | 0 s | u0 (the one opened most recently) |
+/// | 0.5 s | u1 |
+/// | 1.0 s | u2 · 1.5 s u3 · 2.0 s u4 · 2.5 s u5 · 3.0 s u6 · 3.5 s u7 |
+/// | 4.0 s | u8 |
+/// | 4.5 s | u9 |
+///
+/// A week stale is past any interval, so the schedule a restart computes puts all ten at
+/// `last_check + interval` — equally overdue, and the name is what breaks the tie after the account
+/// the owner opened. Never two in the same gap: a restart of this list takes nine gaps, and of the
+/// twenty-six watched accounts a service really has, twenty-five of them — 125 minutes at the shipped
+/// five-minute gap. Not a burst.
+#[tokio::test]
+async fn a_restart_that_finds_the_whole_list_overdue_catches_up_without_a_burst() {
+    let o = catch_up_opts();
+    let e = env_with(catch_up_opts()).await;
+    mount_notify(&e).await;
+    let names = ten_overdue(&e, 7 * 86_400).await;
+    mount_ready(&e, names.iter().map(String::as_str)).await;
+
+    // The restart: a service over the same watch file. `Service::new` runs `reschedule_watched`, which
+    // turns every account checked more than an interval ago into one that is due.
+    let svc = std::sync::Arc::new(
+        Service::new(
+            secretary_instagram::upstream::Upstream::new(secretary_instagram::upstream::UpstreamConfig {
+                base: e.server.uri(),
+                api_interval: o.api_interval,
+                health_interval: o.health_interval,
+                ..Default::default()
+            })
+            .unwrap(),
+            secretary_instagram::cache::DiskCache::new(e.dir.path().join("cache3"), 1 << 20).unwrap(),
+            secretary_instagram::recent::Recent::open(e.dir.path().join("recent3.json")),
+            secretary_instagram::media::Signer::new(KEY.to_vec()),
+            {
+                let mut c = ServiceConfig::new(
+                    e.dir.path().join("spool3"),
+                    e.server.uri(),
+                    e.dir.path().join("state"),
+                );
+                c.notify_url = Some(e.server.uri());
+                c.notify_token_file = Some(e.dir.path().join("notify.token"));
+                c.watch = o.watch.clone();
+                c
+            },
+        )
+        .unwrap(),
+    );
+    let now = chrono::Utc::now().timestamp();
+    assert_eq!(
+        svc.watch.overdue_count(now),
+        10,
+        "a week old: the schedule a restart computed has all ten due now"
+    );
+
+    let started = Instant::now();
+    let mut checked: Vec<(String, Duration)> = Vec::new();
+    while checked.len() < names.len() && started.elapsed() < Duration::from_secs(25) {
+        let at = started.elapsed();
+        if let TickOutcome::Checked(u) = svc.watch_tick().await {
+            checked.push((u, at));
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(checked.len(), names.len(), "the restart never caught up the backlog");
+    assert_caught_up(&names, &checked, GAP);
+}
+
+/// A single overdue account is a check on its own schedule, not one of a burst: it goes on the pass
+/// that finds it, and it leaves no gap armed behind it (TC-C052, fix 5, point 3).
+#[tokio::test]
+async fn one_account_overdue_on_its_own_is_checked_at_once_and_arms_no_gap() {
+    let e = env_with(catch_up_opts()).await;
+    mount_notify(&e).await;
+    mount_ready(&e, ["natgeo"]).await;
+    let svc = &e.st.service;
+    let now = chrono::Utc::now().timestamp();
+    assert_eq!(watch(&e, "natgeo", json!({})).await.status, StatusCode::OK);
+    svc.watch.update("natgeo", |a| {
+        a.last_check = Some(now - 2 * 86_400);
+        a.next_due = now - 2 * 86_400;
+    });
+
+    assert_eq!(
+        svc.watch_tick().await,
+        TickOutcome::Checked("natgeo".into()),
+        "it was overdue: this pass is the one that catches it up"
+    );
+    assert_eq!(svc.watch_tick().await, TickOutcome::Idle, "and it is the only one there is");
+
+    // Overdue again at once: no gap is waited, because nothing was catching up.
+    let before = svc.watch.get("natgeo").unwrap().last_check.unwrap();
+    svc.watch.update("natgeo", |a| a.next_due = chrono::Utc::now().timestamp());
+    assert_eq!(svc.watch_tick().await, TickOutcome::Checked("natgeo".into()));
+    assert!(svc.watch.get("natgeo").unwrap().last_check.unwrap() >= before);
+}
+
+/// A check that failed because the account is not there is about the account: it keeps the whole
+/// interval, and is not one of the short retries (TC-C052, fix 5, point 1, the half that stays).
+#[tokio::test]
+async fn a_username_that_answered_404_is_still_written_off_a_whole_interval() {
+    let e = env_with(catch_up_opts()).await;
+    mount_notify(&e).await;
+    // GET /health answers well — the backend is ready. GET /api/v1/users/ghost/bundle says the name is
+    // not an account at all.
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"state": "ok"})))
+        .mount(&e.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/ghost/bundle"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"detail": "User not found"})))
+        .mount(&e.server)
+        .await;
+    let svc = &e.st.service;
+    assert_eq!(watch(&e, "ghost", json!({})).await.status, StatusCode::OK);
+    let now = chrono::Utc::now().timestamp();
+    svc.watch.update("ghost", |a| {
+        a.last_check = Some(now - 2 * 86_400);
+        a.next_due = now - 2 * 86_400;
+    });
+
+    assert_eq!(svc.watch_tick().await, TickOutcome::Checked("ghost".into()));
+    let a = svc.watch.get("ghost").unwrap();
+    let wait = a.next_due - chrono::Utc::now().timestamp();
+    assert!(
+        (86_000..=86_401).contains(&wait),
+        "{wait}: a name that is not there is tried again tomorrow, not in seconds"
+    );
+    assert_eq!(a.status.as_deref(), Some("not_found"));
+}
+
+/// The web banner's route says how many watched accounts are waiting to be caught up — one field added
+/// to the answer it already gave, so a client that ignores it parses exactly what it did (point 5).
+#[tokio::test]
+async fn the_state_route_counts_the_accounts_waiting_to_be_caught_up() {
+    let e = env_with(catch_up_opts()).await;
+    mount_notify(&e).await;
+    let stale = 2 * 86_400;
+    let since = chrono::Utc::now().timestamp() - stale;
+    mount_not_ready(&e, since).await;
+    let names = ten_overdue(&e, stale).await;
+    let svc = &e.st.service;
+    assert_eq!(svc.watch_tick().await, TickOutcome::Idle);
+    let b = get(&e.app, "/v1/instagram/backend").await;
+    assert_eq!(b.status, StatusCode::OK);
+    assert_eq!(b.json["data"]["state"], "needs_account_check");
+    assert_eq!(b.json["data"]["since"], since, "the outage's own moment");
+    assert_eq!(b.json["data"]["catch_up"], 10, "the whole list waits");
+
+    // The backend comes back, and the backlog goes down one account per gap.
+    e.server.reset().await;
+    mount_notify(&e).await;
+    mount_ready(&e, names.iter().map(String::as_str)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut caught = 0;
+    let started = Instant::now();
+    while caught < 3 && started.elapsed() < Duration::from_secs(15) {
+        if let TickOutcome::Checked(_) = svc.watch_tick().await {
+            caught += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(caught, 3);
+    assert_eq!(get(&e.app, "/v1/instagram/backend").await.json["data"]["catch_up"], 7);
+}
+
+/// A check that failed because the backend answered a server error is not written off with a whole
+/// interval: it is retried on the short `backend_retry`, it says so, and the last check that *did*
+/// answer is left as the account's last good word (TC-C052, fix 5, point 1).
+#[tokio::test]
+async fn a_check_the_backend_answered_with_a_server_error_is_retried_short() {
+    let e = env_with(catch_up_opts()).await;
+    mount_notify(&e).await;
+    // GET /api/v1/users/natgeo/bundle: 500, an error with no state for the service to stand down on.
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/natgeo/bundle"))
+        .respond_with(ResponseTemplate::new(500).set_body_json(json!({"detail": "boom"})))
+        .mount(&e.server)
+        .await;
+    let svc = &e.st.service;
+    assert_eq!(watch(&e, "natgeo", json!({})).await.status, StatusCode::OK);
+    let now = chrono::Utc::now().timestamp();
+    let last_good = now - 3 * 86_400;
+    svc.watch.update("natgeo", |a| {
+        a.last_check = Some(last_good);
+        a.next_due = now - 86_400;
+    });
+
+    assert_eq!(svc.watch_tick().await, TickOutcome::Checked("natgeo".into()));
+    let a = svc.watch.get("natgeo").unwrap();
+    assert_eq!(a.last_check, Some(last_good), "a check the backend could not make is not a check");
+    assert_eq!(a.status.as_deref(), Some("backend_unavailable"));
+    let wait = a.next_due - chrono::Utc::now().timestamp();
+    assert!(
+        (0..=16).contains(&wait),
+        "{wait}: retried on the short backend_retry, not a whole interval away"
     );
 }
