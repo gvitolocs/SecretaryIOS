@@ -626,13 +626,23 @@ pub fn names_a_reminder(text: &str) -> bool {
     looks_like_timer(text) || asks_for_a_reminder(text) || speaks_of_one_at_an_hour(text)
 }
 
-/// The wordings that ask for a reminder outright: they read no guard but the change veto, which is
-/// fix round 2's decision. A request wins over a second ask in the same message, so
-/// "aggiungi in calendario dentista domani alle 9:30 e cosa c è in lista?" keeps its reminder with the
-/// `?` on it, and "puoi ricordarmi alle 18:00 di pagare la bolletta?" does too.
+/// The wordings that ask to be reminded in their own words, in English, Danish and Italian: the
+/// imperative (`remind me`, `ricordami`, `avvisami`, `husk at`, `påmind`) and the forms that name the
+/// entry to set (`set a reminder`, `schedule a reminder`, `mandami un promemoria`, `mi ricordi alle`).
+/// A request wins over the punctuation and over a second ask in the same turn, which is why the arm is
+/// read before the guards rather than under them.
+///
+/// Not the bare infinitive `ricordare`, which round 3 put here: this list is the one place in the
+/// predicate that reads no guard of any kind, so a message that only mentions the verb armed an entry —
+/// `ho scritto solo ricordare alle 09:00 sul biglietto` is a note about a post-it, `devo ricordare alle
+/// 09:00 quello che hai detto?` asks about his own memory, `mi ha detto di ricordare alle 18:00 la
+/// scadenza` reports someone else's instruction (2026-12-26, TC-C044 review 3 finding 1). The word is one
+/// of the reminder nouns now, in [`speaks_of_one_at_an_hour`], which is read under the guards, and the six
+/// N1 rows that need it keep their reminders: `potresti ricordare alle 20:00 di spegnere tutto?` is a
+/// request as clearly as `ricordami alle 18:00 …` is, and nothing in a message that asks can be a report.
 fn asks_for_a_reminder(text: &str) -> bool {
     re!(
-        r"(remind me|set a reminder|schedule a reminder|ricordami|ricordarmi|ricordare|avvisami|mi ricorda|mi ricordi (alle|di|che devo)|mandami un promemoria|husk(e)? at|(?<![\p{L}\p{N}_])påmind(?![\p{L}\p{N}_]))",
+        r"(remind me|set a reminder|schedule a reminder|ricordami|ricordarmi|avvisami|mi ricorda|mi ricordi (alle|di|che devo)|mandami un promemoria|husk(e)? at|(?<![\p{L}\p{N}_])påmind(?![\p{L}\p{N}_]))",
         "i"
     )
     .test(text)
@@ -651,10 +661,16 @@ fn speaks_of_one_at_an_hour(text: &str) -> bool {
     re!(r"\b(?:alle|at)\s+\d{1,2}[:.]\d{2}\b", "i").test(text)
         && !names_a_reminder_change(text)
         && passes_the_clock_guards(text)
-        // The noun list is the one [`looks_like_reminder_list`] reads, so "add a reminder at 09:00 to
-        // log the weight?" and "crea un reminder alle 07:00?" are not lost for wanting a word the arm
-        // has never had (2026-12-26, TC-C044 review 2 N1).
-        && (re!(r"(?<![\p{L}\p{N}_])(?:promemoria|reminder|påmindelse)(?![\p{L}\p{N}_])", "i").test(text)
+        // The noun list is the one [`looks_like_reminder_list`] reads, with the infinitive `ricordare`
+        // added when it left the phrase list: "add a reminder at 09:00 to log the weight?" and "crea un
+        // reminder alle 07:00?" are not lost for wanting a word the arm never had (2026-12-26, TC-C044
+        // review 2 N1), and `potresti ricordare alle 20:00 di spegnere tutto?` keeps its reminder here —
+        // under the guards, which is where the two report turns of finding 1 fail.
+        && (re!(
+            r"(?<![\p{L}\p{N}_])(?:promemoria|reminder|påmindelse|ricordare)(?![\p{L}\p{N}_])",
+            "i"
+        )
+        .test(text)
             || names_a_calendar_add(text))
 }
 
@@ -964,6 +980,43 @@ mod tests {
         ] {
             assert!(!names_a_reminder(t), "{t}");
         }
+    }
+
+    /// TC-C044 review 3 finding 1: the infinitive `ricordare` went into the phrase list, and the phrase
+    /// list is read before every guard — so a report, a question about his own memory and a message
+    /// repeating someone else's instruction each armed an entry at the hour they mentioned. The word is a
+    /// reminder noun now, which is the arm that reads the guards, and the six N1 requests that need it are
+    /// asserted above (`a_request_naming_a_reminder_in_a_word_the_arm_lacks_is_still_one`).
+    #[test]
+    fn ricordare_arms_only_where_a_guard_can_reach_it() {
+        for t in [
+            "ho scritto solo ricordare alle 09:00 sul biglietto",
+            "devo ricordare alle 09:00 quello che hai detto?",
+            "mi ha detto di ricordare alle 18:00 la scadenza",
+        ] {
+            assert!(!asks_for_a_reminder(t), "{t}: the infinitive left the phrase list");
+            assert!(looks_like_a_report(t), "{t} is a report the guarded arm reads");
+            assert!(!names_a_reminder(t), "{t}");
+            assert!(!looks_like_reminder_request(t), "{t}");
+        }
+        // The requests of the last round still name a reminder through this arm.
+        for t in [
+            "potresti ricordare alle 20:00 di spegnere tutto?",
+            "puoi ricordare al tecnico di passare alle 09:00?",
+            "mi può ricordare alle 11:00 di firmare?",
+            "mi puoi ricordare alle 07:30 di chiudere la porta?",
+        ] {
+            assert!(speaks_of_one_at_an_hour(t), "{t}");
+            assert!(names_a_reminder(t), "{t}");
+            assert!(looks_like_reminder_request(t), "{t}");
+        }
+        // The review's own row 7 is the other half of N1 and is still lost: no clock term for `kl`, and
+        // `påmind` inside `påmindelse` is blocked by its own lookaround. It arms nothing and is decided by
+        // the classifier, which the last test of this file asserts; this assert is the fence that says so
+        // while the shape stays open (Table A row 7).
+        let lost = "gør en påmindelse om mødet kl 08:30";
+        assert!(!looks_like_reminder_request(lost), "{lost}");
+        assert!(!asks_for_a_reminder(lost), "{lost}");
     }
 
     /// TC-C044 review 2 N2: the reminder the arms *infer* from a noun or a calendar wording beside an
