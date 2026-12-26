@@ -958,3 +958,51 @@ async fn polling_the_backend_route_does_not_outpace_the_health_interval() {
     );
     assert_eq!(asked(&e, "/api/v1/users/").await, 1, "no page reached the backend beyond the first");
 }
+
+/// The fresh-process health probe (N5) runs while nothing has been heard from the backend. Any answer
+/// counts as having heard it, so the probe stops at the first request that reaches the backend — even an
+/// answer that names no state, which is the shape a `/health` that 404s leaves the process in (TC-C052,
+/// finding 2). A page the backend simply answers, not one that ends a stretch, is the first contact.
+#[tokio::test]
+async fn the_fresh_process_probe_stops_at_the_first_answer_that_names_no_state() {
+    let e = env_with(Opts {
+        health_interval: Duration::from_millis(20),
+        ..Default::default()
+    })
+    .await;
+    let svc = &e.st.service;
+    // The backend has no readable `/health`: it 404s and names no state, so the probe earns no answer
+    // and the remembered state stays the process's default `ok`.
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&e.server)
+        .await;
+    svc.watch_tick().await;
+    assert_eq!(asked(&e, "/health").await, 1, "a process that has heard nothing probes once");
+    assert_eq!(backend(&e).await["state"], "ok", "a health that names nothing sets no state");
+
+    // The backend answers a page with a plain 404: no state named, nothing stored — but it is contact.
+    // (A page that answered 200 would already have marked the backend heard through `set_state`, so it
+    // is an answer that names no state which shows the probe stopping at contact alone.)
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/seen/stories"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&e.server)
+        .await;
+    stories(&e, "seen").await;
+    assert_eq!(asked(&e, "/api/v1/users/seen/stories").await, 1, "the page reached the backend");
+
+    // Several passes over the intervals that follow: the probe has stopped, so no further health
+    // question, even though no state was ever named.
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        svc.watch_tick().await;
+    }
+    assert_eq!(
+        asked(&e, "/health").await,
+        1,
+        "the first answer was contact: the probe stops even when no state was named (finding 2)"
+    );
+    assert_eq!(asked(&e, "/api/v1/users/").await, 1, "no page reached the backend beyond that one");
+}

@@ -338,6 +338,14 @@ impl Upstream {
         self.status.lock().unwrap_or_else(|e| e.into_inner()).seen
     }
 
+    /// The backend answered a request, whatever it had to say: mark that this process has reached it,
+    /// so the fresh-process health probe of [`refresh_backend_if_unheard`](Self::refresh_backend_if_unheard)
+    /// stops at the first contact — not only at an answer that named a state (TC-C052, finding 2).
+    /// Reads no state and logs nothing: an answer this service cannot place is still contact.
+    fn mark_heard(&self) {
+        self.status.lock().unwrap_or_else(|e| e.into_inner()).seen = true;
+    }
+
     /// Move the backend to `state` and mark that the backend was heard. The `since` it gives is
     /// clamped into a plausible window before it is stored: a stamp in the future (a clock running
     /// ahead, or a millisecond value read as seconds) must not mean the owner is never told, and one
@@ -459,9 +467,10 @@ impl Upstream {
     /// The capped ask for a warmer pass of a process that has heard nothing from the backend yet: the
     /// `ok` it remembers is this process's default, not an answer it received, and `GET /backend`
     /// shows it to the apps (TC-C052, N5). Unlike [`Self::refresh_backend_if_waiting`] this one keeps
-    /// the minute it claims — it is a probe of the same rate as every other ask, and a backend that
-    /// names nothing on health must not be asked every pass — and it costs nothing once anything has
-    /// come back.
+    /// the minute it claims — it is a probe of the same rate as every other ask. It ends at the first
+    /// contact with the backend, not only at an answer that named a state: [`mark_heard`](Self::mark_heard)
+    /// sets the flag when any request reaches it, so a `/health` that names nothing does not leave the
+    /// probe asking once an interval for the life of the process (TC-C052, finding 2).
     pub async fn refresh_backend_if_unheard(&self) {
         if self.backend_heard() {
             return;
@@ -585,6 +594,10 @@ impl Upstream {
                 Err(_) => return Err(UpstreamError::Network),
             };
             let status = resp.status().as_u16();
+            // It answered: that is contact enough to end the fresh-process health probe, whether or not
+            // this particular answer names a state (TC-C052, finding 2). The branches below still decide
+            // what the remembered state is; this only says the backend is there.
+            self.mark_heard();
             if (200..300).contains(&status) {
                 let mut body = Vec::new();
                 while let Some(chunk) = resp.chunk().await.map_err(|_| UpstreamError::Network)? {

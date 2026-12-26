@@ -294,7 +294,9 @@ attempt instead of the usual three, the pages come from the store, and the only 
 (`UpstreamConfig::health_interval`): the pages ask once, and the state route `GET /backend` — which the
 web polls on entry and every minute — hands back the minute it spent learning nothing at most once a
 minute, so no client's poll rate outruns the cap. Real requests resume when health says the backend is
-ready. A `/health` this service cannot read is no reason to keep the owner's requests from the backend.
+ready. A `/health` this service cannot read is no reason to keep the owner's requests from the backend,
+and a warmer pass of a process that has not heard from the backend stops asking its own health as soon
+as any request has reached it — even an answer that named no state.
 
 | Route | `data` |
 |---|---|
