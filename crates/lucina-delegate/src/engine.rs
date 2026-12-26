@@ -527,6 +527,20 @@ impl Delegator {
     /// Start a delegation. Never asks the owner: hard limits, budget and
     /// Lucina's own judgement decide.
     pub async fn start(self: &Arc<Self>, req: Request) -> StartOutcome {
+        self.start_within(req, None).await
+    }
+
+    /// `start` with the wall the caller was given (review M5). A code job clones its sandbox
+    /// *inside* here, and that clone is the one await of a start no caller bounds: a hand-over cut
+    /// by its own limit loses the job, because the store is written after the clone. Under a wall the
+    /// clone gets only what the wall still holds, and a clone that cannot fit is refused the way any
+    /// other workspace failure is. `None` — the callers that set no wall — runs exactly as before.
+    pub async fn start_within(
+        self: &Arc<Self>,
+        req: Request,
+        within: Option<Duration>,
+    ) -> StartOutcome {
+        let began = Instant::now();
         let lang =
             crate::types::answer_lang(req.lang.as_deref().unwrap_or_else(|| guess_lang(&req.task)))
                 .to_owned();
@@ -663,8 +677,15 @@ impl Delegator {
             Decision::Act => {}
         }
 
-        // The sandbox.
-        let ws = match sandbox::prepare(&self.cfg, &job_id, repo.as_deref()).await {
+        // The sandbox: only what the caller's wall still holds, when it gave one (review M5).
+        let ws = match self
+            .clone_sandbox(
+                within.map(|w| w.saturating_sub(began.elapsed())),
+                &job_id,
+                repo.as_deref(),
+            )
+            .await
+        {
             Ok(ws) => ws,
             Err(e) => {
                 job.status = JobStatus::Error;
@@ -750,6 +771,30 @@ impl Delegator {
             job: started_job,
             rx,
         })
+    }
+
+    /// The clone inside what the caller's wall still holds (review M5): `None` waits as long as the
+    /// clone likes, a wall that is already spent does not start one at all — §2.4's rule for a doomed
+    /// request — and a clone that outlasts the wall is reported as the workspace failure it is.
+    async fn clone_sandbox(
+        &self,
+        left: Option<Duration>,
+        job_id: &str,
+        repo: Option<&std::path::Path>,
+    ) -> Result<Workspace, String> {
+        let out_of_time = |left: Duration| {
+            format!(
+                "the sandbox clone ran out of the {}s this call was given",
+                left.as_secs_f64()
+            )
+        };
+        match left {
+            None => sandbox::prepare(&self.cfg, job_id, repo).await,
+            Some(left) if left.is_zero() => Err(out_of_time(left)),
+            Some(left) => tokio::time::timeout(left, sandbox::prepare(&self.cfg, job_id, repo))
+                .await
+                .unwrap_or_else(|_| Err(out_of_time(left))),
+        }
     }
 
     async fn run_job(
@@ -1208,12 +1253,13 @@ mod tests {
 
     /// The agent exists and answers instantly: the wait this test parks in is the self-review,
     /// which `start()` runs *after* `state.reserve` and *before* the job is stored (review F9).
-    struct SlowToAnswer;
+    /// `id` is whichever one the kind's preference names, since `choose` only looks there.
+    struct SlowToAnswer(AgentId);
 
     #[async_trait::async_trait]
     impl Agent for SlowToAnswer {
         fn id(&self) -> AgentId {
-            AgentId::Grok
+            self.0
         }
         fn supports(&self, _: Kind) -> bool {
             true
@@ -1250,7 +1296,7 @@ mod tests {
         cfg.judge = true;
         let d = Arc::new(Delegator::new(
             cfg,
-            vec![Arc::new(SlowToAnswer) as Arc<dyn Agent>],
+            vec![Arc::new(SlowToAnswer(AgentId::Grok)) as Arc<dyn Agent>],
             Some(Arc::new(SleepyJudge) as Arc<dyn ChatModel>),
             Arc::new(NullSink),
             chrono_tz::Europe::Rome,
@@ -1263,6 +1309,71 @@ mod tests {
         d.status().await["budget"]["totalCalls"]
             .as_i64()
             .unwrap_or(-1)
+    }
+
+    /// A code world (review M5): bwrap isolation, a repo under the allowed root, and a self-review
+    /// that needs no model. The repo's `.git` is a bare folder — enough for `check_repo`, and
+    /// `git clone` of it is a child process, which is the await nothing used to bound.
+    fn code_world() -> (Arc<Delegator>, tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repos/ios");
+        let mut cfg = DelegateConfig::load(None, dir.path()).unwrap();
+        cfg.sandbox_root = dir.path().join("sandboxes");
+        cfg.allowed_repo_roots = vec![dir.path().join("repos")];
+        cfg.isolation = Isolation::Bwrap;
+        cfg.judge = false;
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let d = Arc::new(Delegator::new(
+            cfg,
+            // A code job is Claude's: `policy::preference(Kind::Code)` names no one else.
+            vec![Arc::new(SlowToAnswer(AgentId::Claude)) as Arc<dyn Agent>],
+            Option::<Arc<dyn ChatModel>>::None,
+            Arc::new(NullSink),
+            chrono_tz::Europe::Rome,
+        ));
+        (d, dir, repo)
+    }
+
+    /// The reviewer's own ask: a code job on the owner's repo.
+    fn code_job(repo: &std::path::Path) -> Request {
+        Request {
+            workspace: Some(repo.to_string_lossy().into_owned()),
+            ..Request::owner(Kind::Code, "fix the flaky test in the ios repo")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_clone_with_nothing_left_of_the_calls_wall_is_refused_and_never_started() {
+        // Review M5: "ask Claude to fix the flaky test in the ios repo" from a tools loop — a 90 s
+        // turn, `budget = min(75 s, remaining)`, the self-review spends its time, and the clone that
+        // follows is the one await inside `start()` with no wall of its own. It ran to the loop's
+        // cut, and the call came back a bare TOOL_TIMEOUT with no job to report. Under a wall the
+        // clone is measured against what the wall still holds, and a clone it cannot pay for is
+        // refused where any other workspace failure is refused.
+        let (d, _dir, repo) = code_world();
+        let why = match d
+            .clone()
+            .start_within(code_job(&repo), Some(Duration::ZERO))
+            .await
+        {
+            StartOutcome::Refused(Refusal::Workspace(why)) => why,
+            StartOutcome::Refused(other) => panic!("refused for another reason: {other:?}"),
+            StartOutcome::Skipped(job) => panic!("the self-review skipped it: {}", job.id),
+            StartOutcome::Started(s) => panic!("a job started under a spent wall: {}", s.job.id),
+        };
+        assert!(
+            why.contains("ran out of the 0s this call was given"),
+            "the refusal names the wall that bit: {why}"
+        );
+        // Without a wall nothing changed: the clone is attempted, and it is git's own answer — not
+        // a wall — that comes back.
+        let plain = d.clone().start_within(code_job(&repo), None).await;
+        if let StartOutcome::Refused(Refusal::Workspace(why)) = &plain {
+            assert!(
+                !why.contains("this call was given"),
+                "an unbounded start runs its clone: {why}"
+            );
+        }
     }
 
     #[tokio::test]
