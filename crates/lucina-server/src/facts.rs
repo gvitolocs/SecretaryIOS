@@ -886,7 +886,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let get = |_| Some(named.display().to_string());
+        let get = |_: &str| Some(named.display().to_string());
 
         let house = load_from(get, &data);
         assert_eq!(house.state, LoadState::Loaded, "{:?}", house.problems);
