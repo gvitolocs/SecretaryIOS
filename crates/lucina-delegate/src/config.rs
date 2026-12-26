@@ -59,6 +59,12 @@ pub enum Isolation {
 /// `RuntimeMaxSec`, set from [`DelegateConfig::timeout`] (the engine's `ajob.timeout`),
 /// so stopping the scope stops the run however it changed its own process group
 /// (findings 3 and 6).
+///
+/// A field of **zero**, or of a number no host could bound, is refused by
+/// [`DelegateConfig::load`] naming that setting: `MemoryMax=0` kills the scope as soon as
+/// the run exists and `scratch_total_mib = 0` is over the write bound on the supervisor's
+/// first poll, so an unreasonable value does not mean "no limit" — it means every locked
+/// run stops immediately and is reported as having passed its bounds (finding N8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PilotCaps {
@@ -95,6 +101,44 @@ impl Default for PilotCaps {
 }
 
 impl PilotCaps {
+    /// Refuse a cap that cannot describe a run: **zero** or an absurd number. A zero is not
+    /// "no limit", it is a limit that fires at once — `MemoryMax=0` kills the scope as soon as
+    /// the run exists, and `scratch_total_mib = 0` is over the total write bound on the
+    /// supervisor's first poll, so the operator reads a run that "passed its total write bound"
+    /// about a repository that never ran a command. An absurd number is the other half of the
+    /// same typo: it leaves the run unbounded. Called by [`DelegateConfig::load`], and the
+    /// message names the setting it refused.
+    pub fn validate(&self) -> Result<(), String> {
+        // (setting as the owner writes it, its value, the largest usable value, its unit)
+        let fields = [
+            ("pilot_caps.mem_mib", self.mem_mib, 1 << 20, "MiB"),
+            ("pilot_caps.disk_mib", self.disk_mib, 1 << 20, "MiB"),
+            ("pilot_caps.tmpfs_mib", self.tmpfs_mib, 1 << 20, "MiB"),
+            (
+                "pilot_caps.scratch_total_mib",
+                self.scratch_total_mib,
+                1 << 20,
+                "MiB",
+            ),
+            ("pilot_caps.max_pids", self.max_pids, 1_000_000, "processes"),
+            ("pilot_caps.cpu_percent", self.cpu_percent, 100_000, "% of a core"),
+        ];
+        for (name, value, max, unit) in fields {
+            if value == 0 {
+                return Err(format!(
+                    "{name} = 0 is not a cap: a locked run would be stopped by it the moment it \
+                     starts. Give it a positive number of {unit}."
+                ));
+            }
+            if value > max {
+                return Err(format!(
+                    "{name} = {value} is beyond any usable cap (at most {max} {unit})"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn mem_bytes(&self) -> u64 {
         self.mem_mib.saturating_mul(1 << 20)
     }
@@ -368,6 +412,9 @@ impl DelegateConfig {
                     .to_owned(),
             );
         }
+        // The pilot caps are read here, so they are checked here: a zero or an absurd value
+        // would otherwise reach the scope and the supervisor verbatim (finding N8).
+        cfg.pilot_caps.validate()?;
         let dir = data_dir.join("lucina-rs");
         cfg.state_path
             .get_or_insert_with(|| dir.join("delegate-state.json"));
@@ -442,6 +489,31 @@ mod tests {
             "{e}"
         );
         assert!(e.contains("\"bwrap\"") && e.contains("\"none\""), "{e}");
+        // N8: a cap of zero, or an absurd number, is refused **when the settings are read**,
+        // and the message names the setting that was refused. `scratch_total_mib = 0` stops a
+        // run on the first poll and the operator reads "it passed its total write bound" about
+        // a repository that never ran a command; `mem_mib = 0` emits `MemoryMax=0` and the
+        // scope dies at once.
+        assert!(
+            DelegateConfig::default().pilot_caps.validate().is_ok(),
+            "the shipped caps must be usable"
+        );
+        for (key, value) in [
+            ("scratch_total_mib", "0"),
+            ("mem_mib", "0"),
+            ("max_pids", "0"),
+            ("tmpfs_mib", "0"),
+            ("disk_mib", "0"),
+            ("cpu_percent", "0"),
+            ("mem_mib", "999999999999"),
+            ("max_pids", "999999999999"),
+        ] {
+            std::fs::write(&p, format!("[pilot_caps]\n{key} = {value}\n")).unwrap();
+            let e = DelegateConfig::load(Some(&p), dir.path())
+                .err()
+                .unwrap_or_else(|| panic!("{key} = {value} was accepted"));
+            assert!(e.contains(key), "{e} does not name {key}");
+        }
         // The `[pilot_caps]` table still loads on its own.
         std::fs::write(&p, "[pilot_caps]\nmem_mib = 1024\n").unwrap();
         let c = DelegateConfig::load(Some(&p), dir.path()).unwrap();
