@@ -1375,7 +1375,8 @@ async fn screens_play_keeps_the_relays_own_answer_for_other_failures() {
 /// `{"ok": false, "error": "<string>", "message": "<string>"}` — the relay's and the store's own
 /// failures included — so `body.error` is never an object and `body.ok` is never missing. The
 /// first input is the reviewer's: a `manifest_url` screen that declares `play-media` and a kind
-/// but has no `apiBase`, listed online and then played.
+/// but has no `apiBase`, listed online and then played, and beside it the one whose `apiBase`
+/// cannot carry the `play` path at all (F1).
 #[tokio::test]
 async fn every_refusal_of_the_screens_routes_has_the_contract_shape() {
     fn assert_flat(ans: &Value, code: &str, what: &str) {
@@ -1404,17 +1405,38 @@ async fn every_refusal_of_the_screens_routes_has_the_contract_shape() {
     }
 
     let h = harness(true).await;
-    // Listed as an online screen that plays video, and nothing to relay to.
-    h.seed(&[rec("tv", "manifest_url", true, &["play-media"], &["video"])]);
+    // Two online screens that play video: one with nothing to relay to, and one whose stored
+    // apiBase cannot carry the `play` path at all — F1's plugin-side input, where nothing of the
+    // request ever leaves this server.
+    let mut odd = rec("odd", "manifest_url", true, &["play-media"], &["video"]);
+    odd["apiBase"] = json!("https://203.0.113.7/tv%20api/");
+    h.seed(&[
+        rec("tv", "manifest_url", true, &["play-media"], &["video"]),
+        odd,
+    ]);
     let screens = h.screens().await;
-    assert_eq!(screens.len(), 1, "{screens:?}");
-    assert_eq!(screens[0]["online"], json!(true), "{screens:?}");
-    assert_eq!(screens[0]["plays"], json!(["video"]), "{screens:?}");
+    assert_eq!(screens.len(), 2, "{screens:?}");
+    for id in ["tv", "odd"] {
+        let listed = screens
+            .iter()
+            .find(|s| s["id"] == json!(id))
+            .unwrap_or_else(|| panic!("{id} is a screen this list does not show: {screens:?}"));
+        assert_eq!(listed["online"], json!(true), "{id}");
+        assert_eq!(listed["plays"], json!(["video"]), "{id}");
+    }
     let (status, ans) = h
         .play("tv", json!({"kind": "video", "item": "mid", "scope": "films"}))
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{ans}");
     assert_flat(&ans, "plugin_api_missing", "a screen with no API");
+    // F1: a request the gateway could not carry is the contract's screen that did not answer, in
+    // the contract's shape — never the `404 not_found` that means "the screen cannot find the item".
+    let (status, ans) = h
+        .play("odd", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{ans}");
+    assert_flat(&ans, "screen_unreachable", "a screen this server cannot reach");
+    assert_names_no_internal_reason(&ans, "nothing of this request left the server");
 
     // The refusals this handler makes of its own.
     let h = harness(true).await;
@@ -1461,6 +1483,131 @@ async fn every_refusal_of_the_screens_routes_has_the_contract_shape() {
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{ans}");
     assert_flat(&ans, "internal", "an unreadable store, played");
     assert_eq!(h.play_calls(), 0, "not one refusal above was relayed");
+}
+
+/// A refusal of `POST /v1/screens/{id}/play` that this server made: the contract's three flat
+/// fields, with `error` the code the apps switch on.
+fn assert_play_refusal(ans: &Value, code: &str, what: &str) {
+    let obj = ans
+        .as_object()
+        .unwrap_or_else(|| panic!("{what}: a body that is not an object: {ans}"));
+    let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["error", "message", "ok"],
+        "{what}: not the contract's three fields: {ans}"
+    );
+    assert_eq!(obj["ok"], json!(false), "{what}: {ans}");
+    assert_eq!(obj["error"].as_str(), Some(code), "{what}: {ans}");
+    assert!(
+        obj["message"]
+            .as_str()
+            .is_some_and(|m| !m.trim().is_empty()),
+        "{what}: no message: {ans}"
+    );
+}
+
+/// The words of a refusal that names no reason from inside this server: a screen that was never
+/// asked gets the contract's sentence, not a phrase the apps could only guess at.
+fn assert_names_no_internal_reason(ans: &Value, what: &str) {
+    let message = ans["message"].as_str().unwrap_or_default();
+    for internal in [
+        "no such route",
+        "apiBase",
+        "apiPrefix",
+        "plugins.json",
+        "127.0.0.1",
+        "203.0.113.7",
+        "%20",
+        "TOKEN_FILE",
+    ] {
+        assert!(
+            !message.contains(internal),
+            "{what}: an internal reason was passed on: {message}"
+        );
+    }
+}
+
+/// F1, the reviewer's plugin side: a `manifest_url` screen whose stored apiBase cannot carry the
+/// fixed `play` path (a segment that needs a percent-escape, or a stored `apiPrefix` with a space
+/// in it) fails at the address, before one byte is sent. That is not the screen answering
+/// `404 not_found` — which the contract defines as *"the screen cannot find the item"*, and which an
+/// app would then report for every film in the library, forever. It is a screen that did not answer.
+#[tokio::test]
+async fn a_play_to_an_address_that_cannot_carry_the_play_path_is_screen_unreachable() {
+    let h = harness(true).await;
+    let mut odd = rec("odd", "manifest_url", true, &["play-media"], &["video"]);
+    odd["apiBase"] = json!("https://203.0.113.7/tv%20api/");
+    let mut prefix = rec("prefixed", "lucina", true, &["play-media"], &["video"]);
+    prefix["apiPrefix"] = json!("/tv api");
+    h.seed(&[odd, prefix]);
+    for id in ["odd", "prefixed"] {
+        let (status, ans) = h
+            .play(id, json!({"kind": "video", "item": "mid", "scope": "films"}))
+            .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{id}: {ans}");
+        assert_play_refusal(&ans, "screen_unreachable", "{id}'s address carries no play");
+        assert_names_no_internal_reason(&ans, "{id}: the screen was never asked");
+    }
+    assert_eq!(h.play_calls(), 0, "the screen was never asked");
+}
+
+/// F1, the operator side of the reviewer's input, which turns out to be unreachable: a
+/// `SECRETARY_LUCINA_URL` that is no URL — `lucina.home.arpa:18788`, typed without a scheme — is
+/// refused when the server is built, so it never answers an app at all. The reachable form of the
+/// same failure, a stored `apiPrefix` that cannot carry `play`, is tested in
+/// [`a_play_to_an_address_that_cannot_carry_the_play_path_is_screen_unreachable`].
+#[tokio::test]
+async fn a_lucina_base_that_is_no_url_is_refused_before_it_can_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::new(
+        "lucina.home.arpa:18788".to_owned(),
+        Some(LUCINA_TOKEN.to_owned()),
+    );
+    cfg.data_dir = dir.path().join("state");
+    let err = AppState::new(&cfg)
+        .err()
+        .expect("a lucina url that is no url booted anyway");
+    assert!(
+        err.to_string().contains("lucina url"),
+        "refused for something else: {err}"
+    );
+}
+
+/// F1: the apiBase guard turning a stored address down is the same failure one step later — the
+/// screen is never reached — and its code (`bad_request`, which the contract gives to a screen for
+/// a body that does not fit the table) does not leave this route. The reason stays in the log.
+#[tokio::test]
+async fn a_play_to_a_screen_at_an_address_the_guard_turns_down_is_screen_unreachable() {
+    let h = harness(true).await;
+    let mut priv_base = rec("tv", "manifest_url", true, &["play-media"], &["video"]);
+    priv_base["apiBase"] = json!("https://127.0.0.1/api/");
+    h.seed(&[priv_base]);
+    let (status, ans) = h
+        .play("tv", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{ans}");
+    assert_play_refusal(&ans, "screen_unreachable", "an apiBase behind the guard");
+    assert_names_no_internal_reason(&ans, "the guard turned the address down");
+    assert_eq!(h.play_calls(), 0);
+}
+
+/// F1, the other half of the rule: a failure that is this server's own — a stored apiBase it cannot
+/// even parse — is answered with the gateway's own code of the closed list, at 500, and never with
+/// one of the screen's.
+#[tokio::test]
+async fn a_play_with_an_unparsable_api_base_is_the_gateways_own_failure() {
+    let h = harness(true).await;
+    let mut broken = rec("tv", "manifest_url", true, &["play-media"], &["video"]);
+    broken["apiBase"] = json!("not a url");
+    h.seed(&[broken]);
+    let (status, ans) = h
+        .play("tv", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{ans}");
+    assert_play_refusal(&ans, "internal", "an apiBase that is not a URL");
+    assert_eq!(h.play_calls(), 0);
 }
 
 /// F3, the other half: the configuration refusing is not the screen refusing, and the
