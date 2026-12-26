@@ -29,7 +29,9 @@ use crate::{schema_for, Ctx, SideEffect, Tool, ToolResult};
 pub const FACTS_FILE: &str = "lucina-house.json";
 
 /// The example template, relative to this crate. The tests read the file the tree keeps rather than
-/// a copy of it, so a marker removed or a value changed there is caught here too (N5).
+/// a copy of it, so a marker removed or a value changed there is caught here too (N5). Test-only:
+/// no shipped path consults the tree for a sheet (N8), so a non-test build must not hold it.
+#[cfg(test)]
 const EXAMPLE_IN_TREE: &str = "../../deploy/facts/lucina-house.example.json";
 
 /// A gateway's model list answers a verdict for this long; past it the sheet says
