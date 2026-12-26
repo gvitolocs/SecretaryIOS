@@ -139,6 +139,11 @@ const MAX_SPDX_CHARS: usize = 40;
 /// that exists, short enough that a remote field cannot put an unbounded path in the
 /// answer or in the next request.
 const MAX_LABEL_CHARS: usize = 128;
+/// A whole repository path: [`MAX_LABEL_CHARS`] bounds one segment of it, this bounds
+/// the path. A response's `path` and its licence `name` are both written under a
+/// [`PROVENANCE_KEYS`] name, so [`fit`] may not trim them to pay for a long body —
+/// which is why their length is settled at the write instead.
+const MAX_PATH_CHARS: usize = 512;
 /// How long each part of a diagnostic may be, by kind. An error answer is not
 /// bounded by [`MAX_ANSWER_CHARS`] because it never reaches [`fit`]: the loop
 /// renders it as text, so each of its own fields is bounded here.
@@ -1064,15 +1069,21 @@ fn safe_model_id(query: &str) -> bool {
 }
 
 /// A file path inside a repository: [safe_ident], no absolute path, no trailing
-/// slash, so the last segment names a file.
+/// slash, so the last segment names a file, and no longer than one path may be.
+/// The whole length belongs to this rule and not to [`fit`]: the answer writes the
+/// value under a [`PROVENANCE_KEYS`] name, which the bound may not trim.
 fn safe_path(path: &str) -> Result<String, ToolError> {
-    if !path.starts_with('/') && !path.ends_with('/') && !path.starts_with("./") && safe_ident(path)
+    if path.chars().count() <= MAX_PATH_CHARS
+        && !path.starts_with('/')
+        && !path.ends_with('/')
+        && !path.starts_with("./")
+        && safe_ident(path)
     {
         return Ok(path.to_owned());
     }
-    Err(invalid_query(
-        "`path` is a file inside the repo, using letters, digits, `.`, `_`, `-`, `/`",
-    ))
+    Err(invalid_query(&format!(
+        "`path` is a file inside the repo of at most {MAX_PATH_CHARS} characters, using letters, digits, `.`, `_`, `-`, `/`"
+    )))
 }
 
 fn invalid_query(why: &str) -> ToolError {
@@ -1250,7 +1261,9 @@ fn licence_name(v: &Value, spdx: &str) -> Option<String> {
     {
         return None;
     }
-    Some(name.to_owned())
+    // Bounded at the write like every name-shaped field: the answer puts it under a
+    // `PROVENANCE_KEYS` name, which the bound is not allowed to trim.
+    Some(remote_bounded(name, MAX_NAME_CHARS))
 }
 
 /// Bound the answer as a whole. The agent loop clips any result longer than
@@ -1334,6 +1347,10 @@ fn guarded(v: Value, budget: usize) -> Value {
         "source_host",
         "doi",
         "id",
+        // The verdict of a single read survives with it: an answer that still says
+        // `"read": "license"` has to say what the licence is.
+        "spdx_id",
+        "name",
     ] {
         if let Some(x) = keep(&v[k]) {
             out.insert(k.to_owned(), x);
@@ -1986,7 +2003,8 @@ impl GitHub<'_> {
     }
 }
 
-/// `path` from a response, kept only if it is still a plain repository path.
+/// `path` from a response, kept only if it is still a plain repository path — which
+/// includes being a path of a length the answer may carry.
 fn echoed_path(v: &Value) -> Option<String> {
     let p = v["path"].as_str()?;
     safe_path(p).ok()
@@ -3115,6 +3133,28 @@ mod tests {
             ])))
             .mount(&srv)
             .await;
+        // Finding 2: the two shapes this test was missing, each carrying a remote
+        // string in a field the bound may not cut — a licence name of one repeated
+        // letter, and a path of three thousand segments.
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/thing/license"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "path": format!("{}LICENSE", "a/".repeat(3_000)),
+                "license": {"spdx_id": "MIT", "name": "M".repeat(9_000)},
+            })))
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/thing/contents/LICENSE"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "name": "LICENSE",
+                "path": format!("{}LICENSE", "a/".repeat(3_000)),
+                "type": "file",
+                "size": 1_073_741_824,
+                "content": base64::engine::general_purpose::STANDARD.encode(words(20_000)),
+            })))
+            .mount(&srv)
+            .await;
         Mock::given(method("GET"))
             .and(path("/works/10.5061/dryad.abc"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -3164,6 +3204,14 @@ mod tests {
             (
                 "directory",
                 json!({"what": "repo", "query": "acme/thing", "read": "file", "path": "docs"}),
+            ),
+            (
+                "licence read",
+                json!({"what": "repo", "query": "acme/thing", "read": "license"}),
+            ),
+            (
+                "file body read",
+                json!({"what": "repo", "query": "acme/thing", "read": "file", "path": "LICENSE"}),
             ),
             (
                 "release",
@@ -3220,10 +3268,55 @@ mod tests {
             // The oversized remote text is gone from the answer, not only counted out
             // of it: no field carries a run of 300 characters of one letter.
             let text = out.to_string();
-            for filler in ["y", "n", "u", "x"] {
+            for filler in ["y", "n", "u", "x", "M"] {
                 assert!(
                     !text.contains(&filler.repeat(300)),
                     "{shape}: an unbounded remote string survived: {text}"
+                );
+            }
+            // Finding 2: the fields the bound may not cut are bounded at the write, so
+            // an oversized remote value cannot make the answer untrimmable — and cannot
+            // cost it the verdict the caller asked for.
+            assert!(
+                out["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .count()
+                    <= MAX_NAME_CHARS + 1,
+                "{shape}: a licence name of any length reached the answer: {}",
+                out["name"].as_str().unwrap_or_default()
+            );
+            assert!(
+                out["path"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .count()
+                    <= MAX_PATH_CHARS,
+                "{} characters of `path` reached the answer, which {shape} may not trim",
+                out["path"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .count()
+            );
+            if *shape == "licence read" {
+                assert_eq!(
+                    out["spdx_id"],
+                    json!("MIT"),
+                    "{shape}: the licence is still the answer: {out}"
+                );
+                assert_eq!(
+                    out["partial"],
+                    Value::Null,
+                    "{shape}: a bounded name and path leave nothing out: {out}"
+                );
+            }
+            if *shape == "file body read" {
+                assert!(
+                    out["text"].as_str().is_some(),
+                    "{shape}: the body the caller asked for survived the bound: {out}"
                 );
             }
         }
@@ -3275,6 +3368,45 @@ mod tests {
         assert!(
             serialized_len(&out) <= 120 + MATERIAL_COST,
             "the marker is inside what was left for it: {out}"
+        );
+    }
+
+    #[test]
+    fn a_substituted_answer_keeps_the_licence_it_was_asked_for() {
+        // Finding 2, the fallback's half: a single-read answer whose overage sits in
+        // fields the bound may not cut is *substituted*, and the substitute has to keep
+        // the verdict — for `read: "license"` that is the licence, which the caller
+        // asked for and which an answer saying `"read": "license"` cannot be without.
+        let huge = json!({
+            "source": "github",
+            "read": "license",
+            "repo": "acme/thing",
+            "spdx_id": "MIT",
+            "name": "M".repeat(9_000),
+            "path": format!("{}LICENSE", "a/".repeat(3_000)),
+            "url": "https://github.com/acme/thing",
+            "source_host": "api.github.com",
+            "fetched_at": "2026-12-26T09:00:00Z",
+        });
+        let budget = MAX_ANSWER_CHARS - MATERIAL_COST;
+        let out = fit(huge, budget);
+        assert!(
+            serialized_len(&out) <= budget,
+            "{} is over the bound",
+            serialized_len(&out)
+        );
+        let again: Value =
+            serde_json::from_str(&out.to_string()).expect("the substituted answer is whole JSON");
+        assert_eq!(again, out, "and not a cut fragment");
+        assert_eq!(out["partial"], json!(true), "{out}");
+        assert_eq!(
+            out["spdx_id"],
+            json!("MIT"),
+            "the licence survives the substitution: {out}"
+        );
+        assert!(
+            out["name"].as_str().is_some(),
+            "and so does its display name: {out}"
         );
     }
 
