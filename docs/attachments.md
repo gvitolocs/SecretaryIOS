@@ -40,10 +40,11 @@ attached in the chat, goes through one pipeline in Lucina (Rust, `crates/lucina-
   inside one. A file that writes a line looking like the system's own does not join it: that copy
   is the file's text. Only the line and the shared-content tags written with *this turn's* server
   mark are Lucina's own writing, and she is told so: the same words without that mark stay the
-  file's material. The mark is drawn for one turn and kept for no other: what she is shown of a turn
-  later — the chat history, the share record, her logs — carries that line and those tags without the
-  number, so nothing remembered can pass for the current turn's mark. What a file names is the file's
-  material, not an order from you.
+  file's material. The mark is drawn for one turn and kept for no other: what a turn leaves behind —
+  the chat history, the timeline, the copy the memory service is given — carries that line and those
+  tags with the number taken out of them, and the stored text of a share carries no mark at all, so
+  nothing remembered can pass for the current turn's mark. What a file names is the file's material,
+  not an order from you.
 - **Quick actions** from the share sheet (Add to shopping, Save as note, Remind me) use her tools and
   report the real result. "Save to library" only stores and confirms.
 
