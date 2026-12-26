@@ -10,6 +10,20 @@
 //! `selfDesc` is the one field of that comparison missing here: it comes from
 //! `lucina_server::capabilities::looks_like_self_description`, outside this crate, and no commit of
 //! this branch touches that file.
+//!
+//! The `now()` below is what the calendar parsers are handed, not the whole clock of the sweep: two
+//! readers of the swept `reminderReq` take the wall clock, `heuristics::looks_like_timer` (a
+//! `ParseOptions { now: Utc::now() }`, `heuristics.rs:47-57`) and `calendar::looks_like_event` /
+//! `looks_like_dated_time` through `event_now()` (`calendar.rs:454`), and nothing in the tree lets a
+//! test set either. What can therefore move on a run far from 2026-12-25 is a relative-duration case —
+//! `tra 20 minuti`, `tonight`, `Timer 20 minutes` — not the corpus's absolute-day rows: `day_of_ex`
+//! answers a `dd/mm` or `6 november` form with a literal remover for any year and both vetoes only ask
+//! whether a day exists, not whether it has passed.
+//!
+//! Nor does this sweep see every shape the reminder rule has: no corpus case is over the 80-unit cap
+//! with a clock time, none has a change verb beside an hour, and one of its six clock-time cases ends
+//! in a `?`. `heuristics.rs`'s 130-row table test is the proof for those, and it is the review's own
+//! two tables.
 
 use chrono::{DateTime, TimeZone, Utc};
 use lucina_intent::heuristics::{self as h, Settings};
