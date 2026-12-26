@@ -29,6 +29,15 @@ is executed. The CLI is `lucina-rs model-try [--provider mistral] [--model id] [
 
 `/health` shows `modelProvider` and `mistral.{model, hasKey}`.
 
+Two rules from TC-C038 hold this route to the owner's settings. A provider is answerable here only when his
+setting put it in the process: `{"provider":"deepseek"}` is refused with `403 not_enabled` until
+`LUCINA_MODEL_PROVIDER=deepseek` names it, because naming a provider in a request body is not permission to build
+its client — that was the one place a paid client was made from a word (finding N1). And a failed try reports the
+error's class, never its contents: `{"ok":false,"error":"transport","message":"transport: the provider did not
+answer"}`, with the code from `LlmError::code()`. The CLI's stderr and a provider's body ride inside `Transport` and
+`Status`, they say who the account is, and they reach the log rather than the caller; the error path goes through
+the redactor as the answer does (finding N10).
+
 ## Rollback
 
 Remove `LUCINA_MODEL_PROVIDER` from `mode.env` and restart. To remove Mistral completely, also take the exec out of the drop-in and the

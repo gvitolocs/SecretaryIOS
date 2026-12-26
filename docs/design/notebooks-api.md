@@ -131,6 +131,12 @@ with the matching HTTP status.
   local Qwen 3.8 27B (`model: "qwen"`) through the gateway (`127.0.0.1:11436`, under the GPU lease). The paid
   DeepSeek answers a notebook only when the owner names it as the provider; nothing here reaches for his key
   on its own (TC-C038, finding 1). The wire word for the first of these stays `deepseek`, which is what the
-  clients already send; it means "her primary model".
+  clients already send; it means "her primary model", and after TC-C038 that is usually not DeepSeek.
+- **Her documents leave the machine on the first of these, and not on the second.** The free chain's Qoder leg
+  is chosen because it costs no credits; it carries no retention promise, so it is not a route that used to be
+  written for the owner's private papers (`docs/design/message-delete.md` lists it as retention UNKNOWN).
+  `LUCINA_NOTEBOOKS_MODEL=local` puts every notebook ask — the default slot included — on the local gateway, so a
+  private notebook stays on his own machine; unset, an ask follows the turns, and with a setting that asks for the
+  machine and no gateway configured the turn's model answers anyway and says so in the log (TC-C038, finding N13).
 - Embeddings: the local embedding model (see `crates/lucina-notebooks/README.md`).
 - Speech: kokoro on nezopt.
