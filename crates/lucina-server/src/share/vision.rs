@@ -619,6 +619,12 @@ pub(crate) struct Picture {
 /// a word from the picture or the owner's message. `ocr_ok` is false when text recognition failed or
 /// was not available: a check that could not run answers the local reader (the one case where an
 /// owner's-share picture with no text may otherwise still go to the cloud).
+/// A picture whose text or name is this string faults a rule, on purpose, in a test build only. Nothing a
+/// shipped picture can contain panics a rule any more, and that is exactly why the catch around these
+/// rules needs an input of its own: a fail-closed answer nobody reaches is not an answer.
+#[cfg(test)]
+const PRIVACY_FAULT: &str = "LUCINA-TEST-A-PRIVACY-RULE-FAULTED";
+
 fn privacy(
     st: &AppState,
     source: &Path,
@@ -627,6 +633,10 @@ fn privacy(
     ocr: &str,
     ocr_ok: bool,
 ) -> Option<&'static str> {
+    #[cfg(test)]
+    if ocr == PRIVACY_FAULT || name == PRIVACY_FAULT || note == PRIVACY_FAULT {
+        panic!("a privacy rule faulted, on purpose");
+    }
     if !ocr_ok {
         return Some("the picture could not be read here");
     }
@@ -2720,11 +2730,11 @@ mod picture_tests {
         app_with_qoder, cli_line, fake_cli, kept, local_reader, marker_line, picture, QODER_ANSWER,
     };
     use super::{
-        asks_to_keep_it, card_number, choose_reader, close_marker, decimal_value,
-        holds_account_data, iban_number,
-        in_a_secret_tree, is_a_birth_date, names_a_personal_document, names_an_identity_paper,
-        passes_card_checksum, passes_iban_check, personal_number, pictures_are_down, read_picture,
-        split_qoder, PrivatePicture, Reader, ShareTiming, PICTURES_DOWN_FOR, PROMPT,
+        asks_to_keep_it, card_number, choose_reader, close_marker, decimal_value, holds_account_data,
+        iban_number, in_a_secret_tree, is_a_birth_date, names_a_personal_document,
+        names_an_identity_paper, passes_card_checksum, passes_iban_check, personal_number, pictures_are_down,
+        privacy, read_picture, split_qoder, PrivatePicture, Reader, ShareTiming,
+        PICTURES_DOWN_FOR, PRIVACY_FAULT, PROMPT,
     };
     use crate::AppState;
     use lucina_llm::ScriptedModel;
@@ -4009,6 +4019,74 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             "the share stopped after one bad picture"
         );
         assert_eq!(calls(&log), 1);
+    }
+
+    /// The fourth review's ninth finding, the half of it that lives here: no shipped picture can panic a
+    /// rule any more, so nothing reached the `catch_unwind` around them — deleting it left the suite green,
+    /// which is the wrong answer for a fail-closed check. This is the input that reaches it: a rule that
+    /// faults on purpose, in a test build only, and the catch is what answers.
+    #[test]
+    fn a_rule_that_faults_is_caught_and_keeps_the_picture_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = app_with_qoder(
+            &dir,
+            Path::new("/bin/false"),
+            "http://127.0.0.1:1",
+            true,
+            20,
+        );
+        // The rule itself faults, and the caller of the rules is what holds the catch.
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            privacy(
+                &st,
+                Path::new("/home/nez/photos/x.png"),
+                "",
+                "foto.png",
+                PRIVACY_FAULT,
+                true,
+            )
+        }))
+        .is_err());
+        let choice = choose_reader(
+            &st,
+            Path::new("/home/nez/photos/x.png"),
+            "",
+            "foto.png",
+            PRIVACY_FAULT,
+            true,
+            true,
+        );
+        assert_eq!(
+            choice.reader,
+            Reader::Local,
+            "a faulted rule let the picture out to the cloud"
+        );
+        assert_eq!(
+            choice.reason, "a privacy rule faulted",
+            "the catch did not answer"
+        );
+        // The same through the note, and the read after an ordinary one: a fault decides the picture it
+        // is in and nothing after it.
+        let noted = choose_reader(
+            &st,
+            Path::new("/home/nez/photos/x.png"),
+            PRIVACY_FAULT,
+            "foto.png",
+            "TOTAL 12.50",
+            true,
+            true,
+        );
+        assert_eq!(noted.reader, Reader::Local);
+        let after = choose_reader(
+            &st,
+            Path::new("/home/nez/photos/x.png"),
+            "",
+            "total.png",
+            "TOTAL 12.50",
+            true,
+            true,
+        );
+        assert_eq!(after.reader, Reader::Qoder, "a fault stuck to the next picture");
     }
 
     /// The third review's third finding, first half: the groups a card is printed in include the dotted

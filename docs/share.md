@@ -298,8 +298,10 @@ crossing a border. A typographic apostrophe is read as the plain one, because a 
 `CARTA D’IMBARCO` where the list says `carta d'imbarco`. None of these rules can be brought
 down by what a picture contains: a number is read by characters, never by a byte offset into text that
 can hold characters of more than one byte, and a rule that faulted anyway is caught where the picture
-reader calls it — a check that did not happen is the answer that keeps the picture at home, and one bad
-picture cannot stop the worker that reads it or go on failing every share after it.
+reader calls the rules — a check that did not happen is the answer that keeps the picture at home, and one
+bad picture cannot stop the worker that reads it or go on failing every share after it. The catch covers the
+rules and not the reader around them: a fault inside the text extraction or the copy of the picture still
+ends the share job, and the next start picks it up.
 
 The rules read text, so the honest residual is where there is no text to read. A picture that reached this
 machine as a document — a `.pdf`, `.doc`, `.ppt`, `.xls`, `.pages` name — and gave up nothing at all from
