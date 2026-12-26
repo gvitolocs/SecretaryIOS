@@ -277,7 +277,7 @@ async fn watch_list(State(st): State<St>) -> Response {
 /// same object only when it is not `ok`; this route always answers it, so a client can ask once and
 /// learn that things are back to normal.
 async fn backend_state(State(st): State<St>) -> Response {
-    ok(st.service.backend_state_json())
+    ok(st.service.backend_state_json().await)
 }
 
 #[derive(Deserialize, Default)]

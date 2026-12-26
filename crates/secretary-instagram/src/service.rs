@@ -705,9 +705,17 @@ impl Service {
     }
 
     /// What the backend last said about itself, for `GET /backend` (TC-C052). Always a state: the
-    /// apps ask this one to learn that it is `ok` again.
-    pub fn backend_state_json(&self) -> Value {
-        let (state, since) = self.up.backend_status();
+    /// apps ask this one to learn that it is `ok` again. When it is not `ok`, this is also where the
+    /// web's minute poll re-asks the backend's health (capped like any other ask), so a recovery is
+    /// learned here rather than only when a store entry goes stale (TC-C052, finding 6).
+    pub async fn backend_state_json(&self) -> Value {
+        let (mut state, mut since) = self.up.backend_status();
+        if state != BackendState::Ok {
+            self.up.refresh_backend_if_waiting().await;
+            let (s, w) = self.up.backend_status();
+            state = s;
+            since = w;
+        }
         json!({"state": state.as_str(), "since": since})
     }
 
@@ -716,10 +724,15 @@ impl Service {
     /// backend is byte for byte what it was (TC-C052).
     fn with_backend(&self, v: Value) -> Value {
         let (state, since) = self.up.backend_status();
-        match (state != BackendState::Ok, v.as_object()) {
-            (true, Some(_)) => json!({ **v, "backend": {"state": state.as_str(), "since": since} }),
-            _ => v,
+        if state == BackendState::Ok {
+            return v;
         }
+        let mut o = match v {
+            Value::Object(o) => o,
+            other => return other,
+        };
+        o.insert("backend".into(), json!({"state": state.as_str(), "since": since}));
+        Value::Object(o)
     }
 
     fn page_json(&self, page: &MediaPage) -> Value {
@@ -2811,6 +2824,13 @@ impl Service {
     /// (TC-C052). The warmer's pass is where it is looked at, and [`Service::flush_notices`] sends
     /// what that queues.
     fn tell_owner_about_the_backend(&self) {
+        // A process starts on the state `ok` with nothing heard from the backend. Until something
+        // actually comes back, do not fold that default in: after a restart in the middle of an
+        // outage it would read the untouched `ok` as the recovery the owner was owed and re-arm the
+        // notice for the very stretch he was already told about (TC-C052, finding 4).
+        if !self.up.backend_heard() {
+            return;
+        }
         let (state, since) = self.up.backend_status();
         self.watch
             .note_backend(state.as_str(), since, chrono::Utc::now().timestamp());
