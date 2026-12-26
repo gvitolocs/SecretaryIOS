@@ -10,8 +10,9 @@
 //! - **The backend's own state** ([`BackendState`], TC-C052): a `503` says what is wrong with it
 //!   (`state` in its JSON, or in its words for an older backend) and the service remembers it.
 //!   While the state is not `ok` nothing is retried at it: the owner's pages come from the store
-//!   and `GET /health` is asked at most once a `health_interval`, and only when health says ready
-//!   do requests go again. One log line per change, never one per request.
+//!   and `GET /health` is asked no more than twice a `health_interval` whatever the page or poll
+//!   rate, and only when health says ready do requests go again. One log line per change, never
+//!   one per request.
 //! - **Media** (Instagram CDN): only `*.cdninstagram.com` and `*.fbcdn.net`, https, no
 //!   redirects, a small concurrency and a spacing of its own (a CDN is not the rate-limited
 //!   API; one request per second would make a profile page take a minute). Streams to a file
@@ -230,6 +231,9 @@ pub struct Upstream {
     /// The earliest next `/health` call: what keeps the asking to one per interval while the
     /// backend is not answering, however many pages are open.
     health_next: Mutex<Instant>,
+    /// When a `GET /backend` poll last handed the health minute back: the cap that stops that route's
+    /// client-scheduled poll rate from deciding how often `GET /health` is asked (TC-C052, finding 1).
+    health_returned: Mutex<Option<Instant>>,
     media_limiter: Limiter,
     media_slots: Semaphore,
     /// Requests from the owner that are waiting for (or holding) the API gate; the warmer yields
@@ -298,6 +302,7 @@ impl Upstream {
                 seen: false,
             }),
             health_next: Mutex::new(Instant::now()),
+            health_returned: Mutex::new(None),
             media_limiter: Limiter::new(cfg.media_interval),
             media_slots: Semaphore::new(cfg.media_concurrency.max(1)),
             users_waiting: AtomicUsize::new(0),
@@ -404,25 +409,44 @@ impl Upstream {
         }
     }
 
-    /// Offer the slot to the next caller again — but only what this one claimed: a page that took it
-    /// in the meantime keeps its minute.
+    /// Offer the slot to the next caller again — but only what this one claimed (a page that took it in
+    /// the meantime keeps its minute), and at most once per `health_interval`. `GET /backend` is polled
+    /// on the web's schedule, on every mount as well as every minute, so handing the minute back without
+    /// limit would let that client's poll rate decide how often `GET /health` is asked (TC-C052,
+    /// finding 1). The first poll of an interval still leaves its minute to the pages; a second one
+    /// inside the same interval keeps what it claimed, which is the pre-round-3 behaviour, so any poll
+    /// rate costs at most two asks per interval.
     async fn give_slot_back(&self, until: Instant) {
+        let now = Instant::now();
+        let can_return = {
+            let mut returned = self.health_returned.lock().await;
+            if returned.is_some_and(|at| now - at < self.cfg.health_interval) {
+                false
+            } else {
+                *returned = Some(now);
+                true
+            }
+        };
+        if !can_return {
+            return;
+        }
         let mut next = self.health_next.lock().await;
         if *next <= until {
-            *next = Instant::now();
+            *next = now;
         }
     }
 
     /// `GET /backend` is polled by the web on entry and every minute, but it is not itself a health
     /// poll: until now the remembered state was only ever re-evaluated by page traffic. When that
     /// state is not `ok`, run the same capped `GET /health` a page request would, so a recovery is
-    /// learned here instead of only when some store entry goes stale (up to a day). The
-    /// once-per-`health_interval` cap already makes it safe whatever the page traffic is
-    /// (TC-C052, finding 6).
+    /// learned here instead of only when some store entry goes stale (up to a day) (TC-C052, finding 6).
     ///
     /// It came to learn, so a health that names nothing leaves it knowing no more than before: the
     /// minute it claimed goes back to the owner's pages, which are the callers with a request to make
-    /// with it (TC-C052, N1).
+    /// with it (TC-C052, N1). Because this route is polled on a client's schedule, that hand-back runs
+    /// at most once per `health_interval` (see [`give_slot_back`](Self::give_slot_back)), so however
+    /// fast any client asks it, the service still asks `GET /health` at most twice an interval
+    /// (TC-C052, finding 1).
     pub async fn refresh_backend_if_waiting(&self) {
         if self.backend_status().0 == BackendState::Ok {
             return;

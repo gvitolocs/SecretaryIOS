@@ -290,9 +290,11 @@ last thing it understood and logs **one line per change**, never one per request
 
 While the state is not `ok` the service stops spending itself on the backend: a request makes one
 attempt instead of the usual three, the pages come from the store, and the only new request is
-`GET /health` on the address the service already has, **at most once a minute**
-(`UpstreamConfig::health_interval`). Real requests resume when health says the backend is ready. A
-`/health` this service cannot read is no reason to keep the owner's requests from the backend.
+`GET /health` on the address the service already has, **no more than twice a minute**
+(`UpstreamConfig::health_interval`): the pages ask once, and the state route `GET /backend` — which the
+web polls on entry and every minute — hands back the minute it spent learning nothing at most once a
+minute, so no client's poll rate outruns the cap. Real requests resume when health says the backend is
+ready. A `/health` this service cannot read is no reason to keep the owner's requests from the backend.
 
 | Route | `data` |
 |---|---|

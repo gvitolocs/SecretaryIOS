@@ -905,3 +905,56 @@ async fn a_refusal_that_names_ok_does_not_clear_a_waiting_state() {
         "a refusal that names ok does not end the stretch"
     );
 }
+
+// ---- the fixes from review 3 ---------------------------------------------------------------------
+
+/// `GET /backend` is polled on the web's schedule — on every mount as well as every minute — so it must
+/// not be the client's poll rate that decides how often the service asks the backend's `GET /health`.
+/// Handing the health minute back is capped at once per interval: whatever the rate, a `/health` that
+/// names nothing costs at most two asks per interval (TC-C052, finding 1).
+#[tokio::test]
+async fn polling_the_backend_route_does_not_outpace_the_health_interval() {
+    let e = env_with(Opts {
+        health_interval: Duration::from_secs(3_600),
+        ..Default::default()
+    })
+    .await;
+    // An older backend: a page refuses in words, which stands the remembered state down, and its
+    // `/health` answers 404 and names no state — so a poll that takes the minute learns nothing and
+    // hands it back. Each answer is named by its own path, not by the order the mocks were mounted.
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/wait/stories"))
+        .respond_with(ResponseTemplate::new(503).set_body_string(
+            "challenge required: confirm the account in the Instagram app",
+        ))
+        .mount(&e.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&e.server)
+        .await;
+    assert_eq!(stories(&e, "wait").await.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(backend(&e).await["state"], "needs_account_check");
+    assert_eq!(asked(&e, "/health").await, 1, "the first poll asked once and handed the minute back");
+
+    // Two more polls in a row, with no page between them: the first took the handed-back minute and
+    // kept it (it asked and learned nothing), so a third finds no minute left and asks nothing. The
+    // whole stretch of polls costs at most the two asks one interval allows.
+    backend(&e).await;
+    backend(&e).await;
+    assert!(
+        asked(&e, "/health").await <= 2,
+        "three polls in a row never outrun the health interval"
+    );
+
+    // A storm of polls inside the same interval cannot push it past that either.
+    for _ in 0..50 {
+        backend(&e).await;
+    }
+    assert!(
+        asked(&e, "/health").await <= 2,
+        "however fast a client polls the state route, `GET /health` stays capped at twice an interval"
+    );
+    assert_eq!(asked(&e, "/api/v1/users/").await, 1, "no page reached the backend beyond the first");
+}
