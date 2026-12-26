@@ -364,33 +364,52 @@ impl Upstream {
     /// ready (TC-C052). A caller that arrives inside that minute takes the same answer, so a storm
     /// of page views costs one health call and no API calls at all.
     async fn may_ask(&self) -> bool {
-        if self.backend_status().0 == BackendState::Ok {
-            return true;
+        self.health_gate(false).await.0
+    }
+
+    /// The gate behind [`may_ask`](Self::may_ask). The `bool` is whether a request may go now; the
+    /// `Option` is the deadline this caller set on the one slot when it claimed it and `GET /health`
+    /// named no state — a minute spent learning nothing, which a caller that came only to learn hands
+    /// back (TC-C052, N1). `even_when_unheard` asks a process whose remembered `ok` is still the
+    /// default rather than an answer (TC-C052, N5).
+    async fn health_gate(&self, even_when_unheard: bool) -> (bool, Option<Instant>) {
+        if !even_when_unheard && self.backend_status().0 == BackendState::Ok {
+            return (true, None);
         }
-        let mine = {
+        let claimed = {
             let mut next = self.health_next.lock().await;
             let now = Instant::now();
             if now < *next {
-                false
+                None
             } else {
-                *next = now + self.cfg.health_interval;
-                true
+                let until = now + self.cfg.health_interval;
+                *next = until;
+                Some(until)
             }
         };
-        if !mine {
-            return false;
-        }
+        let Some(until) = claimed else {
+            return (false, None);
+        };
         match self.health().await {
             Some((state, since)) => {
                 self.set_state(
                     state,
                     since.unwrap_or_else(|| chrono::Utc::now().timestamp()),
                 );
-                state == BackendState::Ok
+                (state == BackendState::Ok, None)
             }
             // A health this service cannot read (an older backend without the route, or an answer
             // that names no state) is no reason to keep the owner's requests from the backend.
-            None => true,
+            None => (true, Some(until)),
+        }
+    }
+
+    /// Offer the slot to the next caller again — but only what this one claimed: a page that took it
+    /// in the meantime keeps its minute.
+    async fn give_slot_back(&self, until: Instant) {
+        let mut next = self.health_next.lock().await;
+        if *next <= until {
+            *next = Instant::now();
         }
     }
 
@@ -400,10 +419,30 @@ impl Upstream {
     /// learned here instead of only when some store entry goes stale (up to a day). The
     /// once-per-`health_interval` cap already makes it safe whatever the page traffic is
     /// (TC-C052, finding 6).
+    ///
+    /// It came to learn, so a health that names nothing leaves it knowing no more than before: the
+    /// minute it claimed goes back to the owner's pages, which are the callers with a request to make
+    /// with it (TC-C052, N1).
     pub async fn refresh_backend_if_waiting(&self) {
-        if self.backend_status().0 != BackendState::Ok {
-            self.may_ask().await;
+        if self.backend_status().0 == BackendState::Ok {
+            return;
         }
+        if let Some(until) = self.health_gate(false).await.1 {
+            self.give_slot_back(until).await;
+        }
+    }
+
+    /// The capped ask for a warmer pass of a process that has heard nothing from the backend yet: the
+    /// `ok` it remembers is this process's default, not an answer it received, and `GET /backend`
+    /// shows it to the apps (TC-C052, N5). Unlike [`Self::refresh_backend_if_waiting`] this one keeps
+    /// the minute it claims — it is a probe of the same rate as every other ask, and a backend that
+    /// names nothing on health must not be asked every pass — and it costs nothing once anything has
+    /// come back.
+    pub async fn refresh_backend_if_unheard(&self) {
+        if self.backend_heard() {
+            return;
+        }
+        let _ = self.health_gate(true).await;
     }
 
     /// `GET /health`: the state it names (with the moment it says it began), or `None` when the

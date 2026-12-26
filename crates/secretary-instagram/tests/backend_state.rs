@@ -572,6 +572,39 @@ async fn the_backend_route_re_asks_health_so_a_recovery_is_learned_without_traff
     assert_eq!(backend(&e).await["state"], "ok", "GET /backend re-checks health (finding 6)");
 }
 
+/// The `GET /backend` poll that learned nothing leaves the minute it claimed to the owner's pages:
+/// with a `/health` that names no state, the page behind it still gets its one probe per interval, so
+/// a recovery is heard on the next visit instead of never (TC-C052, N1).
+#[tokio::test]
+async fn the_minute_poll_leaves_the_health_probe_to_the_pages() {
+    let e = env_with(Opts {
+        health_interval: Duration::from_secs(3_600),
+        ..Default::default()
+    })
+    .await;
+    // An older backend: it refuses in words, and its `/health` names no state (there is no route).
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/wait/stories"))
+        .respond_with(ResponseTemplate::new(503).set_body_string(
+            "challenge required: confirm the account in the Instagram app",
+        ))
+        .mount(&e.server)
+        .await;
+    assert_eq!(stories(&e, "wait").await.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(backend(&e).await["state"], "needs_account_check");
+    assert_eq!(asked(&e, "/health").await, 1, "the poll asked once");
+    // The holder confirms the account in the Instagram app. Nothing but the minute-poll has run since
+    // the refusal, so it is his next page that has to find it out — with the ask the poll left.
+    mount_json(&e.server, "/api/v1/users/after/stories", page(vec![], None)).await;
+    assert_eq!(
+        stories(&e, "after").await.status,
+        StatusCode::OK,
+        "the page got the health probe the poll did not need (N1)"
+    );
+    assert_eq!(asked(&e, "/api/v1/users/after/stories").await, 1);
+    assert_eq!(backend(&e).await["state"], "ok");
+}
+
 /// A `429` that arrives during a not-ok stretch keeps its contract: the app gets `rate_limited` with a
 /// `Retry-After` (and the block is set), not a bare `502` that lets the next request go straight out
 /// (finding 7).
