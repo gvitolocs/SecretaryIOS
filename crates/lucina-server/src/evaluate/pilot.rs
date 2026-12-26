@@ -2,7 +2,8 @@
 //!
 //! A pilot run is one fenced, pinned clone of a stranger's repository (§3-f): it
 //! is a clean clone at a fixed commit under [`lucina_delegate::config::Isolation::Locked`]
-//! — a filesystem built for the run (no home directory, host mount or system-information
+//! — a filesystem built for the run (nothing of the owner's mounted in, so the only host paths
+//! inside it are the empty ancestors of the job directory; no host mount or system-information
 //! tree, and no server environment apart from PATH/LANG/HOME), no network, group
 //! memory/PID/CPU **and wall-clock** caps on its systemd scope, a per-file and a total byte
 //! cap — that is instructed to run the author's own test command. The commit is what the

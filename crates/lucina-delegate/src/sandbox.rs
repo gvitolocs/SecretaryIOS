@@ -685,7 +685,12 @@ pub fn bwrap_args(workdir: &Path, writable: &Path, mounts: &Mounts) -> Vec<Strin
 /// bind, so it is the only place a write can land, and the two tmpfses are the only sized
 /// scratch (finding 4). There is **no `--ro-bind / /`**: the host's home,
 /// mounts, `/sys`, `/run` and the rest of `/etc` are simply not present, so nothing of
-/// the owner's is readable inside it by construction. The environment is cleared to a
+/// the owner's is readable inside it by construction. **What is disclosed:** bwrap creates the
+/// ancestor chain of a bind destination on the run's own root, empty and owned by nobody else, so
+/// the *path* of the job directory is visible inside it — a job under `/home/nez/scratch/…` shows
+/// the components `home`, `nez`, `scratch`, `lucina-delegate` and the job id, as empty directories
+/// containing nothing but the run's own. No host content comes with them, and the owner's name is
+/// already in the bound `/etc/passwd` (finding 1). The environment is cleared to a
 /// fixed minimal set (finding 11); the `mounts` — an API agent's own state — are **never**
 /// bound for a locked run.
 pub fn pilot_bwrap_args(
@@ -3205,12 +3210,18 @@ mod tests {
         }
     }
 
-    /// The live locked fence, run here rather than argued: from inside it, the host's
-    /// home directory, its other mounts and its system-information tree are absent, an
-    /// loopback, the injected variable is *unset* rather than present-and-empty, the run's own
-    /// `report.md` is written in its job directory, and a write to any of three places outside
-    /// that directory is refused (finding 4). Skipped where the fence cannot
-    /// run, and failed there when `LUCINA_REQUIRE_FENCE=1` is set (findings 1 and 2).
+    /// The live locked fence, run here rather than argued. From inside it: the host's home
+    /// directories, its other mounts and its system-information tree are absent, an owner secret
+    /// (by path name; never read) is unreadable, the network is only loopback, the injected
+    /// variable is *unset* rather than present-and-empty, the run's own `report.md` is written in
+    /// its job directory, and a write to any of four places outside that directory is refused
+    /// (finding 4). The job directory is built **outside every home directory** so that the
+    /// emptiness assertions are the true ones: bwrap creates the ancestors of a bind destination
+    /// on the run's own root, so a home-rooted job directory necessarily shows the owner's user
+    /// name as a path component, and `/home/nez/scratch/lucina-delegate` would show the job ids
+    /// beside it (finding 1). Here the parent of the run's directory holds exactly the run's own
+    /// component, and nothing else on the host is beside it. Skipped where the fence cannot run,
+    /// and failed there when `LUCINA_REQUIRE_FENCE=1` is set (round 2's finding 2).
     #[tokio::test]
     async fn bwrap_pilot_run_has_no_network() {
         if let Some(gap) = fence_gap() {
@@ -3221,17 +3232,27 @@ mod tests {
             eprintln!("live fence unavailable ({gap}): skipped");
             return;
         }
-        let t = tempfile::tempdir().unwrap();
+        // Outside every home directory: the run's own ancestors then hold only the run, which is
+        // what the assertions below can honestly claim (finding 1).
+        let t = tempfile::tempdir_in("/var/tmp").unwrap();
+        let own = t
+            .path()
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let caps = PilotCaps::default();
-        // The home directory's parent (/home), the host's mount point (/mnt) and the
-        // system information tree's network directory (/sys/class/net) are listed from
-        // inside and must show none of the host's entries. Interfaces come from
-        // /proc/net/dev because /sys is gone; the absent-variable probe `${VAR+set}`
-        // distinguishes unset (empty output) from set-but-empty (`set`).
+        // The home directory's parent (`/home`), the host's mount point (`/mnt`) and the system
+        // information tree's network directory (`/sys/class/net`) are listed from inside and show
+        // none of the host's entries — they are not even created, because nothing under them is
+        // bound. `jobparent` is the one ancestor the fence *does* create, and it holds exactly one
+        // entry: the run's own directory. Interfaces come from /proc/net/dev because /sys is gone;
+        // the absent-variable probe `${VAR+set}` distinguishes unset (empty output) from
+        // set-but-empty (`set`).
         let script = "echo routes=$(awk 'NR>1' /proc/net/route | wc -l); \
                       echo nonlo=$(awk 'NR>2{print $1}' /proc/net/dev | grep -vc '^lo:'); \
                       echo secret_set=${SHOULD_BE_GONE+set}; echo home=$HOME; \
                       echo homeparent=$(ls -A /home 2>/dev/null | tr '\\n' ','); \
+                      echo jobparent=$(ls -A /var/tmp 2>/dev/null | tr '\\n' ','); \
                       echo mnt=$(ls -A /mnt 2>/dev/null | tr '\\n' ','); \
                       echo sysnet=$(ls -A /sys/class/net 2>/dev/null | tr '\\n' ','); \
                       echo credential=$(test -r /home/nez/.claude/.credentials.json && echo READABLE || echo GONE); \
@@ -3278,6 +3299,12 @@ mod tests {
         assert!(o.contains("homeparent=\n"), "host home entries leaked: {o}");
         assert!(o.contains("mnt=\n"), "host mount entries leaked: {o}");
         assert!(o.contains("sysnet=\n"), "host sysfs entries leaked: {o}");
+        // Finding 1: the one ancestor the fence does create — the parent of the job directory —
+        // holds exactly the run's own component and no other name from the host.
+        assert!(
+            o.contains(&format!("jobparent={own},\n")),
+            "beside the run's own directory, the host is visible: {o}"
+        );
         // Nothing of the owner is readable: neither his agent credential nor the shadow
         // file (which is in neither the allowlist nor readable).
         assert!(

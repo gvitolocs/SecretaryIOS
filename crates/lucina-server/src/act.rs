@@ -247,7 +247,8 @@ pub fn brief(message: &str, device_channel: &str) -> String {
 ///
 /// The text says what the fence really is, in the words `sandbox::pilot_command` builds it
 /// with: a filesystem built for the run (only the read-only program and library tree and a
-/// closed configuration allowlist; no home directory, host mount, system-information tree or
+/// closed configuration allowlist; nothing of the owner's mounted in, no host mount or
+/// system-information tree or
 /// server environment), no network, no GPU device, an empty start environment but
 /// PATH/LANG/HOME, memory/PIDs/CPU **and a wall clock** capped for the run as a *group* on
 /// its systemd scope (`MemoryMax`/`TasksMax`/`CPUQuota`/`RuntimeMaxSec`), a per-file size
@@ -268,7 +269,9 @@ pub fn pilot_brief(task: &str, url: &str, sha: &str) -> String {
          This is a pilot run: a single clean clone at a fixed commit in a scratch directory, behind a \
          fence. There is no network at all and no GPU device. You see a filesystem built for this run \
          alone: only the system's program and library directories read-only and a short allowlist of \
-         public configuration — no home directory, no host mount or system-information tree, and no \
+         public configuration — nothing of the owner's is mounted in, so the only part of the host's \
+         paths that exists here is the empty chain of directories leading to the job; no host mount or \
+         system-information tree, and no \
          variable from the server's environment apart from PATH, LANG and HOME. The run is capped as a \
          whole in memory, process count and CPU and given a hard time limit; a single file cannot grow \
          past its size limit, and if the run writes past its total byte budget it is stopped and its \
@@ -283,8 +286,8 @@ pub fn pilot_brief(task: &str, url: &str, sha: &str) -> String {
     ));
     out.push_str(
         "Hard rules (what the fence actually holds you to: no network, no GPU, a build-for-the-run \
-         filesystem with nothing of the owner's in it, capped memory, processes, CPU, time and bytes \
-         written):\n",
+         filesystem with nothing of the owner's mounted in it, capped memory, processes, CPU, time \
+         and bytes written):\n",
     );
     out.push_str("- Write your findings to `report.md` in the working directory; that file is the run's only artifact.\n");
     out.push_str("- Do not install anything (no pip, npm, apt or other host packages) and change nothing outside the working directory.\n");
@@ -809,6 +812,18 @@ mod tests {
         assert!(
             !b.contains("no host configuration is visible"),
             "no longer claims host files are merely hidden (finding 11)"
+        );
+        // Finding 1: what it says about the run's filesystem is what the fence gives — nothing of
+        // the owner's mounted in, and the empty ancestor chain of the job path named as the
+        // disclosure, instead of a flat promise that no home directory is visible.
+        assert!(
+            b.contains("nothing of the owner's is mounted in")
+                && b.contains("the empty chain of directories leading to the job"),
+            "the disclosure the brief states is the real one: {b}"
+        );
+        assert!(
+            !b.contains("no home directory"),
+            "no claim broader than what is built: {b}"
         );
         assert!(
             !b.contains("lucina_decide") && !b.contains("He sent it from"),
