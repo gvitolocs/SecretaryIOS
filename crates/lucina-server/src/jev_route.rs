@@ -10,12 +10,14 @@
 //!   checks, `should_use_full_plan`). A low-confidence answer asks DeepSeek
 //!   too; a Jev failure (quota, timeout, breaker) falls back to DeepSeek alone.
 //! - **Difficulty:** one more question of the turn's *intent* request (TC-C038, finding 5): Jev says how
-//!   hard the turn is (`simple`/`standard`/`hard`, [`DIFFICULTY_OPTIONS`]) beside the intent, on the same
+//!   hard the turn is (`standard`/`hard`, [`DIFFICULTY_OPTIONS`]) beside the intent, on the same
 //!   state, under the same timeout, the spoken path's cap and the breaker, and the word is read back off
 //!   that verdict ([`difficulty_of`]). A sure `hard` (past [`HARD_MIN`]) runs the
 //!   turn on the strongest free Qoder model under a longer deadline; anything else, JEV down
-//!   included, is the plain free model. The turn's one `event="tier"` line says which ([`tier_of`]), and a
-//!   word outside the three is named for what it is; `LUCINA_JEV_DIFFICULTY=off` leaves the question out of
+//!   included, is the plain free model. The turn's one `event="tier"` line says which ([`tier_of`]). The tier
+//!   is the *optional* answer of that request: a Jev that gives the intent and not the tier, or gives a word
+//!   the question does not offer, loses the tier and not the verdict, and the line reads
+//!   `why="difficulty_unanswered"` (finding N3). `LUCINA_JEV_DIFFICULTY=off` leaves the question out of
 //!   the request and says `why="difficulty_off"` rather than pretending Jev is down.
 //! - **Tools:** before the agent loop's first model call, Jev guesses the first
 //!   tool the request needs (or none), and a confident guess becomes a short
@@ -215,10 +217,10 @@ pub fn intent_json(d: &lucina_jev::Decision) -> Option<(Value, f64)> {
 }
 
 /// Jev's difficulty word, read back off a verdict [`intent_json`] built — the answer as it was given, with
-/// nothing filtered here. `None` means the question was not part of the request
-/// (`LUCINA_JEV_DIFFICULTY=off`) or Jev did not answer it; [`tier_of`] is what decides a tier from it,
-/// and an answer outside `simple`/`standard`/`hard` is said as what it is, not as an outage (TC-C038,
-/// finding 9).
+/// nothing filtered here. `None` means the turn has no tier to act on: the question was not part of the
+/// request (`LUCINA_JEV_DIFFICULTY=off`), Jev did not answer it, or what it answered is not one of the words
+/// the question offers — the parser drops such an answer and keeps the rest of the verdict (TC-C038,
+/// finding N3). [`tier_from_verdict`] is what decides a tier from a verdict, and it tells those apart.
 pub fn difficulty_of(v: &Value) -> Option<(&str, f64)> {
     Some((v["difficulty"].as_str()?, v["difficulty_confidence"].as_f64()?))
 }
@@ -226,8 +228,9 @@ pub fn difficulty_of(v: &Value) -> Option<(&str, f64)> {
 /// What JEV is asked about the turn's difficulty (TC-C038). The question offers the two answers that
 /// decide something: `hard` moves the turn to the hard lane under the longer deadline, `standard` is the
 /// plain free model. `simple` is not offered — with one free lane there is nothing left for it to buy, and
-/// a word a turn cannot act on is only a word JEV is asked to waste on it (finding 9). [`tier_of`] still
-/// understands it, so an answer that volunteers one is logged as `jev_simple` and runs the plain model.
+/// a word a turn cannot act on is only a word JEV is asked to waste on it (finding 9). It is not asked as a
+/// required answer either: a Jev that volunteers a word outside this set, or none at all, keeps the turn's
+/// intent and loses only its tier, said as `difficulty_unanswered` (finding N3).
 pub const DIFFICULTY_OPTIONS: &[(&str, &str)] = &[
     (
         "standard",
@@ -267,9 +270,10 @@ pub fn difficulty_enabled() -> bool {
 }
 
 /// The tier from JEV's answer, and why: only a sure `hard` raises it, anything else is the free
-/// model at the plain deadline. The set check is here, on the word as JEV gave it, so an answer outside
-/// [`DIFFICULTY_OPTIONS`] is named `jev_unknown_answer` and not an outage (TC-C038, finding 9).
-/// Pure: the threshold is the caller's, like [`jev_first_min_from`].
+/// model at the plain deadline. A live verdict holds only a word the question offers — the JEV parser drops
+/// the rest and keeps the intent (finding N3) — so the last two arms answer for a verdict built by hand,
+/// which is what a replay or a test hands this. Pure: the threshold is the caller's, like
+/// [`jev_first_min_from`].
 pub fn tier_of(answer: Option<(&str, f64)>, min: f64) -> (lucina_llm::Tier, &'static str) {
     use lucina_llm::Tier;
     let Some((name, confidence)) = answer else {
@@ -1415,52 +1419,66 @@ mod tests {
         );
     }
 
-    /// TC-C038, finding 9: the word travels as Jev gave it, from the same verdict the intent came from.
-    /// `tier_of` is the one that says what an answer outside the three is — never an outage.
+    /// TC-C038, finding 9 and fix 3 N3: the word travels as JEV gave it, from the verdict the *parser*
+    /// built. This test used to hand `intent_json` a `Decision` nobody had parsed, which is how a reply the
+    /// parser had thrown away still passed here while a turn lost its intent classification to a difficulty
+    /// word outside the two offered. Now such a word costs only the difficulty: the intent it came with
+    /// stands, and the turn runs the plain lane.
     #[test]
     fn the_intent_verdict_carries_the_difficulty_word() {
-        use lucina_jev::{Answer, Decision};
-        let choice = |word: &str| Answer::Choice {
-            choice: word.into(),
-            confidence: 0.95,
-            probabilities: Default::default(),
-        };
-        let answers = |words: [(&str, &str); 2]| {
-            words
-                .into_iter()
-                .map(|(q, w)| (q.to_string(), choice(w)))
-                .collect::<std::collections::BTreeMap<_, _>>()
-        };
-        let verdict = |words: [(&str, &str); 2]| {
-            intent_json(&Decision {
-                model: "jev-1.14.0".into(),
-                answers: answers(words),
-                input_tokens: 10,
-                elapsed_ms: 5,
+        use lucina_jev::parse_decision_with;
+        let questions = intent_questions_with(true);
+        // The turn's one JEV call, answered whole: five questions, one reply.
+        let reply = |difficulty: &str| {
+            json!({
+                "model": "jev-1.14.0",
+                "answers": {
+                    "intent": {"type": "choice", "choice": "chat", "confidence": 0.93},
+                    "scope": {"type": "choice", "choice": "all", "confidence": 0.8},
+                    "needs_memory": {"type": "noul", "noul": 0.2},
+                    "needs_tools": {"type": "noul", "noul": 0.1},
+                    "difficulty": {"type": "choice", "choice": difficulty, "confidence": 0.95},
+                },
             })
-            .unwrap()
-            .0
+        };
+        let verdict = |difficulty: &str| {
+            let d = parse_decision_with(&reply(difficulty), &questions, &["difficulty"])
+                .expect("the reply the parser turns down is the one this test is about");
+            assert_eq!(d.model, "jev-1.14.0");
+            intent_json(&d).unwrap().0
         };
 
-        let v = verdict([("intent", "chat"), ("difficulty", "extreme")]);
-        assert_eq!(difficulty_of(&v), Some(("extreme", 0.95)), "{v}");
+        // A word outside the two offered: not an answer, and not a lost intent either.
+        let v = verdict("extreme");
+        assert_eq!(
+            v["intent"], "chat",
+            "a difficulty word JEV invented cost the turn its intent: {v}"
+        );
+        assert_eq!(
+            difficulty_of(&v),
+            None,
+            "a word outside the two offered was kept as an answer: {v}"
+        );
+        assert_eq!(v["difficulty_confidence"], Value::Null);
+        // And a word inside them decides the tier, with its own confidence.
+        let v = verdict("hard");
+        assert_eq!(difficulty_of(&v), Some(("hard", 0.95)), "{v}");
         assert_eq!(
             tier_of(difficulty_of(&v), HARD_MIN),
-            (lucina_llm::Tier::Standard, "jev_unknown_answer"),
-            "an answer outside the two it was offered is named for what it is"
+            (lucina_llm::Tier::Hard, "jev_hard")
         );
-        let v = verdict([("intent", "chat"), ("difficulty", "hard")]);
-        assert_eq!(
-            tier_of(difficulty_of(&v), HARD_MIN),
-            (lucina_llm::Tier::Hard, "jev_hard"),
-            "and a word inside them decides the tier"
-        );
-        // No difficulty answer in the verdict: no word, and nothing invented for one — the intent the same
-        // request did answer stands (`classify_intent` asks the tier as an optional question).
-        let v = verdict([("intent", "chat"), ("scope", "all")]);
-        assert_eq!(difficulty_of(&v), None);
+        // `simple` is not offered, so it is dropped like any other word rather than run as a tier.
+        assert_eq!(difficulty_of(&verdict("simple")), None);
+        // A reply with no difficulty answer at all: the intent stands, and nothing is invented for one.
+        let mut quiet = reply("hard");
+        quiet["answers"]
+            .as_object_mut()
+            .unwrap()
+            .remove("difficulty");
+        let d = parse_decision_with(&quiet, &questions, &["difficulty"]).unwrap();
+        let v = intent_json(&d).unwrap().0;
         assert_eq!(v["intent"], "chat");
-        assert_eq!(v["difficulty"], Value::Null);
+        assert_eq!(difficulty_of(&v), None);
     }
 
     /// TC-C038, finding 9: the kinds of "no tier" are separate words on the turn's line. A JEV that answered

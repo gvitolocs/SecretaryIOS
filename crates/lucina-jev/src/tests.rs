@@ -238,10 +238,10 @@ fn the_request_keeps_question_and_option_order() {
     assert!(body.find("\"open_app\"").unwrap() < body.find("\"back\"").unwrap());
 }
 
-/// TC-C038, finding 5: a question that rides on another purpose's request can be marked optional, and
-/// optionality means *absence is forgiven* — a Jev that does not know the turn's tier question still delivers
-/// the intent it did answer. A wrong answer to an optional question is still wrong, and a required question
-/// that is missing is still an error.
+/// TC-C038, finding 5 and fix 3 N3: a question that rides on another purpose's request can be marked
+/// optional, and optionality means *an answer this question does not offer is forgiven* — a Jev that
+/// cannot say how hard the turn is still delivers the intent it did answer. A required question that is
+/// missing, or answered wrongly, is still an error.
 #[test]
 fn an_unanswered_optional_question_costs_only_itself() {
     let mut qs = questions();
@@ -261,14 +261,22 @@ fn an_unanswered_optional_question_costs_only_itself() {
     assert_eq!(d.yes("greeting"), Some(0.98));
     assert_eq!(d.choice("difficulty"), None);
 
-    // An optional question answered wrongly is not an unanswered one.
+    // An optional question answered wrongly costs only itself, the same as one left unanswered: the word
+    // is outside the choices this question offers, so it is not an answer, and the turn runs on the rest
+    // of the verdict (TC-C038 fix 3, N3 — this asserted a `Malformed` before, which threw the intent away
+    // with it and made the turn's judgement JEV's silence).
     let mut lied = answer();
     lied["answers"]["difficulty"] =
         json!({"type": "choice", "choice": "impossible", "confidence": 0.9});
-    assert!(matches!(
-        parse_decision_with(&lied, &qs, &["difficulty"]),
-        Err(JevError::Malformed(m)) if m.contains("impossible")
-    ));
+    let d = parse_decision_with(&lied, &qs, &["difficulty"])
+        .expect("a wrong answer to an optional question is not a wrong verdict");
+    assert_eq!(
+        d.choice("difficulty"),
+        None,
+        "a word outside the choices was kept as an answer"
+    );
+    assert_eq!(d.choice("intent"), Some(("reminder", 0.97)));
+    assert_eq!(d.yes("greeting"), Some(0.98));
 
     // The optional set belongs to the caller, not to the question: a required answer is still required.
     let mut without = answer();

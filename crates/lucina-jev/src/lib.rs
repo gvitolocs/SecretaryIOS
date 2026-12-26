@@ -635,8 +635,10 @@ pub fn parse_decision(v: &Value, questions: &[(&str, Question)]) -> Result<Decis
     parse_decision_with(v, questions, &[])
 }
 
-/// The same, with the names in `optional` allowed to go unanswered — they are simply absent from
-/// [`Decision::answers`] rather than a `Malformed`. See [`Jev::decide_optional`].
+/// The same, with the names in `optional` allowed to go unanswered — or answered with something that is
+/// not one of the choices. Either way the answer is simply absent from [`Decision::answers`] rather than
+/// a `Malformed`; a verdict that says one impossible word about an optional question has still answered
+/// what the turn needs (TC-C038 fix 3, N3). See [`Jev::decide_optional`].
 pub fn parse_decision_with(
     v: &Value,
     questions: &[(&str, Question)],
@@ -653,62 +655,77 @@ pub fn parse_decision_with(
             }
             return Err(JevError::Malformed(format!("{name}: missing")));
         };
-        let a = &a;
-        let answer = match q {
-            Question::Choice { options, .. } => {
-                let choice = a["choice"]
-                    .as_str()
-                    .ok_or_else(|| JevError::Malformed(format!("{name}: no choice")))?;
-                if !options.iter().any(|(k, _)| k == choice) {
-                    return Err(JevError::Malformed(format!(
-                        "{name}: unknown option {choice:?}"
-                    )));
-                }
-                let probabilities = probabilities(&a["probabilities"], name)?;
-                let confidence = match a.get("confidence") {
-                    Some(c) if !c.is_null() => prob(c, name)?,
-                    _ => probabilities.get(choice).copied().unwrap_or(0.0),
-                };
-                Answer::Choice {
-                    choice: choice.to_owned(),
-                    confidence,
-                    probabilities,
-                }
+        match answer_for(name, q, a) {
+            Ok(answer) => {
+                out.insert((*name).to_owned(), answer);
             }
-            Question::Noul { .. } => Answer::Noul(prob(&a["noul"], name)?),
-            Question::Score { levels, .. } => {
-                // The live API answers the expected level (`3.77`), not an integer: the nearest level.
-                let score = a["score"]
-                    .as_u64()
-                    .or_else(|| {
-                        a["score"]
-                            .as_f64()
-                            .filter(|s| s.is_finite() && *s >= 0.0)
-                            .map(|s| s.round() as u64)
-                    })
-                    .ok_or_else(|| JevError::Malformed(format!("{name}: no score")))?;
-                if score as usize >= levels.len() {
-                    return Err(JevError::Malformed(format!(
-                        "{name}: score {score} out of range"
-                    )));
-                }
-                let confidence = match a.get("confidence") {
-                    Some(c) if !c.is_null() => prob(c, name)?,
-                    _ => 0.0,
-                };
-                Answer::Score {
-                    score: score as u32,
-                    confidence,
-                }
+            Err(e) if optional.contains(name) => {
+                tracing::warn!(
+                    question = %name,
+                    error = %e,
+                    "an optional answer is not one this question offers: the turn runs without it"
+                );
             }
-        };
-        out.insert((*name).to_owned(), answer);
+            Err(e) => return Err(e),
+        }
     }
     Ok(Decision {
         model: v["model"].as_str().unwrap_or_default().to_owned(),
         answers: out,
         input_tokens: v["usage"]["input_tokens"].as_u64().unwrap_or(0),
         elapsed_ms: 0,
+    })
+}
+
+/// `a` as the answer `q` asks for: its own type, and for a choice one of its options.
+fn answer_for(name: &str, q: &Question, a: &Value) -> Result<Answer, JevError> {
+    Ok(match q {
+        Question::Choice { options, .. } => {
+            let choice = a["choice"]
+                .as_str()
+                .ok_or_else(|| JevError::Malformed(format!("{name}: no choice")))?;
+            if !options.iter().any(|(k, _)| k == choice) {
+                return Err(JevError::Malformed(format!(
+                    "{name}: unknown option {choice:?}"
+                )));
+            }
+            let probabilities = probabilities(&a["probabilities"], name)?;
+            let confidence = match a.get("confidence") {
+                Some(c) if !c.is_null() => prob(c, name)?,
+                _ => probabilities.get(choice).copied().unwrap_or(0.0),
+            };
+            Answer::Choice {
+                choice: choice.to_owned(),
+                confidence,
+                probabilities,
+            }
+        }
+        Question::Noul { .. } => Answer::Noul(prob(&a["noul"], name)?),
+        Question::Score { levels, .. } => {
+            // The live API answers the expected level (`3.77`), not an integer: the nearest level.
+            let score = a["score"]
+                .as_u64()
+                .or_else(|| {
+                    a["score"]
+                        .as_f64()
+                        .filter(|s| s.is_finite() && *s >= 0.0)
+                        .map(|s| s.round() as u64)
+                })
+                .ok_or_else(|| JevError::Malformed(format!("{name}: no score")))?;
+            if score as usize >= levels.len() {
+                return Err(JevError::Malformed(format!(
+                    "{name}: score {score} out of range"
+                )));
+            }
+            let confidence = match a.get("confidence") {
+                Some(c) if !c.is_null() => prob(c, name)?,
+                _ => 0.0,
+            };
+            Answer::Score {
+                score: score as u32,
+                confidence,
+            }
+        }
     })
 }
 
