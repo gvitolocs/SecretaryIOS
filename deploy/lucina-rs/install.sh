@@ -35,8 +35,10 @@ mv -f "$CATALOG.new" "$CATALOG"
 # The house facts sheet (crates/lucina-server/src/facts.rs) is host config, not repo content, and the
 # installer seeds NOTHING: deploy/facts/lucina-house.example.json is its shape with invented values,
 # kept in the tree as documentation only and copied nowhere. The owner writes <data dir>/lucina-house.json
-# himself (a copy of that example with its "example": true marker removed); until he does, house_facts says
-# plainly that this house's facts are not written yet rather than inventing a machine, and an example file
+# himself (a copy of that example with its "example": true marker removed); until he does, and for as
+# long as a copy still carries that marker, house_facts says in one plain sentence that this server has
+# no house facts sheet it may read (none installed, or one that still marks itself as the example)
+# rather than inventing a machine, and an example file
 # that somehow lands there (still marked "example") is read exactly like no file. facts_dir resolves the
 # directory as LUCINA_HOUSE_FACTS_DIR else LUCINA_DATA_DIR — so the data dir this script and the unit use
 # (lucina.env's LUCINA_DATA_DIR) must be where the owner keeps the sheet, or the server will not find it.

@@ -4,9 +4,12 @@
 //! The single source is a small, reviewed file named `lucina-house.json`, which
 //! lives in the server's data directory (never in the tree: it is host config).
 //! `deploy/facts/lucina-house.example.json` is its shape with invented values, and
-//! the installer seeds nothing: the example is copied nowhere and read by no binary,
-//! and it carries `"example": true`, so a file still marked as the example is read
-//! exactly as if no facts file existed — no invented machine is ever shown as his.
+//! the installer seeds nothing: the example is copied nowhere and read by no shipped binary
+//! (only the two crates' tests open it, as documentation), and it carries `"example": true`, so a
+//! file still marked as the example is read exactly as if no facts file existed — and the one
+//! plain sentence says which of the two it may be, so the owner is never told his facts were
+//! never written when the file is in fact being ignored (N4). No invented machine is ever
+//! shown as his.
 //! This module owns the model, the load and the markdown render, so the tool here
 //! (read-only) and the server's refresh (`crates/lucina-server/src/facts.rs`)
 //! share one definition. It holds machine and runtime facts only: no secret, no
@@ -747,13 +750,16 @@ fn bound(s: String) -> String {
 }
 
 /// How the sheet opens when the file gave nothing at all: the three failures are
-/// three different sentences, so a reader knows what to fix (F8).
+/// three different sentences, so a reader knows what to fix (F8). The missing answer
+/// names both ways a server comes to have no sheet it may read — nothing installed, or
+/// a file that still marks itself as the example — so an owner whose copy is being
+/// ignored is never told his work does not exist (N4).
 fn state_words(state: LoadState) -> &'static str {
     match state {
         LoadState::Loaded => "",
         LoadState::Missing => {
-            "This house's facts have not been written yet, so no feasibility claim can be made \
-             from them.\n"
+            "This server has no house facts sheet it may read (none installed, or one that \
+             still marks itself as the example), so no feasibility claim can be made from it.\n"
         }
         LoadState::Unreadable => {
             "A house facts file is installed but this server **cannot read it**, so the sheet is \
@@ -1039,7 +1045,13 @@ mod tests {
         .unwrap();
         let missing = out["markdown"].as_str().unwrap().to_owned();
         assert!(
-            missing.contains("have not been written yet"),
+            missing.contains("no house facts sheet it may read"),
+            "{missing}"
+        );
+        // N4: the sentence carries the reason too, so an owner whose copy still marks
+        // itself as the example is not told his facts were never written.
+        assert!(
+            missing.contains("none installed, or one that still marks itself as the example"),
             "{missing}"
         );
         assert!(

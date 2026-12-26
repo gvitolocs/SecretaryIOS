@@ -715,7 +715,9 @@ mod tests {
             "an example sheet must read as no facts installed, not Loaded"
         );
         let md = house.render_markdown();
-        assert!(md.contains("have not been written yet"), "{md}");
+        assert!(md.contains("no house facts sheet it may read"), "{md}");
+        // N4: and the sentence says his file may be the reason, not only an empty disk.
+        assert!(md.contains("marks itself as the example"), "{md}");
         assert!(!md.contains("server-a"), "an invented machine reached her:\n{md}");
         assert!(!md.contains("ACME"), "{md}");
         assert!(!md.contains("Widget GPU"), "{md}");
@@ -1563,7 +1565,7 @@ mod tests {
 
         // Nothing seeded: an empty data directory is a missing file, in one plain sentence.
         let md = sheet().await;
-        assert!(md.contains("have not been written yet"), "{md}");
+        assert!(md.contains("no house facts sheet it may read"), "{md}");
         assert!(md.contains("no feasibility claim can be made"), "{md}");
         // The rules lead, so they are there even though nothing else is.
         assert!(md.contains("## Boundaries"), "{md}");
@@ -1577,7 +1579,13 @@ mod tests {
         )
         .unwrap();
         let md = sheet().await;
-        assert!(md.contains("have not been written yet"), "{md}");
+        assert!(
+            md.contains("no house facts sheet it may read"),
+            // N4: with a file sitting there, the sentence still names the example, so
+            // the owner is not told his sheet was never written.
+            "{md}"
+        );
+        assert!(md.contains("marks itself as the example"), "{md}");
         assert!(
             !md.contains("server-a"),
             "the example leaked through as this house:\n{md}"

@@ -114,9 +114,11 @@ runs beside it does not fail at once: the other job is denied and shows it as
 These machine facts (the card, this budget, the leases, the runtimes and the gateways) have one
 reviewed source: `lucina-house.json` **in the server's data directory** — host config, so it is not
 repo content, and `deploy/facts/lucina-house.example.json` is only its shape with invented values.
-The installer **seeds nothing**: that example is copied nowhere and read by no binary, and it carries
+The installer **seeds nothing**: that example is copied nowhere and read by no shipped binary (the
+facts tests open it from the tree to check its shape), and it carries
 `"example": true` so that if one somehow lands in the data directory the server reads it as if no
-facts file existed and says this house's facts have not been written yet, rather than presenting an
+facts file existed and says this server has no house facts sheet it may read — none installed, or one
+that still marks itself as the example — rather than presenting an
 invented machine as the owner's. `LUCINA_HOUSE_FACTS_DIR` names another directory, but it must be the
 one `LUCINA_DATA_DIR` gives the unit or the server reads no file.
 `crates/lucina-server/src/facts.rs` reads the file and `refresh` rewrites only a gateway's `models`
