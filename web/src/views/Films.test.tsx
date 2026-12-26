@@ -190,12 +190,16 @@ async function castButtonIn(album: string, film: RegExp) {
 }
 
 describe("Films · Play on TV", () => {
+  beforeEach(() => resetScreens());
   afterEach(() => resetScreens());
 
   it("shows nothing while no screen can play a film", async () => {
-    serveCast([]);
+    const calls = serveCast([]);
     renderFilms();
     await screen.findByRole("region", { name: /^Dansk film/ });
+    // The empty answer came from the gateway: the app asked it and got nothing to show, rather than settling for a
+    // read the page above had failed.
+    await waitFor(() => expect(calls.some((c) => c.url === "/v1/screens")).toBe(true));
     expect(screen.queryByRole("button", { name: /Play on TV/ })).toBeNull();
   });
 

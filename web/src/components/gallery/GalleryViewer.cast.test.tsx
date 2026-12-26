@@ -68,6 +68,7 @@ const playedOn = (calls: Call[]) => calls.find((c) => c.url.startsWith("/v1/scre
 
 beforeEach(() => {
   setLocale("en");
+  resetScreens();
   resetPhotoInfoCaches();
   getDetails.mockImplementation(async (id) => details(galleryItem(id)));
   listAlbums.mockResolvedValue([]);
@@ -78,9 +79,12 @@ afterEach(() => resetScreens());
 
 describe("the viewer's Play on TV", () => {
   it("is not in the controls while no screen can play", async () => {
-    serveCast([]);
+    const calls = serveCast([]);
     open([galleryItem("a")]);
     await waitFor(() => expect(toolbar()).toBeInTheDocument());
+    // The empty answer is the gateway's: the app asked it and got nothing, rather than settling for a read that
+    // failed before it — which would hide the button for the wrong reason.
+    await waitFor(() => expect(calls.some((c) => c.url === "/v1/screens")).toBe(true));
     expect(await castButton().catch(() => null)).toBeNull();
     expect(within(toolbar()).getByRole("button", { name: "Info" })).toBeInTheDocument();
   });

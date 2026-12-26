@@ -105,6 +105,24 @@ describe("the screen list", () => {
     expect(calls).toHaveLength(1);
   });
 
+  // The window of a failed read has an end (FAILURE_TTL_MS, 45 s): past it the app asks the gateway again without
+  // waiting for a refresh, so a house whose gateway was briefly down does not stay buttonless forever.
+  it("asks again once the window of a failed read has passed", async () => {
+    vi.useFakeTimers();
+    try {
+      stubFetch(() => ({ status: 503, body: {} }));
+      expect(await listScreens()).toEqual([]);
+      const calls = gateway({});
+      expect(await listScreens()).toEqual([]);
+      expect(calls).toHaveLength(0);
+      vi.setSystemTime(Date.now() + 46_000);
+      expect((await listScreens()).map((s) => s.id)).toContain("plug_chromecast");
+      expect(calls).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("is empty for a body that is not a list of screens", async () => {
     serveScreens(null, { name: "no id" }, { id: "x", plays: "video" });
     expect(await listScreens()).toEqual([{ id: "x", name: "x", icon: null, plays: [], online: false }]);
