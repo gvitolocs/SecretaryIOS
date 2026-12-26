@@ -590,6 +590,16 @@ impl House {
             }
             return bound(s);
         }
+        // N6: the warnings come straight after the rules and ahead of the bulk of the sheet, so the
+        // trim at [`MAX_SHEET_CHARS`] costs model entries and never a "the file is wrong here".
+        let unc = self.uncertainty();
+        if !unc.is_empty() {
+            s.push_str("## Uncertainty\n\n");
+            for u in &unc {
+                s.push_str(&format!("- {u}\n"));
+            }
+            s.push('\n');
+        }
         let has_limits = !self.limits.leases.is_empty()
             || self.limits.gpu_budget_mib.is_some()
             || self.limits.reserve_mib.is_some();
@@ -1293,6 +1303,7 @@ mod tests {
     /// N2: the boundaries lead the sheet and the whole answer is bounded, so the
     /// agent loop's front clip (it keeps the head, drops the tail at 8000 chars) can
     /// never deliver a sheet whose rules were cut off — even one far past the cap.
+    /// N6: and the same trim costs model entries, never the lines that say the file is wrong.
     #[test]
     fn the_boundaries_lead_and_the_sheet_is_bounded() {
         let dir = tempfile::tempdir().unwrap();
@@ -1307,9 +1318,28 @@ mod tests {
                 "size_gib": 17.2, "context_window": 73728, "storage_tier": "hot"
             })).collect::<Vec<_>>()
         })).collect::<Vec<_>>());
+        // N6: the reviewer's sheet — one that overflows *and* carries mistakes.
+        doc["machine"] = json!([{ "id": "laptop-x" }]);
+        doc["machines"][0]["ram_gib"] = json!("32");
         written(dir.path(), &doc);
         let house = House::load(dir.path());
         assert_eq!(house.state, LoadState::Loaded, "{:?}", house.problems);
+        assert!(
+            house
+                .problems
+                .iter()
+                .any(|p| p.contains("`machine` is not a section")),
+            "{:?}",
+            house.problems
+        );
+        assert!(
+            house
+                .problems
+                .iter()
+                .any(|p| p.contains("machines[0] was skipped")),
+            "{:?}",
+            house.problems
+        );
         let raw = house.render_markdown();
         // the sheet overflowed the bound and was trimmed (so unbounded it would reach
         // the agent loop past the 8000-char front clip that eats the tail)
@@ -1327,6 +1357,20 @@ mod tests {
             assert!(head.contains(text), "{text} is not near the front:\n{head}");
         }
         assert!(raw.starts_with("# House facts\n\n## Boundaries"), "{raw}");
+        // N6: the cut cost machine detail — the last gateway's last model is gone — while both
+        // diagnoses survive, ahead of the bulk they belong to.
+        assert!(!raw.contains("gw-11-model-19"), "the tail was not cut:\n{raw}");
+        assert!(
+            raw.contains("`machine` is not a section this sheet reads"),
+            "a trim removed a warning:\n{raw}"
+        );
+        assert!(
+            raw.contains("machines[0] was skipped"),
+            "a trim removed a warning:\n{raw}"
+        );
+        let unc = raw.find("## Uncertainty").expect("no uncertainty block");
+        let machines = raw.find("## Machines").expect("no machines section");
+        assert!(unc < machines, "the warnings sit after the bulk:\n{raw}");
     }
 
     /// F10: an empty sheet still gives the boundaries, and nothing else.

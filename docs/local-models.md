@@ -123,8 +123,9 @@ invented machine as the owner's. `LUCINA_HOUSE_FACTS_DIR` names another director
 one `LUCINA_DATA_DIR` gives the unit or the server reads no file.
 `crates/lucina-server/src/facts.rs` reads the file and `refresh` rewrites only a gateway's `models`
 and its `refreshed_at`, inside the file's own text; `house_facts` renders the sheet and says how old
-each list is. The `## Boundaries` block leads every output and the whole answer is bounded, so no clip
-from the end can remove the owner's rules; those rules are constants in code, and a `false` written
+each list is. The `## Boundaries` block leads every output, the warnings come next and the facts after
+them, and the whole answer is bounded, so no clip
+from the end can remove the owner's rules or the line that says the file is wrong here; those rules are constants in code, and a `false` written
 into the file's `boundaries` is read as "not mine to decide", never as a switch.
 This section and `crates/lucina-server/src/device.rs` (`MACHINES`) are its two documented consumers,
 and `cargo test -p lucina-server --lib facts` keeps the example a shape and the refresh honest.
