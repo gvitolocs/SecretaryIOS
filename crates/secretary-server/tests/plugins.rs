@@ -1637,7 +1637,7 @@ async fn screens_routes_are_rate_limited_per_device() {
             .unwrap();
         statuses.push(r.status());
     }
-    for s in &statuses {
+    for &s in &statuses {
         assert!(
             matches!(s, StatusCode::OK | StatusCode::TOO_MANY_REQUESTS),
             "an answer the limit did not give: {s}"
