@@ -1045,6 +1045,34 @@ mod tests {
         (NoSetting { had, _lock }, resolved, of_data_dir)
     }
 
+    /// The state of one facts file the environment can name on this machine, taken **before** the
+    /// tests of this module run: its bytes, or `None` when no file stands there. `None` is a state to
+    /// keep, not a failure to report — no sheet is what a fresh install looks like, because the
+    /// installer seeds nothing (review 5 F1).
+    fn record_sheet(path: &Path) -> Option<Vec<u8>> {
+        std::fs::read(path).ok()
+    }
+
+    /// What a facts test of this module did to that file between [`record_sheet`] and the check:
+    /// `None` while it left the state exactly as it found it — the same bytes, or still no file — and
+    /// otherwise the sentence naming what it did. So the guard fails on a change and never on the state
+    /// it found, and a hunk that hands a refresh a path from the environment is caught on a host that
+    /// has written no sheet yet as well as on one that has (review 5 F1).
+    fn sheet_touched_by_a_test(path: &Path, before: Option<&[u8]>) -> Option<String> {
+        let now = record_sheet(path);
+        match (before, now.as_deref()) {
+            (None, Some(_)) => Some(format!(
+                "a facts test created the sheet of this machine ({})",
+                path.display()
+            )),
+            (Some(before), now) if now != Some(before) => Some(format!(
+                "a facts test wrote the sheet of this machine ({})",
+                path.display()
+            )),
+            _ => None,
+        }
+    }
+
     /// N8: an installation that sets nothing. The tool the registration builds and the refresh are
     /// handed the same `cfg.data_dir`, and with no `LUCINA_HOUSE_FACTS_DIR` in the process both
     /// reach `<data dir>/lucina-house.json`: the sheet the agent reads is the file the refresh
@@ -1194,8 +1222,13 @@ mod tests {
     /// Review 4 F2: the two locations come from [`resolve_then_without_the_setting`], which resolves
     /// them *before* clearing the setting; resolving afterwards would name the data directory on a
     /// host whose owner keeps the sheet in the override, and the guard would pass having guarded
-    /// nothing. It says which of the two it looked at, and fails when a directory was named and no
-    /// sheet was found in either.
+    /// nothing.
+    ///
+    /// Review 5 F1: what it asserts is that the state it **found** is the state it **left**, in both
+    /// directions — the same bytes where a sheet stood, still no file where none stood. A named
+    /// directory with no sheet in it is what a fresh machine looks like, so that state passes and is
+    /// only announced; the round before this one asserted on it and went red on a host that had done
+    /// nothing wrong, while a test creating the owner's sheet stayed invisible.
     #[tokio::test]
     async fn no_test_writes_where_the_owner_keeps_the_sheet() {
         // Empty where nothing is exported, which is what an automated run sees.
@@ -1208,8 +1241,8 @@ mod tests {
                 .had
                 .as_deref()
                 .is_some_and(|v| !v.trim().is_empty());
-        let resolved_before = std::fs::read(&resolved).ok();
-        let data_before = std::fs::read(&of_data_dir).ok();
+        let resolved_before = record_sheet(&resolved);
+        let data_before = record_sheet(&of_data_dir);
         let checked = resolved_before.is_some() || data_before.is_some();
         let tree = tree_facts().join(FACTS_FILE);
         let example = tree_facts().join("lucina-house.example.json");
@@ -1248,16 +1281,17 @@ mod tests {
             example_before,
             "a facts test moved the tree's example"
         );
-        // Neither file the environment names moved: the one this host resolves, and the one the data
-        // directory alone gives when the setting points elsewhere.
-        for (path, before) in [(&resolved, resolved_before), (&of_data_dir, data_before)] {
-            if let Some(before) = before {
-                assert_eq!(
-                    std::fs::read(path).unwrap_or_default(),
-                    before,
-                    "a facts test wrote the sheet of this machine ({})",
-                    path.display()
-                );
+        // Neither file the environment names changed from the state it was found in: the one this host
+        // resolves, and the one the data directory alone gives when the setting points elsewhere. A
+        // sheet that stood there must carry the same bytes; one that did not must still be absent, so
+        // a refresh handed an environment path is caught on the host that has no sheet yet — the case
+        // the old `if let Some(before)` said nothing about (review 5 F1).
+        for (path, before) in [
+            (&resolved, resolved_before.as_deref()),
+            (&of_data_dir, data_before.as_deref()),
+        ] {
+            if let Some(said) = sheet_touched_by_a_test(path, before) {
+                panic!("{said}");
             }
         }
         // The ordering, pinned. On a host that uses the setting the file the guard watched is the
@@ -1276,24 +1310,71 @@ mod tests {
                  file this server does not read"
             );
         }
-        // And the guard does not pass for nothing: a host that names a directory and keeps no sheet in
-        // either location has nothing here to protect, which is what the check has to say.
-        if names_a_directory {
-            assert!(
-                checked,
-                "this host names a directory and no {FACTS_FILE} stands in it, so the guard checked \
-                 nothing: resolved to {}, the data directory to {}",
-                resolved.display(),
-                of_data_dir.display()
-            );
-        } else {
+        // And what it had teeth on here, announced rather than demanded: a directory that is named and
+        // holds no sheet is the state the docs promise a fresh machine is in, and the loop above still
+        // guarded that state — both files stayed absent. Failing here would penalise the pre-state, not
+        // a write, which is what review 5 F1 is about.
+        if !names_a_directory {
             eprintln!(
                 "nothing is exported on this host: the guard watched {} and {}, neither of which is \
                  a sheet of this machine",
                 resolved.display(),
                 of_data_dir.display()
             );
+        } else if !checked {
+            eprintln!(
+                "this host names a directory and no {FACTS_FILE} stands in it: the guard checked that \
+                 {} and {} stayed absent",
+                resolved.display(),
+                of_data_dir.display()
+            );
         }
+    }
+
+    /// Review 5 F1: the guard's own promise, in a directory this test owns. No sheet stood there, a
+    /// facts test put one there, and the guard has to say so — the case the round before this one
+    /// asserted nothing about, which is the hazard its own words name ("a later hunk that hands a
+    /// refresh a path from the environment ... fails here rather than rewriting the owner's file").
+    #[test]
+    fn the_guard_goes_red_when_a_facts_test_creates_the_sheet() {
+        let dir = tempfile::tempdir().unwrap();
+        let sheet = dir.path().join(FACTS_FILE);
+        let before = record_sheet(&sheet);
+        assert!(
+            before.is_none(),
+            "the directory this test owns already has a sheet: {sheet:?}"
+        );
+
+        std::fs::write(
+            &sheet,
+            serde_json::to_vec(&json!({ "gateways": [{ "id": "created-by-a-test" }] })).unwrap(),
+        )
+        .unwrap();
+
+        let said = sheet_touched_by_a_test(&sheet, before.as_deref())
+            .expect("the guard passed although a facts test created the sheet it watches");
+        assert!(said.contains("created"), "{said}");
+        assert!(said.contains(FACTS_FILE), "{said}");
+    }
+
+    /// Review 5 F1: and the state a fresh machine is in stays green. A directory is named, no sheet
+    /// stands in it, and nothing writes one — the guard found that state and left it alone, so it has
+    /// nothing to report. The version this round replaces made exactly this a hard failure.
+    #[test]
+    fn the_guard_stays_green_on_a_named_directory_with_no_sheet() {
+        let dir = tempfile::tempdir().unwrap();
+        let sheet = dir.path().join(FACTS_FILE);
+        let before = record_sheet(&sheet);
+        assert!(
+            before.is_none(),
+            "the directory this test owns already has a sheet: {sheet:?}"
+        );
+
+        assert_eq!(
+            sheet_touched_by_a_test(&sheet, before.as_deref()),
+            None,
+            "the guard reported the state it found instead of a change to it"
+        );
     }
 
     /// §3-e (iv) + F7: a wiremock gateway proves the refresh rewrites only the models
