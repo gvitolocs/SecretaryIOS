@@ -3707,12 +3707,19 @@ mod tests {
         let base = srv.uri().to_owned();
         let words =
             |n: usize| -> String { (0..n).map(|i| format!("w{i:03} ")).collect::<String>() };
+        // Finding 1: the text a host answers that the loop's redaction *grows* — twelve
+        // characters of an ordinary key line become twenty-three once the value behind it
+        // is masked. It goes first in every prose field below, because the write keeps the
+        // head of what the host sent, and an answer measured before that pass is a bound
+        // on text nobody ever reads.
+        let keys = |n: usize| -> String { "pwd=abcdefgh ".repeat(n) };
         Mock::given(method("GET"))
             .and(path("/search/repositories"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "items": (0..10).map(|i| json!({
                     "full_name": format!("acme/repo{i}"),
-                    "description": words(1_200),
+                    "description": format!("{}{}", keys(40), words(1_200)),
+                    "language": keys(20),
                     "stargazers_count": i,
                     "license": {"spdx_id": "MIT", "name": words(60)},
                 })).collect::<Vec<_>>()
@@ -3731,7 +3738,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/orgs/acme0/repos"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-                {"full_name": "acme0/thing", "description": words(1_500),
+                {"full_name": "acme0/thing", "description": format!("{}{}", keys(40), words(1_500)),
                  "license": {"spdx_id": words(400)}}
             ])))
             .mount(&srv)
@@ -3749,9 +3756,9 @@ mod tests {
                 .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                     "id": format!("acme/m{}", words(200)),
                     "cardData": {"license": words(500)},
-                    "tags": (0..64).map(|t| format!("tag{t}-{}", words(6))).collect::<Vec<_>>(),
+                    "tags": (0..64).map(|t| format!("{}tag{t}-{}", keys(2), words(6))).collect::<Vec<_>>(),
                     "siblings": (0..40).map(|f| json!({
-                        "rfilename": format!("f{f}-{}", words(30))
+                        "rfilename": format!("{}f{f}-{}", keys(2), words(30))
                     })).collect::<Vec<_>>(),
                     "downloads": words(400),
                 })))
@@ -3762,7 +3769,7 @@ mod tests {
             .and(path("/repos/acme/thing/readme"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "name": "README.md", "path": "README.md",
-                "content": (0..400).map(|_| format!("## {}\n{}\n", "H".repeat(150), words(200))).collect::<String>(),
+                "content": (0..400).map(|_| format!("## pwd=abcdefgh {}\n{}\n{}\n", "H".repeat(150), keys(20), words(200))).collect::<String>(),
             })))
             .mount(&srv)
             .await;
@@ -3770,7 +3777,7 @@ mod tests {
             .and(path("/repos/acme/thing/contents/docs"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!(
                 (0..60).map(|i| json!({
-                    "name": format!("d{i}-{}", "n".repeat(400)),
+                    "name": format!("{}d{i}-{}", keys(2), "n".repeat(400)),
                     "path": format!("docs/d{i}"), "type": "file", "size": words(20),
                 })).collect::<Vec<_>>()
             )))
@@ -3787,8 +3794,8 @@ mod tests {
                     + &"a".repeat(MAX_LABEL_CHARS),
                 "name": words(900),
                 "published_at": words(300), "target_commitish": "main",
-                "body": words(12_000),
-                "assets": (0..60).map(|i| json!({"name": format!("a{i}-{}", "x".repeat(500))}))
+                "body": format!("{}{}", keys(60), words(12_000)),
+                "assets": (0..60).map(|i| json!({"name": format!("{}a{i}-{}", keys(2), "x".repeat(500))}))
                     .collect::<Vec<_>>(),
             })))
             .mount(&srv)
@@ -3806,13 +3813,15 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/repos/acme/thing/commits"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-                {"sha": "b".repeat(40), "commit": {"committer": {"date": words(50)}}}
+                {"sha": "b".repeat(40), "commit": {"committer": {"date": format!("{}{}", keys(20), words(50))}}}
             ])))
             .mount(&srv)
             .await;
         // Finding 2: the two shapes this test was missing, each carrying a remote
         // string in a field the bound may not cut — a licence name of one repeated
-        // letter, and a path of three thousand segments.
+        // letter, and a path of three thousand segments. Neither is seeded with a key
+        // line: this sweep pins both at their write bound, and the redaction that
+        // follows the write grows the text it masks.
         Mock::given(method("GET"))
             .and(path("/repos/acme/thing/license"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -3828,7 +3837,8 @@ mod tests {
                 "path": format!("{}LICENSE", "a/".repeat(3_000)),
                 "type": "file",
                 "size": 1_073_741_824,
-                "content": base64::engine::general_purpose::STANDARD.encode(words(20_000)),
+                "content": base64::engine::general_purpose::STANDARD
+                    .encode(format!("{}{}", keys(400), words(20_000))),
             })))
             .mount(&srv)
             .await;
@@ -3837,13 +3847,13 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "message": {
                     "DOI": "10.5061/dryad.abc",
-                    "title": [words(1_000)],
-                    "publisher": words(600),
+                    "title": [format!("{}{}", keys(20), words(1_000))],
+                    "publisher": format!("{}{}", keys(20), words(600)),
                     "author": (0..40).map(|i| json!({
-                        "given": format!("A{i}"), "family": words(60)
+                        "given": format!("A{i}"), "family": format!("{}{}", keys(4), words(60))
                     })).collect::<Vec<_>>(),
                     "license": (0..30).map(|i| json!({
-                        "URL": format!("https://paywall{i}.example/subscribe?{}", "q".repeat(3_000))
+                        "URL": format!("https://paywall{i}.example/subscribe?pwd=abcdefgh&{}", "q".repeat(3_000))
                     })).collect::<Vec<_>>(),
                 }
             })))
@@ -3852,8 +3862,10 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/abs/2310.12345"))
             .respond_with(ResponseTemplate::new(200).set_body_string(format!(
-                "<h1>{}</h1>Abstract: {} Comments: {}",
+                "<h1>{}{}</h1>Abstract: {}{} Comments: {}",
+                keys(20),
                 words(600),
+                keys(300),
                 words(20_000),
                 words(2_000)
             )))
