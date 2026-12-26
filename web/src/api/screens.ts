@@ -146,17 +146,20 @@ export async function playOnScreen(id: string, req: PlayRequest): Promise<PlayRe
     const answer = await request<{ ok?: unknown; error?: unknown; message?: unknown; code?: unknown; state?: unknown; item?: unknown }>(
       "POST", `/v1/screens/${encodeURIComponent(id)}/play`, { body },
     );
-    // A pass-through that lost the status can answer 200 with a body that says it failed. It is a failure, not a
-    // success: the player must not go quiet, and the owner must not be told it is playing, when nothing was cast.
-    if (answer && typeof answer === "object" && answer.ok === false) {
-      const message = typeof answer.message === "string" ? answer.message : "";
-      const code = typeof answer.code === "string" && answer.code ? answer.code : "";
-      return { ok: false, ...failureOf({ body: answer, code, status: 200 }), message };
+    // Success is the contract's own word, and only that word: an answer that does not say `ok: true` is not a cast,
+    // whether it says it failed (a pass-through that lost its status) or says nothing at all (an empty body, a
+    // proxy's HTML page, a plugin that quoted `"false"`). The player must not go quiet, and the owner must not be
+    // told it is playing, when nothing was cast.
+    const said = answer && typeof answer === "object" ? answer : null;
+    if (!said || said.ok !== true) {
+      const message = typeof said?.message === "string" ? said.message : "";
+      const code = typeof said?.code === "string" && said.code ? said.code : "";
+      return { ok: false, ...failureOf({ body: said, code, status: 200 }), message };
     }
     return {
       ok: true,
-      state: answer?.state === "opening" ? "opening" : "playing",
-      item: typeof answer?.item === "string" ? answer.item : req.item,
+      state: said.state === "opening" ? "opening" : "playing",
+      item: typeof said.item === "string" ? said.item : req.item,
     };
   } catch (e) {
     const err = toApiError(e);

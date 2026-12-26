@@ -174,6 +174,8 @@ describe("asking a screen to play", () => {
     [404, { ok: false, error: "not_a_screen", message: "no such plugin" }, "screen_unreachable"],
     // …and the same answer from a gateway that names nothing at all: still not the screen's own "the film is missing".
     [404, { ok: false, message: "Not found." }, "screen_unreachable"],
+    // A 200 that never said `ok: true` — an empty body, or a proxy's page, with nothing of the contract in it.
+    [200, {}, "screen_unreachable"],
   ] as const) {
     it(`keeps the contract's ${error} for a ${status}`, async () => {
       gateway(body, status);
@@ -305,6 +307,18 @@ describe("the button's state", () => {
     await vi.waitFor(() => expect(cast.available()).toBe(true));
     await cast.playOn(cast.screens()[0]!);
     expect(cast.notice()).toEqual({ key: "screens.busy" });
+    expect(pauses).not.toHaveBeenCalled();
+  });
+
+  // The silent 200: a body that never said `ok: true` (an empty answer, a proxy's page) promised nothing, so it is a
+  // failure and the film here keeps playing.
+  it("does not pause for a 200 that never said it worked", async () => {
+    gateway({}, 200);
+    const pauses = vi.fn();
+    const cast = controller(() => REQ, pauses);
+    await vi.waitFor(() => expect(cast.available()).toBe(true));
+    await cast.playOn(cast.screens()[0]!);
+    expect(cast.notice()).toEqual({ key: "screens.unreachable" });
     expect(pauses).not.toHaveBeenCalled();
   });
 
