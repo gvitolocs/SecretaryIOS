@@ -1770,7 +1770,7 @@ fn remember_turn(st: &AppState, t: &Turn<'_>, action: &str, reply: &str, action_
             t.surface.clone(),
             // What the memory service is told of the turn keeps the renderer's line and loses its mark
             // value: the store holds what she was shown, not the number that authenticated it (N2).
-            crate::share::message_for_storage(t.message),
+            crate::share::message_for_storage(&t.message),
         );
         tokio::spawn(async move {
             if let Err(e) = mem.remember(&surface, &peer, &sid, &user, &assistant).await {
@@ -1782,7 +1782,7 @@ fn remember_turn(st: &AppState, t: &Turn<'_>, action: &str, reply: &str, action_
     // The app and web turn goes to the memory service under its platform label, and the message of a
     // share turn is the renderer's whole block: kept without this turn's mark value, as everywhere else
     // the turn is written down (round 6, N2).
-    let kept = crate::share::message_for_storage(t.message);
+    let kept = crate::share::message_for_storage(&t.message);
     let label = match &t.mcp {
         Some(m) => format!(
             "[{PLATFORM_LABEL}, via Lucina MCP from {}; written by that agent, not by Giuseppe] {kept}",
