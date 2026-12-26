@@ -605,28 +605,42 @@ pub fn looks_like_reminder_list(text: &str) -> bool {
 /// request wearing a question mark, and losing it is worse than mis-guessing one (2026-12-25,
 /// TC-C044 review F1).
 pub fn names_a_reminder(text: &str) -> bool {
-    looks_like_timer(text)
-        || re!(
-            r"(remind me|set a reminder|schedule a reminder|ricordami|ricordarmi|ricordare|avvisami|mi ricorda|mi ricordi (alle|di|che devo)|mandami un promemoria|promemoria (per|domani|alle)|husk(e)? at|(?<![\p{L}\p{N}_])påmind(?![\p{L}\p{N}_]))",
-            "i"
-        )
-        .test(text)
-        // A reminder noun beside a clock time names one whatever its punctuation: the list is the one
-        // [`looks_like_reminder_list`] reads, so "add a reminder at 09:00 to log the weight?" and
-        // "crea un reminder alle 07:00?" are not lost for wanting a word the arm has never had
-        // (2026-12-26, TC-C044 review 2 N1). On its own the word also matches "cancella i promemoria
-        // di oggi", which is about the ones he has.
-        || (re!(r"(?<![\p{L}\p{N}_])(?:promemoria|reminder|påmindelse)(?![\p{L}\p{N}_])", "i").test(text)
-            && re!(r"\b(?:alle|at)\s+\d{1,2}[:.]\d{2}\b", "i").test(text)
-            && !names_a_reminder_change(text))
-        // An appointment put in the calendar at an hour names one the same way: "aggiungi in
-        // calendario dentista domani alle 9:30 e cosa c'è in lista?" asks for the appointment and,
-        // after it, for the list. The second ask must not read the whole message as a question
-        // (2026-12-25, TC-C044 fix round 2).
-        || (names_a_calendar_add(text)
-            && re!(r"\b(?:alle|at)\s+\d{1,2}[:.]\d{2}\b", "i").test(text)
-            && !names_a_reminder_change(text)
-            && !looks_like_a_report(text))
+    looks_like_timer(text) || asks_for_a_reminder(text) || speaks_of_one_at_an_hour(text)
+}
+
+/// The wordings that ask for a reminder outright: they read no guard, which is fix round 2's
+/// decision. A request wins over a second ask in the same message, so
+/// "aggiungi in calendario dentista domani alle 9:30 e cosa c è in lista?" keeps its reminder with the
+/// `?` on it, and "puoi ricordarmi alle 18:00 di pagare la bolletta?" does too.
+fn asks_for_a_reminder(text: &str) -> bool {
+    re!(
+        r"(remind me|set a reminder|schedule a reminder|ricordami|ricordarmi|ricordare|avvisami|mi ricorda|mi ricordi (alle|di|che devo)|mandami un promemoria|promemoria (per|domani|alle)|husk(e)? at|(?<![\p{L}\p{N}_])påmind(?![\p{L}\p{N}_]))",
+        "i"
+    )
+    .test(text)
+}
+
+/// A reminder noun, or an explicit put-it-in-the-calendar wording, beside a clock time: a reminder
+/// inferred from two words rather than asked for. Naming one this way was never meant to escape the
+/// guards a bare clock time has always read, and at this tip it escaped all three — a 158-unit
+/// correction, a 143-unit aside, and a 104-unit turn whose second ask was the one trunk routed
+/// (2026-12-26, TC-C044 review 2 N2).
+fn speaks_of_one_at_an_hour(text: &str) -> bool {
+    re!(r"\b(?:alle|at)\s+\d{1,2}[:.]\d{2}\b", "i").test(text)
+        && !names_a_reminder_change(text)
+        && passes_the_clock_guards(text)
+        // The noun list is the one [`looks_like_reminder_list`] reads, so "add a reminder at 09:00 to
+        // log the weight?" and "crea un reminder alle 07:00?" are not lost for wanting a word the arm
+        // has never had (2026-12-26, TC-C044 review 2 N1).
+        && (re!(r"(?<![\p{L}\p{N}_])(?:promemoria|reminder|påmindelse)(?![\p{L}\p{N}_])", "i").test(text)
+            || names_a_calendar_add(text))
+}
+
+/// The length cap, the report filter and a question word opening the message, in the one place both
+/// inferred arms read them. Not the `?` at the end of a message: that is what a second ask looks
+/// like, and [`looks_like_question`] cannot be consulted here because it asks [`names_a_reminder`].
+fn passes_the_clock_guards(text: &str) -> bool {
+    utf16_len(text) <= 80 && !looks_like_a_report(text) && !opens_a_question(text)
 }
 
 /// An explicit put-it-in-the-calendar wording, in Italian, English or Danish: "aggiungi in
@@ -674,12 +688,17 @@ pub fn looks_like_question(text: &str) -> bool {
     if names_a_reminder(text) {
         return false;
     }
-    text.contains('?')
-        || re!(
-            r"^(?:who|what|whats|when|where|why|how|whether|which|chi|cosa|che|quale|quali|quanto|quanta|quando|perche'|perché|come|hvem|hvad|hva|hvornår|hvoår|hvorfor|hvordan|hvor)(?![\p{L}\p{N}_]).{0,20}?(?<![\p{L}\p{N}_])(?:is|are|was|were|does|did|do|can|could|hai|har|er|blev|è|sono|può)(?![\p{L}\p{N}_])",
-            "is"
-        )
-        .test(text.trim())
+    text.contains('?') || opens_a_question(text)
+}
+
+/// The second shape on its own, reading no other predicate: [`names_a_reminder`]'s arms consult it as
+/// a guard and cannot ask [`looks_like_question`], which asks them back.
+fn opens_a_question(text: &str) -> bool {
+    re!(
+        r"^(?:who|what|whats|when|where|why|how|whether|which|chi|cosa|che|quale|quali|quanto|quanta|quando|perche'|perché|come|hvem|hvad|hva|hvornår|hvoår|hvorfor|hvordan|hvor)(?![\p{L}\p{N}_]).{0,20}?(?<![\p{L}\p{N}_])(?:is|are|was|were|does|did|do|can|could|hai|har|er|blev|è|sono|può)(?![\p{L}\p{N}_])",
+        "is"
+    )
+    .test(text.trim())
 }
 
 pub fn looks_like_reminder_request(text: &str) -> bool {
@@ -909,6 +928,64 @@ mod tests {
             "cancella i promemoria di oggi",
         ] {
             assert!(!names_a_reminder(t), "{t}");
+        }
+    }
+
+    /// TC-C044 review 2 N2: the reminder the arms *infer* from a noun or a calendar wording beside an
+    /// hour now passes the three guards the clock-time branch has always read. Every input is the
+    /// reviewer's, is `false` on trunk, and read `true` at this tip: the turn was scheduled, its real
+    /// second ask lost its route, and `direct_plan` sent an empty reminder whose due date the planner
+    /// took from the whole message.
+    #[test]
+    fn an_inferred_reminder_passes_the_guards_the_clock_branch_has() {
+        for t in [
+            // 158 units, and `hai … mandato` is a report word: thanks and a correction, ending "no
+            // longer anything is needed for that evening".
+            "grazie per il promemoria di ieri, ma quello che mi hai mandato alle 22:00 non era corretto: la visita era spostata, quindi non serve più nulla per quella sera",
+            // 143 units, opened by a report word too. The ask is real and the message is over the cap
+            // the rest of the rule reads, which is what trunk does with it.
+            "ho bisogno che tu tenga a mente una cosa: mi serve un promemoria, niente di complicato, verso sera, alle 21:30, prima che chiuda il laboratorio",
+            // 104 units: trunk answers `graph_task` 0.92 `full_plan`, which the arm pre-empted.
+            "aggiungi in calendario la revisione dell'auto venerdì alle 17:30 e fammi un grafico delle spese del mese",
+            // 151 units, the same shape with a draft as its second ask.
+            "metti in calendario la revisione della caldaia venerdì alle 17:30 e poi preparami una bozza del messaggio da mandare al tecnico per confermare l'orario",
+            // 29 units, so the cap is not what keeps it out: it asks which reminders he has, and the
+            // report filter is the guard (`ho`).
+            "quali promemoria ho alle 9:00",
+        ] {
+            assert!(!names_a_reminder(t), "{t}");
+            assert!(!looks_like_reminder_request(t), "{t}");
+        }
+        // What the guards must not reach: the 69-unit corpus case, whose `?` belongs to the second ask
+        // and which round 2 decided stays a reminder request, and the short wordings the last two
+        // rounds were for. A trailing `?` is not one of the three guards.
+        for t in [
+            "aggiungi in calendario dentista domani alle 9:30 e cosa c è in lista?",
+            "add a reminder at 09:00 to log the weight?",
+            "crea un reminder alle 07:00?",
+            "non aggiungere niente al calendario alle 8:00",
+        ] {
+            assert!(names_a_reminder(t), "{t}");
+            assert!(looks_like_reminder_request(t), "{t}");
+        }
+        // A calendar wording that names an appointment with a day is the one shape the guards leave
+        // alone and the veto above the predicate still routes to the calendar — `aggiungi il dentista
+        // al calendario alle 9:30 di venerdì` creates the event, which is where an appointment belongs
+        // (table B31, and §1's no-`?` twin at corpus row 162).
+        for t in [
+            "aggiungi il dentista al calendario alle 9:30 di venerdì",
+            "inserisci la pausa nel calendario alle 15:00",
+        ] {
+            assert!(names_a_reminder(t), "{t}");
+        }
+        // Table B72 and B55: a report beside the calendar wording is a report at any length, and the
+        // veto that says so had no case before this round (review 2 N6.2).
+        for t in [
+            "aggiungi in calendario la cena che ho prenotato alle 20:00",
+            "aggiungi in calendario la cena con Anna sabato alle 20:00 e preparami un riepilogo della settimana con tutti i numeri che ti ho chiesto ieri sera",
+        ] {
+            assert!(!names_a_reminder(t), "{t}");
+            assert!(!looks_like_reminder_request(t), "{t}");
         }
     }
 
