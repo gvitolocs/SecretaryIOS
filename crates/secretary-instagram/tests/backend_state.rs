@@ -135,19 +135,25 @@ async fn a_refusal_that_dates_itself_in_words_is_understood_too() {
     }
 }
 
-/// A UTC date is as good a `since` as a number.
+/// A UTC date is as good a `since` as a number. The stamp is an age off the clock rather than a date
+/// on the calendar: the clamp of finding 8 starts rewriting anything older than thirty days, so a
+/// literal would pass until the day it rolls out of the window and fail from then on with no code
+/// having changed (TC-C052, N3).
 #[tokio::test]
 async fn the_moment_it_began_may_be_a_date() {
     let e = env().await;
+    let then = chrono::Utc::now().timestamp() - 1_800;
+    let stamp = chrono::DateTime::from_timestamp(then, 0).unwrap().to_rfc3339();
     refuse(
         &e.server,
-        json!({"state": "session_expired", "since": "2026-12-20T09:00:00Z"}),
+        json!({"state": "session_expired", "since": stamp}),
     )
     .await;
     stories(&e, "natgeo").await;
     assert_eq!(
         backend(&e).await,
-        json!({"state": "session_expired", "since": 1_797_757_200})
+        json!({"state": "session_expired", "since": then}),
+        "the date it sent is read back as the seconds it names: {stamp}"
     );
 }
 
