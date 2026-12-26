@@ -630,13 +630,16 @@ async fn a_nameless_answer_after_a_restart_says_nothing_to_the_owner() {
     svc.watch.settle_notice(&key, t);
     assert!(svc.watch.notices().is_empty());
 
-    // The restarted process's first contact names nothing: a handle that is not an account answers 404.
+    // The restarted process's first contact names nothing: a handle that is not an account answers 404,
+    // and the service passes that 404 through (`UpstreamError::Status(404)` -> `NotFound`). What matters
+    // for finding 2 is only that the answer reached the backend, so `mark_heard` set `reached` while the
+    // 404 body named no state and left `seen` clear — not that the caller sees 404 or 502.
     Mock::given(method("GET"))
         .and(path("/api/v1/users/ghost/stories"))
         .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "not found"})))
         .mount(&e.server)
         .await;
-    assert_eq!(stories(&e, "ghost").await.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(stories(&e, "ghost").await.status, StatusCode::NOT_FOUND);
 
     // A warmer pass: contact was made, but no state was named — that is not the recovery the owner owed.
     svc.watch_tick().await;
