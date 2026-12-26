@@ -393,9 +393,12 @@ impl House {
         // a misnamed `machines`/`gateways` rather than an empty house (N8).
         for key in obj.keys() {
             if !HOUSE_SECTIONS.contains(&key.as_str()) {
-                tracing::warn!(section = %key, "house facts: the file has a section this sheet does not read");
+                // The name is the owner's text and unbounded: 48 characters is what the log field
+                // and the sheet get, so one long key cannot stretch either (N10).
+                let short: String = key.chars().take(48).collect();
+                tracing::warn!(section = %short, "house facts: the file has a section this sheet does not read");
                 problems.push(format!(
-                    "`{key}` is not a section this sheet reads; it was ignored."
+                    "`{short}` is not a section this sheet reads; it was ignored."
                 ));
             }
         }
@@ -1185,20 +1188,24 @@ mod tests {
     #[test]
     fn one_bad_entry_does_not_collapse_the_sheet() {
         let dir = tempfile::tempdir().unwrap();
-        written(
-            dir.path(),
-            &json!({
-                "machines": [
-                    { "id": "kestrel", "owner": true, "ram_gib": "32" },
-                    { "os": "Linux" },
-                    { "id": "wren", "owner": true }
-                ],
-                "gateways": [],
-                // N8: a section named in the singular is not read, but it is not silent —
-                // the sheet names it so a whole populated section cannot vanish unnoticed.
-                "machine": [{ "id": "laptop-d" }]
-            }),
-        );
+        // N10: a key is the owner's text, and a long one must not reach the log field or the
+        // sheet whole. This name is 140 characters and stands for a section nobody reads.
+        let long = format!("{}-{}", "obscure-section", "u".repeat(123));
+        let mut doc = json!({
+            "machines": [
+                { "id": "kestrel", "owner": true, "ram_gib": "32" },
+                { "os": "Linux" },
+                { "id": "wren", "owner": true }
+            ],
+            "gateways": [],
+            // N8: a section named in the singular is not read, but it is not silent —
+            // the sheet names it so a whole populated section cannot vanish unnoticed.
+            "machine": [{ "id": "laptop-d" }]
+        });
+        doc.as_object_mut()
+            .unwrap()
+            .insert(long.clone(), json!([{ "id": "laptop-e" }]));
+        written(dir.path(), &doc);
         let house = House::load(dir.path());
         assert_eq!(house.state, LoadState::Loaded, "{:?}", house.state);
         let ids: Vec<&str> = house.machines.iter().map(|m| m.id.as_str()).collect();
@@ -1229,6 +1236,24 @@ mod tests {
         assert!(
             !house.problems.iter().any(|p| p.contains("laptop-d")),
             "an unknown section must report its name, not its content: {:?}",
+            house.problems
+        );
+        // N10: the 140-character key is named by its first 48 characters and not by all of it.
+        let short: String = long.chars().take(48).collect();
+        assert_eq!(short.chars().count(), 48);
+        assert!(
+            house.problems.iter().any(|p| p.contains(&short)),
+            "the long section name is not in the sheet: {:?}",
+            house.problems
+        );
+        assert!(
+            !house.problems.iter().any(|p| p.contains(&long)),
+            "an unbounded key name reached the sheet: {:?}",
+            house.problems
+        );
+        assert!(
+            !house.problems.iter().any(|p| p.contains("laptop-e")),
+            "the long key's value was echoed: {:?}",
             house.problems
         );
         let md = house.render_markdown();
