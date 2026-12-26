@@ -273,9 +273,11 @@ pub fn pilot_brief(task: &str, url: &str, sha: &str) -> String {
          paths that exists here is the empty chain of directories leading to the job; no host mount or \
          system-information tree, and no \
          variable from the server's environment apart from PATH, LANG and HOME. The run is capped as a \
-         whole in memory, process count and CPU and given a hard time limit; a single file cannot grow \
-         past its size limit, and if the run writes past its total byte budget it is stopped and its \
-         directory deleted.\n\n",
+         whole in memory, process count and CPU and given a hard time limit. It may write in two places: its \
+         working directory, which is measured against a byte budget and whose files cannot grow past a size \
+         limit, and its own size-capped temporary filesystems `/tmp` and `/dev/shm`; nothing else in its \
+         filesystem takes a write, its `/dev` included. If the run writes past its total byte budget it is \
+         stopped and its directory deleted.\n\n",
     );
     out.push_str("The claim to test:\n");
     out.push_str(task.trim());

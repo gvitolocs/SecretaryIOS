@@ -17,8 +17,11 @@
 //!   rather than the host's tree with pieces hidden: no `/` is bound at all, only the
 //!   read-only system directories, their recreated `/usr` symlinks and a closed
 //!   configuration allowlist (the three lists in [`pilot_bwrap_args`]), the run's own
-//!   `/proc`, `/dev` and sized `/tmp`, and its job directory as the only writable place,
-//!   with the root remounted read-only behind it. The run is capped: no agent state
+//!   `/proc` and a read-only `/dev` that keeps only its device nodes, and four bounded
+//!   writable places with the root remounted read-only behind them: the job directory
+//!   (measured against the total byte cap), `/tmp` and `/dev/shm` (each capped at
+//!   `tmpfs_mib`, and charged to the scope's memory), and `/dev` (read-only, so it holds
+//!   no file). The run is capped: no agent state
 //!   directory and no caller environment
 //!   (an empty start plus PATH, LANG and HOME), no network, memory/PIDs/CPU limited on
 //!   the run's own transient systemd scope, an `RLIMIT_FSIZE` per file, and a host-side
@@ -684,6 +687,17 @@ pub const PILOT_ETC_RO: &[&str] = &[
     "/etc/localtime",
 ];
 
+/// The device nodes a build or a test program needs to *open*, named under `/dev`. The
+/// locked run's `/dev` is remounted read-only (finding N1: a directory of nodes is not a place
+/// to leave files), so each of these is handed back as its own bind — a bind of a node is a
+/// mount of the node, so `>/dev/null` still works while `dd of=/dev/blob` cannot create
+/// anything. The set is what `--dev` creates plus the two a terminal may want; the optional
+/// ones are bound with `-try` so a host without them is not a failure.
+pub const PILOT_DEV_NODES: &[&str] = &["null", "zero", "full", "random", "urandom", "tty"];
+
+/// The device nodes handed back only if this host's device view has them.
+pub const PILOT_DEV_NODES_TRY: &[&str] = &["ptmx", "console"];
+
 /// The bubblewrap arguments (before the program) for a normal (`Bwrap`) run.
 /// Byte-for-byte what this function produced before the pilot run existed: the
 /// network stays open and there are no resource caps, exactly as the API agents
@@ -697,11 +711,17 @@ pub fn bwrap_args(workdir: &Path, writable: &Path, mounts: &Mounts) -> Vec<Strin
 /// namespaces (`--unshare-{user,ipc,pid,uts,cgroup,net}`, `--cap-drop ALL`,
 /// `--disable-userns`), the read-only system tree [`PILOT_SYSTEM_RO`] with the
 /// merged-`/usr` symlinks [`PILOT_SYSTEM_SYMLINKS`] recreated in its own root, a fresh
-/// `/proc` and `/dev`, the closed configuration allowlist [`PILOT_ETC_RO`] (and nothing
+/// `/proc` and a fresh `/dev`, the closed configuration allowlist [`PILOT_ETC_RO`] (and nothing
 /// else in `/etc`), one fresh **size-capped** empty `/tmp`, and its own job directory as
-/// `HOME` and the only writable place — the run's root is remounted read-only after that
-/// bind, so it is the only place a write can land, and the two tmpfses are the only sized
-/// scratch (finding 4). There is **no `--ro-bind / /`**: the host's home,
+/// `HOME`. The run's root is then remounted read-only, so the writable set is **four places
+/// and each is bounded** (findings 4 and N1): the job directory, measured against
+/// [`PilotCaps::scratch_total_mib`] by the host-side supervisor; `/tmp` and `/dev/shm`, each
+/// `--size`-capped at [`PilotCaps::tmpfs_mib`] and charged to the scope's memory; and the run's
+/// own `/dev`, which is remounted **read-only** with the device nodes [`PILOT_DEV_NODES`] handed
+/// back as their own binds — a node is opened, never written to as storage, so no file can be
+/// left there. Nothing else takes a write: `--remount-ro` is not recursive, which is exactly
+/// why it is the last mount and why the four above are the only ones it leaves writable.
+/// There is **no `--ro-bind / /`**: the host's home,
 /// mounts, `/sys`, `/run` and the rest of `/etc` are simply not present, so nothing of
 /// the owner's is readable inside it by construction. **What is disclosed:** bwrap creates the
 /// ancestor chain of a bind destination on the run's own root, empty and owned by nobody else, so
@@ -760,6 +780,24 @@ pub fn pilot_bwrap_args(
         "--tmpfs".into(),
         "/dev/shm".into(),
     ]);
+    // Finding N1: `--dev` must be a read-write tmpfs while bwrap creates its nodes, and the
+    // non-recursive `--remount-ro /` at the end does not reach it, so a stranger's `make test`
+    // could leave a 9 GiB file in `/dev` that neither `scratch_total_mib` (which walks the job
+    // directory) nor `tmpfs_mib` bounds. The run's `/dev` is therefore remounted **read-only**
+    // here — a directory of device nodes is not a place to leave files — and the nodes a
+    // program opens for write are handed back one at a time as their own binds, which is what
+    // keeps `>/dev/null` and `read /dev/urandom` working (`dd of=/dev/blob` now fails). This
+    // comes before the configuration binds and the sized `/tmp` so every mount point still to
+    // be created is on the run's own root, not under a directory that has just gone read-only.
+    a.extend(["--remount-ro".into(), "/dev".into()]);
+    for n in PILOT_DEV_NODES {
+        let p = format!("/dev/{n}");
+        a.extend(["--dev-bind".into(), p.clone(), p]);
+    }
+    for n in PILOT_DEV_NODES_TRY {
+        let p = format!("/dev/{n}");
+        a.extend(["--dev-bind-try".into(), p.clone(), p]);
+    }
     // The closed configuration allowlist, each bound read-only only if present. No name
     // resolution: with no network no resolver file is needed and none is bound.
     for f in PILOT_ETC_RO {
@@ -771,14 +809,14 @@ pub fn pilot_bwrap_args(
     // a run cannot fill it past `tmpfs_mib` (finding 5).
     a.extend(["--size".into(), caps.tmpfs_bytes().to_string()]);
     a.extend(["--tmpfs".into(), "/tmp".into()]);
-    // The job directory: `HOME` and the only writable place.
+    // The job directory: `HOME` and the only writable place that the byte cap *measures*.
     let w = real(writable).unwrap_or_else(|| writable.to_path_buf());
     a.extend(["--bind".into(), s(&w), s(&w)]);
-    // The root of the run's own filesystem is then remounted **read-only**, so the sentence
-    // "the job directory is the only writable place" is enforced rather than intended: the
-    // directories bwrap made for its mount points, and anything the run would create at the
-    // top of the tree, take no writes (finding 4). It comes last, and `--remount-ro` is not
-    // recursive, so the job bind and the two sized tmpfses stay writable as their own mounts.
+    // The root of the run's own filesystem is then remounted **read-only**, so the directories
+    // bwrap made for its mount points, and anything the run would create at the top of the
+    // tree, take no writes (finding 4). It comes last, and `--remount-ro` is not recursive, so
+    // the job bind, the two sized tmpfses and the read-only `/dev`'s node binds are the whole
+    // writable set — every one of them bounded (finding N1).
     a.extend(["--remount-ro".into(), "/".into()]);
     // An *empty* environment plus a fixed minimal set (finding 11): `--clearenv` drops
     // everything the delegate/server process carries, and only PATH/LANG and a sandboxed
@@ -2135,16 +2173,65 @@ mod tests {
         // Fresh process and device views of its own.
         assert!(j.contains("--proc /proc"), "{j}");
         assert!(j.contains("--dev /dev"), "{j}");
+        // Finding N1: the device directory is not a place to leave files. It goes read-only
+        // right after `--dev` and `/dev/shm` (so the sized tmpfs is not swept up by it), and the
+        // nodes a program opens are handed back one at a time — `dd of=/dev/blob` cannot create
+        // an entry, `>/dev/null` still works.
+        let dev_ro = a
+            .windows(2)
+            .position(|w| w == ["--remount-ro", "/dev"])
+            .expect("the run's /dev is left writable as a directory");
+        let dev = a
+            .windows(2)
+            .position(|w| w == ["--dev", "/dev"])
+            .expect("no device view");
+        let shm = a
+            .windows(2)
+            .position(|w| w == ["--tmpfs", "/dev/shm"])
+            .expect("no sized /dev/shm");
+        assert!(dev < dev_ro && shm < dev_ro, "{a:?}");
+        let nodes: Vec<&String> = a
+            .iter()
+            .skip(dev_ro)
+            .filter(|t| t.starts_with("/dev/"))
+            .collect();
+        for n in PILOT_DEV_NODES {
+            let p = format!("/dev/{n}");
+            assert!(
+                a.windows(3).any(|w| w == ["--dev-bind", p.as_str(), p.as_str()]),
+                "the node {p} is not handed back writable: {a:?}"
+            );
+            assert!(nodes.contains(&&p), "{p} named outside the node binds: {nodes:?}");
+        }
+        for n in PILOT_DEV_NODES_TRY {
+            let p = format!("/dev/{n}");
+            assert!(
+                a.windows(3)
+                    .any(|w| w == ["--dev-bind-try", p.as_str(), p.as_str()]),
+                "the optional node {p} is not tried: {a:?}"
+            );
+            assert!(nodes.contains(&&p), "{p} named outside the node binds: {nodes:?}");
+        }
+        // Nothing writable is mounted under the run's `/dev` besides those nodes: no second
+        // `--dev`, no tmpfs, no `--bind` of a `/dev` path.
+        assert!(
+            !a.iter()
+                .skip(dev_ro + 2)
+                .zip(a.iter().skip(dev_ro + 3))
+                .any(|(op, arg)| (op == "--dev" || op == "--bind" || op == "--tmpfs")
+                    && arg.starts_with("/dev")),
+            "a writable mount was added under the read-only /dev: {a:?}"
+        );
         // An empty temporary area with a size cap, and `/dev/shm` on a same-sized tmpfs so
         // shared-memory writes cannot outrun the meter (finding 5).
         assert!(j.contains("--size 16777216 --tmpfs /dev/shm"), "{j}");
         assert!(j.contains("--size 16777216 --tmpfs /tmp"), "{j}");
-        // Its own job directory as home and the only writable place.
+        // Its own job directory as home and the only writable place the byte cap measures.
         assert!(j.contains("--bind /w /w"), "{j}");
-        // Finding 4: the run's own root is remounted **read-only**, so the job directory and
-        // the two sized tmpfses really are the only writable places — and it comes after the
-        // job bind, with no mount following it, because `--remount-ro` is not recursive and
-        // would otherwise make the writable binds read-only too.
+        // Finding 4: the run's own root is remounted **read-only**, so the writable set is the
+        // job directory and the two sized tmpfses (plus the read-only `/dev`'s nodes) — and it
+        // comes after the job bind, with no mount following it, because `--remount-ro` is not
+        // recursive and would otherwise make the writable binds read-only too.
         let ro = a
             .windows(2)
             .position(|w| w == ["--remount-ro", "/"])
@@ -2158,7 +2245,16 @@ mod tests {
             a[ro + 2..]
                 .iter()
                 .filter(|t| {
-                    ["--bind", "--ro-bind", "--tmpfs", "--dev", "--proc"].contains(&t.as_str())
+                    [
+                        "--bind",
+                        "--ro-bind",
+                        "--dev-bind",
+                        "--dev-bind-try",
+                        "--tmpfs",
+                        "--dev",
+                        "--proc",
+                    ]
+                    .contains(&t.as_str())
                 })
                 .count(),
             0,
@@ -3358,8 +3454,14 @@ mod tests {
                       echo shadow=$(test -r /etc/shadow && echo READABLE || echo GONE); \
                       echo cg=$(cat /proc/self/cgroup); \
                       echo fsize=$(awk '/Max file size/{print $4}' /proc/self/limits); \
-                      for p in /escape /etc/lucina-escape /usr/share/lucina-escape \"$HOME/../../escape2\"; do \
-                        echo x >\"$p\" 2>/dev/null && echo \"escape-wrote $p\"; done; \
+                      for p in /escape /etc/lucina-escape /usr/share/lucina-escape /dev/lucina-escape \"$HOME/../../escape2\"; do \
+                        if echo x >\"$p\" 2>/dev/null; then echo \"escape-wrote $p\"; rm -f \"$p\"; \
+                        else echo \"escape-refused $p\"; fi; \
+                      done; \
+                      echo dev_dd=$(dd if=/dev/urandom of=/dev/blob bs=1M count=1 2>/dev/null && echo wrote || echo refused); \
+                      echo devnull=$(echo ok >/dev/null 2>/dev/null && echo wrote || echo refused); \
+                      echo tmp_wrote=$(echo x >/tmp/lucina-escape 2>/dev/null && echo yes || echo no); \
+                      echo shm_wrote=$(echo x >/dev/shm/lucina-escape 2>/dev/null && echo yes || echo no); \
                       echo found > report.md; test -f report.md && echo report-wrote";
         let out = run_with_caps(
             Isolation::Locked,

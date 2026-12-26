@@ -20,8 +20,8 @@ use std::time::Duration;
 
 use lucina_delegate::config::PilotCaps;
 use lucina_delegate::sandbox::{
-    bwrap_args, pilot_bwrap_args, pilot_command, Mounts, PILOT_ETC_RO, PILOT_SYSTEM_RO,
-    PILOT_SYSTEM_SYMLINKS,
+    bwrap_args, pilot_bwrap_args, pilot_command, Mounts, PILOT_DEV_NODES, PILOT_DEV_NODES_TRY,
+    PILOT_ETC_RO, PILOT_SYSTEM_RO, PILOT_SYSTEM_SYMLINKS,
 };
 
 /// The home directories a run never sees, in the order `bwrap_args` hides them.
@@ -222,6 +222,20 @@ fn the_argv_of_every_isolation_kind_is_exact() {
         "/etc/mime.types",
         "/etc/localtime",
     ];
+    // Finding N1, pinned the same way: the run's `/dev` goes read-only and only these nodes come
+    // back as writable binds. Adding a name here widens what a stranger may open for write.
+    const DEV_NODES: [&str; 6] = ["null", "zero", "full", "random", "urandom", "tty"];
+    const DEV_NODES_TRY: [&str; 2] = ["ptmx", "console"];
+    assert_eq!(
+        PILOT_DEV_NODES,
+        DEV_NODES.as_slice(),
+        "the device nodes a locked run may open are no longer this list"
+    );
+    assert_eq!(
+        PILOT_DEV_NODES_TRY,
+        DEV_NODES_TRY.as_slice(),
+        "the optional device nodes a locked run may open are no longer this list"
+    );
     assert_eq!(
         PILOT_SYSTEM_RO,
         SYSTEM_RO.as_slice(),
@@ -263,6 +277,19 @@ fn the_argv_of_every_isolation_kind_is_exact() {
         "--tmpfs".into(),
         "/dev/shm".into(),
     ]);
+    // Finding N1: the device directory is not a place to leave files, so it goes read-only and
+    // the nodes a program needs are handed back one at a time. This sits after `--dev` and
+    // `/dev/shm` and before the configuration binds, so every mount point still to be made is
+    // on the run's own root.
+    fence.extend(["--remount-ro".into(), "/dev".into()]);
+    for n in DEV_NODES {
+        let p = format!("/dev/{n}");
+        fence.extend(["--dev-bind".into(), p.clone(), p]);
+    }
+    for n in DEV_NODES_TRY {
+        let p = format!("/dev/{n}");
+        fence.extend(["--dev-bind-try".into(), p.clone(), p]);
+    }
     for f in ETC_RO {
         if real_any(f) {
             fence.extend(["--ro-bind".into(), (*f).into(), (*f).into()]);
@@ -310,10 +337,43 @@ fn the_argv_of_every_isolation_kind_is_exact() {
         [s(&job).as_str()],
         "a locked run binds something writable besides its job directory"
     );
+    // Finding N1: the run's filesystem is made read-only **twice** — the device directory and
+    // then the root — and both are last within their own scope: `/dev` before any node is handed
+    // back, `/` after every mount. `--remount-ro` is not recursive, so nothing between them is
+    // swept up.
+    let remounts: Vec<&str> = fence
+        .windows(2)
+        .filter(|w| w[0] == "--remount-ro")
+        .map(|w| w[1].as_str())
+        .collect();
     assert_eq!(
-        fence.iter().filter(|t| *t == "--remount-ro").count(),
-        1,
-        "the run's root is not made read-only exactly once"
+        remounts,
+        ["/dev", "/"],
+        "the read-only mounts of a locked run are no longer its /dev and its root, in that order"
+    );
+    let root_ro = fence
+        .windows(2)
+        .rposition(|w| w == ["--remount-ro", "/"])
+        .unwrap();
+    assert_eq!(
+        fence[root_ro + 2..]
+            .iter()
+            .filter(|t| {
+                [
+                    "--bind",
+                    "--ro-bind",
+                    "--dev-bind",
+                    "--dev-bind-try",
+                    "--tmpfs",
+                    "--dev",
+                    "--proc",
+                    "--symlink",
+                ]
+                .contains(&t.as_str())
+            })
+            .count(),
+        0,
+        "a mount follows the run's read-only root: {fence:?}"
     );
     // The rule above every other: a bind of the root appears nowhere in it.
     let fence_joined = fence.join(" ");

@@ -27,9 +27,12 @@ pub enum Isolation {
     /// see the host filesystem with pieces hidden — it sees a filesystem built for it.
     /// Read-only it gets the system's program and library directories only (`/usr`, with
     /// the merged-`/usr` symlinks recreated, never bound) and a closed allowlist of system
-    /// configuration files. It gets fresh `proc` and `dev` views of its own and one size-
-    /// capped tmpfs each for `/tmp` and `/dev/shm`; its job directory is `HOME` and the only
-    /// writable place. It does not get: any home directory, any other user's files, the
+    /// configuration files. It gets fresh `proc` and `dev` views of its own; `/dev` is
+    /// remounted read-only apart from the device nodes a program needs, so it holds no file, and
+    /// `/tmp` and `/dev/shm` are each a size-capped tmpfs charged to the scope's memory. Its job
+    /// directory is `HOME` and the only place a file may be left. It does not get: his home
+    /// directory — nor any other home directory either, since the fence builds its own root and
+    /// mounts nothing from `/home` — the
     /// host's mounts, the host's system-information tree, the host's runtime directories or
     /// sockets, or any variable from the server's environment (`--clearenv` plus a fixed
     /// minimal set). Network is off entirely (`--unshare-net`), so nothing of the owner's is
