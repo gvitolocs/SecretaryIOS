@@ -263,14 +263,24 @@ text or in its name, a payment card, IBAN or personal number in its text, a one-
 paper, or a bank, tax, payslip, medical, contract or travel paper. A private picture's bytes never leave the
 machine and nothing is handed to Qoder.
 
-The three numbers are each read by the checksum they carry, not by their shape alone: a run of 13 to 19
-digits counts as a card only when it passes the card's own Luhn check, an IBAN only when its digits leave
-remainder 1 modulo 97, and a personal number only in the printed form `ddmmyy-nnnn` (or the same with a
-space) with a birth date that happened. A shape without its checksum is some other number, and the ordinary
-screenshots this switch exists to speed up are full of them: a Unix timestamp in seconds or milliseconds,
-a phone number, a parcel tracking number, an order or invoice number, a coupon or SKU token, an Italian
-electronic-invoice format code, a long constant in a screenshot of source code. All of those go to the
-cloud reader; the card, the account and the personal number stay.
+The three numbers are each read by the checksum they carry, not by their shape alone. A digit is a digit
+in every script: the numerals a picture holds are folded to their values before any of the three checks
+runs, so a card printed in Persian, Devanagari, Thai or Khmer numerals is the same card to them. A run of
+13 to 19 digits counts as a card only when it passes the card's own Luhn check, an IBAN only when its
+digits leave remainder 1 modulo 97, and a personal number only in the printed form `ddmmyy-nnnn` (or the
+same with a space) with a birth date that happened. A card's groups are read apart by a space, a dash, a
+dot or a slash, because that is how a card and a bank line print them. A shape without its checksum is
+some other number, and the ordinary screenshots this switch exists to speed up are full of them: a Unix
+timestamp in seconds or milliseconds, a phone number, a parcel tracking number, an order or invoice
+number, a coupon or SKU token, an Italian electronic-invoice format code, a long constant in a screenshot
+of source code. All of those go to the cloud reader; the card, the account and the personal number stay.
+
+The paper rules match whole words of a name or a reading, so a brand name in the middle of an ordinary
+word keeps nothing at home, and `visa` is not the name of a paper. None of these rules can be brought
+down by what a picture contains: a number is read by characters, never by a byte offset into text that
+can hold characters of more than one byte, and a rule that faulted anyway is caught where the picture
+reader calls it — a check that did not happen is the answer that keeps the picture at home, and one bad
+picture cannot stop the worker that reads it or go on failing every share after it.
 
 The rules read text, so the honest residual is where there is no text to read. A picture that reached this
 machine as a document — a `.pdf`, `.doc`, `.ppt`, `.xls`, `.pages` name — and gave up nothing at all from

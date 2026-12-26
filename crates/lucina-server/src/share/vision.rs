@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -791,7 +792,6 @@ const IDENTITY_WORDS: &[&str] = &[
     "social security number",
     "health insurance card",
     "residence permit",
-    "visa",
 ];
 
 /// The same papers spelled the way the rest of the world spells them, and the words a card's own back
@@ -813,15 +813,33 @@ const ID_PAPER_WORDS: &[&str] = &[
     "permesso di soggiorno",
 ];
 
-fn names_an_identity_paper(name: &str, ocr: &str) -> bool {
+/// The words of a picture's name and text, lower-cased, one space between them and padded at both
+/// ends: a list entry then matches whole words, and `visa` is not the tail of `condivisa` nor `payslip`
+/// the head of `payslips`. An apostrophe stays inside a word, because `carta d'imbarco` is one phrase.
+fn words_of(name: &str, ocr: &str) -> String {
     // A file name hyphenates what a sentence writes apart: `codice-fiscale.png` names the same paper.
-    let text = format!("{name} {ocr}")
-        .to_lowercase()
-        .replace(['-', '_'], " ");
+    let words = format!("{name} {ocr}")
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    format!(" {words} ")
+}
+
+/// Whether a padded [`words_of`] text says an entry as whole words: the hit has to have a word edge on
+/// both sides, so `passport` is not in `passporting` and `payslip` is not in `payslips`.
+fn says_a_word(text: &str, entry: &str) -> bool {
+    text.match_indices(entry)
+        .any(|(at, _)| text.as_bytes()[at - 1] == b' ' && text.as_bytes()[at + entry.len()] == b' ')
+}
+
+fn names_an_identity_paper(name: &str, ocr: &str) -> bool {
+    let text = words_of(name, ocr);
     IDENTITY_WORDS
         .iter()
         .chain(ID_PAPER_WORDS.iter())
-        .any(|w| text.contains(w))
+        .any(|w| says_a_word(&text, w))
 }
 
 /// Papers that carry a person's money, health, work or movements, named the way such a paper names
@@ -894,10 +912,8 @@ fn names_a_document(name: &str) -> bool {
 }
 
 fn names_a_personal_document(name: &str, ocr: &str) -> bool {
-    let text = format!("{name} {ocr}")
-        .to_lowercase()
-        .replace(['-', '_'], " ");
-    PERSONAL_DOC_WORDS.iter().any(|w| text.contains(w))
+    let text = words_of(name, ocr);
+    PERSONAL_DOC_WORDS.iter().any(|w| says_a_word(&text, w))
 }
 
 /// A payment card, an IBAN or a Danish personal number: the shapes [`lucina_secrets::redact`] does not
@@ -909,13 +925,54 @@ fn holds_account_data(ocr: &str) -> bool {
     card_number(ocr) || iban_number(ocr) || personal_number(ocr)
 }
 
+/// Every Unicode decimal digit written as its ASCII value, which is what a check of a printed number
+/// has to do with one: `۴` is a four, wherever the card was printed. Text that holds only ASCII digits
+/// comes back borrowed.
+fn as_ascii_digits(text: &str) -> Cow<'_, str> {
+    if text.chars().all(|c| !c.is_numeric() || c.is_ascii_digit()) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(
+        text.chars()
+            .map(|c| {
+                decimal_value(c)
+                    .and_then(|d| char::from_digit(d, 10))
+                    .unwrap_or(c)
+            })
+            .collect(),
+    )
+}
+
+/// A digit's value in whichever script wrote it. The decimal digits of a script — the `Nd` category,
+/// and the only digits a picture prints a number in — are ten code points in a row and in order, so a
+/// digit's value is its distance from where that row starts: the code point before a row's zero is not
+/// a digit at all. A numeric run that does not begin that way (a fraction, a superscript, a circled
+/// number) is not a script's digits and has no value here.
+fn decimal_value(c: char) -> Option<u32> {
+    if !c.is_numeric() {
+        return None;
+    }
+    let numeric = |x: u32| char::from_u32(x).is_some_and(|ch| ch.is_numeric());
+    let x = c as u32;
+    let back = (1..=9)
+        .take_while(|d| x.checked_sub(*d).is_some_and(numeric))
+        .count() as u32;
+    let zero = x - back;
+    if numeric(zero.wrapping_sub(1)) || !(0..10).all(|d| numeric(zero + d)) {
+        return None;
+    }
+    Some(back)
+}
+
 /// 13–19 digits — ISO 13606's range for a payment card — printed plain or in the groups a card or a
 /// bank line writes them in, and passing the card's own checksum. A longer run is an id or a constant
 /// and stops being a candidate at its length, not at its checksum: a run of twenty digits has nineteen
 /// of them that pass by chance one time in ten.
 fn card_number(ocr: &str) -> bool {
     static PAN: OnceLock<Regex> = OnceLock::new();
-    let pan = PAN.get_or_init(|| Regex::new(r"\d(?:[ \t-]?\d){12,18}").expect("pan regex"));
+    let pan = PAN.get_or_init(|| Regex::new(r"[0-9](?:[ \t./-]?[0-9]){12,18}").expect("pan regex"));
+    let folded = as_ascii_digits(ocr);
+    let ocr = folded.as_ref();
     let bytes = ocr.as_bytes();
     pan.find_iter(ocr).any(|m| {
         let (start, end) = (m.start(), m.end());
@@ -928,7 +985,7 @@ fn card_number(ocr: &str) -> bool {
 /// The Luhn check a card number ends with: double every second digit from the right, and the total is
 /// a multiple of ten.
 fn passes_card_checksum(run: &str) -> bool {
-    let digits: Vec<u32> = run.chars().filter_map(|c| c.to_digit(10)).collect();
+    let digits: Vec<u32> = run.chars().filter_map(decimal_value).collect();
     if !(13..=19).contains(&digits.len()) {
         return false;
     }
@@ -959,9 +1016,11 @@ fn passes_card_checksum(run: &str) -> bool {
 /// almost never does.
 fn iban_number(ocr: &str) -> bool {
     static IBAN: OnceLock<Regex> = OnceLock::new();
-    let iban =
-        IBAN.get_or_init(|| Regex::new(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b").expect("iban regex"));
-    iban.find_iter(ocr).any(|m| passes_iban_check(m.as_str()))
+    let iban = IBAN
+        .get_or_init(|| Regex::new(r"\b[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}\b").expect("iban regex"));
+    let folded = as_ascii_digits(ocr);
+    iban.find_iter(&folded)
+        .any(|m| passes_iban_check(m.as_str()))
 }
 
 fn passes_iban_check(candidate: &str) -> bool {
@@ -986,17 +1045,24 @@ fn passes_iban_check(candidate: &str) -> bool {
 /// number and is not kept for looking like one.
 fn personal_number(ocr: &str) -> bool {
     static CPR: OnceLock<Regex> = OnceLock::new();
-    let cpr = CPR.get_or_init(|| Regex::new(r"\b\d{6}[-\s]\d{4}\b").expect("cpr regex"));
-    cpr.find_iter(ocr)
-        .any(|m| is_a_birth_date(&m.as_str()[..6]))
+    let cpr = CPR.get_or_init(|| Regex::new(r"\b[0-9]{6}[-\s][0-9]{4}\b").expect("cpr regex"));
+    let folded = as_ascii_digits(ocr);
+    // The whole match, read by characters: a number a picture printed in another script's numerals
+    // holds characters of more than one byte, and a slice by byte offset into it is a panic.
+    cpr.find_iter(&folded).any(|m| is_a_birth_date(m.as_str()))
 }
 
-/// `ddmmyy`, day first, as the register writes it. The century is not in the number, so a 29 February
+/// `ddmmyy`, day first, as the register writes it — the six digits a match leads with, whatever else
+/// the printed number carries after its separator. The century is not in the number, so a 29 February
 /// is a date whoever the year is.
 fn is_a_birth_date(six: &str) -> bool {
-    let day: u32 = six[0..2].parse().unwrap_or(0);
-    let month: u32 = six[2..4].parse().unwrap_or(0);
-    let year: u32 = six[4..6].parse().unwrap_or(0);
+    let digits: Vec<u32> = six.chars().filter_map(decimal_value).collect();
+    if digits.len() < 6 {
+        return false;
+    }
+    let day = digits[0] * 10 + digits[1];
+    let month = digits[2] * 10 + digits[3];
+    let year = digits[4] * 10 + digits[5];
     if !(1..=12).contains(&month) {
         return false;
     }
@@ -1081,7 +1147,7 @@ pub(crate) fn choose_reader(
         local("it was not handed over in this turn")
     } else if !st.cfg.qoder.is_available() {
         local("qodercli is not here")
-    } else if let Some(rule) = privacy(st, source, note, name, ocr, ocr_ok) {
+    } else if let Some(rule) = privacy_or_fault(st, source, note, name, ocr, ocr_ok) {
         local(rule)
     } else {
         Choice {
@@ -1092,6 +1158,28 @@ pub(crate) fn choose_reader(
     // The reader alone, not the reason: a reader of the log must not be able to list the private ones.
     tracing::info!(reader = choice.reader.label(), "picture reader");
     choice
+}
+
+/// [`privacy`] run where a fault in one of its rules cannot reach the share worker: the worker reads
+/// the pictures of a share one after another, and a panic that escaped this call would leave the share
+/// unfinished for `recover` to panic over again at every start. A rule that faulted is a check that did
+/// not happen, which is the answer that keeps the picture at home — and a fact about the code, never a
+/// word about the picture.
+fn privacy_or_fault(
+    st: &AppState,
+    source: &Path,
+    note: &str,
+    name: &str,
+    ocr: &str,
+    ocr_ok: bool,
+) -> Option<&'static str> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        privacy(st, source, note, name, ocr, ocr_ok)
+    }))
+    .unwrap_or_else(|_| {
+        tracing::warn!("a privacy rule faulted");
+        Some("a privacy rule faulted")
+    })
 }
 
 /// The picture, copied where only this call may see it: a private directory under the data directory,
@@ -2536,10 +2624,10 @@ mod picture_tests {
         app_with_qoder, cli_line, fake_cli, kept, local_reader, marker_line, picture, QODER_ANSWER,
     };
     use super::{
-        asks_to_keep_it, choose_reader, close_marker, holds_account_data, in_a_secret_tree,
-        is_a_birth_date, names_a_personal_document, names_an_identity_paper, passes_card_checksum,
-        passes_iban_check, pictures_are_down, read_picture, split_qoder, PrivatePicture, Reader,
-        ShareTiming, PICTURES_DOWN_FOR, PROMPT,
+        asks_to_keep_it, card_number, choose_reader, close_marker, holds_account_data, iban_number,
+        in_a_secret_tree, is_a_birth_date, names_a_personal_document, names_an_identity_paper,
+        passes_card_checksum, passes_iban_check, personal_number, pictures_are_down, read_picture,
+        split_qoder, PrivatePicture, Reader, ShareTiming, PICTURES_DOWN_FOR, PROMPT,
     };
     use crate::AppState;
     use lucina_llm::ScriptedModel;
@@ -3586,6 +3674,262 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         assert!(!is_a_birth_date("310221"));
         assert!(!is_a_birth_date("121390"));
         assert!(!is_a_birth_date("000790"));
+    }
+
+    /// The third review's first finding: a digit is a digit in every script. The owner's card, printed in
+    /// Persian, Devanagari, Thai, Khmer or Bengali numerals, is the same card, and the check that only
+    /// read ASCII let it out to the cloud — the one direction the rule says never to answer.
+    #[test]
+    fn a_card_in_any_numerals_is_still_a_card() {
+        // The same valid PAN (4111 1111 1111 1111), in five scripts' digits, plain and grouped.
+        let cards = [
+            "۴۱۱۱ ۱۱۱۱ ۱۱۱۱ ۱۱۱۱",
+            "४१११११११११११११११",
+            "๔๑๑๑ ๑๑๑๑ ๑๑๑๑ ๑๑๑๑",
+            "៤១១១១១១១១១១១១១១១",
+            "৪১১১ ১১১১ ১১১১ ১১১১",
+            "Card ٤١١١ ١١١١ ١١١١ ١١١١ exp ١٢/٢٨",
+        ];
+        for text in cards {
+            assert!(card_number(text), "{text} is a payment card");
+            assert!(holds_account_data(text), "{text} is a payment card");
+        }
+        // An ordinary number in foreign numerals is still an ordinary number: shape alone is not enough.
+        for text in ["১৭৬৬০২৫৬০০", "๑๗๖๖๐๒๕๖๐๐", "Netto १२.५०"]
+        {
+            assert!(!holds_account_data(text), "{text} is no account number");
+        }
+    }
+
+    /// The same for the IBAN: its country's letters, its check digits and its account, in any numerals,
+    /// read by the same mod-97 remainder.
+    #[test]
+    fn an_iban_in_any_numerals_is_still_an_iban() {
+        let ibans = [
+            "DK५०००४००४४०११६२४३",
+            "DK๕๐๐๐๔๐๐๔๔๐๑๑๖๒๔๓ Nordea",
+            "DK۵۰۰۰۴۰۰۴۴۰۱۱۶۲۴۳",
+            "DE៨៩៣៧០៤០០៤៤០៥៣២០១៣០០០",
+            "GB৮২WEST১২৩৪৫৬৯৮৭৬৫৪৩২",
+        ];
+        for text in ibans {
+            assert!(iban_number(text), "{text} is an IBAN");
+            assert!(holds_account_data(text), "{text} is an IBAN");
+        }
+        // The same shapes with their check digits wrong stay released, in any script.
+        for text in ["DK५१००४००४४०११६२४३", "PA០១ZG১০০০০০০০০০০০০০০০"]
+        {
+            assert!(!holds_account_data(text), "{text} is no IBAN");
+        }
+    }
+
+    /// And for the personal number, whose six leading digits are a date that happened — read in any
+    /// numerals, with either of the separators a paper prints.
+    #[test]
+    fn a_personal_number_in_any_numerals_is_still_one() {
+        let cprs = [
+            "๑๒๐๗๙๐ ๑๒๓๔",
+            "१२०७९०-१२३४",
+            "Personnummer ۰۱۰۲۶۹ ۴۵۹۹",
+            "០១០២៦៩-៤៥៩៩",
+        ];
+        for text in cprs {
+            assert!(personal_number(text), "{text} is a personal number");
+            assert!(holds_account_data(text), "{text} is a personal number");
+            let dir = tempfile::tempdir().unwrap();
+            let st = app_with_qoder(
+                &dir,
+                Path::new("/bin/false"),
+                "http://127.0.0.1:1",
+                true,
+                20,
+            );
+            let choice = choose_reader(
+                &st,
+                Path::new("/home/nez/photos/x.png"),
+                "",
+                "kort.png",
+                text,
+                true,
+                true,
+            );
+            assert_eq!(choice.reader, Reader::Local, "{text} went out to the cloud");
+        }
+        // A ten-digit run in foreign numerals is the same timestamp it is in ASCII.
+        assert!(!personal_number("๑๓๙๙๙๙ ๑๒๓๔"));
+        assert!(!holds_account_data("๑๗๖๖๐๒๕๖๐๐"));
+    }
+
+    /// The third review's second finding: no text a picture can produce gets these checks to panic. A
+    /// match read by byte offset was the panic — three- and four-byte numerals, a combining mark, an
+    /// emoji, an empty string — and the panic unwound out of the read, so the share died and `recover`
+    /// died with it at every start. What is asserted here is only that each check comes back.
+    #[test]
+    fn awkward_text_returns_from_every_number_check() {
+        let mega = "120790 1234.".repeat(90_000);
+        let texts = [
+            "",
+            " ",
+            "๑๒๐๗๙๐ ๑๒๓๔",
+            "१२०७९०-१२३४",
+            "០១០២៦៩-៤៥៩៩",
+            "𝟙𝟚𝟘𝟟𝟡𝟘 𝟙𝟚𝟛𝟜",
+            "1̇2̇0̇7̇9̇0̇-1̇2̇3̇4̇",
+            "🇩🇰 120790-1234 🪪💳",
+            "۱۲۰۷۹۰-۱۲۳۴ کارت‌ملی",
+            "DK50 0040 0440 1162 43 — ๑๒๐๗๙๐ ๑๒๓๔",
+            mega.as_str(),
+        ];
+        for text in texts {
+            let _ = card_number(text);
+            let _ = iban_number(text);
+            let _ = personal_number(text);
+            let _ = holds_account_data(text);
+            let _ = passes_card_checksum(text);
+            let _ = passes_iban_check(text);
+            let _ = is_a_birth_date(text);
+        }
+    }
+
+    /// The same input through the reader, which is where the review found it: one picture that faults a
+    /// rule is finished with, kept at home, and leaves no copy for the next start to trip over — and the
+    /// share goes on reading the pictures after it.
+    #[tokio::test]
+    async fn one_picture_that_faults_a_rule_does_not_stop_the_share_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = local_reader().await;
+        let (cli, log) = fake_cli(dir.path(), "fault", &cli_line(QODER_ANSWER, "0"));
+        let st = app_with_qoder(&dir, &cli, &local.uri(), true, 20);
+        let jpg = picture(dir.path());
+        let p = read_picture(
+            &st,
+            &jpg,
+            &jpg,
+            "",
+            "kort.png",
+            "๑๒๐๗๙๐ ๑๒๓๔",
+            true,
+            true,
+            ShareTiming::silent(),
+        )
+        .await;
+        assert_eq!(
+            p.reader,
+            Reader::Local,
+            "a personal number in Thai numerals went out to the cloud"
+        );
+        assert!(!log.exists(), "the picture was handed to qodercli");
+        assert_eq!(
+            kept(&dir.path().join("vision-qoder")),
+            0,
+            "a picture that stayed home left a copy behind"
+        );
+        // The read after it is an ordinary read: the worker is alive and still sends what is not private.
+        let next = read_picture(
+            &st,
+            &jpg,
+            &jpg,
+            "",
+            "total.png",
+            "TOTAL 12.50",
+            true,
+            true,
+            ShareTiming::silent(),
+        )
+        .await;
+        assert_eq!(
+            next.reader,
+            Reader::Qoder,
+            "the share stopped after one bad picture"
+        );
+        assert_eq!(calls(&log), 1);
+    }
+
+    /// The third review's third finding, first half: the groups a card is printed in include the dotted
+    /// and slashed ones, and a number that only *looks* long in those groups is still ordinary.
+    #[test]
+    fn a_card_grouped_with_dots_or_slashes_is_still_a_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = app_with_qoder(
+            &dir,
+            Path::new("/bin/false"),
+            "http://127.0.0.1:1",
+            true,
+            20,
+        );
+        for text in [
+            "4111.1111.1111.1111",
+            "4111/1111/1111/1111",
+            "Karte 4532.0151.1283.0366 Gültig bis 12/28",
+            "Carta 5555/5555/5555/4444 scadenza 12/28",
+        ] {
+            assert!(card_number(text), "{text} is a payment card");
+            let choice = choose_reader(
+                &st,
+                Path::new("/home/nez/photos/x.png"),
+                "",
+                "wallet.png",
+                text,
+                true,
+                true,
+            );
+            assert_eq!(choice.reader, Reader::Local, "{text} went out to the cloud");
+        }
+        for text in [
+            "Fattura 2026.0001234567",
+            "Versione 1.2.3.4.5.6.7.8.9.0.1.2.3.4",
+            "Oppdatert 1766.0256.00",
+            "Orario 12.50/13.50",
+        ] {
+            assert!(!holds_account_data(text), "{text} is no account number");
+        }
+    }
+
+    /// The same finding's other half: an identity word matches a whole word, and `visa` is not the name
+    /// of a paper — it is a card brand a checkout page lists and the tail of an Italian one.
+    #[test]
+    fn an_identity_word_matches_a_whole_word_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = app_with_qoder(
+            &dir,
+            Path::new("/bin/false"),
+            "http://127.0.0.1:1",
+            true,
+            20,
+        );
+        for text in [
+            "Visa  Mastercard  American Express",
+            "apply for a visa to visit India",
+            "the passporting of goods across borders",
+            "payslips of the last three years",
+            "condivisa con gli amici",
+        ] {
+            assert!(!names_an_identity_paper("foto.png", text), "{text}");
+            assert!(!names_a_personal_document("foto.png", text), "{text}");
+            let choice = choose_reader(
+                &st,
+                Path::new("/home/nez/photos/x.png"),
+                "",
+                "betalning.png",
+                text,
+                true,
+                true,
+            );
+            assert_eq!(
+                choice.reader,
+                Reader::Qoder,
+                "{text} stayed home for {}",
+                choice.reason
+            );
+        }
+        // The papers themselves are still read whole and still stay home.
+        assert!(names_an_identity_paper(
+            "foto.png",
+            "PASSPORT No. XV1234567"
+        ));
+        assert!(names_an_identity_paper("identity-card.png", ""));
+        assert!(names_a_personal_document("foto.png", "Busta paga gennaio"));
+        assert!(names_a_personal_document("foto.png", "Card number ****"));
     }
 
     /// Finding 6: the phrases the owner actually writes when he means this one stays here.
