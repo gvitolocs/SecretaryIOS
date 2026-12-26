@@ -617,6 +617,27 @@ pub async fn prepare_keyed(
     let (classification, policy, reason) = if tools_mode {
         let c = tier0::classify_tier0(intent_text, &recent_context, &st.cfg.intent)
             .unwrap_or_else(Classification::fallback);
+        // What is skipped here is the routing decision, not the tier (TC-C038, finding N7): Jev's difficulty
+        // word is what puts a hard turn on its hard lane and gives it the extra deadline, and a tools-mode
+        // turn that never asked kept the plain budget while every other surface could grow.
+        let t = TurnInput {
+            user_text: intent_text,
+            memory: &recent_context,
+            user_label,
+            platform,
+            device: keys.device,
+        };
+        let jev = match crate::voice::shared_intent().await {
+            Some(verdict) => verdict,
+            None => crate::jev_route::classify_intent(lucina_jev::shared(), &t).await,
+        };
+        let (tier, why, confidence) = crate::jev_route::tier_from_verdict(
+            jev.as_ref(),
+            true,
+            crate::jev_route::difficulty_enabled(),
+            crate::jev_route::hard_min(),
+        );
+        st.set_turn_tier(tier, why, confidence);
         (c, Policy::ProjectContext, "tools_mode".to_owned())
     } else {
         let c = classify(

@@ -8,7 +8,7 @@
 mod common;
 
 use common::{harness, script};
-use lucina_server::{Config, ModelProvider};
+use lucina_server::{Config, ModelProvider, PlannerMode};
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt as _;
 use std::time::Duration;
@@ -118,6 +118,18 @@ async fn free_default() -> (
     tempfile::TempDir,
     std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
 ) {
+    free_default_with(|_| {}).await
+}
+
+/// [`free_default`] with one more change to the config, for the turn that runs a different way.
+async fn free_default_with(
+    extra: impl FnOnce(&mut Config),
+) -> (
+    common::H,
+    std::path::PathBuf,
+    tempfile::TempDir,
+    std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+) {
     let asked = jev_stub();
     let dir = tempfile::tempdir().unwrap();
     let cli = recording_cli(dir.path());
@@ -135,9 +147,13 @@ async fn free_default() -> (
             c.qoder.model = None;
             c.qoder.model_file = None;
             c.qoder.hard_model = "granite-lane".into();
+            // The tier's lane is a lane the owner said costs nothing (finding N4); the point of this fixture
+            // is which lane a tier picks, not what an unlisted name would be refused for.
+            c.qoder.free_models = vec!["granite-lane".into()];
             c.qoder.timeout = Duration::from_secs(90);
             c.qoder.hard_timeout = Duration::from_secs(180);
             c.turn_deadline = Duration::from_secs(90);
+            extra(c);
         },
     )
     .await;
@@ -316,5 +332,33 @@ async fn two_turns_at_once_keep_their_own_lane() {
     assert!(
         grown == Duration::from_secs(180) && grown > base,
         "hard: {grown:?}, plain: {base:?}"
+    );
+}
+
+/// Finding N7: `LUCINA_PLANNER=tools` skips the routing decision, and it skipped the tier with it — a turn
+/// JEV called hard on this path ran on the plain lane inside the plain budget, so its extra time and rule 4
+/// were both unreachable. JEV's word decides the lane here too.
+#[tokio::test]
+async fn a_tools_turn_gets_the_tier_jev_gave_it() {
+    let (h, at, _dir, _asked) = free_default_with(|c| c.planner = PlannerMode::Tools).await;
+    let d = h.chat("zeph granite quay").await;
+    assert!(
+        !d["reply"].as_str().unwrap_or_default().is_empty(),
+        "the owner always gets words: {d}"
+    );
+    let seen = lanes(&at);
+    assert!(
+        seen.iter().any(|l| l == "granite-lane"),
+        "the tools turn of a hard judgement never left the plain lane: {d} {seen:?}"
+    );
+    assert!(
+        !seen
+            .iter()
+            .any(|l| l == "ultimate" || l == "performance" || l == "auto"),
+        "a lane that costs credits ran: {seen:?}"
+    );
+    assert!(
+        h.fake.requests().is_empty(),
+        "the paid provider answered a tools turn"
     );
 }
