@@ -4462,10 +4462,8 @@ mod tests {
             .iter()
             .position(|t| t == "--")
             .expect("the scope names its separator");
-        scope.splice(
-            at..at,
-            ["-p".to_owned(), "TimeoutStopSec=2".to_owned()].into_iter(),
-        );
+        scope.insert(at, "-p".to_owned());
+        scope.insert(at + 1, "TimeoutStopSec=2".to_owned());
         scope.extend(["/bin/sh".to_owned(), "-c".to_owned(), payload.clone()]);
         // Where the properties end and the payload begins is the whole difference between a scope
         // that is clocked and one whose payload starts with a stray option: after the separator the
@@ -4496,7 +4494,8 @@ mod tests {
             .kill_on_drop(true)
             .spawn()
             .expect("systemd-run runs wherever a user manager does");
-        let out = match tokio::time::timeout(Duration::from_secs(20), child.wait_with_output()).await {
+        let waited = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output()).await;
+        let out = match waited {
             Ok(Ok(o)) => o,
             Ok(Err(e)) => {
                 stop_scope(&tools.systemctl, &unit);
