@@ -1188,8 +1188,10 @@ fn screen_json(p: &InstalledPlugin, online: bool) -> Option<Value> {
 /// learns its kinds, and a record from before the plugin could play anything learns the word that
 /// makes it a screen — a field that is empty is not the point, a word the record lacks is.
 /// `None` means there is nothing to learn and so nothing to write: the record already holds every
-/// word the catalogue names, it is not a Lucina plugin, or the catalogue names nothing. A record
-/// that would not change is never rewritten.
+/// word the catalogue names, it is not a Lucina plugin, the catalogue names nothing, or a field has
+/// no place left to put one — [`add_words`] stops at [`MAX_WORDS`], so for such a record every
+/// lesson is one it cannot take. A record that would not change is never rewritten, and a listing
+/// that can teach nothing leaves the store alone.
 fn learn_from(p: &InstalledPlugin, catalog: Option<&Value>) -> Option<(Vec<String>, Vec<String>)> {
     if !p.via_lucina() {
         return None;
@@ -1197,7 +1199,9 @@ fn learn_from(p: &InstalledPlugin, catalog: Option<&Value>) -> Option<(Vec<Strin
     let e = catalog?;
     let caps = word_list(e.get("capabilities"));
     let plays = word_list(e.get("plays"));
-    let adds = |held: &[String], learned: &[String]| learned.iter().any(|w| !held.contains(w));
+    let adds = |held: &[String], learned: &[String]| {
+        held.len() < MAX_WORDS && learned.iter().any(|w| !held.contains(w))
+    };
     (adds(&p.capabilities, &caps) || adds(&p.plays, &plays)).then(|| (caps, plays))
 }
 
@@ -2517,6 +2521,97 @@ mod tests {
         let (screens, writes) = screens_from(&store.list().unwrap(), &cat);
         assert!(writes.is_empty(), "not written a second time: {writes:?}");
         assert!(screens.is_empty(), "and still not listed while it is off");
+    }
+
+    /// How many times the store was written since it was last asked. `save_json_atomic` makes a new
+    /// file and renames it into place, so a write — of the same bytes or not — is a new inode.
+    fn write_stamp(dir: &Path) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(dir.join(PLUGINS_FILE)).unwrap().ino()
+    }
+
+    /// N2: the learn rule converges, counted on disk rather than in the queue it hands the caller.
+    /// A record that holds every word `add_words` could place is a record that would not change, and
+    /// `GET /v1/screens` is a polled route: a write due forever is an fsync and a rename per poll,
+    /// per record, and a screen that never arrives.
+    #[test]
+    fn a_record_that_cannot_take_a_word_is_never_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), Some("t"));
+        // The reviewer's record: a `lucina` plugin whose `capabilities` holds all 16 places, and a
+        // catalogue entry that names a word among them and `play-media` besides. Such a manifest is
+        // what an install of 24 capabilities stores, on both sides of the wire.
+        let held: Vec<String> = (0..MAX_WORDS).map(|i| format!("w{i}")).collect();
+        let mut full = screen_plugin("tv", "lucina", true, &[], &["video", "photo"]);
+        full.capabilities = held.clone();
+        store.put(full).unwrap();
+        let mut learned: Vec<String> = vec!["play-media".to_owned()];
+        learned.extend((0..MAX_WORDS - 1).map(|i| format!("w{i}")));
+        let cat = vec![json!({
+            "id": "tv", "online": true,
+            "capabilities": learned, "plays": ["video", "photo"],
+        })];
+
+        // Three listings, each with the write-back `screens_list` runs before it answers: not one of
+        // them touches the store, because not one of them could change the record.
+        let mut stamp = write_stamp(dir.path());
+        for round in 0..3 {
+            let (screens, writes) = screens_from(&store.list().unwrap(), &cat);
+            assert!(
+                screens.is_empty(),
+                "the full record is no screen, round {round}: {screens:?}"
+            );
+            for (id, caps, plays) in &writes {
+                store.learn_capabilities(id, caps, plays).unwrap();
+            }
+            let now = write_stamp(dir.path());
+            assert_eq!(
+                now, stamp,
+                "round {round} wrote a record that cannot take a word"
+            );
+            stamp = now;
+        }
+        assert_eq!(
+            store.get("tv").unwrap().unwrap().capabilities,
+            held,
+            "and the words it holds are as they were"
+        );
+
+        // The same counting on a record that can learn: one listing writes, the next does not.
+        store
+            .put(screen_plugin(
+                "tv2",
+                "lucina",
+                true,
+                &["cast"],
+                &["photo"],
+            ))
+            .unwrap();
+        let cat2 = vec![json!({
+            "id": "tv2", "online": true,
+            "capabilities": ["play-media", "cast"], "plays": ["video", "photo"],
+        })];
+        stamp = write_stamp(dir.path());
+        for round in 0..2 {
+            let (screens, writes) = screens_from(&store.list().unwrap(), &cat2);
+            for (id, caps, plays) in &writes {
+                store.learn_capabilities(id, caps, plays).unwrap();
+            }
+            let now = write_stamp(dir.path());
+            assert_eq!(
+                now != stamp,
+                round == 0,
+                "round {round}: a lesson due twice over"
+            );
+            stamp = now;
+            // The listing a record is taught from is not the listing that shows it: `screens_list`
+            // writes, reads again, and answers from what the store holds.
+            assert_eq!(
+                screens.iter().any(|s| s["id"] == "tv2"),
+                round == 1,
+                "round {round}: {screens:?}"
+            );
+        }
     }
 
     #[test]
