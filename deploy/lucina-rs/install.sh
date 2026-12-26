@@ -38,12 +38,11 @@ mv -f "$CATALOG.new" "$CATALOG"
 # himself (a copy of that example with its "example": true marker removed); until he does, and for as
 # long as a copy still carries that marker, house_facts says in one plain sentence that this server has
 # no house facts sheet it may read (none installed, or one that still marks itself as the example)
-# rather than inventing a machine, and an example file
-# that somehow lands there (still marked "example") is read exactly like no file. Deleting the marker is
-# not the whole job: House::load also recognises the example's own machine ids and its invented card and
-# says in the sheet that it still carries the example's values, so a copy whose hardware was never
-# changed cannot answer a feasibility question either (N5). facts_dir resolves the
-# directory once, for the tool that reads and the refresh that writes alike: LUCINA_HOUSE_FACTS_DIR
+# rather than inventing a machine: an example file that somehow lands there is read exactly like no
+# file. Deleting the marker is not the whole job: House::load also recognises the example's own machine
+# ids and its invented card and says in the sheet that it still carries the example's values, so a copy
+# whose hardware was never changed cannot answer a feasibility question either (N5). facts_dir resolves
+# the directory once, for the tool that reads and the refresh that writes alike: LUCINA_HOUSE_FACTS_DIR
 # wins outright, and with it unset the sheet is always <LUCINA_DATA_DIR>/lucina-house.json — so the
 # data dir this script and the unit use (lucina.env's LUCINA_DATA_DIR) is where the owner keeps the
 # sheet unless he names another directory, and no checkout path is ever consulted (N8).
