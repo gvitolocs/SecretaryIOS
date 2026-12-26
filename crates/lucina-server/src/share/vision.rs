@@ -4075,7 +4075,9 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
 
     /// The same input through the reader, which is where the review found it: one picture that faults a
     /// rule is finished with, kept at home, and leaves no copy for the next start to trip over — and the
-    /// share goes on reading the pictures after it.
+    /// share goes on reading the pictures after it. The text is the test-only fault and not a number a rule
+    /// would keep on its own: a picture the rules release or keep by what it holds never reaches the catch,
+    /// and then this is a test of the copy rather than of the fault.
     #[tokio::test]
     async fn one_picture_that_faults_a_rule_does_not_stop_the_share_worker() {
         let dir = tempfile::tempdir().unwrap();
@@ -4089,7 +4091,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             &jpg,
             "",
             "kort.png",
-            "๑๒๐๗๙๐ ๑๒๓๔",
+            PRIVACY_FAULT,
             true,
             true,
             ShareTiming::silent(),
@@ -4098,7 +4100,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         assert_eq!(
             p.reader,
             Reader::Local,
-            "a personal number in Thai numerals went out to the cloud"
+            "a picture whose rule faulted went out to the cloud"
         );
         assert!(!log.exists(), "the picture was handed to qodercli");
         assert_eq!(
