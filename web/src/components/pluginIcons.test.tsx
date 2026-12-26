@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BookIcon, ChartUpIcon, FilmIcon, GamepadIcon, MusicNoteIcon, PlugIcon, RemoteIcon, TvIcon } from "./Icons";
+import { BookIcon, ChartUpIcon, FilmIcon, GamepadIcon, MusicNoteIcon, PlugIcon, RemoteIcon, TelevisionIcon } from "./Icons";
 import { storePluginIcon } from "./pluginIcons";
 
 // The word a store record carries picks one of this app's own icons (TC-C047). The words are the ones
@@ -12,7 +12,7 @@ describe("a store plugin's icon word", () => {
   it.each([
     ["av.remote", RemoteIcon],
     ["remote", RemoteIcon],
-    ["tv", TvIcon],
+    ["tv", TelevisionIcon],
     ["chart", ChartUpIcon],
     ["chart.line.uptrend.xyaxis", ChartUpIcon],
     ["film", FilmIcon],
