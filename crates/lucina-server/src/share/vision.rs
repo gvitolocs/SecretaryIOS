@@ -790,17 +790,29 @@ const IDENTITY_WORDS: &[&str] = &[
     "identity card",
     "identification card",
     "passport",
+    "passaporto",
+    // The Danish and Norwegian word for the same paper, and the form a page writes it in with the article
+    // on the end. `pas` is short, so it keeps the whole-word rule: `PAS udstedt af Danmark` and `pas nr.`
+    // are the paper, `passed` and `passenger` are not.
+    "pas",
+    "passet",
     "driver's license",
+    "driver's licence",
     "drivers license",
     "personnummer",
     "personnr",
+    // The Norwegian and Swedish plural, which changes its vowel and so is out of reach of the entry above.
+    "personnumre",
     "cpr nummer",
     "cpr nr",
     "kørekort",
     "legitimationskort",
     "sundhedskort",
+    "tessera sanitaria",
     "codice fiscale",
+    "codici fiscali",
     "carta d'identità",
+    "carte d'identità",
     "carta di identità",
     "patente",
     "social security number",
@@ -825,6 +837,7 @@ const ID_PAPER_WORDS: &[&str] = &[
     "identiteitskaart",
     "carte d'identité",
     "permesso di soggiorno",
+    "permessi di soggiorno",
 ];
 
 /// The picture's text as every rule below reads it: the case folded, the diacritics taken off, the digits
@@ -913,9 +926,9 @@ fn says_a_word(text: &str, entry: &str) -> bool {
 }
 
 /// The entries whose right edge stays closed: the reviews' own short list, each one a prefix an ordinary
-/// word of the same language starts with (`passporting`, `diagnostisk`). A plural or a definite on the end
-/// of any other entry is the same paper, so no other entry is here.
-const SHORT_ENTRIES: &[&str] = &["passport", "payslip", "patente", "diagnosi", "id06"];
+/// word of the same language starts with (`passporting`, `diagnostisk`, `pasta`). A plural or a definite on
+/// the end of any other entry is the same paper, so no other entry is here.
+const SHORT_ENTRIES: &[&str] = &["passport", "payslip", "patente", "diagnosi", "id06", "pas"];
 
 fn names_an_identity_paper(name: &str, ocr: &str) -> bool {
     let text = words_of(name, ocr);
@@ -938,6 +951,7 @@ const PERSONAL_DOC_WORDS: &[&str] = &[
     "kontoopgørelse",
     "bankudskrift",
     "estratto conto",
+    "estratti conto",
     "estratto del conto",
     // Tax.
     "tax assessment",
@@ -947,7 +961,9 @@ const PERSONAL_DOC_WORDS: &[&str] = &[
     "skatteopgørelse",
     "forhåndsberegning",
     "avviso di addebito",
+    "avvisi di addebito",
     "dichiarazione dei redditi",
+    "dichiarazioni dei redditi",
     "agenzia delle entrate",
     // Payslip.
     "payslip",
@@ -958,6 +974,7 @@ const PERSONAL_DOC_WORDS: &[&str] = &[
     "cedolin",
     "lønopgørelse",
     "busta paga",
+    "buste paga",
     "cedolino",
     // Medical.
     "medical record",
@@ -968,7 +985,9 @@ const PERSONAL_DOC_WORDS: &[&str] = &[
     "lægeerklæring",
     "henvisning fra",
     "referto medico",
+    "referti medici",
     "cartella clinica",
+    "cartelle cliniche",
     "diagnosi",
     // Contract and legal.
     "lease agreement",
@@ -978,12 +997,15 @@ const PERSONAL_DOC_WORDS: &[&str] = &[
     "ansættelseskontrakt",
     "contratto di locazione",
     "contratto di lavoro",
+    "contratti di lavoro",
     // Travel.
     "boarding pass",
     "boardingpass",
     "boardingskort",
     "carta d'imbarco",
     "travel itinerary",
+    // The plural changes the vowel of the last word, so the entry above never reaches it.
+    "travel itineraries",
 ];
 
 /// The names a document is saved under, as opposed to the names a camera gives a photograph. Text
@@ -4630,6 +4652,25 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             "Cedolini di marzo e aprile",
             "Patente e libretto in borsa",
             "Carta d'imbarco e bagaglio",
+            // The fifth review's fourth finding: a phrase inflects on its *first* word, which a prefix of
+            // the entry never reaches, and three papers had no entry at all in the languages this OCR is
+            // set to read (`eng+ita+dan`). Every one of these went to the cloud reader.
+            "Carte d'identità nel portafoglio",
+            "Buste paga dell'anno scorso",
+            "Estratti conto degli ultimi mesi",
+            "Referti medici del pronto soccorso",
+            "Cartelle cliniche del 2019",
+            "Contratti di lavoro a termine",
+            "Avvisi di addebito dell'ente",
+            "Dichiarazioni dei redditi 2024",
+            "Permessi di soggiorno in rinnovo",
+            "Codici fiscali di tutta la famiglia",
+            "Travel itineraries attached",
+            "Personnumre på listen",
+            "PASSAPORTO N. FA1234567",
+            "TESSERA SANITARIA EUROPEA",
+            "PAS udstedt af Danmark",
+            "Driver\u{b4}s Licence No. 12345",
         ];
         for text in papers {
             assert!(
@@ -4656,6 +4697,9 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             "apply for a visa to visit India",
             "the passporting of goods across borders",
             "a payslipper is not a paper",
+            // `pas` is on the short list for the same reason: it takes a plural, not a word.
+            "the pasta was excellent",
+            "a compass and a paper map",
         ] {
             assert!(!names_an_identity_paper("foto.png", text), "{text}");
             assert!(!names_a_personal_document("foto.png", text), "{text}");
