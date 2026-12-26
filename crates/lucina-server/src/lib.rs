@@ -439,12 +439,18 @@ impl AppState {
         let (model, fallback): (Arc<dyn ChatModel>, Option<Arc<lucina_llm::FallbackModel>>) =
             match (primary, has_test_override || free.is_empty()) {
                 (Some(p), false) => {
-                    let fb = Arc::new(lucina_llm::FallbackModel::new(
-                        p,
-                        chain,
-                        cfg.active_model().model.clone(),
-                        free.first_name().to_string(),
-                    ));
+                    let fb = Arc::new(
+                        // The day after a payment error is kept in the data directory, so restarting the
+                        // server — which is how the owner's settings land — does not spend a paid request on
+                        // a key already seen to be empty (TC-C038, finding 8).
+                        lucina_llm::FallbackModel::new(
+                            p,
+                            chain,
+                            cfg.active_model().model.clone(),
+                            free.first_name().to_string(),
+                        )
+                        .with_payment_state(cfg.data_dir.join("model-payment-hold")),
+                    );
                     let model: Arc<dyn ChatModel> = fb.clone();
                     (model, Some(fb))
                 }

@@ -478,3 +478,155 @@ async fn snapshot_reports_cooldown_state() {
     assert_eq!(s.fallback_calls, 1);
     assert!(s.last_reason.as_deref().unwrap_or("").contains("402"));
 }
+
+// ---------------------------------------------------------------- the hold across a restart (finding 8)
+
+/// A paid primary and a free backup, with the payment hold kept in `at` — the shape of the server's own
+/// client, which is built from a fresh config on every start.
+fn kept(
+    at: &std::path::Path,
+    payment: Duration,
+) -> (FallbackModel, Arc<ScriptedModel>, Arc<ScriptedModel>) {
+    let primary = Arc::new(ScriptedModel::new());
+    let backup = Arc::new(ScriptedModel::new());
+    let fb = FallbackModel::new(
+        primary as Arc<dyn ChatModel>,
+        backup as Arc<dyn ChatModel>,
+        "primary".into(),
+        "backup".into(),
+    )
+    .with_cooldowns(
+        Duration::from_secs(300),
+        payment,
+        Duration::from_secs(60),
+        Duration::from_secs(30),
+    )
+    .with_payment_state(at.to_path_buf());
+    (fb, primary, backup)
+}
+
+/// TC-C038, finding 8: a restart is how the owner's settings land, so the day after a payment error has to
+/// survive it. Left in memory, every restart spends one more paid request on a key already seen to be empty.
+#[tokio::test]
+async fn a_payment_hold_survives_the_process_that_made_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("model-payment-hold");
+
+    let (first, primary, backup) = kept(&at, PAYMENT_COOLDOWN);
+    primary.push(Err(LlmError::Status {
+        status: 402,
+        body: "insufficient credits".into(),
+    }));
+    backup.push_text("free answer");
+    first.complete(req(None)).await.unwrap();
+    assert!(at.exists(), "the outage was not written down");
+    assert!(
+        !std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp")),
+        "the write left a half file behind"
+    );
+
+    // The restart: a new model, its own scripts, the same data directory.
+    let (second, primary, backup) = kept(&at, PAYMENT_COOLDOWN);
+    backup.push_text("free answer again");
+    let s = second.snapshot();
+    assert!(s.payment_cooldown && s.active, "the day came back: {s:?}");
+    assert!(s.primary_down_for_secs.unwrap() >= 23 * 3600, "{s:?}");
+    assert_eq!(s.last_reason.as_deref(), Some("status-402"), "{s:?}");
+    assert_eq!(
+        second.complete(req(None)).await.unwrap().message.text(),
+        "free answer again"
+    );
+    assert_eq!(
+        primary.request_count(),
+        0,
+        "the restart asked the out-of-credit key anyway"
+    );
+    assert_eq!(backup.request_count(), 1);
+}
+
+/// The kept hold is the payment day and nothing else: a five-minute auth refusal is not worth a restart's
+/// attention, and a deadline that has passed must not keep a refilled key out of the turn.
+#[tokio::test]
+async fn only_the_payment_hold_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // A 401 is an auth refusal: no file.
+    let at = dir.path().join("auth");
+    let (fb, primary, backup) = kept(&at, PAYMENT_COOLDOWN);
+    primary.push(Err(LlmError::Status {
+        status: 401,
+        body: "auth".into(),
+    }));
+    backup.push_text("free");
+    fb.complete(req(None)).await.unwrap();
+    assert!(
+        !at.exists(),
+        "an auth refusal was kept across a restart: it is 300 s, not a day"
+    );
+
+    // A hold whose day is over is read as nothing, and the file goes with it.
+    let at = dir.path().join("stale");
+    let past = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 10;
+    std::fs::write(&at, format!("{past}\tstatus-402\n")).unwrap();
+    let (fb, primary, backup) = kept(&at, PAYMENT_COOLDOWN);
+    assert!(
+        !fb.snapshot().active,
+        "a hold that ran out still holds: {:?}",
+        fb.snapshot()
+    );
+    primary.push_text("the key was refilled");
+    backup.push_text("unused");
+    assert_eq!(
+        fb.complete(req(None)).await.unwrap().message.text(),
+        "the key was refilled"
+    );
+    assert_eq!(primary.request_count(), 1);
+    assert!(
+        !at.exists(),
+        "the expired hold was left in the data directory"
+    );
+}
+
+/// A primary that answers again clears what it left behind: the next restart reads the truth, not an outage
+/// that ended hours ago.
+#[tokio::test]
+async fn a_primary_that_answers_again_clears_the_kept_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("cleared");
+
+    let (fb, primary, backup) = kept(&at, Duration::from_secs(2));
+    primary.push(Err(LlmError::Status {
+        status: 402,
+        body: "no credit".into(),
+    }));
+    backup.push_text("free");
+    fb.complete(req(None)).await.unwrap();
+    assert!(at.exists());
+
+    // The short day this test was given runs out, and the key works again.
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    primary.push_text("credits bought back");
+    assert_eq!(
+        fb.complete(req(None)).await.unwrap().message.text(),
+        "credits bought back"
+    );
+    assert!(
+        !at.exists(),
+        "a healthy primary is still held out by its old file"
+    );
+
+    let (again, primary, _) = kept(&at, PAYMENT_COOLDOWN);
+    assert!(!again.snapshot().active);
+    primary.push_text("paid answer");
+    assert_eq!(
+        again.complete(req(None)).await.unwrap().message.text(),
+        "paid answer"
+    );
+}

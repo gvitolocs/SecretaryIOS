@@ -14,6 +14,13 @@
 //! turn does not need. The event is logged once, with how long it waits, and `/health` keeps the
 //! remaining seconds in [`FallbackSnapshot::primary_down_for_secs`]. Other errors keep their cooldowns.
 //!
+//! **The day outlives the process.** A restart is how the owner's settings land, and a cooldown held in
+//! memory alone would make every restart spend one more paid request on a key that was already seen to be
+//! empty. So [`FallbackModel::with_payment_state`] keeps the deadline in one small file under the server's
+//! data directory — the unix second the hold ends at and the error that opened it, written by replacing the
+//! file, never appending to it — and a model built on that path starts the day where it was. A healthy
+//! answer from the primary clears it.
+//!
 //! For streaming calls the backup is only tried when the primary failed before any content delta
 //! was emitted: text the caller has already heard cannot be taken back.
 
@@ -81,6 +88,9 @@ pub struct FallbackModel {
     cooldown_payment: Duration,
     cooldown_status: Duration,
     cooldown_transient: Duration,
+    /// Where the payment cooldown is kept across a restart ([`Self::with_payment_state`]); `None` is memory
+    /// only, which is what the tests that never restart use.
+    payment_file: Option<std::path::PathBuf>,
 }
 
 impl std::fmt::Debug for FallbackModel {
@@ -109,7 +119,23 @@ impl FallbackModel {
             cooldown_payment: PAYMENT_COOLDOWN,
             cooldown_status: Duration::from_secs(60),
             cooldown_transient: Duration::from_secs(30),
+            payment_file: None,
         }
+    }
+
+    /// Keep the day after a payment error in `path`, and read it back here: a server restart is how the
+    /// owner's settings land, and a cooldown that lives only in memory makes every restart spend one more
+    /// paid request on a key that was already seen to be empty (TC-C038, finding 8).
+    ///
+    /// The file is one line — the unix second the hold ends at, a tab, the error code that opened it — and
+    /// it is written by replacing it, so a restart that lands mid-write sees either the old hold or the new
+    /// one. Only the payment cooldown is kept: a 401 or a timeout is not worth a restart's attention. A hold
+    /// whose time has run out is dropped on the floor, so a key the owner refilled is tried again.
+    pub fn with_payment_state(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        let path = path.into();
+        self.payment_file = Some(path.clone());
+        self.load_payment_state(&path);
+        self
     }
 
     /// Override the four cooldown durations (tests use short values).
@@ -164,6 +190,82 @@ impl FallbackModel {
         }
     }
 
+    /// The wall-clock second now, or 0 when the clock is set before the epoch (a machine whose clock is
+    /// wrong cannot hold a paid model out forever, and the free chain answers regardless).
+    fn unix_now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    /// The kept hold, if the file says one: its end and the code that opened it. Anything unreadable is no
+    /// hold — a payment cooldown is not worth failing start-up over.
+    fn read_payment_file(path: &std::path::Path) -> Option<(u64, String)> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let line = text.lines().next()?.trim().to_owned();
+        let (secs, code) = match line.split_once('\t') {
+            Some((s, c)) => (s, c.replace(char::is_whitespace, "_")),
+            None => (line.as_str(), "payment".to_string()),
+        };
+        Some((secs.parse().ok()?, code))
+    }
+
+    fn load_payment_state(&self, path: &std::path::Path) {
+        let Some((until, code)) = Self::read_payment_file(path) else {
+            return;
+        };
+        let now = Self::unix_now();
+        if until <= now {
+            let _ = std::fs::remove_file(path);
+            return;
+        }
+        let left = Duration::from_secs(until - now);
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.primary_down_until = Some(Instant::now() + left);
+        s.payment = Some(Instant::now() + left);
+        s.last_reason = Some(code);
+        drop(s);
+        tracing::warn!(
+            target: "lucina_llm::payment",
+            primary = %self.primary_name,
+            backup = %self.backup_name,
+            retry_in_secs = left.as_secs(),
+            "the paid primary was already out of credit when this process started: the free models answer"
+        );
+    }
+
+    fn save_payment_state(&self, cd: Duration, code: &str) {
+        let Some(path) = self.payment_file.as_deref() else {
+            return;
+        };
+        let until = Self::unix_now().saturating_add(cd.as_secs());
+        let body = format!("{until}\t{}\n", code.replace(char::is_whitespace, "_"));
+        let file = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let tmp = path.with_file_name(format!("{file}.tmp"));
+        let dir = path.parent().unwrap_or(std::path::Path::new("."));
+        let wrote = std::fs::create_dir_all(dir)
+            .and_then(|_| std::fs::write(&tmp, body))
+            .and_then(|_| std::fs::rename(&tmp, path));
+        if let Err(e) = wrote {
+            // The hold stands for this process; only the restart would forget it, and that is worth a line.
+            tracing::warn!(
+                target: "lucina_llm::payment",
+                path = %path.display(), error = %e,
+                "the payment hold could not be kept: a restart asks the paid primary once more"
+            );
+        }
+    }
+
+    fn clear_payment_state(&self) {
+        if let Some(path) = self.payment_file.as_deref() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
     fn in_cooldown(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
@@ -173,10 +275,16 @@ impl FallbackModel {
 
     fn record_primary_ok(&self) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let held = s.payment.take().is_some();
         s.primary_down_until = None;
         s.last_reason = None;
-        s.payment = None;
         s.primary_calls += 1;
+        drop(s);
+        // The key answers again: the kept hold is history, and a file left behind would hold a healthy
+        // primary out of the next restart too.
+        if held {
+            self.clear_payment_state();
+        }
     }
 
     fn record_fallback_trigger(&self, err: &LlmError) {
@@ -187,16 +295,19 @@ impl FallbackModel {
         s.last_reason = Some(err.code());
         // One line per outage, not one per call: while a payment cooldown is open the next 402
         // would say the same thing, and the calls do not reach the primary in that time anyway.
-        if Self::is_payment(err) && !s.payment.is_some_and(|until| now < until) {
-            s.payment = Some(now + cd);
-            tracing::warn!(
-                target: "lucina_llm::payment",
-                primary = %self.primary_name,
-                backup = %self.backup_name,
-                error = err.code(),
-                retry_in_secs = cd.as_secs(),
-                "paid primary is out of credit: the free models answer until then"
-            );
+        if Self::is_payment(err) {
+            self.save_payment_state(cd, &err.code());
+            if !s.payment.is_some_and(|until| now < until) {
+                s.payment = Some(now + cd);
+                tracing::warn!(
+                    target: "lucina_llm::payment",
+                    primary = %self.primary_name,
+                    backup = %self.backup_name,
+                    error = err.code(),
+                    retry_in_secs = cd.as_secs(),
+                    "paid primary is out of credit: the free models answer until then"
+                );
+            }
         }
     }
 
@@ -310,7 +421,7 @@ impl ChatModel for FallbackModel {
                     Ok(r) => Ok(r),
                     Err(be) => {
                         tracing::warn!(
-                            error = %be,
+                            error = be.code(),
                             backup = %self.backup_name,
                             "backup streaming also failed"
                         );
