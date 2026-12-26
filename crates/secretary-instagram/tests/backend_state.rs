@@ -167,7 +167,9 @@ async fn the_moment_it_began_may_be_a_date() {
     stories(&e, "natgeo").await;
     assert_eq!(
         backend(&e).await,
-        json!({"state": "session_expired", "since": then}),
+        // `catch_up` joined this answer in the round about catching the backlog up (TC-C052, fix 5);
+        // nothing is watched here, so it is none.
+        json!({"state": "session_expired", "since": then, "catch_up": 0}),
         "the date it sent is read back as the seconds it names: {stamp}"
     );
 }
@@ -394,7 +396,14 @@ async fn the_state_route_is_for_the_owner_only() {
     let b = backend(&e).await;
     assert_eq!(b["state"], "ok");
     assert!(b["since"].as_i64().unwrap() > 1_700_000_000);
-    assert_eq!(b.as_object().unwrap().len(), 2, "state and since, nothing else: {b}");
+    // Three fields now, and still no fourth: `catch_up` is the watch's backlog this route gained
+    // (TC-C052, fix 5), which the banner does not read.
+    assert_eq!(b["catch_up"], 0, "nothing is watched here");
+    assert_eq!(
+        b.as_object().unwrap().len(),
+        3,
+        "state, since and catch_up, nothing else: {b}"
+    );
 }
 
 #[tokio::test]
