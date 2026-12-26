@@ -750,8 +750,31 @@ async fn every_lane_on_the_free_list_is_handed_over_as_written() {
     }
 }
 
-// ---------------------------------------------------------------- credit guard
+/// TC-C038, finding 3, the other half of the same rule: the mapping is the daemon's and not looser than it.
+/// `known_lane_word` runs inside the free check the agents daemon asks as well
+/// (`lucina-agentd/src/hosts.rs:388` → `free_qoder_model_on`), and the daemon returns the name it was given
+/// when that check passes. A word accepted here and not there is therefore called free over there and handed
+/// to a remote command as it came in — finding 3's failure arriving through the other route.
+#[test]
+fn a_word_only_one_side_maps_is_not_free() {
+    for asked in ["AUTO-FREE", "Auto-Free", "auto—free"] {
+        assert!(
+            !lucina_llm::free_qoder_model_on(asked, &[]),
+            "{asked:?} is not the wrapper's word and became a free lane anyway"
+        );
+    }
+    // The word, as the file holds it, is the lane; and a name that costs is refused whichever way it is spelt.
+    assert!(lucina_llm::free_qoder_model_on("auto-free", &[]));
+    assert!(lucina_llm::free_qoder_model_on("  auto-free  ", &[]));
+    for paid in ["AUTO", "Ultimate"] {
+        assert!(
+            !lucina_llm::free_qoder_model_on(paid, &[]),
+            "{paid:?} costs credits and was passed as free"
+        );
+    }
+}
 
+// ---------------------------------------------------------------- credit guard
 #[tokio::test]
 async fn credit_guard_switches_to_efficient_after_first_paying_call() {
     let d = tempfile::tempdir().unwrap();

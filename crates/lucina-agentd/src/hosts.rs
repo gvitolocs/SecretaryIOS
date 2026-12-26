@@ -1042,6 +1042,10 @@ mod tests {
     #[test]
     fn the_qoder_call_is_the_wrapper_s() {
         assert_eq!(qoder_model(Some("auto-free")), "efficient");
+        // Spelled any other way it is not the wrapper's word, and the daemon's map is what the crate's
+        // free check defers to, so the name is refused here rather than carried out on `-m`
+        // (TC-C038 finding 3: one rule, one answer, whoever reads the file).
+        assert_eq!(qoder_model_on(Some("AUTO-FREE"), &[]), "efficient");
         assert_eq!(qoder_model(None), "efficient");
         assert_eq!(qoder_model(Some("")), "efficient");
         // A lane that costs credits, and one nobody has said is free, are both refused: the daemon runs

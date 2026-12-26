@@ -63,11 +63,13 @@ pub const KNOWN_FREE_QODER_MODELS: &[&str] = &[QODER_DEFAULT_MODEL];
 /// The lane wrapper's word for the default lane, `auto-free`, as the lane itself: `qodercli` has no model
 /// of that name, so a turn that handed it over met an error from the CLI and had its leg benched for 30 s
 /// while the agents daemon on the same machine, reading the same file, worked — the daemon maps it
-/// (`lucina-agentd/src/hosts.rs:384`, asserted at `:1044`). Mapped here, where the name is chosen, so one
-/// `qoder-lane` file answers both routes the same way (TC-C038, finding 3).
+/// (`lucina-agentd/src/hosts.rs:385`, asserted at `:1044`). Mapped here, where the name is chosen, so one
+/// `qoder-lane` file answers both routes the same way: the rule is the daemon's own, a trim and the word as
+/// written, because this runs inside `free_qoder_model_with`, which the daemon asks too — a looser match
+/// here would call a name the daemon does not map free and hand it out as it came in (TC-C038, finding 3).
 fn known_lane_word(name: &str) -> &str {
     let name = name.trim();
-    if name.eq_ignore_ascii_case("auto-free") {
+    if name == "auto-free" {
         QODER_DEFAULT_MODEL
     } else {
         name
