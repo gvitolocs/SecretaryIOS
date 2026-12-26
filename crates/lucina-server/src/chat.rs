@@ -4063,7 +4063,8 @@ mod tests {
         );
         assert_eq!(sample_tier_word(&Some(hard), true), "jev_hard");
 
-        let standard = (json!({"intent": "chat", "difficulty": "standard"}), 0.9);
+        // A live verdict carries the word and its confidence together, which is what `difficulty_of` reads.
+        let standard = (json!({"intent": "chat", "difficulty": "standard", "difficulty_confidence": 0.6}), 0.9);
         assert_eq!(sample_tier_word(&Some(standard), true), "jev_standard");
 
         // JEV answered the intent and not the tier: that is the third state, not an outage and not silence.
