@@ -204,6 +204,52 @@ sys.stdout.write(json.dumps({"result": json.dumps(report), "is_error": False, "t
 
 // ---------------------------------------------------------------- multi-turn transcript
 
+/// What the two docs an owner reads promise about the call a turn makes (`docs/design/qoder-provider.md`
+/// and the Qoder row of the retention table in `docs/design/message-delete.md`): no tools, **no** settings
+/// sources at all, hooks disabled, an empty MCP config under `--strict-mcp-config`, no session
+/// persistence — so none of the owner's own agentd environment goes out with the prompt. The sentence was
+/// wrong before (it said `--setting-sources user`); this is what keeps it from drifting again
+/// (TC-C038, finding 11).
+#[tokio::test]
+async fn the_turn_locks_the_cli_down() {
+    let d = tempfile::tempdir().unwrap();
+    let at = d.path().join("argv.txt");
+    let q = qoder(
+        d.path(),
+        &format!(
+            "printf '%s\\n' \"$@\" > '{}'\ncat >/dev/null\n\
+             echo '{{\"result\":\"ok\",\"is_error\":false,\"total_credits\":0}}'",
+            at.display()
+        ),
+    );
+    let r = q
+        .complete(ChatRequest {
+            messages: vec![Message::user("What is 2+2?")],
+            ..ChatRequest::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(r.message.text(), "ok");
+    let dump = std::fs::read_to_string(&at).unwrap();
+    let args: Vec<&str> = dump.lines().collect();
+    let given = |flag: &str| {
+        args.iter()
+            .position(|a| *a == flag)
+            .and_then(|i| args.get(i + 1).copied())
+    };
+    // The docs say no settings sources at all, not the user's own.
+    assert_eq!(given("--setting-sources"), Some(""));
+    assert_eq!(given("--settings"), Some(r#"{"disableAllHooks":true}"#));
+    assert_eq!(given("--tools"), Some(""));
+    assert_eq!(given("--mcp-config"), Some(r#"{"mcpServers":{}}"#));
+    assert!(args.contains(&"-p"), "prompt on stdin: {args:?}");
+    assert!(args.contains(&"--strict-mcp-config"), "{args:?}");
+    assert!(
+        args.contains(&"--no-session-persistence"),
+        "a turn leaves no session behind: {args:?}"
+    );
+}
+
 #[tokio::test]
 async fn multi_turn_transcript_formatting() {
     let d = tempfile::tempdir().unwrap();

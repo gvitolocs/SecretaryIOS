@@ -4,7 +4,8 @@ Mistral answers through the same client as DeepSeek (`crates/lucina-llm`), selec
 since TC-C038: the free Qoder model answers her turns (`docs/design/qoder-provider.md`), and Mistral becomes the primary only with
 `LUCINA_MODEL_PROVIDER=mistral` and a key. Without a key that setting logs an error and the free models answer — not DeepSeek, which
 the owner did not name. With a key, Mistral is the primary and the free chain, Qoder first, stands behind it; it is that chain's
-second leg either way, since it is the report agent already.
+second leg only when the owner did not name it, because a turn never asks the same model twice (`free_legs`,
+`crates/lucina-server/src/lib.rs`) — and it is the report agent either way (`LUCINA_REACH_MISTRAL`, not a turn).
 
 ## What differs from DeepSeek
 

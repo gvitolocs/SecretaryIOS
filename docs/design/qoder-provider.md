@@ -30,9 +30,10 @@ he asked it to do — and a paid client is built for that request alone (`crates
 The chain is `lucina_llm::FreeChain` (`crates/lucina-llm/src/chain.rs`): Qoder first, then the free
 providers that exist, in that order. A paid provider is never a leg of it, so a turn that runs on the
 chain cannot spend; a named paid primary is the *primary* of a `FallbackModel`, with the chain behind it.
-The Qoder CLI runs with no tools (`--tools ""`), an empty MCP config under `--strict-mcp-config`, user-level
-settings only (`--setting-sources user`) and no session persistence, so it cannot reach the owner's agentd
-environment. `LUCINA_QODER_FALLBACK=off` (or a test config) takes the CLI leg out.
+The Qoder CLI runs with no tools (`--tools ""`), an empty MCP config under `--strict-mcp-config`, **no** settings
+sources at all (`--setting-sources ""`, with `--settings {"disableAllHooks":true}`) and no session persistence, so
+it cannot reach the owner's agentd environment. `LUCINA_QODER_FALLBACK=off` (or a test config) takes the CLI leg
+out — and since the CLI is the first leg, off means the chain starts with whatever else is free, or with nothing.
 
 ## JEV decides the tier of a hard turn
 
@@ -103,6 +104,15 @@ back within a turn, and the free models answer meanwhile. The event is logged on
 waits (`lucina_llm::payment`), and `/health`'s `qoder.fallback` snapshot says whether that cooldown is
 open (`payment_cooldown`). Other errors keep their cooldowns.
 
+**The day survives a restart**, because a restart is how the owner's settings land: the hold is kept in
+one line under the data directory — `<data dir>/model-payment-hold`, the unix second the hold ends at and
+the error class that opened it, and nothing that belongs to the owner — written by replacing the file
+(write a `.tmp`, rename) so a restart landing mid-write sees either the old hold or the new one
+(`lucina_llm::FallbackModel::with_payment_state`, `crates/lucina-server/src/lib.rs`). A read of a deadline
+that has passed is no hold and the file goes with it, so a key the owner refilled is tried again, and the
+primary answering clears it. Only the payment hold is kept: a 401, a 429 and a timeout are too short to be
+worth a restart's attention, and nothing else about a fallback is written down.
+
 ## Settings
 
 `LUCINA_MODEL_PROVIDER`, `LUCINA_JEV_DIFFICULTY`, `LUCINA_JEV_HARD_MIN`, `LUCINA_QODER_FALLBACK`,
@@ -111,3 +121,9 @@ open (`payment_cooldown`). Other errors keep their cooldowns.
 `LUCINA_TURN_DEADLINE_MS`, never shortening it). No new host, URL or secret: the free models
 are the ones already configured (`DEEPSEEK_*`, `MISTRAL_*`, `RAFFY_*`), and the CLI is the one
 `lucina-agentd` already runs.
+
+`LUCINA_QODER_FALLBACK` predates this change, where it switched off a *backup*; now that the CLI is the model
+her turns run on, `off` switches off the default turn model. It is the right setting for a machine that must not
+spawn `qodercli` at all, and on such a machine it empties the chain unless a free provider is configured: the
+start-up line then says `first=none behind=[]`, and a turn says it has no free model (`LlmError::NoModel`). Set
+`LUCINA_QODER_FALLBACK` back on, or give the chain a leg — `MISTRAL_KEY_FILE`, or the tailnet model.

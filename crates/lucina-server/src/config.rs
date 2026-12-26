@@ -22,7 +22,10 @@ pub enum ModelProvider {
     /// The paid DeepSeek, chosen by name; the free models stand behind it.
     DeepSeek,
     Mistral,
-    /// The tailnet llama-server: reached by name (`crate::model_try`) only; it never answers her turns.
+    /// The tailnet llama-server: a leg of the free chain when it has a key, so it answers a turn behind
+    /// Qoder and Mistral, and reached by name through `crate::model_try`. Named as `LUCINA_MODEL_PROVIDER`
+    /// it does not become the turn's model — DeepSeek is the primary, and the start-up line says so
+    /// (`AppState::build`; TC-C038, `docs/design/qoder-provider.md`).
     Raffy,
 }
 
