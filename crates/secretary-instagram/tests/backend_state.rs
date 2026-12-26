@@ -236,6 +236,48 @@ async fn a_storm_of_pages_costs_one_health_ask_and_no_api_calls() {
     );
 }
 
+/// The same count on the two states the rule was written for. The storm above runs on `throttled`,
+/// which sends the owner no notice: what he is asked to act on is a backend waiting for its holder or for
+/// a sign-in, and there the rule is the same — no page reaches the backend, and one `GET /health` per
+/// minute however many come in (TC-C052, N6(b)).
+#[tokio::test]
+async fn a_storm_while_it_waits_for_the_holder_costs_one_health_ask_and_no_api_calls() {
+    for state in ["needs_account_check", "session_expired"] {
+        let e = env_with(Opts {
+            max_retries: 2,
+            health_interval: Duration::from_secs(3_600),
+            ..Default::default()
+        })
+        .await;
+        // The refusal on the account that finds the outage, health naming the same thing for the rest,
+        // and the two on paths that cannot be confused for each other.
+        Mock::given(method("GET"))
+            .and(path("/api/v1/users/first/stories"))
+            .respond_with(
+                ResponseTemplate::new(503)
+                    .set_body_json(json!({"state": state, "since": 1_700_000_000})),
+            )
+            .mount(&e.server)
+            .await;
+        health(&e.server, json!({"state": state})).await;
+        assert_eq!(stories(&e, "first").await.status, StatusCode::BAD_GATEWAY);
+        for i in 0..12 {
+            assert_eq!(
+                stories(&e, &format!("u{i}")).await.status,
+                StatusCode::BAD_GATEWAY,
+                "{state}"
+            );
+        }
+        assert_eq!(asked(&e, "/health").await, 1, "{state}: one ask for the minute");
+        assert_eq!(
+            asked(&e, "/api/v1/users/").await,
+            1,
+            "{state}: no page reached the backend"
+        );
+        assert_eq!(backend(&e).await["state"], state);
+    }
+}
+
 /// The cap is a rate, not a one-shot: the next interval asks again.
 #[tokio::test]
 async fn the_next_health_ask_comes_with_the_next_interval() {
