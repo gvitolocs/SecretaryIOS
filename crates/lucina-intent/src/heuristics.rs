@@ -607,13 +607,16 @@ pub fn looks_like_reminder_list(text: &str) -> bool {
 pub fn names_a_reminder(text: &str) -> bool {
     looks_like_timer(text)
         || re!(
-            r"(remind me|set a reminder|schedule a reminder|ricordami|ricordarmi|avvisami|mi ricorda|mi ricordi (alle|di|che devo)|mandami un promemoria|promemoria (per|domani|alle)|husk(e)? at|(?<![\p{L}\p{N}_])påmind(?![\p{L}\p{N}_]))",
+            r"(remind me|set a reminder|schedule a reminder|ricordami|ricordarmi|ricordare|avvisami|mi ricorda|mi ricordi (alle|di|che devo)|mandami un promemoria|promemoria (per|domani|alle)|husk(e)? at|(?<![\p{L}\p{N}_])påmind(?![\p{L}\p{N}_]))",
             "i"
         )
         .test(text)
-        // A bare "promemoria" beside a clock time names a reminder whatever its punctuation; on its
-        // own the word also matches "cancella i promemoria di oggi", which is about the ones he has.
-        || (re!(r"(?<![\p{L}\p{N}_])promemoria(?![\p{L}\p{N}_])", "i").test(text)
+        // A reminder noun beside a clock time names one whatever its punctuation: the list is the one
+        // [`looks_like_reminder_list`] reads, so "add a reminder at 09:00 to log the weight?" and
+        // "crea un reminder alle 07:00?" are not lost for wanting a word the arm has never had
+        // (2026-12-26, TC-C044 review 2 N1). On its own the word also matches "cancella i promemoria
+        // di oggi", which is about the ones he has.
+        || (re!(r"(?<![\p{L}\p{N}_])(?:promemoria|reminder|påmindelse)(?![\p{L}\p{N}_])", "i").test(text)
             && re!(r"\b(?:alle|at)\s+\d{1,2}[:.]\d{2}\b", "i").test(text)
             && !names_a_reminder_change(text))
         // An appointment put in the calendar at an hour names one the same way: "aggiungi in
@@ -876,6 +879,34 @@ mod tests {
             "non tutti i promemoria, solo quelli di oggi",
             "the reminder you sent was wrong",
             "is that the post you shared on iOS at 13:51 today?",
+        ] {
+            assert!(!names_a_reminder(t), "{t}");
+        }
+    }
+
+    /// TC-C044 review 2 N1: the five requests the review lists as lost, plus its sixth of the same
+    /// shape. Each names a reminder with a word the arm did not have — the infinitive `ricordare` of
+    /// `ricordami`, or the reminder noun the list predicate already reads — so the question gate took
+    /// the whole message away. All five are reminder requests again with their `?` still on them.
+    #[test]
+    fn a_request_naming_a_reminder_in_a_word_the_arm_lacks_is_still_one() {
+        for t in [
+            "potresti ricordare alle 20:00 di spegnere tutto?",
+            "puoi ricordare al tecnico di passare alle 09:00?",
+            "mi può ricordare alle 11:00 di firmare?",
+            "add a reminder at 09:00 to log the weight?",
+            "crea un reminder alle 07:00?",
+            "mi puoi ricordare alle 07:30 di chiudere la porta?",
+        ] {
+            assert!(names_a_reminder(t), "{t}");
+            assert!(!looks_like_question(t), "{t}");
+            assert!(looks_like_reminder_request(t), "{t}");
+        }
+        // A reminder noun with no hour beside it is still the one he has, or a list: nothing armed.
+        for t in [
+            "the reminder you sent me was wrong",
+            "grazie per il promemoria delle 07:00",
+            "cancella i promemoria di oggi",
         ] {
             assert!(!names_a_reminder(t), "{t}");
         }
