@@ -13,6 +13,7 @@ run, and it is stopped every night.
 | Public API | `100.107.164.33:8830`. It is reached only through p1 Caddy (`/v1/media/*`), which runs Secretary auth, then adds `X-Media-Upstream-Key`. ufw does not filter tailnet traffic, so the key is the gate. |
 | Internal API | `127.0.0.1:8830` `/internal/*`: voice-memo registration, imports, item paths |
 | Originals | mybook `~/mnt/mybook/lucina-media/objects/ab/cd/<blake3>.<ext>`. They are written only while `.lucina-media-store` exists, so an unmounted mybook is never filled by mistake. |
+| Films | The film albums' folders, indexed in place, **on the bulk disk** (the owner's rule: "Films and Theater" below). A film is not an original: nothing of a film is copied into the store above. |
 | Catalog, thumbnails, spool | NVMe `~/data/lucina-media` (`catalog.db` SQLite WAL + FTS5, `thumbs/`, `spool/`, `uploads/`), mode 700 |
 | Streaming | `crates/secretary-media-stream`, mounted on the catalog (`source.rs`): `/play`, `/v1/media/s/{token}/…` (Range, HLS, subtitles), `/v1/media/progress` |
 
@@ -20,10 +21,86 @@ Uploads that arrive in the quiet hours (22:00–09:00 Copenhagen, like Nextcloud
 NVMe spool. A mover takes them to mybook in the day window: copy, fsync, rename, flip the catalog row, then
 remove the spool copy, so it is safe to interrupt.
 
+The films are the one part of the library that never travels: they are the owner's own files in their albums,
+indexed where they stand, and they stand on the bulk disk.
+
+## Films and Theater
+
+**The owner's rule (2026-12-25): a film is stored on the bulk disk, never on the server's system disk.**
+
+### What the list is
+
+The films of the Films app — the TV app calls the same list **Lucina Theater** — are the videos in the film
+albums, and the film albums are exactly the labels named by `LUCINA_MEDIA_FILM_FOLDERS` (default `Film` and
+`Dansk film`; `config.rs`). A film album is an ordinary entry of `LUCINA_MEDIA_FOLDERS` (`label=path`), indexed
+**in place**: nothing is copied into the object store, and the file that plays is the file in the folder.
+
+- The **label** alone decides that a folder holds films: `lucina-media index-folder "<album>" <path>` runs the
+  media-only indexer for a film label and the Drive indexer for any other (`main.rs`), and `scope=films` selects
+  by the album's title (`db::scope_condition`). A film placed in a folder whose label is not a film label is a
+  Drive file, not a film.
+- Every configured folder is walked again every 30 minutes (`main.rs`), so a file put in an album appears on its
+  own; the command is only for not waiting.
+- `TV Series` and `Anime` are library folders too — shelves of the TV app, not film albums, so what they hold is
+  the Drive. **An empty shelf shows nothing**: that is an empty folder, not a fault.
+
+### A film folder may be a link
+
+An in-place film's record is keyed by the path it was indexed under: `index_folder` hashes that path for the
+external id, which is what finds the item again on the next scan (`ingest.rs`), and the watch progress hangs on
+that item. **The indexer follows links**, so the folder's real home can be on the bulk disk while the configured
+path stays exactly as it is — every film keeps its id, its album and its progress, and its prepared HLS output
+keeps its key (`probe::file_key` is the indexed path with the file's size and mtime).
+
+What must not be done is editing the configured path to the new location: then every file is indexed under a new
+path and every film becomes a new item, without progress and without preparation.
+
+So the theater moves like this: copy the folders to the bulk disk, put a link to each copy where the configured
+path points, and index each album — `lucina-media index-folder "<album>" <configured path>` — with the film count
+checked before and after. The verified copy/index procedure is in
+[LucinaDrive storage and imports](lucina-drive-operations.md).
+
+### How a film gets in from a copy of a DVD
+
+A folder that holds `VIDEO_TS` is a disc. Four steps:
+
+1. **Read it as the disc plays it.** ffmpeg's `dvdvideo` input follows the disc's own playback order:
+   `-f dvdvideo -title N -i <folder>`. `ffprobe` with the same input lists what the disc has: each title's real
+   length, and every track with its **id** and its language.
+2. **Build it without re-encoding.** `-c copy`, chapters kept. The file holds the picture, the Danish sound first
+   and default, the original sound second, the Danish subtitles default, and the original-language subtitles.
+3. **Name it, place it, index it.** `<Title> (<Year>) - Dansk dub + Dansk subs.mkv` in the album's folder, then
+   `lucina-media index-folder "<album>" <configured path>`. A disc's own parts never become films: the indexer
+   skips `.vob`, `.ifo` and `.bup` (`ingest.rs`).
+4. **Check it** (below).
+
+### What must not be done
+
+Each of these cost a film on 2026-12-24.
+
+- **Do not join a disc's VOB parts into one file.** The language labels are lost and the timeline restarts at each
+  part, so the file reads as a few minutes long.
+- **Do not append all the parts with a muxer.** A title does not play every cell; the cells it skips come along
+  and the film comes out minutes too long.
+- **Do not pick a track by its position.** The order of the tracks differs between the parts of one title. Pick by
+  the track id.
+- **Do not judge a track's language from the first minute.** A disc opens with studio logos, which are not in the
+  film's language.
+
+### How to check
+
+- The film count: the album and the scope (`GET /v1/media/items?scope=films&album=<album>`,
+  `GET /v1/media/albums?scope=films`, or the Films screen).
+- The length against the disc's: what `ffprobe -f dvdvideo -title N` said for that title. Minutes over means cells
+  the title does not play came along.
+- The Danish track by listening to it at points in the middle of the film.
+
 ## Background film preparation
 
-Only the film folders (`scope=films`) get HLS outputs ahead of time; phone videos are left alone. One job at a
-time runs beside (but never ahead of) a viewer's job:
+Only the film folders (`scope=films`) get HLS outputs ahead of time; phone videos are left alone. The film is read
+where it stands — on the bulk disk, in its album's folder ("Films and Theater") — and is never copied or
+rewritten: a job writes only its own output, under the stream cache beside the catalog. One job at a time runs
+beside (but never ahead of) a viewer's job:
 
 - It runs in `systemd-run --user --scope -p CPUQuota=100%` (`LUCINA_MEDIA_PREPARE_SCOPE=0` turns the scope off,
   `LUCINA_MEDIA_PREPARE_CPU_QUOTA` changes the quota), so preparation cannot take more than one core.
