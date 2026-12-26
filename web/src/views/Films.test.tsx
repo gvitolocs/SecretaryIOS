@@ -191,8 +191,8 @@ async function castButtonIn(album: string, film: RegExp) {
 }
 
 /** The queue, the film routes and the screens: the player of this page loads what it is handed, so its own `/play`
- *  answer is served too. `screens` is what `GET /v1/screens` says while the test runs. */
-function serveQueue(screens: () => unknown[], answer: { status?: number; body?: unknown } = { body: { ok: true, state: "playing", item: "itm_up" } }) {
+ *  answer is served too. */
+function serveQueue(screens: unknown[], answer: { status?: number; body?: unknown } = { body: { ok: true, state: "playing", item: "itm_up" } }) {
   return stubFetch((call) => {
     if (call.url === "/v1/media/albums?scope=films") return { body: { ok: true, albums: ALBUMS } };
     if (call.url.startsWith("/v1/media/items") && call.url.endsWith("/play")) {
@@ -204,7 +204,7 @@ function serveQueue(screens: () => unknown[], answer: { status?: number; body?: 
       return { body: { ok: true, items: FILMS[album] ?? [], next_cursor: null } };
     }
     if (call.url.startsWith("/v1/media/progress")) return { body: { ok: true, entries: [], acks: [] } };
-    if (call.url === "/v1/screens") return { body: { screens: screens() } };
+    if (call.url === "/v1/screens") return { body: { screens } };
     if (call.url.startsWith("/v1/screens/")) return answer;
     return { status: 404, body: {} };
   });
@@ -315,7 +315,7 @@ describe("Films · Play on TV", () => {
   // here is not a film. The library comes from the item, so a video this page's folders do not hold gets no button —
   // one that named `films` for it answered "The screen can't find it." for a file that exists (finding M1).
   it("shows the player no button for a video the film folders do not hold", async () => {
-    const calls = serveQueue(() => [LIVING]);
+    const calls = serveQueue([LIVING]);
     renderFilms();
     await queueForReal(FOREIGN);
     // A screen awake for a video is known by now: the page's own cards have their buttons.
@@ -328,7 +328,7 @@ describe("Films · Play on TV", () => {
 
   // …and a film of this page's library keeps its button however the owner queued it, with the folder id the cards send.
   it("sends the player the film's own library, however it was queued", async () => {
-    const calls = serveQueue(() => [LIVING]);
+    const calls = serveQueue([LIVING]);
     renderFilms();
     await queueForReal(UP);
     fireEvent.click(screen.getByRole("button", { name: "Open player" }));
