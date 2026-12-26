@@ -916,6 +916,14 @@ impl Turn<'_> {
         let text = keys.intent_text.unwrap_or(&self.message);
         let recent = crate::context::classifier_recent(self.st, &self.surface, keys, Utc::now());
         let rule = lucina_intent::tier0::classify_tier0(text, &recent, &self.st.cfg.intent);
+        // This route did ask: `chat/voice_fast.rs` put the difficulty question to JEV on this very turn, so
+        // the word of that judgement is what the sample says, not that nothing was asked (TC-C038, N14).
+        let (_, tier_word, _) = crate::jev_route::tier_from_verdict(
+            verdict.as_ref(),
+            true,
+            crate::jev_route::difficulty_enabled(),
+            crate::jev_route::hard_min(),
+        );
         crate::context::record_jev_sample(
             self.st,
             crate::context::sample_turn(&self.surface, &self.session),
@@ -923,8 +931,7 @@ impl Turn<'_> {
             text,
             self.planner_platform(),
             verdict,
-            // The fast route answers before the classifier, so no turn has been judged hard here.
-            "not_asked",
+            tier_word,
         );
     }
 

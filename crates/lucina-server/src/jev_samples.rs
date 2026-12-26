@@ -33,8 +33,10 @@ fn line(
         "model": verdict.0["model"],
         "platform": platform,
         "tier0": rule,
-        // Which lane JEV put this turn on (TC-C038): `simple`, `standard`, `hard`, or `not_asked`.
+        // Which lane JEV put this turn on (TC-C038): `simple`, `standard`, `hard`, or the word of a route
+        // that did not ask. JEV's own answer rides beside it, so a row can tell the two apart (finding N14).
         "tier": tier,
+        "difficulty": verdict.0["difficulty"],
     })
     .to_string()
 }
@@ -84,7 +86,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("cal");
         let now = "2026-11-02T08:00:00Z".parse::<DateTime<Utc>>().unwrap();
-        let verdict = (json!({"intent": "chat", "model": "jev-1.14.0"}), 0.91);
+        let verdict = (
+            json!({"intent": "chat", "model": "jev-1.14.0", "difficulty": "hard"}),
+            0.91,
+        );
         for text in ["ciao", "e\ndue"] {
             append(
                 &dir,
@@ -105,6 +110,37 @@ mod tests {
         assert_eq!(rows[1]["platform"], "web");
         assert_eq!(rows[1]["tier0"], "social_post");
         assert_eq!(rows[1]["tier"], "hard");
+    }
+
+    /// TC-C038, finding N14: the fast spoken route answers after asking the difficulty question, so its row
+    /// carries JEV's word and not only the lane the server drew from it. A verdict that never answered the
+    /// question keeps `null` there, which is what tells the two apart later.
+    #[test]
+    fn the_difficulty_word_jev_answered_is_kept_with_the_lane() {
+        let now = Utc::now();
+        let row: Value = serde_json::from_str(&line(
+            now,
+            "zeph granite quay",
+            "ios",
+            &(json!({"intent": "chat", "difficulty": "hard"}), 0.95),
+            None,
+            "jev_hard",
+        ))
+        .unwrap();
+        assert_eq!(row["difficulty"], "hard");
+        assert_eq!(row["tier"], "jev_hard");
+
+        let unanswered: Value = serde_json::from_str(&line(
+            now,
+            "zeph solo quay",
+            "ios",
+            &(json!({"intent": "chat"}), 0.95),
+            None,
+            "difficulty_unanswered",
+        ))
+        .unwrap();
+        assert!(unanswered["difficulty"].is_null(), "{unanswered}");
+        assert_eq!(unanswered["tier"], "difficulty_unanswered");
     }
 
     #[test]
