@@ -416,13 +416,14 @@ fn scan(text: &str) -> Scan {
             continue;
         }
         // Whether the line can print this address whole: a host longer than `MAX_HOST` is shortened
-        // (an absurd dotted token from bad OCR), and an address the character class stops inside —
-        // `www.netto.dk/tilbud/mælk-2024` holds no `Æ`, `/x/%C3%A9` stops at the percent — went on
-        // past what it carried. Both are a prefix of what the text said, and the marker says so.
-        // A query or a fragment does not: that text is no part of a name (finding 8), and a port or
-        // the sign of an address at all is not a cut one either.
-        let cut = host.chars().count() > MAX_HOST
-            || matches!(text[all.end()..].chars().next(), Some(c) if !c.is_ascii() || c == '%');
+        // (an absurd dotted token from bad OCR), and an address that stops at a percent went on past
+        // what it carried (`/x/%C3%A9`). Both are a prefix of what the text said, and the marker says
+        // so. What merely *follows* a whole address is the file's text — `github.com🎉`, an
+        // ideographic space — and a name the class stopped inside is marked by the segment loop,
+        // which sees the characters that were left out. A query, a fragment, a port and an ASCII
+        // delimiter end a pointer by its own rule and mark nothing (finding 8).
+        let cut =
+            host.chars().count() > MAX_HOST || text.as_bytes().get(all.end()) == Some(&b'%');
         let host: String = host.chars().take(MAX_HOST).collect();
         if push(&mut found, at, host, path, linked, all.as_str(), cut) {
             hits += 1;
@@ -1372,6 +1373,33 @@ mod tests {
             candidate_sources("arXiv:1706.03762 https://arxiv.org/abs/2405.01234").len(),
             2
         );
+    }
+
+    /// Review 4 F2: an address that came whole out of the file is printed whole. What stands right
+    /// after it is the file's own text — an emoji against a bare host, a space in another script —
+    /// and not a sign that the line ran out of the address. The percent is the exception that earned
+    /// the test: the class stops inside `/x/%C3%A9`, and that address did go on past what it carried.
+    #[test]
+    fn a_whole_address_is_not_printed_as_a_cut_one() {
+        for (text, want) in [
+            (
+                "it's on github.com🎉 go look",
+                "site github.com (mentioned, not a link)",
+            ),
+            ("see https://acme.com/store\u{3000}next", "site acme.com/store"),
+            ("see https://acme.com/store\u{a0}next", "site acme.com/store"),
+            ("see https://acme.com/store\nnext", "site acme.com/store"),
+            (
+                "see https://acme.com/docs/the%20manual",
+                "site acme.com/docs/the… (cut short — a prefix to search)",
+            ),
+        ] {
+            assert_eq!(
+                labels(text).join(", "),
+                want,
+                "what follows the address is not a cut: {text:?}"
+            );
+        }
     }
 
     /// Review 2 finding 13: every field of a candidate is bounded — including `as_shared`,
