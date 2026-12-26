@@ -350,8 +350,9 @@ export function Player(props: { album?: string; scope?: PlayScope }) {
               <TvIcon /> {t("screens.cast")}
             </button>
             <ContextMenu request={cast.menu()} actions={cast.rows(t("screens.offline"), TvIcon)} label={t("screens.choose")} onClose={cast.close} />
-            <Show when={cast.notice()}>{(notice) => <span class="media-muted">{t(notice().key, notice().params)}</span>}</Show>
           </Show>
+          {/* Outside the guard above: a `not_a_screen` press re-reads the list, and the line must outlive the button it answers. */}
+          <Show when={cast.notice()}>{(notice) => <span class="media-muted">{t(notice().key, notice().params)}</span>}</Show>
           <Show when={item()?.kind === "video"}>
             <button type="button" class="media-icon-btn" aria-label={t("media.fullScreen")} title={`${t("media.fullScreen")} (F)`} onClick={enterFull}>
               <FullscreenIcon />

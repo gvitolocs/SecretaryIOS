@@ -121,9 +121,12 @@ const PLAY = {
   duration_ms: FILM.duration_ms, subtitles: [], bitmap_subtitles: 0, expires_at: 0, progress: null, resume_ms: 0,
 };
 
-function servePlayer(answer: { status?: number; body?: unknown } = { body: { ok: true, state: "playing", item: "itm_up" } }, screens: unknown[] = [LIVING]) {
+/** `gone` is what the list reads as from the second read on: a press the gateway answers `not_a_screen` reads it
+ *  again, and the screen it no longer knows is not in what comes back. */
+function servePlayer(answer: { status?: number; body?: unknown } = { body: { ok: true, state: "playing", item: "itm_up" } }, screens: unknown[] = [LIVING], gone: unknown[] = screens) {
+  let reads = 0;
   return stubFetch((call) => {
-    if (call.url === "/v1/screens") return { body: { screens } };
+    if (call.url === "/v1/screens") { reads++; return { body: { screens: reads === 1 ? screens : gone } }; }
     if (call.url.startsWith("/v1/screens/")) return answer;
     if (call.url.endsWith("/play")) return { body: PLAY };
     if (call.url.startsWith("/v1/media/progress")) return { body: { ok: true, entries: [], acks: [] } };
@@ -214,6 +217,18 @@ describe("the player's Play on TV", () => {
     fireEvent.click(await screen.findByRole("button", { name: /Play on TV/ }));
     expect(await screen.findByText("The screen is busy.")).toBeInTheDocument();
     expect(toggle).not.toHaveBeenCalled();
+  });
+
+  // The refresh that drops a screen the gateway no longer knows must not drop the line that answered the press: the
+  // bar keeps saying what the press did after the button it came from is gone.
+  it("answers the press after the press took the screen's row away", async () => {
+    const calls = servePlayer({ status: 404, body: { ok: false, error: "not_a_screen", message: "no such plugin" } }, [LIVING], []);
+    await playingFilm();
+    fireEvent.click(await screen.findByRole("button", { name: /Play on TV/ }));
+    // The list came back without the plugin: the bar has nothing left to press.
+    await waitFor(() => expect(screen.queryByRole("button", { name: /Play on TV/ })).toBeNull());
+    expect(calls.filter((c) => c.url === "/v1/screens")).toHaveLength(2);
+    expect(screen.getByText("The screen did not answer.")).toBeInTheDocument();
   });
 
   // The player's list must not be torn down on every timeupdate: it stays as it is while the film plays, keeps the
