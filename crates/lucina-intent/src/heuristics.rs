@@ -724,21 +724,28 @@ pub fn looks_like_reminder_request(text: &str) -> bool {
         return true;
     }
     if re!(r"\b(?:alle|at)\s+\d{1,2}[:.]\d{2}\b", "i").test(text) {
+        // Bare times are useful for notes to self, but timestamps in reports
+        // must not schedule reminders (including short reports).
+        // D5(i) relative clause ("take the pills that arrive at 18:00"): not built (TC-C044 report 2).
+        let trimmed = text.trim();
+        let starts_with_time = re!(r"^(?:alle|at)\s+\d{1,2}[:.]\d{2}\b", "i").test(trimmed);
+        // A note that opens with the hour it is about is the oldest shape in this branch and names no
+        // entry he has: the move veto is read after it, so "at 16:00 change the battery" keeps its
+        // reminder while "sposta il promemoria alle 10:00" loses it (2026-12-26, TC-C044 review 3
+        // finding 2).
+        if starts_with_time {
+            return true;
+        }
         // A request to move or cancel the reminder at that hour is about the entry he has, and this
         // branch is the path such a message actually takes: "sposta il dentista in calendario alle
         // 9:30" names no add verb, so the arm's guard never saw it (2026-12-26, TC-C044 review 2 N3).
         if names_a_reminder_change(text) {
             return false;
         }
-        // Bare times are useful for notes to self, but timestamps in reports
-        // must not schedule reminders (including short reports).
-        // D5(i) relative clause ("take the pills that arrive at 18:00"): not built (TC-C044 report 2).
-        let trimmed = text.trim();
-        let starts_with_time = re!(r"^(?:alle|at)\s+\d{1,2}[:.]\d{2}\b", "i").test(trimmed);
         // A clock time inside a question ("…shared on iOS at 13:51 today?") is when something happened,
         // not when to act on it (2026-12-25: it made a consult message a reminder). `names_a_reminder`
         // is false here, so this is [`looks_like_question`] read without its first step.
-        return starts_with_time || (passes_the_clock_guards(text) && !text.contains('?'));
+        return passes_the_clock_guards(text) && !text.contains('?');
     }
     re!(
         r"^(?:\d{4}-\d{2}-\d{2}|\d{1,2}\s+[A-Za-z]+\s+\d{4})\s*[—–-]\s*.+",
@@ -1148,6 +1155,32 @@ mod tests {
         assert!(looks_like_reminder_request(
             "rimanda il promemoria alle 10:00, e ricordami alle 20:00 di chiudere la finestra"
         ));
+    }
+
+    /// TC-C044 review 3 finding 2: the move/cancel veto was read above the short-circuit for a note that
+    /// opens with its hour, so `at 16:00 change the battery` — the oldest shape this branch has, and one
+    /// of the review's — lost its reminder because the task happens to name a verb the veto lists. The
+    /// veto is about an entry he has, and a note addressed to the hour ahead names none, so the
+    /// short-circuit is read first and the veto after it.
+    #[test]
+    fn a_note_that_opens_with_the_hour_is_not_a_request_to_move_one() {
+        for t in [
+            "at 16:00 change the battery",
+            "alle 09:00 flyt vaskemaskinen",
+            "at 18:00 remove the cage from the oven",
+        ] {
+            assert!(names_a_reminder_change(t), "{t}");
+            assert!(looks_like_reminder_request(t), "{t}");
+        }
+        // Below the short-circuit the veto keeps reading the hour branch: these name the entry he has.
+        for t in [
+            "sposta il dentista in calendario alle 9:30",
+            "sposta il promemoria alle 10:00",
+            "rimanda il promemoria alle 10:00",
+            "modify the reminder at 10:00 to 11:00",
+        ] {
+            assert!(!looks_like_reminder_request(t), "{t}");
+        }
     }
 
     /// TC-C044 review 2 N4: the review's two tables — its 53 messages and its 77 more — as one table
