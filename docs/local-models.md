@@ -119,8 +119,13 @@ facts tests open it from the tree to check its shape), and it carries
 `"example": true` so that if one somehow lands in the data directory the server reads it as if no
 facts file existed and says this server has no house facts sheet it may read — none installed, or one
 that still marks itself as the example — rather than presenting an
-invented machine as the owner's. `LUCINA_HOUSE_FACTS_DIR` names another directory, but it must be the
-one `LUCINA_DATA_DIR` gives the unit or the server reads no file.
+invented machine as the owner's. `LUCINA_HOUSE_FACTS_DIR` **wins outright**: set, the sheet is that
+directory's `lucina-house.json` and the data directory is not consulted; unset, the sheet is always
+`<data dir>/lucina-house.json`. There is no third choice — no checkout path is ever a default, and the
+tree holds the example and nothing else. One function resolves the directory
+(`lucina_tools::tools::house::facts_dir_from`), the registration and the refresh are both handed the
+same `cfg.data_dir` and resolve through it, so the sheet the agent reads is the file the refresh wrote
+(N8) rather than one of two locations that only agree while nobody sets anything.
 `crates/lucina-server/src/facts.rs` reads the file and `refresh` rewrites only a gateway's `models`
 and its `refreshed_at`, inside the file's own text; `house_facts` renders the sheet and says how old
 each list is. The `## Boundaries` block leads every output, the warnings come next and the facts after
@@ -129,10 +134,14 @@ from the end can remove the owner's rules or the line that says the file is wron
 into the file's `boundaries` is read as "not mine to decide", never as a switch.
 This section and `crates/lucina-server/src/device.rs` (`MACHINES`) are its two documented consumers,
 and `cargo test -p lucina-server --lib facts` keeps the example a shape and the refresh honest.
-`the_installed_sheet_agrees_with_the_owner_machines` is the drift check between them: it reads the
-installed sheet and fails if a machine named in `MACHINES` is missing from it, and because the sheet is
-host config the operator runs it on `nezopt` (`cargo test -p lucina-server --lib facts -- installed_sheet`),
-beside the 2-minute health timer — where no sheet is installed it prints a skip and passes.
+`the_installed_sheet_agrees_with_the_owner_machines` is the drift check between them: it asks the one
+resolver (`facts_dir`, with `LUCINA_DATA_DIR` as its data directory) where the sheet is rather than
+reading a setting of its own, then fails if a machine named in `MACHINES` is missing from the installed
+sheet. Because the sheet is host config the operator runs it on `nezopt`
+(`cargo test -p lucina-server --lib facts -- installed_sheet`), beside the 2-minute health timer —
+where no directory is named, or nothing is installed in it, it prints a skip and passes. An exported
+`LUCINA_HOUSE_FACTS_DIR` therefore makes it check exactly the file the server reads, and no test of this
+module writes where the owner keeps his sheet (N8).
 
 ## 4 · `~/bin/llama-server-qwen-proxy.py` — the gateway
 

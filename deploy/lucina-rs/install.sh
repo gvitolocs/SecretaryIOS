@@ -43,8 +43,10 @@ mv -f "$CATALOG.new" "$CATALOG"
 # not the whole job: House::load also recognises the example's own machine ids and its invented card and
 # says in the sheet that it still carries the example's values, so a copy whose hardware was never
 # changed cannot answer a feasibility question either (N5). facts_dir resolves the
-# directory as LUCINA_HOUSE_FACTS_DIR else LUCINA_DATA_DIR — so the data dir this script and the unit use
-# (lucina.env's LUCINA_DATA_DIR) must be where the owner keeps the sheet, or the server will not find it.
+# directory once, for the tool that reads and the refresh that writes alike: LUCINA_HOUSE_FACTS_DIR
+# wins outright, and with it unset the sheet is always <LUCINA_DATA_DIR>/lucina-house.json — so the
+# data dir this script and the unit use (lucina.env's LUCINA_DATA_DIR) is where the owner keeps the
+# sheet unless he names another directory, and no checkout path is ever consulted (N8).
 
 install -m 0644 "$REPO/deploy/lucina-rs.service" "$REPO/deploy/lucina-rs-health.service" "$REPO/deploy/lucina-rs-health.timer" "$UNITS/"
 # The watchdog and the maintenance marker are part of this deploy too: nezopt runs the copies in

@@ -16,7 +16,7 @@
 //! person, no address the owner has not put there himself.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
@@ -774,7 +774,10 @@ fn bound(s: String) -> String {
         return s;
     }
     let note = "\n… the rest of this sheet was trimmed to fit; the rules above always stand.\n";
-    let head: String = s.chars().take(MAX_SHEET_CHARS - note.chars().count()).collect();
+    let head: String = s
+        .chars()
+        .take(MAX_SHEET_CHARS - note.chars().count())
+        .collect();
     head + note
 }
 
@@ -897,8 +900,46 @@ fn render_boundaries() -> String {
 /// `OWNER_ONLY_TOOLS` and `NO_MCP_TOOLS`: the sheet is the owner's own house, so no
 /// MCP caller of Lucina's is offered it.
 pub struct HouseFactsTool {
-    /// Directory holding [`FACTS_FILE`].
-    pub dir: std::path::PathBuf,
+    /// The resolved directory holding [`FACTS_FILE`] — private, because a half-resolved
+    /// data directory in this field is exactly the bug (N8). Build one with
+    /// [`HouseFactsTool::for_data_dir`].
+    dir: std::path::PathBuf,
+}
+
+/// Where the sheet is: `LUCINA_HOUSE_FACTS_DIR` when the getter names a non-empty directory, else
+/// the data directory the caller holds (F1). This is the one answer in the tree, and the server's
+/// facts module delegates to it, so the tool that reads and the refresh that writes cannot be
+/// pointed at different directories (N6, N8). Like every other lookup it is taken as a getter: the
+/// binary passes the environment, a test passes what it means.
+pub fn facts_dir_from(get: impl Fn(&str) -> Option<String>, data_dir: &Path) -> PathBuf {
+    match get("LUCINA_HOUSE_FACTS_DIR").map(|v| v.trim().to_owned()) {
+        Some(v) if !v.is_empty() => PathBuf::from(v),
+        _ => data_dir.to_path_buf(),
+    }
+}
+
+impl HouseFactsTool {
+    /// The tool for a server's data directory. The override is applied here, once, at the
+    /// constructor: a caller cannot hand this struct a directory it decided for itself (N8).
+    pub fn for_data_dir(data_dir: impl AsRef<Path>) -> Self {
+        Self::for_data_dir_from(|k| std::env::var(k).ok(), data_dir)
+    }
+
+    /// [`Self::for_data_dir`] with the environment handed in as a getter, so a test reads the
+    /// directory it means whatever the shell exports (N1).
+    pub fn for_data_dir_from(
+        get: impl Fn(&str) -> Option<String>,
+        data_dir: impl AsRef<Path>,
+    ) -> Self {
+        Self {
+            dir: facts_dir_from(get, data_dir.as_ref()),
+        }
+    }
+
+    /// The directory this tool reads — resolved, never waiting to be.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
 }
 
 #[async_trait::async_trait]
@@ -1055,11 +1096,9 @@ mod tests {
             "nothing_public_without_owner",
         ] {
             assert!(
-                house
-                    .problems
-                    .iter()
-                    .any(|p| p.contains(name) && p.contains("fixed in code")
-                        && p.contains("the sheet ignores it")),
+                house.problems.iter().any(|p| p.contains(name)
+                    && p.contains("fixed in code")
+                    && p.contains("the sheet ignores it")),
                 "no problem line for boundaries.{name}: {:?}",
                 house.problems
             );
@@ -1080,12 +1119,10 @@ mod tests {
     #[tokio::test]
     async fn a_missing_file_is_not_a_broken_file_is_not_an_empty_sheet() {
         let empty = tempfile::tempdir().unwrap();
-        let out = HouseFactsTool {
-            dir: empty.path().to_path_buf(),
-        }
-        .call(json!({}), &ctx())
-        .await
-        .unwrap();
+        let out = HouseFactsTool::for_data_dir_from(|_| None, empty.path())
+            .call(json!({}), &ctx())
+            .await
+            .unwrap();
         let missing = out["markdown"].as_str().unwrap().to_owned();
         assert!(
             missing.contains("no house facts sheet it may read"),
@@ -1119,7 +1156,10 @@ mod tests {
         let house = House::load(seeded.path());
         assert_eq!(house.state, LoadState::Missing, "{:?}", house.state);
         let seeded_md = house.render_markdown();
-        assert_eq!(seeded_md, missing, "an example file does not read as no file");
+        assert_eq!(
+            seeded_md, missing,
+            "an example file does not read as no file"
+        );
         assert!(!seeded_md.contains("server-a"), "{seeded_md}");
         assert!(!seeded_md.contains("ACME"), "{seeded_md}");
 
@@ -1137,9 +1177,11 @@ mod tests {
         let house = House::load(copied.path());
         assert_eq!(house.state, LoadState::Loaded, "{:?}", house.problems);
         assert!(
-            house.problems.iter().any(|p| p
-                .contains("still carries the example's values")
-                && p.contains("no feasibility answer stands on them")),
+            house
+                .problems
+                .iter()
+                .any(|p| p.contains("still carries the example's values")
+                    && p.contains("no feasibility answer stands on them")),
             "{:?}",
             house.problems
         );
@@ -1156,12 +1198,10 @@ mod tests {
 
         let broken = tempfile::tempdir().unwrap();
         std::fs::write(broken.path().join(FACTS_FILE), "{\"machines\": [{\"id\"").unwrap();
-        let out = HouseFactsTool {
-            dir: broken.path().to_path_buf(),
-        }
-        .call(json!({}), &ctx())
-        .await
-        .unwrap();
+        let out = HouseFactsTool::for_data_dir_from(|_| None, broken.path())
+            .call(json!({}), &ctx())
+            .await
+            .unwrap();
         let malformed = out["markdown"].as_str().unwrap().to_owned();
         assert!(
             malformed.contains("does not read as house facts"),
@@ -1334,15 +1374,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut doc = fixture();
         // twelve gateways × the most models the sheet names, far past the bound.
-        doc["gateways"] = json!((0..12).map(|g| json!({
-            "id": format!("gw-{g}"),
-            "base_url": "http://127.0.0.1:11436",
-            "refreshed_at": "2026-01-01T00:00:00Z",
-            "models": (0..SHOWN_MODELS).map(|i| json!({
-                "id": format!("gw-{g}-model-{i}-with-a-longish-name"),
-                "size_gib": 17.2, "context_window": 73728, "storage_tier": "hot"
-            })).collect::<Vec<_>>()
-        })).collect::<Vec<_>>());
+        doc["gateways"] = json!((0..12)
+            .map(|g| json!({
+                "id": format!("gw-{g}"),
+                "base_url": "http://127.0.0.1:11436",
+                "refreshed_at": "2026-01-01T00:00:00Z",
+                "models": (0..SHOWN_MODELS).map(|i| json!({
+                    "id": format!("gw-{g}-model-{i}-with-a-longish-name"),
+                    "size_gib": 17.2, "context_window": 73728, "storage_tier": "hot"
+                })).collect::<Vec<_>>()
+            }))
+            .collect::<Vec<_>>());
         // N6: the reviewer's sheet — one that overflows *and* carries mistakes.
         doc["machine"] = json!([{ "id": "laptop-x" }]);
         doc["machines"][0]["ram_gib"] = json!("32");
@@ -1384,7 +1426,10 @@ mod tests {
         assert!(raw.starts_with("# House facts\n\n## Boundaries"), "{raw}");
         // N6: the cut cost machine detail — the last gateway's last model is gone — while both
         // diagnoses survive, ahead of the bulk they belong to.
-        assert!(!raw.contains("gw-11-model-19"), "the tail was not cut:\n{raw}");
+        assert!(
+            !raw.contains("gw-11-model-19"),
+            "the tail was not cut:\n{raw}"
+        );
         assert!(
             raw.contains("`machine` is not a section this sheet reads"),
             "a trim removed a warning:\n{raw}"
@@ -1411,6 +1456,41 @@ mod tests {
         assert!(!md.contains("## Limits"), "{md}");
     }
 
+    /// N8: the directory is resolved where the tool is built, from the same function the server's
+    /// refresh goes through. A caller cannot hand it an unresolved data directory: the field is
+    /// private and the constructors are the only way in.
+    #[test]
+    fn the_tool_is_built_on_the_directory_the_setting_names() {
+        let data = tempfile::tempdir().unwrap();
+        let named = data.path().join("named-by-the-setting");
+        std::fs::create_dir_all(&named).unwrap();
+        written(&named, &fixture());
+        let tool =
+            HouseFactsTool::for_data_dir_from(|_| Some(named.display().to_string()), data.path());
+        assert_eq!(
+            tool.dir(),
+            named.as_path(),
+            "the setting did not reach the tool"
+        );
+        let house = House::load(tool.dir());
+        assert_eq!(house.state, LoadState::Loaded, "{:?}", house.problems);
+        assert!(
+            house.machines.iter().any(|m| m.id == "kestrel"),
+            "the tool's own directory holds no sheet: {:?}",
+            house.machines
+        );
+        // with nothing set, the tool reads the data directory it was handed and nothing else
+        let plain = HouseFactsTool::for_data_dir_from(|_| None, data.path());
+        assert_eq!(plain.dir(), data.path());
+        // and the tool's directory is exactly what the one resolution gives, set or unset (N8)
+        assert_eq!(
+            HouseFactsTool::for_data_dir_from(|_| Some(named.display().to_string()), data.path())
+                .dir(),
+            facts_dir_from(|_| Some(named.display().to_string()), data.path()).as_path()
+        );
+        assert_eq!(plain.dir(), facts_dir_from(|_| None, data.path()).as_path());
+    }
+
     /// F6: the sheet is the owner's own house, so no MCP caller is offered it.
     #[test]
     fn house_facts_is_the_owner_only_sheet() {
@@ -1419,9 +1499,10 @@ mod tests {
         assert!(crate::trusted_mcp_owner_only().contains(&"house_facts"));
         // and the exclusion is applied like any other, on a registry that has it
         let mut r = Registry::builtin(&ToolSelection::All);
-        r.register(Arc::new(HouseFactsTool {
-            dir: std::path::PathBuf::from("/nowhere"),
-        }))
+        r.register(Arc::new(HouseFactsTool::for_data_dir_from(
+            |_| None,
+            Path::new("/nowhere"),
+        )))
         .expect("house_facts registers");
         assert!(r.get("house_facts").is_some());
         assert!(r.without(crate::NO_MCP_TOOLS).get("house_facts").is_none());
@@ -1466,22 +1547,21 @@ mod tests {
         written(dir.path(), &doc);
         let house = House::load(dir.path());
         assert_eq!(
-            house.boundaries.credentials,
-            None,
+            house.boundaries.credentials, None,
             "a false credential boundary survived as a switch"
         );
         assert_eq!(
-            house.boundaries.public_post,
-            None,
+            house.boundaries.public_post, None,
             "a false public-post boundary survived as a switch"
         );
         for name in ["credentials", "public_post"] {
             assert!(
-                house.problems.iter().any(
-                    |p| p.contains(&format!("boundaries.{name}"))
+                house
+                    .problems
+                    .iter()
+                    .any(|p| p.contains(&format!("boundaries.{name}"))
                         && p.contains("fixed in code")
-                        && p.contains("the sheet ignores it")
-                ),
+                        && p.contains("the sheet ignores it")),
                 "no problem line for boundaries.{name}: {:?}",
                 house.problems
             );

@@ -2,12 +2,16 @@
 //!
 //! The file the server reads is `lucina-house.json` **in the server's data
 //! directory** — host config, so it is not tree content and no checkout path is
-//! ever a default of the shipped binary. [`facts_dir`] is the lookup
-//! (`LUCINA_HOUSE_FACTS_DIR`, else `cfg.data_dir`) and [`facts_file`] the one path both
-//! [`load`] and [`refresh`] resolve through (N6). The environment is read at that boundary
-//! only: [`load_from`] and [`refresh_from`] take the lookup as a getter, so a test that hands
-//! them `|_| None` reads and writes its own tempdir whatever the shell exports (N1). The
-//! installer seeds nothing:
+//! ever a default of the shipped binary. [`facts_dir`] is the **one** lookup, asked with
+//! `cfg.data_dir`: `LUCINA_HOUSE_FACTS_DIR` names another directory and wins over the data
+//! directory, else the data directory is where the sheet lives. [`facts_file`] is that
+//! directory joined with the one file name (N6). Nothing else in the server or the tool
+//! resolves a location, and the refresh is handed the same `cfg.data_dir` the tool and the
+//! HTTP handlers get, so a written sheet is read back from the directory it was written to
+//! and the two can no longer name different files (N8). The environment is read at that
+//! boundary only: [`load_from`] and [`refresh_from`] take the lookup as a getter, so a test
+//! that hands them `|_| None` reads and writes its own tempdir whatever the shell exports
+//! (N1). The installer seeds nothing:
 //! `deploy/facts/lucina-house.example.json` (the shape with invented values) stays in the
 //! tree as documentation only, and a file that marks itself `"example"` where it lands is
 //! read exactly like no file (N1). §3-e.
@@ -50,16 +54,15 @@ const MODEL_ID_MAX: usize = 128;
 /// Where the sheet is: `LUCINA_HOUSE_FACTS_DIR` when it is set, else the server's
 /// data directory (F1). The file is `<dir>/lucina-house.json`, the way the shopping
 /// catalog is a file in the data directory — host config, written by the owner, not
-/// copied here by the installer (N1).
+/// copied here by the installer (N1). The decision itself lives in the tool crate
+/// ([`lucina_tools::tools::house::facts_dir_from`]), which the `house_facts` tool builds itself
+/// from: one function, so the reader and the writer cannot be pointed apart (N6, N8).
 pub fn facts_dir(data_dir: &Path) -> PathBuf {
     facts_dir_from(|k| std::env::var(k).ok(), data_dir)
 }
 
 fn facts_dir_from(get: impl Fn(&str) -> Option<String>, data_dir: &Path) -> PathBuf {
-    match get("LUCINA_HOUSE_FACTS_DIR").map(|v| v.trim().to_owned()) {
-        Some(v) if !v.is_empty() => PathBuf::from(v),
-        _ => data_dir.to_path_buf(),
-    }
+    lucina_tools::tools::house::facts_dir_from(get, data_dir)
 }
 
 /// The sheet's full path: [`facts_dir`] for the directory and [`FACTS_FILE`] for the
@@ -114,12 +117,15 @@ fn refresh_gate() -> &'static tokio::sync::Mutex<()> {
 
 /// Refresh every gateway's model list in the file, in place and atomically.
 ///
+/// The `data_dir` is the server's own `cfg.data_dir`, the same value the `house_facts` tool is
+/// built from: [`facts_file_from`] applies `LUCINA_HOUSE_FACTS_DIR` inside this function, so the
+/// caller cannot name a directory the reader will not use (N8).
+///
 /// For each `gateways[]` entry with a loopback `base_url`, GET `{base_url}/v1/models`
 /// and replace that entry's `models`, stamping `refreshed_at`. Nothing else in the
 /// file is modified, and nothing else in it moves ([`gateway_slots`]). A gateway that
 /// cannot be reached, that answers with something that is not a model list, or that
 /// sits behind a redirect keeps its previous list: the old fact is kept, not deleted.
-/// The file is only rewritten when at least one gateway came back, so a refresh that
 /// The file is only rewritten when at least one gateway came back, so a refresh that
 /// failed entirely leaves the owner's bytes and permissions alone. A file that marks itself
 /// `"example": true` is not this house's sheet at all: it answers with an empty report and no
@@ -644,7 +650,7 @@ fn items(b: &[u8], open: usize) -> Option<(Vec<(usize, usize)>, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lucina_tools::tools::house::{Boundaries, LoadState, BOUNDARY_RULES};
+    use lucina_tools::tools::house::{Boundaries, HouseFactsTool, LoadState, BOUNDARY_RULES};
     use std::os::unix::fs::PermissionsExt;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -695,7 +701,10 @@ mod tests {
             "11000",
             "nezopt-offload",
         ] {
-            assert!(!text.contains(real), "the example names {real} of this house");
+            assert!(
+                !text.contains(real),
+                "the example names {real} of this house"
+            );
         }
 
         // N1: the example marks itself, and a copy of it in the data directory is read
@@ -718,7 +727,10 @@ mod tests {
         assert!(md.contains("no house facts sheet it may read"), "{md}");
         // N4: and the sentence says his file may be the reason, not only an empty disk.
         assert!(md.contains("marks itself as the example"), "{md}");
-        assert!(!md.contains("server-a"), "an invented machine reached her:\n{md}");
+        assert!(
+            !md.contains("server-a"),
+            "an invented machine reached her:\n{md}"
+        );
         assert!(!md.contains("ACME"), "{md}");
         assert!(!md.contains("Widget GPU"), "{md}");
 
@@ -763,9 +775,11 @@ mod tests {
         // N5: the copy is Loaded — it no longer marks itself — and it says in the sheet that what
         // it names are the example's values, so an unfinished copy cannot reach her as his house.
         assert!(
-            house.problems.iter().any(|p| p
-                .contains("still carries the example's values")
-                && p.contains("no feasibility answer stands on them")),
+            house
+                .problems
+                .iter()
+                .any(|p| p.contains("still carries the example's values")
+                    && p.contains("no feasibility answer stands on them")),
             "{:?}",
             house.problems
         );
@@ -849,9 +863,10 @@ mod tests {
         let srv = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/v1/models"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(
-                serde_json::json!({"data": [{"id": "from-the-getter"}]}),
-            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"data": [{"id": "from-the-getter"}]})),
+            )
             .mount(&srv)
             .await;
 
@@ -887,6 +902,215 @@ mod tests {
             !data.join(FACTS_FILE).exists(),
             "the core read or wrote the directory it was handed instead of the one its getter names"
         );
+    }
+
+    /// N8: the tool and the refresh are handed the same data directory and reach the same file. The
+    /// registration cannot pass a directory it resolved for itself any more — `HouseFactsTool`'s field
+    /// is private, and the constructor that resolves is the only way in — so a later hunk that
+    /// dropped the resolution is a compile error here rather than a silent second location.
+    #[tokio::test]
+    async fn the_tool_and_the_refresh_reach_one_directory() {
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"data": [{"id": "where-the-tool-reads"}]})),
+            )
+            .mount(&srv)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data-dir");
+        let named = tmp.path().join("override-dir");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::create_dir(&named).unwrap();
+        std::fs::write(
+            named.join(FACTS_FILE),
+            serde_json::to_vec(&serde_json::json!({
+                "gateways": [{"id": "qwen", "base_url": srv.uri(), "models": [{"id": "seed"}]}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let over = named.display().to_string();
+
+        let tool = HouseFactsTool::for_data_dir_from(|_| Some(over.clone()), &data);
+        assert_eq!(
+            tool.dir(),
+            named.as_path(),
+            "the tool was left on the data directory"
+        );
+        let report = refresh_from(|_| Some(over.clone()), &data, TOTAL_BUDGET)
+            .await
+            .unwrap();
+        assert_eq!(report.updated, vec!["qwen".to_owned()], "{report:?}");
+        // the sheet the tool reads is the file the refresh wrote
+        let house = House::load(tool.dir());
+        assert!(
+            house.gateways[0]
+                .models
+                .iter()
+                .any(|m| m.get("id").and_then(Value::as_str) == Some("where-the-tool-reads")),
+            "the tool's sheet is not the one the refresh wrote: {:?}",
+            house.gateways
+        );
+        assert!(
+            !data.join(FACTS_FILE).exists(),
+            "the halves used two directories"
+        );
+    }
+
+    /// The tests that move the process environment take this lock: `std::env` is one thing per
+    /// process, so a test that clears `LUCINA_HOUSE_FACTS_DIR` while another builds a registration
+    /// would make that one read a directory it never asked for.
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// [`env_lock`] held, the setting unset, and the variable put back when the guard is dropped —
+    /// including when an assertion fails and unwinds, so one red test cannot leave the rest of the
+    /// suite reading a cleared environment.
+    struct NoSetting {
+        had: Option<String>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for NoSetting {
+        fn drop(&mut self) {
+            match &self.had {
+                Some(v) => unsafe { std::env::set_var("LUCINA_HOUSE_FACTS_DIR", v) },
+                None => unsafe { std::env::remove_var("LUCINA_HOUSE_FACTS_DIR") },
+            }
+        }
+    }
+
+    fn without_the_setting() -> NoSetting {
+        let _lock = env_lock();
+        let had = std::env::var("LUCINA_HOUSE_FACTS_DIR").ok();
+        // SAFETY: every test that reads or moves this variable holds `env_lock` while it does.
+        unsafe { std::env::remove_var("LUCINA_HOUSE_FACTS_DIR") };
+        NoSetting { had, _lock }
+    }
+
+    /// N8: an installation that sets nothing. The tool the registration builds and the refresh are
+    /// handed the same `cfg.data_dir`, and with no `LUCINA_HOUSE_FACTS_DIR` in the process both
+    /// reach `<data dir>/lucina-house.json`: the sheet the agent reads is the file the refresh
+    /// wrote, and no checkout path is anywhere in between. The variable is cleared for the duration,
+    /// so this says the same thing on a host whose shell exports it — the case a getter-only test
+    /// cannot see, which is what let the two halves apart here before.
+    #[tokio::test]
+    async fn an_installation_with_no_setting_reads_and_writes_the_data_directory() {
+        let _setting = without_the_setting();
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"data": [{"id": "the-live-list"}]})),
+            )
+            .mount(&srv)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(FACTS_FILE),
+            serde_json::to_vec(&json!({
+                "gateways": [{"id": "qwen", "base_url": srv.uri(), "models": [{"id": "seed"}]}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // The tool exactly as `AppState::build` builds it, from the server's data directory.
+        let tool = HouseFactsTool::for_data_dir(dir.path());
+        assert_eq!(
+            tool.dir(),
+            dir.path(),
+            "with nothing set the tool was moved off the data directory"
+        );
+        let report = refresh(dir.path()).await.unwrap();
+        assert_eq!(report.updated, vec!["qwen".to_owned()], "{report:?}");
+
+        let house = House::load(tool.dir());
+        assert!(
+            house.gateways[0]
+                .models
+                .iter()
+                .any(|m| m.get("id").and_then(Value::as_str) == Some("the-live-list")),
+            "the agent reads another file than the one the refresh wrote: {:?}",
+            house.gateways
+        );
+        let extra: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n != FACTS_FILE)
+            .collect();
+        assert!(
+            extra.is_empty(),
+            "the refresh left more than the sheet behind: {extra:?}"
+        );
+    }
+
+    /// N8: no facts test writes where the owner keeps his sheet. Every write of this module goes to
+    /// a `tempfile` directory, and this checks the two places it must never touch — the tree's
+    /// example and whatever the environment names on this machine — are byte-identical and unmoved
+    /// after a refresh has run. A later hunk that hands a refresh a path from the environment, or
+    /// restores a checkout fallback, fails here rather than rewriting the owner's file.
+    #[tokio::test]
+    async fn no_test_writes_where_the_owner_keeps_the_sheet() {
+        let _setting = without_the_setting();
+        // What the environment names, exactly as the server resolves it on this host. Empty where
+        // nothing is set, which is what an automated run sees.
+        let data = PathBuf::from(std::env::var("LUCINA_DATA_DIR").unwrap_or_default());
+        let owner = facts_dir(&data).join(FACTS_FILE);
+        let before = std::fs::read(&owner).ok();
+        let tree = tree_facts().join(FACTS_FILE);
+        let example = tree_facts().join("lucina-house.example.json");
+        let example_before = std::fs::read(&example).unwrap();
+
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"data": [{"id": "a-write"}]})),
+            )
+            .mount(&srv)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(FACTS_FILE),
+            serde_json::to_vec(&json!({
+                "gateways": [{"id": "qwen", "base_url": srv.uri(), "models": [{"id": "seed"}]}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let report = refresh(dir.path()).await.unwrap();
+        assert_eq!(report.updated, vec!["qwen".to_owned()], "{report:?}");
+        assert!(
+            std::fs::read_to_string(dir.path().join(FACTS_FILE))
+                .unwrap()
+                .contains("a-write"),
+            "the refresh of a tempdir wrote somewhere else: {report:?}"
+        );
+
+        assert!(!tree.exists(), "{FACTS_FILE} is not repo content: {tree:?}");
+        assert_eq!(
+            std::fs::read(&example).unwrap(),
+            example_before,
+            "a facts test moved the tree's example"
+        );
+        if let Some(before) = before {
+            assert_eq!(
+                std::fs::read(&owner).unwrap_or_default(),
+                before,
+                "a facts test wrote the sheet of this machine ({})",
+                owner.display()
+            );
+        }
     }
 
     /// §3-e (iv) + F7: a wiremock gateway proves the refresh rewrites only the models
@@ -925,7 +1149,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(FACTS_FILE), &raw).unwrap();
 
-        let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET).await.unwrap();
+        let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET)
+            .await
+            .unwrap();
         assert_eq!(report.updated, vec!["qwen".to_owned()], "{report:?}");
         assert!(report.failed.is_empty(), "{report:?}");
         assert!(report.notes.is_empty(), "{report:?}");
@@ -1011,7 +1237,9 @@ mod tests {
         .unwrap();
         std::fs::write(dir.path().join(FACTS_FILE), &raw).unwrap();
 
-        let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET).await.unwrap();
+        let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET)
+            .await
+            .unwrap();
         assert!(report.updated.is_empty(), "{report:?}");
         assert_eq!(report.failed.len(), 1, "{report:?}");
         assert!(report.failed[0].contains("HTTP 500"), "{:?}", report.failed);
@@ -1038,7 +1266,9 @@ mod tests {
         .unwrap();
         std::fs::write(dir.path().join(FACTS_FILE), &raw).unwrap();
 
-        let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET).await.unwrap();
+        let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET)
+            .await
+            .unwrap();
         assert!(report.updated.is_empty(), "{report:?}");
         assert_eq!(report.failed.len(), 7, "{:?}", report.failed);
         for why in &report.failed {
@@ -1078,7 +1308,9 @@ mod tests {
         .unwrap();
         std::fs::write(dir.path().join(FACTS_FILE), &raw).unwrap();
 
-        let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET).await.unwrap();
+        let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET)
+            .await
+            .unwrap();
         assert!(report.updated.is_empty(), "{report:?}");
         assert!(
             report.failed[0].contains("redirected"),
@@ -1114,7 +1346,9 @@ mod tests {
         .unwrap();
         std::fs::write(dir.path().join(FACTS_FILE), &raw).unwrap();
 
-        let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET).await.unwrap();
+        let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET)
+            .await
+            .unwrap();
         assert!(report.updated.is_empty(), "{report:?}");
         assert!(report.failed[0].contains("KiB"), "{:?}", report.failed);
         assert_eq!(std::fs::read(dir.path().join(FACTS_FILE)).unwrap(), raw);
@@ -1144,7 +1378,9 @@ mod tests {
         .unwrap();
         std::fs::write(dir.path().join(FACTS_FILE), &raw).unwrap();
 
-        let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET).await.unwrap();
+        let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET)
+            .await
+            .unwrap();
         assert!(report.updated.is_empty(), "{report:?}");
         assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
         assert!(
@@ -1185,7 +1421,9 @@ mod tests {
         .unwrap();
         std::fs::write(dir.path().join(FACTS_FILE), &raw).unwrap();
 
-        let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET).await.unwrap();
+        let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET)
+            .await
+            .unwrap();
         assert_eq!(report.updated, vec!["qwen".to_owned()], "{report:?}");
         let after = std::fs::read_to_string(dir.path().join(FACTS_FILE)).unwrap();
         for forbidden in [
@@ -1209,7 +1447,11 @@ mod tests {
         // N3: the bare entry is stored as the id and nothing else — no prose channel at
         // all, so `model_line` can only ever print the id plus bounded numbers.
         let keys: Vec<&String> = m.as_object().unwrap().keys().collect();
-        assert_eq!(keys, vec!["id"], "only the model id survives a bare entry: {keys:?}");
+        assert_eq!(
+            keys,
+            vec!["id"],
+            "only the model id survives a bare entry: {keys:?}"
+        );
         // The URL-shaped id (N3's "cleaned") is dropped, so the sheet never shows it.
         let md = house.render_markdown();
         assert!(md.contains("good:model"), "{md}");
@@ -1250,7 +1492,9 @@ mod tests {
         )
         .unwrap();
 
-        refresh_from(|_| None, dir.path(), TOTAL_BUDGET).await.unwrap();
+        refresh_from(|_| None, dir.path(), TOTAL_BUDGET)
+            .await
+            .unwrap();
         let house = load_from(|_| None, dir.path());
         assert!(house.problems.is_empty(), "{:?}", house.problems);
         let md = house.render_markdown();
@@ -1267,7 +1511,16 @@ mod tests {
             .keys()
             .cloned()
             .collect();
-        for forbidden in ["storage_tier", "aliases", "created", "label", "owned_by", "input", "output", "object"] {
+        for forbidden in [
+            "storage_tier",
+            "aliases",
+            "created",
+            "label",
+            "owned_by",
+            "input",
+            "output",
+            "object",
+        ] {
             assert!(
                 !keys.iter().any(|k| k == forbidden),
                 "gateway prose kept: {forbidden} in {keys:?}"
@@ -1297,7 +1550,9 @@ mod tests {
     #[tokio::test]
     async fn refresh_tells_no_file_from_a_broken_one() {
         let gone = tempfile::tempdir().unwrap();
-        let err = refresh_from(|_| None, gone.path(), TOTAL_BUDGET).await.unwrap_err();
+        let err = refresh_from(|_| None, gone.path(), TOTAL_BUDGET)
+            .await
+            .unwrap_err();
         assert!(
             err.contains(&format!("no {FACTS_FILE} to refresh")),
             "{err}"
@@ -1305,7 +1560,9 @@ mod tests {
 
         let broken = tempfile::tempdir().unwrap();
         std::fs::write(broken.path().join(FACTS_FILE), "{\"gateways\": [").unwrap();
-        let err2 = refresh_from(|_| None, broken.path(), TOTAL_BUDGET).await.unwrap_err();
+        let err2 = refresh_from(|_| None, broken.path(), TOTAL_BUDGET)
+            .await
+            .unwrap_err();
         assert!(err2.contains("is not house facts"), "{err2}");
         assert!(err2.contains("not valid JSON"), "{err2}");
         assert_ne!(err, err2, "a missing file and a broken one read the same");
@@ -1326,9 +1583,14 @@ mod tests {
         .unwrap();
         std::fs::write(dir.path().join(FACTS_FILE), &raw).unwrap();
 
-        let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET).await.unwrap();
+        let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET)
+            .await
+            .unwrap();
         assert!(report.updated.is_empty(), "{report:?}");
-        assert!(report.failed.is_empty(), "a gateway-less sheet was called a failure: {report:?}");
+        assert!(
+            report.failed.is_empty(),
+            "a gateway-less sheet was called a failure: {report:?}"
+        );
         assert!(report.notes.is_empty(), "{report:?}");
         // Nothing to write: the owner's bytes stand, so the file is unchanged.
         assert_eq!(std::fs::read(dir.path().join(FACTS_FILE)).unwrap(), raw);
@@ -1342,9 +1604,10 @@ mod tests {
         let srv = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/v1/models"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(
-                serde_json::json!({"data": [{"id": "a-real-model"}]}),
-            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"data": [{"id": "a-real-model"}]})),
+            )
             .mount(&srv)
             .await;
 
@@ -1399,7 +1662,9 @@ mod tests {
             .unwrap();
             std::fs::write(dir.path().join(FACTS_FILE), &raw).unwrap();
 
-            let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET).await.unwrap();
+            let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET)
+                .await
+                .unwrap();
             assert!(report.updated.is_empty(), "{name}: {report:?}");
             assert_eq!(report.failed.len(), 1, "{name}: {report:?}");
             assert_eq!(
@@ -1480,14 +1745,20 @@ mod tests {
         .unwrap();
 
         let held = refresh_gate().lock().await;
-        let ran = tokio::time::timeout(Duration::from_millis(150), refresh_from(|_| None, dir.path(), TOTAL_BUDGET)).await;
+        let ran = tokio::time::timeout(
+            Duration::from_millis(150),
+            refresh_from(|_| None, dir.path(), TOTAL_BUDGET),
+        )
+        .await;
         assert!(
             ran.is_err(),
             "a refresh ran beside the one holding the gate"
         );
         drop(held);
 
-        let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET).await.unwrap();
+        let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET)
+            .await
+            .unwrap();
         assert_eq!(report.updated, vec!["qwen".to_owned()], "{report:?}");
         assert!(std::fs::read_to_string(dir.path().join(FACTS_FILE))
             .unwrap()
@@ -1532,7 +1803,11 @@ mod tests {
         )
         .unwrap();
         doc.as_object_mut().unwrap().remove("example");
-        std::fs::write(dir.path().join(FACTS_FILE), serde_json::to_vec(&doc).unwrap()).unwrap();
+        std::fs::write(
+            dir.path().join(FACTS_FILE),
+            serde_json::to_vec(&doc).unwrap(),
+        )
+        .unwrap();
 
         let house = load_from(|_| None, dir.path());
         assert_eq!(house.state, LoadState::Loaded, "{:?}", house.problems);
@@ -1554,6 +1829,10 @@ mod tests {
     /// no invented machine is ever shown to her as this house's.
     #[tokio::test]
     async fn a_registration_reads_the_data_directory() {
+        // N8: the registration is the boundary that reads the environment, so this test clears the
+        // setting rather than skipping when a shell exports it: the tempdir is the data directory,
+        // the sheet is the one inside it, and nothing here writes what the host keeps.
+        let _setting = without_the_setting();
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = crate::config::Config::for_data_dir(dir.path());
         cfg.tools = lucina_tools::ToolSelection::All;
@@ -1567,16 +1846,6 @@ mod tests {
             "test",
         );
         let tool = st.registry.get("house_facts").unwrap().clone();
-        // N1: the registration is the boundary that reads the environment, so this one test
-        // follows the setting instead of the tempdir. Where the shell points the sheet
-        // elsewhere the tool would answer from the host's own file: say so, and write nothing
-        // there (the sheets below are written into the tempdir either way).
-        if facts_dir(dir.path()) != dir.path() {
-            eprintln!(
-                "skipped: LUCINA_HOUSE_FACTS_DIR points the sheet outside this test's directory"
-            );
-            return;
-        }
         let sheet = || {
             let (tool, ctx) = (tool.clone(), &ctx);
             async move {
@@ -1620,7 +1889,11 @@ mod tests {
         )
         .unwrap();
         doc.as_object_mut().unwrap().remove("example");
-        std::fs::write(dir.path().join(FACTS_FILE), serde_json::to_vec(&doc).unwrap()).unwrap();
+        std::fs::write(
+            dir.path().join(FACTS_FILE),
+            serde_json::to_vec(&doc).unwrap(),
+        )
+        .unwrap();
         let md = sheet().await;
         assert!(md.contains("**server-a**"), "{md}");
     }
@@ -1648,20 +1921,25 @@ mod tests {
     /// beside the 2-minute health timer.
     #[test]
     fn the_installed_sheet_agrees_with_the_owner_machines() {
-        let dir = match std::env::var("LUCINA_HOUSE_FACTS_DIR").map(|v| v.trim().to_owned()) {
-            Ok(v) if !v.is_empty() => PathBuf::from(v),
-            _ => {
-                eprintln!(
-                    "skipped: the sheet is host config; set LUCINA_HOUSE_FACTS_DIR on the host to run this check"
-                );
-                return;
-            }
-        };
+        // N8: the location comes from the one function the tool and the refresh go through, asked
+        // with the data directory of the unit this host runs. Nothing named anywhere means there is
+        // no installed sheet to agree with, which is what every automated run sees. The lock is the
+        // one the tests that clear the setting share, so this never reads a half-cleared environment.
+        let _env = env_lock();
+        let data = PathBuf::from(std::env::var("LUCINA_DATA_DIR").unwrap_or_default());
+        let dir = facts_dir(&data);
+        if dir.as_os_str().is_empty() {
+            eprintln!(
+                "skipped: the sheet is host config; export LUCINA_DATA_DIR (or \
+                 LUCINA_HOUSE_FACTS_DIR) on the host to run this check"
+            );
+            return;
+        }
         if !dir.join(FACTS_FILE).is_file() {
             eprintln!("skipped: no {FACTS_FILE} installed at {}", dir.display());
             return;
         }
-        let house = load(&dir);
+        let house = House::load(&dir);
         assert_eq!(
             house.state,
             LoadState::Loaded,
@@ -1674,13 +1952,14 @@ mod tests {
                 "device::MACHINES no longer names {name}: the brief and this check have drifted"
             );
             assert!(
+                house.machines.iter().any(|m| m.id == name && m.owner),
+                "device::MACHINES names the owner's {name}, but the installed sheet lists no \
+                 machine `{name}` marked owner: true (ids: {:?})",
                 house
                     .machines
                     .iter()
-                    .any(|m| m.id == name && m.owner),
-                "device::MACHINES names the owner's {name}, but the installed sheet lists no \
-                 machine `{name}` marked owner: true (ids: {:?})",
-                house.machines.iter().map(|m| m.id.clone()).collect::<Vec<_>>()
+                    .map(|m| m.id.clone())
+                    .collect::<Vec<_>>()
             );
         }
     }
