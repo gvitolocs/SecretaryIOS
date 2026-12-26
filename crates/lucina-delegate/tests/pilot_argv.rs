@@ -396,6 +396,13 @@ fn the_per_file_cap_is_applied_by_prlimit() {
     let out = match out {
         Ok(o) => o,
         Err(e) => {
+            // Finding 8: on a host told to prove the fence, a missing `prlimit` is a gap in the
+            // fence, not a pass — and it is the same absence that makes a locked run refuse to
+            // start, so this oracle must not be greener than the thing it measures.
+            assert!(
+                std::env::var("LUCINA_REQUIRE_FENCE").as_deref() != Ok("1"),
+                "LUCINA_REQUIRE_FENCE=1 but prlimit is not installed: {e}"
+            );
             eprintln!("prlimit not installed: skipped ({e})");
             return;
         }
