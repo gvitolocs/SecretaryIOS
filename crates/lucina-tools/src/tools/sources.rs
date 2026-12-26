@@ -1304,8 +1304,7 @@ fn fit(value: Value, budget: usize) -> Value {
         let over = size - budget;
         // Lists first: a truncated list is still the same answer, a truncated
         // body is not. Provenance is never what gets shed to pay for prose.
-        if halve_longest_list(&mut value, budget, &mut shed)
-            || trim_longest_text(&mut value, over)
+        if halve_longest_list(&mut value, budget, &mut shed) || trim_longest_text(&mut value, over)
         {
             // Written here, not after the loop: the mark of a cut answer is part of
             // the answer, so it has to be inside the budget that is measured, not
@@ -1420,13 +1419,7 @@ fn guarded(v: Value, budget: usize) -> Value {
     // The verdict stays a verdict: what the tool already counted survives — but only the
     // counts of what the host has. A fallback carries no list at all, so a number saying
     // how much of one this answer shows would be finding 2's contradiction at its widest.
-    for k in [
-        "tag_count",
-        "file_count",
-        "has_gguf",
-        "truncated",
-        "chars",
-    ] {
+    for k in ["tag_count", "file_count", "has_gguf", "truncated", "chars"] {
         if let Some(x) = keep(&v[k]) {
             out.insert(k.to_owned(), x);
         }
@@ -1587,12 +1580,7 @@ fn longest_list(v: &Value, budget: usize) -> usize {
             } else {
                 0
             };
-            here.max(
-                a.iter()
-                    .map(|x| longest_list(x, budget))
-                    .max()
-                    .unwrap_or(0),
-            )
+            here.max(a.iter().map(|x| longest_list(x, budget)).max().unwrap_or(0))
         }
         Value::Object(m) => m
             .values()
@@ -1608,7 +1596,12 @@ fn longest_list(v: &Value, budget: usize) -> usize {
 ///
 /// `shed` collects what the cut was, for [`told`]: a list is described by numbers this
 /// file wrote before `fit` ran, so the rung that shortens the list rewrites them with it.
-fn halve_at(v: &mut Value, target: usize, min_items: usize, shed: &mut Vec<(String, usize)>) -> bool {
+fn halve_at(
+    v: &mut Value,
+    target: usize,
+    min_items: usize,
+    shed: &mut Vec<(String, usize)>,
+) -> bool {
     match v {
         Value::Array(a) => {
             if a.len() == target {
@@ -3273,7 +3266,11 @@ mod tests {
         ("repo search", "hits.license", MAX_SPDX_CHARS),
         // An account, and the one repository of it this call read.
         ("org search", "hits.login", MAX_LABEL_CHARS),
-        ("org search", "hits.url", GITHUB_PAGE.len() + MAX_LABEL_CHARS + 1),
+        (
+            "org search",
+            "hits.url",
+            GITHUB_PAGE.len() + MAX_LABEL_CHARS + 1,
+        ),
         ("org search", "hits.newest_repo.full_name", MAX_NAME_IDENT),
         ("org search", "hits.newest_repo.url", GITHUB_PAGE_URL),
         ("org search", "hits.newest_repo.description", MAX_NAME_CHARS),
@@ -3426,9 +3423,9 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/api/models"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(
-                json!(ids.iter().map(|id| json!({"id": id})).collect::<Vec<_>>()),
-            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!(
+                ids.iter().map(|id| json!({"id": id})).collect::<Vec<_>>()
+            )))
             .mount(srv)
             .await;
         for id in &ids {
@@ -3620,7 +3617,10 @@ mod tests {
         let t = tool(&base);
         budget_reset();
         let out = t
-            .call(json!({"what": "model", "query": "acme", "limit": 7}), &held())
+            .call(
+                json!({"what": "model", "query": "acme", "limit": 7}),
+                &held(),
+            )
             .await
             .unwrap();
         assert_bounded_whole_and_marked(&out, "a cut model list");
@@ -3898,12 +3898,8 @@ mod tests {
                 assert!(
                     hits.len() < 5
                         || hits.iter().any(|h| {
-                            h["tags"]
-                                .as_array()
-                                .is_some_and(|t| t.len() < MAX_TAGS)
-                                || h["files"]
-                                    .as_array()
-                                    .is_some_and(|f| f.len() < MAX_FILES)
+                            h["tags"].as_array().is_some_and(|t| t.len() < MAX_TAGS)
+                                || h["files"].as_array().is_some_and(|f| f.len() < MAX_FILES)
                         }),
                     "{shape}: the tail of a ranked answer is shed before its prose: {out}"
                 );
@@ -3931,28 +3927,14 @@ mod tests {
             // an oversized remote value cannot make the answer untrimmable — and cannot
             // cost it the verdict the caller asked for.
             assert!(
-                out["name"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .chars()
-                    .count()
-                    <= MAX_NAME_CHARS + 1,
+                out["name"].as_str().unwrap_or_default().chars().count() <= MAX_NAME_CHARS + 1,
                 "{shape}: a licence name of any length reached the answer: {}",
                 out["name"].as_str().unwrap_or_default()
             );
             assert!(
-                out["path"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .chars()
-                    .count()
-                    <= MAX_PATH_CHARS,
+                out["path"].as_str().unwrap_or_default().chars().count() <= MAX_PATH_CHARS,
                 "{} characters of `path` reached the answer, which {shape} may not trim",
-                out["path"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .chars()
-                    .count()
+                out["path"].as_str().unwrap_or_default().chars().count()
             );
             if shape == "licence read" {
                 assert_eq!(
@@ -4546,7 +4528,10 @@ mod tests {
         let doc = schema["properties"]["limit"]["description"]
             .as_str()
             .unwrap_or_default();
-        assert!(doc.contains("refused"), "the doc says what the rule does: {doc}");
+        assert!(
+            doc.contains("refused"),
+            "the doc says what the rule does: {doc}"
+        );
         assert!(
             !doc.contains("answered with what fits"),
             "a larger `limit` is refused, not served: {doc}"
@@ -5578,7 +5563,11 @@ mod tests {
         };
 
         let out = read("acme/long").await.unwrap();
-        assert_eq!(out["tag"], Value::Null, "an over-long tag is not carried: {out}");
+        assert_eq!(
+            out["tag"],
+            Value::Null,
+            "an over-long tag is not carried: {out}"
+        );
         assert_eq!(
             out["url"],
             json!("https://github.com/acme/long/releases"),
@@ -5605,7 +5594,11 @@ mod tests {
         // The bound is one label, not one character less: a tag this file can put in a
         // link is carried whole, and `url` with it.
         let kept = read("acme/thing").await.unwrap();
-        assert_eq!(kept["tag"], json!(at_the_cap), "one label is what a tag may be");
+        assert_eq!(
+            kept["tag"],
+            json!(at_the_cap),
+            "one label is what a tag may be"
+        );
         assert_eq!(
             kept["url"],
             json!(format!(
