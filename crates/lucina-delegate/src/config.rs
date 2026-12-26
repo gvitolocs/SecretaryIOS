@@ -68,7 +68,7 @@ pub struct PilotCaps {
     pub disk_mib: u64,
     /// Most processes / PIDs in the run's scope (`TasksMax`).
     pub max_pids: u64,
-    /// Size of each tmpfs the locked run mounts over `/tmp` and `/dev/shm`, MiB.
+    /// Size of each tmpfs the locked run creates for `/tmp` and `/dev/shm`, MiB.
     pub tmpfs_mib: u64,
     /// Total bytes the run's job directory may hold before the supervisor stops
     /// the run and removes the directory (the possible overshoot of one poll

@@ -13,8 +13,13 @@
 //!   Network stays (the agents need their APIs).
 //! - A **pinned pilot run** of a stranger's repository (`Isolation::Locked`,
 //!   TC-C043): `prepare_pinned` clones one full commit over `https` from a public host
-//!   into `<job>/repo` and leaves no remote behind. The fence is narrower than the one
-//!   above and the run is capped: no agent state directory and no caller environment
+//!   into `<job>/repo` and leaves no remote behind. This fence is **built for the run**
+//!   rather than the host's tree with pieces hidden: no `/` is bound at all, only the
+//!   read-only system directories, their recreated `/usr` symlinks and a closed
+//!   configuration allowlist (the three lists in [`pilot_bwrap_args`]), the run's own
+//!   `/proc`, `/dev` and sized `/tmp`, and its job directory as the only writable place,
+//!   with the root remounted read-only behind it. The run is capped: no agent state
+//!   directory and no caller environment
 //!   (an empty start plus PATH, LANG and HOME), no network, memory/PIDs/CPU limited on
 //!   the run's own transient systemd scope, an `RLIMIT_FSIZE` per file, and a host-side
 //!   supervisor stopping the run when its directory passes the total byte cap. Without
@@ -292,8 +297,10 @@ fn check_pinned_sha(sha: &str) -> Result<String, String> {
 /// sandbox (TC-C043 §3-f/§4.6). Unlike [`prepare`] this is not one of the owner's
 /// repos: it fetches one of the public source hosts at `sha` with depth 1, checks
 /// the commit out detached, and strips the remote so nothing can be pushed back or
-/// fetched from inside. The commit it wrote down is what the pilot actually ran,
-/// not a moving branch tip. The caller pairs this with [`Isolation::Locked`] (no
+/// fetched from inside. The commit it wrote down is the one the **clone** held —
+/// verified against the pin in full — not a moving branch tip; whether the fenced run went on to
+/// read that tree is known only from what the run itself writes (finding 10's row 9). The caller
+/// pairs this with [`Isolation::Locked`] (no
 /// network) so only this one-time fetch reaches the internet.
 ///
 /// Hardening (findings 2, 3, 4, 7, 8): the shipped form accepts only `https://` to
