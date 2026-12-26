@@ -18,8 +18,9 @@ use crate::api::ApiError;
 const MAX_TOKENS: u32 = 4096;
 
 /// The chat models a try can name, each behind the redactor. Mistral and raffy are here only when they have a
-/// key. DeepSeek is here only when the provider setting names it: otherwise this route builds it when the owner
-/// names it, which is the only thing that puts a paid client in this process (TC-C038, finding 1).
+/// key. DeepSeek is here only when the owner's provider setting names it, and that is the only thing that ever
+/// puts a paid client in this process: naming the provider in a request body is not naming it in the setting,
+/// so this route cannot add one (TC-C038, finding 1 and N1).
 pub struct NamedModels {
     pub deepseek: Option<Arc<dyn ChatModel>>,
     pub mistral: Option<Arc<dyn ChatModel>>,
@@ -56,21 +57,26 @@ fn upstream_error(e: LlmError) -> ApiError {
         LlmError::Timeout => 504,
         _ => 502,
     };
-    ApiError::new(status, "model_error", e.to_string())
+    // Only the error's class reaches the caller (TC-C038, finding N10): a provider's body and a CLI's own
+    // stderr ride inside `Status` and `Transport`, and this route answers a client directly. The class is
+    // what a log line says too (`LlmError::code`).
+    let code = e.code();
+    ApiError::new(status, &code, format!("{code}: the provider did not answer"))
 }
 
 pub async fn handle(st: &crate::AppState, body: &Value) -> Result<Value, ApiError> {
     let provider = body["provider"].as_str().unwrap_or("mistral");
     let model = match provider {
-        "deepseek" => match st.named_models.deepseek.clone() {
-            Some(m) => m,
-            // The owner named the paid provider to this route, which is the one thing that makes it exist:
-            // it is built for this request rather than kept from the start (TC-C038, finding 1).
-            None => Arc::new(crate::secrets::RedactingModel(Arc::new(
-                lucina_llm::DeepSeek::new(st.cfg.deepseek.clone())
-                    .map_err(|e| ApiError::new(500, "internal_error", e.to_string()))?,
-            ))) as Arc<dyn ChatModel>,
-        },
+        // A body word is not the owner's setting (TC-C038, finding N1): the paid client exists in this
+        // process only for a config that names `LUCINA_MODEL_PROVIDER=deepseek` (`AppState::build`, and
+        // nothing else builds one), so a try reaches it exactly then and this route never builds it.
+        "deepseek" => st.named_models.deepseek.clone().ok_or_else(|| {
+            ApiError::new(
+                403,
+                "not_enabled",
+                "the paid provider is not what her turns run on (LUCINA_MODEL_PROVIDER)",
+            )
+        })?,
         "mistral" => st.named_models.mistral.clone().ok_or_else(|| {
             ApiError::new(
                 503,
@@ -181,5 +187,53 @@ mod tests {
             .unwrap();
         assert_eq!(r["provider"], "qoder");
         assert_eq!(r["reply"], "qoder reply");
+    }
+
+    /// TC-C038, finding N1: the owner naming a paid provider in his setting is the only thing that makes it
+    /// reachable, and a body word is not that setting. The route holds no paid client to build one from.
+    #[tokio::test]
+    async fn deepseek_is_refused_until_the_provider_setting_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::Config::for_data_dir(dir.path());
+        assert_eq!(cfg.model_provider, crate::ModelProvider::Qoder);
+        let st = crate::AppState::build(cfg, None).unwrap();
+        let e = handle(&st, &json!({"provider": "deepseek", "prompt": "hi"}))
+            .await
+            .unwrap_err();
+        assert_eq!(e.status.as_u16(), 403, "{e:?}");
+        assert!(
+            e.message.contains("LUCINA_MODEL_PROVIDER"),
+            "the refusal does not say what to set: {e:?}"
+        );
+    }
+
+    /// TC-C038, finding N10: a failed try reports the error's class, never the provider's or the CLI's own
+    /// words — those can name an account, a path or a token, and this route answers a client directly.
+    #[tokio::test]
+    async fn a_failed_try_reports_the_class_and_not_the_providers_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::Config::for_data_dir(dir.path());
+        let bin = dir.path().join("qodercli");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\ncat >/dev/null; echo 'token for giuseppe@owner.example is Zp9qL2vX8rT5wY1u, file /home/nez/.qoder/cli' >&2; exit 3\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        cfg.qoder.enabled = true;
+        cfg.qoder.bin = bin;
+        cfg.qoder.cwd = dir.path().to_path_buf();
+        let st = crate::AppState::build(cfg, None).unwrap();
+        let e = handle(&st, &json!({"provider": "qoder", "prompt": "hi"}))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, "transport", "{e:?}");
+        assert_eq!(e.status.as_u16(), 502, "{e:?}");
+        for word in ["giuseppe", "Zp9qL2vX8rT5wY1u", ".qoder", "exit 3"] {
+            assert!(
+                !e.message.contains(word),
+                "the CLI wrote {word:?} and the caller reads it: {e:?}"
+            );
+        }
     }
 }

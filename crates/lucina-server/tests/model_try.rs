@@ -229,6 +229,23 @@ async fn the_key_is_redacted_from_a_reply_and_the_route_needs_the_token() {
     assert_eq!(mistral.requests().len(), 1, "no call without the token");
 }
 
+/// TC-C038, finding N10: the error way out of this route is redacted too. A body the request wrote comes
+/// back in a parse failure, and this server's bearer token is not a licence to read the owner's keys.
+#[tokio::test]
+async fn an_error_body_leaves_no_credential_behind() {
+    let h = harness(answer(), |_| {}).await;
+    let (status, v) = post_try(
+        &h,
+        json!({"provider": "deepseek", "prompt": "x", "tools": ["the key is fake-key"]}),
+    )
+    .await;
+    assert_eq!(status, 400, "{v}");
+    assert!(
+        !v.to_string().contains("fake-key"),
+        "the refusal repeats what the request wrote: {v}"
+    );
+}
+
 #[tokio::test]
 async fn bad_requests_are_refused_before_any_call() {
     let h = harness(answer(), |_| {}).await;

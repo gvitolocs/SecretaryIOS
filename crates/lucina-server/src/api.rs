@@ -77,6 +77,16 @@ impl ApiError {
         e.allow = Some(allowed.join(", "));
         e
     }
+
+    /// What the caller sees, through the redactor (TC-C038, finding N10): an error made while reading a body
+    /// the owner wrote, or from what a provider answered, can carry a credential in its text — the success
+    /// value of a route is redacted, and this is the other way out of it.
+    pub fn redacted(mut self) -> Self {
+        let r = lucina_secrets::redactor();
+        self.code = r.redact(&self.code).into_owned();
+        self.message = r.redact(&self.message).into_owned();
+        self
+    }
 }
 
 fn json_response(status: StatusCode, body: &Value) -> Response {
@@ -856,12 +866,18 @@ async fn route(
             ))
         }
         // One model call through a named provider (crate::model_try): no turn, no timeline, no tool runs.
+        // Both ways out of it can hold a word the request or the provider wrote, so the error is redacted
+        // as well as the value (TC-C038, finding N10).
         (Some("models"), Some("try")) => {
             only(&["POST"])?;
             let body = read_json(body, MAX_BODY_BYTES).await?;
-            let mut v = crate::model_try::handle(st, &body).await?;
-            lucina_secrets::redactor().redact_json(&mut v);
-            Ok(ok(v))
+            match crate::model_try::handle(st, &body).await {
+                Ok(mut v) => {
+                    lucina_secrets::redactor().redact_json(&mut v);
+                    Ok(ok(v))
+                }
+                Err(e) => Err(e.redacted()),
+            }
         }
         // Yes/no questions (crate::jev_yesno): Jev's gate on a text and the answer it would give from
         // the owner's live data. Reads only (no turn, no timeline); not forwarded by secretary-server.
