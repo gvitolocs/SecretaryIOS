@@ -708,6 +708,14 @@ fn push(
     )
 }
 
+/// What a name may carry into the line: a letter or a digit of any script, and the punctuation an
+/// address, an owner or an identifier is written with. Everything else — the escape of a terminal
+/// capture, a direction override, a line separator a file wrote instead of a newline — is not part
+/// of anybody's name, and this line is the one the reader is told the renderer wrote.
+fn a_name_may_hold(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '/' | '~' | ':' | '@')
+}
+
 /// Append one candidate, clipped to a sane size. Whether it duplicates one already found is
 /// decided after the positions are sorted, so the text's first spelling is the one kept.
 fn push_named(
@@ -721,7 +729,13 @@ fn push_named(
     as_shared: &str,
 ) -> bool {
     let full = name.trim();
-    let name: String = full.chars().take(MAX_NAME).collect();
+    // Every name comes through here, so this is where the promise is kept: a name ends at the
+    // first character the line cannot hold, and one that ended there is a prefix, not the name.
+    let (kept, stopped_short) = match full.find(|c: char| !a_name_may_hold(c)) {
+        Some(at) => (&full[..at], true),
+        None => (full, false),
+    };
+    let name: String = kept.chars().take(MAX_NAME).collect();
     if name.is_empty() && !matches!(kind, SourceKind::Host) {
         return false;
     }
@@ -732,7 +746,7 @@ fn push_named(
             host,
             name,
             // A name clipped to `MAX_NAME` is a plausible one she cannot find: say so.
-            truncated: truncated || full.chars().count() > MAX_NAME,
+            truncated: truncated || stopped_short || full.chars().count() > MAX_NAME,
             linked,
             // The text as it stood is what a later piece compares against, so it is bounded
             // like every other field: the name's length plus the address around it.
@@ -1647,6 +1661,49 @@ mod tests {
                 labels(text).join(", "),
                 want,
                 "the tail is not part of the identifier: {text:?}"
+            );
+        }
+    }
+
+    /// Review 4 F3: every name reaches the trusted line through one filter. A DOI's tail is the
+    /// widest class in the file, so a terminal capture of a coloured reference, or a page with an
+    /// invisible direction mark inside an identifier, copied that character into the one line the
+    /// reader is told is the system's list.
+    #[test]
+    fn no_control_or_format_mark_reaches_the_line() {
+        let dangerous = |c: char| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
+                )
+        };
+        for text in [
+            "doi:10.1234/\u{1b}[0mcell",
+            "10.1234/\u{202E}x",
+            "doi:10.1234/zenodo.\u{200b}5678",
+            "doi:10.1234/a\u{0}b",
+            "doi:10.1234/ok\u{2066}more\u{2069}",
+        ] {
+            let line = line_for(text).expect("a doi names a paper");
+            assert!(
+                !line.chars().any(dangerous),
+                "the file's own mark stands in the trusted line: {text:?} → {line:?}"
+            );
+            assert!(
+                line.contains("(cut short"),
+                "the name stopped where the file's characters stopped, and says nothing: {line}"
+            );
+        }
+        // The finding's two inputs, as the line prints them now.
+        for text in ["doi:10.1234/\u{1b}[0mcell", "10.1234/\u{202E}x"] {
+            assert_eq!(
+                labels(text).join(", "),
+                "paper 10.1234/… (cut short — a prefix to search)",
+                "the name is what the line can hold: {text:?}"
             );
         }
     }
