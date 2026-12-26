@@ -58,12 +58,16 @@ const HOUSE_SECTIONS: &[&str] = &[
     "_note",
 ];
 
-/// The machines and the card `deploy/facts/lucina-house.example.json` invents. Deleting the
-/// `"example": true` marker is the documented way to write the real sheet and it is one line at the
-/// top of a long file, so the marker alone does not keep an invented house out of her answers: a
-/// sheet that still carries any of these names says so instead of reading as the owner's hardware (N5).
+/// The machines, the card and the gateway `deploy/facts/lucina-house.example.json` invents. Deleting
+/// the `"example": true` marker is the documented way to write the real sheet and it is one line at the
+/// top of a long file, so the marker alone does not keep an invented house out of her answers: a sheet
+/// that still carries the example's values says so instead of reading as the owner's hardware (N5).
+/// A fingerprint is a false-positive machine by nature — `desktop-b` is exactly what an administrator
+/// calls his second desktop — so one signal is not enough to disclaim a whole house (see
+/// `example_values_carried`, review 4 F3).
 const EXAMPLE_MACHINES: &[&str] = &["server-a", "desktop-b", "guest-c"];
 const EXAMPLE_GPU_MODEL: &str = "Widget GPU 24";
+const EXAMPLE_GATEWAY: &str = "example-gateway";
 
 /// The owner's standing rules: name and wording, in that order. They are code, not
 /// data — the file cannot add one, drop one, or answer for one. The `boundaries`
@@ -500,13 +504,18 @@ impl House {
         // The marker was the only guard, and deleting it is the documented way to write the sheet:
         // a copy whose machines and card were never changed is still the example's house, so the
         // sheet names that itself rather than rendering invented hardware as the owner's (N5). The
-        // line reaches the render through `uncertainty()`, where a trim cannot remove it (N6).
-        if carries_example_values(&house) {
+        // values that fired are named in the line, because the owner cannot act on a disclaimer he
+        // cannot trace (review 4 F3). The line reaches the render through `uncertainty()`, where a
+        // trim cannot remove it (N6).
+        let carried = example_values_carried(&house);
+        if !carried.is_empty() {
             tracing::warn!(path = %path.display(), "house facts: the sheet still carries the example's values");
-            problems.push(
-                "this sheet still carries the example's values; no feasibility answer stands on them"
-                    .to_owned(),
-            );
+            problems.push(format!(
+                "this sheet still carries the example's values ({}); no feasibility answer stands \
+                 on them. If a name here is really your machine or your gateway, rename it in the \
+                 sheet.",
+                carried.join(", ")
+            ));
         }
         house.problems = problems;
         house
@@ -808,16 +817,42 @@ fn state_words(state: LoadState) -> &'static str {
     }
 }
 
-/// A sheet that still names one of the example's machines or its invented card
-/// ([`EXAMPLE_MACHINES`], [`EXAMPLE_GPU_MODEL`]) — the copy that never got finished (N5).
-fn carries_example_values(house: &House) -> bool {
-    house.machines.iter().any(|m| {
-        EXAMPLE_MACHINES.contains(&m.id.as_str())
-            || m.gpu
-                .as_ref()
-                .and_then(|g| g.model.as_deref())
-                .is_some_and(|model| model == EXAMPLE_GPU_MODEL)
-    })
+/// Which of the example's values a sheet still carries, in the words the owner reads. Nothing here is
+/// fired on one signal: a machine id the template happens to share with a real fleet is a name an
+/// administrator writes himself, so a house is disclaimed only when a listed id comes with an invented
+/// value beside it — the card or the gateway the template names. Every string it returns is built from
+/// the constants, so the line it causes is bounded by construction (N5, review 4 F3).
+fn example_values_carried(house: &House) -> Vec<String> {
+    let ids: Vec<&str> = EXAMPLE_MACHINES
+        .iter()
+        .filter(|name| house.machines.iter().any(|m| m.id == **name))
+        .copied()
+        .collect();
+    let card = house
+        .machines
+        .iter()
+        .filter_map(|m| m.gpu.as_ref())
+        .filter_map(|g| g.model.as_deref())
+        .find(|model| *model == EXAMPLE_GPU_MODEL);
+    let gateway = house
+        .gateways
+        .iter()
+        .map(|g| g.id.as_str())
+        .find(|id| *id == EXAMPLE_GATEWAY);
+    if ids.is_empty() || (card.is_none() && gateway.is_none()) {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = ids
+        .iter()
+        .map(|id| format!("its machine `{id}`"))
+        .collect();
+    if let Some(model) = card {
+        out.push(format!("its card `{model}`"));
+    }
+    if let Some(g) = gateway {
+        out.push(format!("its gateway `{g}`"));
+    }
+    out
 }
 
 /// A top-level list, or a line about the value that is not one.
@@ -1224,6 +1259,82 @@ mod tests {
         assert!(other.contains("cannot read it"), "{other}");
         assert!(other.contains("not a missing file"), "{other}");
         assert_ne!(missing, malformed, "a missing file reads as a broken one");
+    }
+
+    /// N5, review 4 F3: the fingerprint answers for a copy that was never finished, not for an
+    /// owner's own naming. His input — a desktop he happens to call `desktop-b`, his own gateway, no
+    /// example card — is his house and carries no disclaimer: one signal is not two. And when the
+    /// check does fire, the line names every value that fired and tells him the move, so the sheet
+    /// never disclaims a house without saying why.
+    #[test]
+    fn an_owners_name_like_the_examples_is_not_a_disclaimer() {
+        let his = tempfile::tempdir().unwrap();
+        written(
+            his.path(),
+            &json!({
+                "machines": [{ "id": "desktop-b", "owner": true, "os": "Linux", "ram_gib": 32 }],
+                "gateways": [{ "id": "ollama", "base_url": "http://127.0.0.1:11434" }]
+            }),
+        );
+        let house = House::load(his.path());
+        assert_eq!(house.state, LoadState::Loaded, "{:?}", house.state);
+        assert!(house.problems.is_empty(), "{:?}", house.problems);
+        let md = house.render_markdown();
+        assert!(!md.contains("the example"), "his own machine was called the example's:\n{md}");
+        assert!(
+            !md.contains("no feasibility answer stands on them"),
+            "a sheet of his own disclaimed itself:\n{md}"
+        );
+        assert!(md.contains("**desktop-b**"), "{md}");
+
+        // One invented value with his own machine names is not a house to disclaim either.
+        let card_only = tempfile::tempdir().unwrap();
+        written(
+            card_only.path(),
+            &json!({
+                "machines": [{ "id": "kestrel", "owner": true,
+                               "gpu": { "vendor": "ACME", "model": "Widget GPU 24", "vram_mib": 24576 } }],
+                "gateways": [{ "id": "ollama", "base_url": "http://127.0.0.1:11434" }]
+            }),
+        );
+        let house = House::load(card_only.path());
+        assert!(
+            !house
+                .problems
+                .iter()
+                .any(|p| p.contains("still carries the example's values")),
+            "one signal disclaimed a whole sheet: {:?}",
+            house.problems
+        );
+
+        // The unfinished copy: the template's id beside the template's card and gateway. It fires, it
+        // reaches the render, and it names the values, so he can tell which one to change.
+        let copied = tempfile::tempdir().unwrap();
+        written(
+            copied.path(),
+            &json!({
+                "machines": [{ "id": "desktop-b", "owner": true,
+                               "gpu": { "vendor": "ACME", "model": "Widget GPU 24", "vram_mib": 24576 } }],
+                "gateways": [{ "id": "example-gateway", "base_url": "http://127.0.0.1:11436" }]
+            }),
+        );
+        let house = House::load(copied.path());
+        assert_eq!(house.state, LoadState::Loaded, "{:?}", house.problems);
+        let fired = house
+            .problems
+            .iter()
+            .find(|p| p.contains("still carries the example's values"))
+            .unwrap_or_else(|| panic!("the unfinished copy went unremarked: {:?}", house.problems));
+        assert!(fired.contains("no feasibility answer stands on them"), "{fired}");
+        for named in ["`desktop-b`", "Widget GPU 24", "example-gateway"] {
+            assert!(fired.contains(named), "{named} was not named: {fired}");
+        }
+        assert!(fired.contains("rename it in the sheet"), "{fired}");
+        let md = house.render_markdown();
+        assert!(
+            md.contains("still carries the example's values") && md.contains("`desktop-b`"),
+            "the disclaimer reached the sheet without its cause:\n{md}"
+        );
     }
 
     /// F8: one bad entry costs that entry, not the sheet.
