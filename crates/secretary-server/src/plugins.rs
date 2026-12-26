@@ -109,6 +109,11 @@ const PLUGIN_UNAVAILABLE: &str = "plugin_unavailable";
 const SCREEN_QUIET: &str = "the screen is not answering";
 /// What a refusal of an id that is not an installed, enabled screen says.
 const NOT_A_SCREEN: &str = "no screen with that id plays media";
+/// The `error` code of that refusal. A screen answers `404 not_found` when the *item* it was
+/// named is not in its library, and the gateway's own id refusal shared that status, that code
+/// and a free-text `message`, so a client had nothing to tell them apart by. `message` is the
+/// contract's free text; this code is the distinction.
+const ERR_NOT_A_SCREEN: &str = "not_a_screen";
 
 // ------------------------------------------------------------------ the store
 
@@ -1359,7 +1364,7 @@ async fn screen_play(
             "-",
             "-",
             StatusCode::NOT_FOUND,
-            "not_found",
+            ERR_NOT_A_SCREEN,
             NOT_A_SCREEN,
         ));
     }
@@ -1400,7 +1405,7 @@ async fn screen_play(
             screen,
             &kind,
             StatusCode::NOT_FOUND,
-            "not_found",
+            ERR_NOT_A_SCREEN,
             NOT_A_SCREEN,
         ));
     };
@@ -1410,7 +1415,7 @@ async fn screen_play(
             screen,
             &kind,
             StatusCode::NOT_FOUND,
-            "not_found",
+            ERR_NOT_A_SCREEN,
             NOT_A_SCREEN,
         ));
     }

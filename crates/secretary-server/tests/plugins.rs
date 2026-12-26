@@ -1129,9 +1129,62 @@ async fn screens_play_refuses_an_id_that_is_not_a_screen() {
             .play(id, json!({"kind": "video", "item": "a", "scope": "films"}))
             .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{id}: {ans}");
-        assert_eq!(ans["error"], "not_found", "{id}");
+        assert_eq!(ans["error"], "not_a_screen", "{id}");
     }
     assert_eq!(h.play_calls(), 0);
+}
+
+/// N1: the two `404`s of `POST /v1/screens/{id}/play` mean different things, and the body says
+/// which. An id that is not an installed, enabled screen is `not_a_screen`; the screen's own
+/// "that item is not here" passes through as `not_found`; a path that is no route at all keeps
+/// what this server answers for any unknown path. A client that read the status alone would
+/// report a dead screen as a missing film, or a missing film as an unset-up TV.
+#[tokio::test]
+async fn a_play_404_names_the_screen_it_misses_not_the_item() {
+    let h = harness(true).await;
+    h.install(json!({"lucinaId": "lucina-trading"})).await;
+    h.seed(&[
+        rec("lucina-trading", "lucina", true, &["play-media"], &["video", "photo"]),
+        rec("plain", "lucina", true, &["cast"], &["video"]),
+        rec("off1", "lucina", false, &["play-media"], &["video"]),
+    ]);
+    let body = json!({"kind": "video", "item": "want404", "scope": "films"});
+
+    // The film is gone from the library, on a screen that is there: the screen's own answer.
+    let (status, ans) = h.play("lucina-trading", body.clone()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{ans}");
+    assert_eq!(ans["error"], "not_found", "passed through: {ans}");
+    assert_eq!(ans["message"], "no item", "{ans}");
+    assert_eq!(h.play_calls(), 1, "the screen was asked");
+
+    // This id is no screen: never installed, installed but not a screen, installed but switched
+    // off, and a segment that is not a plugin id at all.
+    for id in ["nope", "plain", "off1", "tv%20two"] {
+        let (status, ans) = h.play(id, body.clone()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{id}: {ans}");
+        assert_eq!(ans["error"], "not_a_screen", "{id}: {ans}");
+        assert_eq!(ans["ok"], json!(false), "{id}: {ans}");
+        let message = ans["message"].as_str().unwrap_or_default();
+        assert!(!message.is_empty(), "{id}: {ans}");
+        assert_ne!(message, "no item", "{id}: not the screen's answer: {ans}");
+    }
+    assert_eq!(h.play_calls(), 1, "no refusal above was relayed");
+
+    // A path that is no route at all keeps this server's unknown-route answer: these two routes
+    // invent no meaning of their own for a path they do not own, and do not claim it is a screen.
+    for path in ["/v1/screens/nope/nope", "/v1/no-such-route-at-all"] {
+        let (status, ans) = h
+            .json(reqwest::Method::POST, path, Some(body.clone()))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {ans}");
+        assert_eq!(ans["error"]["code"], "not_found", "{path}: {ans}");
+        assert_eq!(ans["error"]["message"], "no such route", "{path}: {ans}");
+        assert!(
+            ans.get("ok").is_none(),
+            "{path}: a screens-route answer reached a path that is neither route: {ans}"
+        );
+    }
+    assert_eq!(h.play_calls(), 1, "no path above was relayed to a screen");
 }
 
 #[tokio::test]
@@ -1238,7 +1291,7 @@ async fn screens_play_never_writes_the_callers_id_into_the_log() {
             )
             .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{seg}: {ans}");
-        assert_eq!(ans["error"], "not_found", "{seg}");
+        assert_eq!(ans["error"], "not_a_screen", "{seg}");
         // And a perfectly good body is refused for the same reason.
         let (status, ans) = h
             .play(seg, json!({"kind": "video", "item": "mid", "scope": "films"}))
