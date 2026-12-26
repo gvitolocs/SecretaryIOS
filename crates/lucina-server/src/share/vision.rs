@@ -979,23 +979,38 @@ fn as_ascii_digits(text: &str) -> Cow<'_, str> {
 
 /// A digit's value in whichever script wrote it. The decimal digits of a script — the `Nd` category,
 /// and the only digits a picture prints a number in — are ten code points in a row and in order, so a
-/// digit's value is its distance from where that row starts: the code point before a row's zero is not
-/// a digit at all. A numeric run that does not begin that way (a fraction, a superscript, a circled
-/// number) is not a script's digits and has no value here.
+/// digit's value is its distance from where that row starts. The row is found by walking down to where
+/// the numeric code points begin, not by counting nine steps and hoping: the mathematical alphanumerics
+/// stack five rows of ten into fifty consecutive code points, and a nine-step lookback landed on the row
+/// before, refused them all, and left a card printed in a monospaced or double-struck shape invisible to
+/// every number check.
+///
+/// What the rule is really on is ten numeric code points in a row, which a fraction, a superscript and a
+/// lone enclosed number are not and are refused. It is not exact: a run of circled or dingbat numbers is
+/// longer than ten, so its members take the value of their place (`①` and `⑪` both read as a zero), and a
+/// numbered list can then look like a digit run. That keeps an ordinary picture on this machine, which is
+/// the direction the rule chooses; it cannot let one out.
 fn decimal_value(c: char) -> Option<u32> {
     if !c.is_numeric() {
         return None;
     }
     let numeric = |x: u32| char::from_u32(x).is_some_and(|ch| ch.is_numeric());
     let x = c as u32;
-    let back = (1..=9)
-        .take_while(|d| x.checked_sub(*d).is_some_and(numeric))
-        .count() as u32;
-    let zero = x - back;
-    if numeric(zero.wrapping_sub(1)) || !(0..10).all(|d| numeric(zero + d)) {
+    // No script's digits, and not the fifty stacked mathematical shapes either, run past this: a walk
+    // still numeric afterwards is not inside a row of digits at all.
+    const LONGER_THAN_ANY_ROW: u32 = 60;
+    let mut back = 0;
+    while back < LONGER_THAN_ANY_ROW && x.checked_sub(back + 1).is_some_and(numeric) {
+        back += 1;
+    }
+    if back == LONGER_THAN_ANY_ROW {
         return None;
     }
-    Some(back)
+    let zero = x - back;
+    if !(0..10).all(|d| numeric(zero + d)) {
+        return None;
+    }
+    Some(back % 10)
 }
 
 /// 13–19 digits — ISO 13606's range for a payment card — printed plain or in the groups a card or a
@@ -2705,7 +2720,8 @@ mod picture_tests {
         app_with_qoder, cli_line, fake_cli, kept, local_reader, marker_line, picture, QODER_ANSWER,
     };
     use super::{
-        asks_to_keep_it, card_number, choose_reader, close_marker, holds_account_data, iban_number,
+        asks_to_keep_it, card_number, choose_reader, close_marker, decimal_value,
+        holds_account_data, iban_number,
         in_a_secret_tree, is_a_birth_date, names_a_personal_document, names_an_identity_paper,
         passes_card_checksum, passes_iban_check, personal_number, pictures_are_down, read_picture,
         split_qoder, PrivatePicture, Reader, ShareTiming, PICTURES_DOWN_FOR, PROMPT,
@@ -3773,6 +3789,55 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         assert!(!is_a_birth_date("310221"));
         assert!(!is_a_birth_date("121390"));
         assert!(!is_a_birth_date("000790"));
+    }
+
+    /// The fourth review's eighth finding, first half: Unicode stacks fifty consecutive digit code points
+    /// in the mathematical alphanumerics — bold, double-struck, italic, bold italic, sans-serif and
+    /// monospace shapes, ten each — which is how a code chart, a textbook and a monospaced terminal print a
+    /// number. The fold looked back nine code points for a row's zero and gave up past that, so a card in
+    /// any of the shapes after the first was invisible to every number check.
+    #[test]
+    fn a_digit_of_the_stacked_mathematical_shapes_is_a_digit_too() {
+        let shaped = |base: u32, text: &str| -> String {
+            text.chars()
+                .map(|c| match c.to_digit(10) {
+                    Some(d) => char::from_u32(base + d).expect("a digit shape"),
+                    None => c,
+                })
+                .collect()
+        };
+        // Five rows of ten, stacked: each row's first code point is that shape's zero.
+        for row in 0..5 {
+            let base = 0x1D7CE + row * 10;
+            for (value, shape) in (0..10).map(|d| (d, char::from_u32(base + d).unwrap())) {
+                assert_eq!(
+                    decimal_value(shape),
+                    Some(value),
+                    "U+{:04X} is the digit {value}",
+                    shape as u32
+                );
+            }
+        }
+        for base in [0x1D7CEu32, 0x1D7D8, 0x1D7E2, 0x1D7EC, 0x1D7F6] {
+            let text = shaped(base, "4111 1111 1111 1111 12/28");
+            assert!(card_number(&text), "a card in U+{base:X} shapes is a card");
+            assert!(holds_account_data(&text), "a card in U+{base:X} shapes is a card");
+            let iban = shaped(base, "DE89 3704 0044 0532 0130 00");
+            assert!(iban_number(&iban), "an IBAN in U+{base:X} shapes is an IBAN");
+            let cpr = shaped(base, "120790-1234");
+            assert!(personal_number(&cpr), "a CPR in U+{base:X} shapes is a CPR");
+        }
+        // The other half of the finding: what the fold now says, and no more than that. A fraction and a
+        // superscript are refused — their neighbours are not ten code points in a row. A run that IS ten
+        // long is read as a script's digits even when it is not one, so a circled number or a dingbat
+        // takes the value of its place: `①` and `⑪` both fold to a zero. That can invent a digit run out of
+        // a numbered list and keep an ordinary picture on this machine, which is the direction the rule
+        // chooses; it cannot hide a card.
+        assert_eq!(decimal_value('½'), None);
+        assert_eq!(decimal_value('²'), None);
+        assert_eq!(decimal_value('①'), Some(0));
+        assert_eq!(decimal_value('⑪'), Some(0));
+        assert!(!card_number("Ⅰ Ⅲ Ⅴ Ⅹ Ⅹ Ⅹ Ⅿ Ⅿ Ⅿ Ⅿ Ⅿ Ⅿ"));
     }
 
     /// The third review's first finding: a digit is a digit in every script. The owner's card, printed in

@@ -265,7 +265,12 @@ machine and nothing is handed to Qoder.
 
 The three numbers are each read by the checksum they carry, not by their shape alone. A digit is a digit
 in every script: the numerals a picture holds are folded to their values before any of the three checks
-runs, so a card printed in Persian, Devanagari, Thai or Khmer numerals is the same card to them. A card is
+runs — a script's digits are ten code points in a row, and the row is found by walking down to where the
+numeric code points start, which covers the fifty stacked mathematical shapes a monospaced or double-struck
+number is printed in — so a card in Persian, Devanagari, Thai, Khmer or mathematical numerals is the same
+card to them. A numeric run of ten or more that is not a script's digits (① to ⑳, a dingbat list) is folded
+as if it were and takes the value of its place, so a numbered list can read as a digit run: that keeps a
+picture on the local reader, which is the answer the rule chooses when it has to guess. A card is
 written first on the line that goes on to print its expiry date, its security code or a total, so a run of
 digits is not taken whole: every window of 13 to 19 digits inside it is tried, and a window that passes the
 card's own Luhn check is a card. A run with no passing window is some other number, an IBAN counts only when
