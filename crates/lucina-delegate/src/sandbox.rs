@@ -1025,6 +1025,7 @@ pub fn pilot_scope_available() -> bool {
 /// `git checkout` swapping a file for a symlink) is not concealment, and the walk races the
 /// run by one syscall (finding 3). `Err` for a missing `dir` itself, which is not churn:
 /// the supervisor created that tree for the run.
+#[allow(clippy::result_unit_err)] // the error is the flag "a tree refused to be measured"; it carries no message
 pub fn dir_size_bytes(dir: &Path) -> Result<u64, ()> {
     use std::os::unix::fs::MetadataExt;
     let mut total = 0u64;
@@ -1244,7 +1245,7 @@ impl PilotTools {
     /// itself holds (findings 8, N2).
     pub fn check(launcher_path: &str, fence_path: &str) -> Result<Self, Vec<&'static str>> {
         let tools = Self::resolve(launcher_path, fence_path);
-        if system_tree_present(&PILOT_SYSTEM_RO) {
+        if system_tree_present(PILOT_SYSTEM_RO) {
             tools
         } else {
             Err(match tools {
@@ -1290,6 +1291,7 @@ fn pilot_fence_pieces(host_path: &str, fence_path: &str) -> Vec<&'static str> {
 /// be stopped through the user manager (finding 3) and so two concurrent pilots never share one.
 /// This is one function so the argv a pilot really runs is inspectable (and testable) without
 /// starting a process.
+#[allow(clippy::too_many_arguments)]
 pub fn pilot_command(
     program: &Path,
     args: &[String],
@@ -2882,7 +2884,7 @@ mod tests {
             "a path entry that is not a directory made a tool resolve"
         );
         // The program tree: a fence with nothing to bind has no `/bin/sh` to exec.
-        assert!(system_tree_present(&PILOT_SYSTEM_RO), "the pinned tree");
+        assert!(system_tree_present(PILOT_SYSTEM_RO), "the pinned tree");
         assert!(
             !system_tree_present(&["/nonexistent-dir"]),
             "an absent tree counted as present"
@@ -3674,7 +3676,6 @@ mod tests {
                  walks, {churned} churn rounds, nothing removed during a walk"
             );
             eprintln!("no walk met a vanished name here: skipped");
-            return;
         }
     }
 

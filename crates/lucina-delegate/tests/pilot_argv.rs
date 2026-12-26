@@ -269,7 +269,7 @@ fn the_argv_of_every_isolation_kind_is_exact() {
             Ok(m) if m.file_type().is_symlink() => match std::fs::read_link(link) {
                 // Only the link into the tree the run is built from counts: a link elsewhere is a
                 // path the run cannot follow inside a fence that binds no `/`.
-                Ok(t) if t == PathBuf::from(target) => HostClassicDir::Symlink,
+                Ok(t) if t == Path::new(target) => HostClassicDir::Symlink,
                 _ => HostClassicDir::Absent,
             },
             Ok(m) if m.is_dir() => HostClassicDir::Dir,
