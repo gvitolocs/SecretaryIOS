@@ -6,12 +6,8 @@
 //! process holding a marker in its environment. The same probe script runs in the old view (a job
 //! directory inside that home) and in the new one (a worktree inside it). A marker the old view
 //! hides and the new one shows fails the test, naming the marker; a marker only the new view
-//! hides is printed as a finding about the old sandbox.
-//!
-//! This test proves the fence **by running it**, so it must not pass by silently skipping (finding
-//! 2). Where a real namespace cannot be created — a worker lane with unprivileged user namespaces
-//! off — it skips with a printed reason, and the lead runs it for real with `LUCINA_REQUIRE_FENCE=1`
-//! set, which turns the skip into a hard failure.
+//! hides is printed as a finding about the old sandbox. Never skipped: a missing `bwrap` or user
+//! namespaces that are off FAIL the test.
 #![cfg(target_os = "linux")]
 
 use std::collections::BTreeMap;
@@ -93,13 +89,11 @@ fn run_limited(mut cmd: Command, limit: Duration) -> (Option<i32>, String, Strin
     )
 }
 
-/// `Some(reason)` when a real bubblewrap namespace cannot be created here, `None` when it can.
-/// A worker lane with unprivileged user namespaces off returns `Some`; the caller then skips
-/// (or fails, under `LUCINA_REQUIRE_FENCE=1`).
-fn preflight() -> Option<String> {
-    if !Path::new(BWRAP).exists() {
-        return Some(format!("bubblewrap is missing: {BWRAP} does not exist"));
-    }
+fn preflight() {
+    assert!(
+        Path::new(BWRAP).exists(),
+        "bubblewrap is missing: {BWRAP} does not exist, so the sandboxes cannot be compared on this host"
+    );
     let mut probe = Command::new(BWRAP);
     probe
         .args([
@@ -124,13 +118,11 @@ fn preflight() -> Option<String> {
         ])
         .env_clear();
     let (status, _, err) = run_limited(probe, Duration::from_secs(30));
-    if status == Some(0) {
-        None
-    } else {
-        Some(format!(
-            "bubblewrap cannot create a user namespace here (unprivileged user namespaces off?): {err}"
-        ))
-    }
+    assert_eq!(
+        status,
+        Some(0),
+        "bubblewrap cannot create a user namespace here (unprivileged user namespaces off?): {err}"
+    );
 }
 
 /// The probe script: for each canary, `<name>=shown` or `<name>=hidden`; plus the process canary.
@@ -161,14 +153,7 @@ fn parse(out: &str) -> BTreeMap<String, String> {
 
 #[test]
 fn the_new_sandbox_hides_everything_the_delegate_sandbox_hides() {
-    if let Some(why) = preflight() {
-        assert!(
-            std::env::var("LUCINA_REQUIRE_FENCE").as_deref() != Ok("1"),
-            "LUCINA_REQUIRE_FENCE=1 but the fence cannot run here: {why}"
-        );
-        eprintln!("fence unavailable ({why}): skipped");
-        return;
-    }
+    preflight();
     let tmp_root = std::fs::canonicalize(std::env::temp_dir()).expect("TMPDIR exists");
     assert!(
         !tmp_root.starts_with("/tmp"),
