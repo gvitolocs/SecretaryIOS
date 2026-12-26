@@ -665,6 +665,9 @@ fn privacy(
     if holds_account_data(ocr) {
         return Some("its text holds an account number");
     }
+    if is_a_page_of_text(ocr) {
+        return Some("its text is a page of a document");
+    }
     if lucina_secrets::otp::mask_otps(ocr).as_ref() != ocr {
         return Some("its text holds a one-time code");
     }
@@ -1038,6 +1041,16 @@ fn a_long_number_is_printed(folded: &str) -> bool {
         .expect("digit run regex")
     });
     run.is_match(folded)
+}
+
+/// Rule 3 of the picture gate: a page of words. More than sixty of them is not a caption, a receipt or a
+/// screen a person glanced at — it is a document photographed a page at a time, a contract, a letter from a
+/// clinic, a bank's terms — and the pictures this switch exists to speed up do not hold sixty words.
+/// Nothing here asks what the page is about: length is the whole of the rule, and a page read on this
+/// machine rather than in the cloud costs the owner a slower answer and nothing else.
+fn is_a_page_of_text(ocr: &str) -> bool {
+    const MORE_THAN_A_PAGE: usize = 60;
+    ocr.split_whitespace().count() > MORE_THAN_A_PAGE
 }
 
 /// A digit's value in whichever script wrote it. The decimal digits of a script — the `Nd` category,
@@ -2657,8 +2670,9 @@ mod picture_tests {
     use super::{
         a_long_number_is_printed, an_account_shape_is_printed, asks_to_keep_it, choose_reader,
         close_marker, decimal_value, fold_text, holds_account_data, in_a_secret_tree,
-        names_a_personal_document, names_an_identity_paper, pictures_are_down, privacy, read_picture,
-        split_qoder, PrivatePicture, Reader, ShareTiming, PICTURES_DOWN_FOR, PRIVACY_FAULT, PROMPT,
+        is_a_page_of_text, names_a_personal_document, names_an_identity_paper, pictures_are_down,
+        privacy, read_picture, split_qoder, PrivatePicture, Reader, ShareTiming, PICTURES_DOWN_FOR,
+        PRIVACY_FAULT, PROMPT,
     };
     use crate::AppState;
     use lucina_llm::ScriptedModel;
@@ -3750,6 +3764,64 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
                 choice.reason
             );
         }
+    }
+
+    /// The third shape: a page of words. A picture that carries more than sixty of them is a document
+    /// photographed a page at a time, and the cloud reader is not asked to read the owner's paperwork — no
+    /// checksum, no list of subjects, no question of what the page is about, only its length. Sixty words is
+    /// still a screen of text and still goes out, so the line is where the rule says it is.
+    #[test]
+    fn a_page_of_words_stays_on_this_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = app_with_qoder(
+            &dir,
+            Path::new("/bin/false"),
+            "http://127.0.0.1:1",
+            true,
+            20,
+        );
+        let source = Path::new("/home/nez/photos/x.png");
+        let words = |n: usize| -> String { vec!["ord"; n].join(" ") };
+        assert!(!is_a_page_of_text(&words(60)), "sixty words is a page");
+        assert!(is_a_page_of_text(&words(61)), "sixty-one words is a page");
+
+        // A letter from an authority, the way the OCR of a photographed page gives it back: sixty-seven
+        // words, no number in it any rule would count and no paper any list names.
+        let letter = "Efter gennemgang af de fremlagte oplysninger kan vi oplyse, at din aftale \
+            løber videre på de hidtidige vilkår, og at den næste regulering sker med tre måneders \
+            varsel. Såfremt du ønsker at ændre dit abonnement, skal du meddele dette skriftligt \
+            senest femten dage før udgangen af den igæreværende måned. Har du spørgsmål til brevets \
+            indhold, er du velkommen til at kontakte os på telefon eller pr. mail";
+        assert_eq!(letter.split_whitespace().count(), 67);
+        assert!(is_a_page_of_text(letter));
+        assert!(!a_long_number_is_printed(&fold_text(letter)));
+        assert!(!an_account_shape_is_printed(&fold_text(letter)));
+
+        for (name, text) in [
+            ("IMG_9125.jpg", words(61).as_str()),
+            ("IMG_9126.jpg", letter),
+        ] {
+            let choice = choose_reader(&st, source, "", name, text, true, true);
+            assert_eq!(choice.reader, Reader::Local, "{name} went out to the cloud");
+            assert_eq!(
+                choice.reason,
+                "its text is a page of a document",
+                "{name} was kept by some other rule"
+            );
+        }
+        // The same page is kept whatever the note says beside it, and a short reading is still released.
+        let choice = choose_reader(
+            &st,
+            source,
+            "what does it say",
+            "IMG_9127.jpg",
+            &words(90),
+            true,
+            true,
+        );
+        assert_eq!(choice.reader, Reader::Local);
+        let short = choose_reader(&st, source, "", "note.png", "husk mælk og brød", true, true);
+        assert_eq!(short.reader, Reader::Qoder);
     }
 
     /// The fourth review's eighth finding, first half: Unicode stacks fifty consecutive digit code points
