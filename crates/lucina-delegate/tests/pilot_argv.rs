@@ -289,11 +289,9 @@ fn the_argv_of_every_isolation_kind_is_exact() {
         "--tmpfs".into(),
         "/dev/shm".into(),
     ]);
-    // Finding N1: the device directory is not a place to leave files, so it goes read-only and
-    // the nodes a program needs are handed back one at a time. This sits after `--dev` and
-    // `/dev/shm` and before the configuration binds, so every mount point still to be made is
-    // on the run's own root.
-    fence.extend(["--remount-ro".into(), "/dev".into()]);
+    // Finding N1: the device directory is not a place to leave files, so it goes read-only, and the
+    // nodes a program needs are handed back one at a time **before** it — see the order rule pinned
+    // below, which is the whole reason for that position.
     for n in DEV_NODES {
         let p = format!("/dev/{n}");
         fence.extend(["--dev-bind".into(), p.clone(), p]);
@@ -302,6 +300,7 @@ fn the_argv_of_every_isolation_kind_is_exact() {
         let p = format!("/dev/{n}");
         fence.extend(["--dev-bind-try".into(), p.clone(), p]);
     }
+    fence.extend(["--remount-ro".into(), "/dev".into()]);
     for f in ETC_RO {
         if real_any(f) {
             fence.extend(["--ro-bind".into(), (*f).into(), (*f).into()]);
@@ -350,8 +349,8 @@ fn the_argv_of_every_isolation_kind_is_exact() {
         "a locked run binds something writable besides its job directory"
     );
     // Finding N1: the run's filesystem is made read-only **twice** — the device directory and
-    // then the root — and both are last within their own scope: `/dev` before any node is handed
-    // back, `/` after every mount. `--remount-ro` is not recursive, so nothing between them is
+    // then the root — and both are last within their own scope: `/dev` after every node has been
+    // handed back, `/` after every mount. `--remount-ro` is not recursive, so nothing between them is
     // swept up.
     let remounts: Vec<&str> = fence
         .windows(2)
@@ -363,6 +362,44 @@ fn the_argv_of_every_isolation_kind_is_exact() {
         ["/dev", "/"],
         "the read-only mounts of a locked run are no longer its /dev and its root, in that order"
     );
+    // The order the host decides, pinned (finding N1). bwrap creates the target of a bind, and a
+    // tmpfs it has just remounted read-only refuses to hold the new name: on nezopt, with bubblewrap
+    // 0.11.1, `--dev /dev --remount-ro /dev --dev-bind /dev/console /dev/console` exits 1 with
+    // "Can't create file at /dev/console: Read-only file system", because `--dev` makes no console,
+    // while the same options with the remount **last** exit 0 and still refuse `dd of=/dev/blob`. So
+    // no option that creates something under the device directory may follow its read-only remount —
+    // an argv that puts it there is one no locked run ever starts.
+    let dev_ro = fence
+        .windows(2)
+        .rposition(|w| w == ["--remount-ro", "/dev"])
+        .unwrap();
+    let mut creates_under_dev = Vec::new();
+    for i in 0..fence.len() {
+        // Every option that makes a path inside the namespace, with the index of the destination it
+        // takes: the binds and the symlink name a source and a destination, the mounts of their own
+        // take the destination alone.
+        let dest = match fence[i].as_str() {
+            "--bind" | "--ro-bind" | "--dev-bind" | "--dev-bind-try" | "--symlink" => i + 2,
+            "--tmpfs" | "--proc" | "--dev" => i + 1,
+            _ => continue,
+        };
+        if let Some(path) = fence.get(dest) {
+            if path == "/dev" || path.starts_with("/dev/") {
+                creates_under_dev.push((i, fence[i].as_str(), path.as_str()));
+            }
+        }
+    }
+    assert!(
+        !creates_under_dev.is_empty(),
+        "the fence creates nothing under /dev, so the rule below reads nothing: {fence:?}"
+    );
+    for (i, op, path) in creates_under_dev {
+        assert!(
+            i < dev_ro,
+            "{op} of {path} comes after /dev is remounted read-only, so its target cannot be \
+             created: {fence:?}"
+        );
+    }
     let root_ro = fence
         .windows(2)
         .rposition(|w| w == ["--remount-ro", "/"])

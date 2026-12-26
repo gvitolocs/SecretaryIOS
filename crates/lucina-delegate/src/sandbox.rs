@@ -723,9 +723,11 @@ pub fn bwrap_args(workdir: &Path, writable: &Path, mounts: &Mounts) -> Vec<Strin
 /// and each is bounded** (findings 4 and N1): the job directory, measured against
 /// [`PilotCaps::scratch_total_mib`] by the host-side supervisor; `/tmp` and `/dev/shm`, each
 /// `--size`-capped at [`PilotCaps::tmpfs_mib`] and charged to the scope's memory; and the run's
-/// own `/dev`, which is remounted **read-only** with the device nodes [`PILOT_DEV_NODES`] handed
-/// back as their own binds — a node is opened, never written to as storage, so no file can be
-/// left there. Nothing else takes a write: `--remount-ro` is not recursive, which is exactly
+/// own `/dev`, which is remounted **read-only** once the device nodes [`PILOT_DEV_NODES`] have been
+/// handed back as their own binds — a bind whose target the run's `/dev` does not hold yet has to
+/// create it, which a read-only tmpfs refuses — so a node is opened, never written to as storage, and
+/// no file can be left there. Nothing else takes a write: `--remount-ro` is not recursive, which is
+/// exactly
 /// why it is the last mount and why the four above are the only ones it leaves writable.
 /// There is **no `--ro-bind / /`**: the host's home,
 /// mounts, `/sys`, `/run` and the rest of `/etc` are simply not present, so nothing of
@@ -785,7 +787,8 @@ pub fn pilot_bwrap_args(
     ]);
     // `/dev/shm` is writable inside a fresh `/dev`; put it on its own sized tmpfs so
     // shared-memory and POSIX-segment writes hit the same cap as `/tmp` and cannot outrun
-    // the disk meter (finding 5). This must follow `--dev`, which creates the mount point.
+    // the disk meter (finding 5). This must follow `--dev`, which creates the mount point, and
+    // precede the read-only remount below, which could not create one.
     a.extend([
         "--size".into(),
         caps.tmpfs_bytes().to_string(),
@@ -796,12 +799,19 @@ pub fn pilot_bwrap_args(
     // non-recursive `--remount-ro /` at the end does not reach it, so a stranger's `make test`
     // could leave a 9 GiB file in `/dev` that neither `scratch_total_mib` (which walks the job
     // directory) nor `tmpfs_mib` bounds. The run's `/dev` is therefore remounted **read-only**
-    // here — a directory of device nodes is not a place to leave files — and the nodes a
-    // program opens for write are handed back one at a time as their own binds, which is what
-    // keeps `>/dev/null` and `read /dev/urandom` working (`dd of=/dev/blob` now fails). This
-    // comes before the configuration binds and the sized `/tmp` so every mount point still to
-    // be created is on the run's own root, not under a directory that has just gone read-only.
-    a.extend(["--remount-ro".into(), "/dev".into()]);
+    // — a directory of device nodes is not a place to leave files — and the nodes a program
+    // opens for write are handed back one at a time as their own binds, which is what keeps
+    // `>/dev/null` and `read /dev/urandom` working (`dd of=/dev/blob` now fails).
+    //
+    // The nodes come first and the remount **last** among the mounts under `/dev`: bwrap creates
+    // a bind's target when it is not there yet, and it cannot do that inside a tmpfs it has just
+    // remounted read-only. Measured on nezopt with bubblewrap 0.11.1, where `--dev` makes no
+    // `/dev/console` for the `--dev-bind-try` to mount over:
+    // `--dev /dev --remount-ro /dev --dev-bind /dev/console /dev/console` dies with
+    // `Can't create file at /dev/console: Read-only file system`, while the same options with the
+    // remount last exit 0 and hold the property — a new name in `/dev` is refused, `/dev/null` and
+    // the sized `/dev/shm` keep working. An option order that fails here fails *every* locked run on
+    // such a host, which is the wrong-reason breakage finding 8 is about.
     for n in PILOT_DEV_NODES {
         let p = format!("/dev/{n}");
         a.extend(["--dev-bind".into(), p.clone(), p]);
@@ -810,6 +820,7 @@ pub fn pilot_bwrap_args(
         let p = format!("/dev/{n}");
         a.extend(["--dev-bind-try".into(), p.clone(), p]);
     }
+    a.extend(["--remount-ro".into(), "/dev".into()]);
     // The closed configuration allowlist, each bound read-only only if present. No name
     // resolution: with no network no resolver file is needed and none is bound.
     for f in PILOT_ETC_RO {
@@ -2493,10 +2504,11 @@ mod tests {
         // Fresh process and device views of its own.
         assert!(j.contains("--proc /proc"), "{j}");
         assert!(j.contains("--dev /dev"), "{j}");
-        // Finding N1: the device directory is not a place to leave files. It goes read-only
-        // right after `--dev` and `/dev/shm` (so the sized tmpfs is not swept up by it), and the
-        // nodes a program opens are handed back one at a time — `dd of=/dev/blob` cannot create
-        // an entry, `>/dev/null` still works.
+        // Finding N1: the device directory is not a place to leave files, so it goes read-only, and
+        // it goes read-only **last** among the mounts under it: bwrap creates a bind's target, which
+        // a tmpfs that has just gone read-only refuses — on nezopt `--dev` makes no `/dev/console`,
+        // so the `--dev-bind-try` there is exactly such a bind. The nodes a program opens are handed
+        // back before it: `dd of=/dev/blob` cannot create an entry, `>/dev/null` still works.
         let dev_ro = a
             .windows(2)
             .position(|w| w == ["--remount-ro", "/dev"])
@@ -2510,37 +2522,29 @@ mod tests {
             .position(|w| w == ["--tmpfs", "/dev/shm"])
             .expect("no sized /dev/shm");
         assert!(dev < dev_ro && shm < dev_ro, "{a:?}");
-        let nodes: Vec<&String> = a
-            .iter()
-            .skip(dev_ro)
-            .filter(|t| t.starts_with("/dev/"))
-            .collect();
-        for n in PILOT_DEV_NODES {
-            let p = format!("/dev/{n}");
-            assert!(
-                a.windows(3).any(|w| w == ["--dev-bind", p.as_str(), p.as_str()]),
-                "the node {p} is not handed back writable: {a:?}"
-            );
-            assert!(nodes.contains(&&p), "{p} named outside the node binds: {nodes:?}");
+        for (opt, nodes) in [
+            ("--dev-bind", PILOT_DEV_NODES),
+            ("--dev-bind-try", PILOT_DEV_NODES_TRY),
+        ] {
+            for n in nodes {
+                let p = format!("/dev/{n}");
+                let at = a
+                    .windows(3)
+                    .position(|w| w == [opt, p.as_str(), p.as_str()])
+                    .unwrap_or_else(|| panic!("{opt} of {p} is missing: {a:?}"));
+                assert!(
+                    at < dev_ro,
+                    "{p} is bound after /dev went read-only, where its target cannot be created: \
+                     {a:?}"
+                );
+            }
         }
-        for n in PILOT_DEV_NODES_TRY {
-            let p = format!("/dev/{n}");
-            assert!(
-                a.windows(3)
-                    .any(|w| w == ["--dev-bind-try", p.as_str(), p.as_str()]),
-                "the optional node {p} is not tried: {a:?}"
-            );
-            assert!(nodes.contains(&&p), "{p} named outside the node binds: {nodes:?}");
-        }
-        // Nothing writable is mounted under the run's `/dev` besides those nodes: no second
-        // `--dev`, no tmpfs, no `--bind` of a `/dev` path.
+        // Nothing at all under `/dev` is named after the remount: no second `--dev`, no tmpfs, no
+        // bind of a device path. `tests/pilot_argv.rs` pins the same rule by reading every option
+        // that takes a destination.
         assert!(
-            !a.iter()
-                .skip(dev_ro + 2)
-                .zip(a.iter().skip(dev_ro + 3))
-                .any(|(op, arg)| (op == "--dev" || op == "--bind" || op == "--tmpfs")
-                    && arg.starts_with("/dev")),
-            "a writable mount was added under the read-only /dev: {a:?}"
+            a.iter().skip(dev_ro + 2).all(|t| t != "/dev" && !t.starts_with("/dev/")),
+            "a path under /dev is named after the read-only remount of /dev: {a:?}"
         );
         // An empty temporary area with a size cap, and `/dev/shm` on a same-sized tmpfs so
         // shared-memory writes cannot outrun the meter (finding 5).
