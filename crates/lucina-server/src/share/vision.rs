@@ -1399,14 +1399,10 @@ async fn qoder_look(st: &AppState, jpg: &Path, timing: &ShareTiming) -> Option<P
     // One shared client (finding 10): its usage counts with the text lane's and `force_efficient` is
     // one guard. A picture subprocess is bounded to one at a time (finding 11): a share and a library
     // read are not behind the same worker slot and would otherwise stack two cloud calls.
-    let Some(qoder) = st.qoder.clone() else {
-        return None;
-    };
+    let qoder = st.qoder.clone()?;
     // The subprocess is given a configuration home it owns alone, and none of the server's environment
     // (finding 2); a home that cannot be trusted keeps the picture on this machine.
-    let Some(config_dir) = picture_config_dir(&st.cfg.data_dir) else {
-        return None;
-    };
+    let config_dir = picture_config_dir(&st.cfg.data_dir)?;
     let marker = close_marker(&uuid::Uuid::new_v4().simple().to_string());
     let prompt = format!("{PROMPT}\n\n{}", close_instructions(&marker));
     let phase = timing.begin("vision_qoder", true);
@@ -1546,6 +1542,7 @@ async fn local_look(st: &AppState, jpg: &Path, ocr: &str, timing: &ShareTiming) 
 /// fallback and as the only reader when the setting is off, the picture came from anywhere but an
 /// owner's share, or the picture is private. A picture Qoder read never starts the local server and
 /// never takes the GPU lease; a picture that stays here never leaves this machine.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn read_picture(
     st: &AppState,
     jpg: &Path,
