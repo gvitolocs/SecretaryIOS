@@ -289,7 +289,8 @@ ordinary word keeps nothing at home and `visa` is not the name of a paper, while
 written in protects with it: `bank statements`, `two passports`, `Kørekortet`, `cedolini` are the papers
 themselves. The five short entries are the exception, matched as the whole word or with `s` or `es` on the
 end, because at that length a list word stops being only itself — `passporting` is a verb about goods
-crossing a border. None of these rules can be brought
+crossing a border. A typographic apostrophe is read as the plain one, because a page prints
+`CARTA D’IMBARCO` where the list says `carta d'imbarco`. None of these rules can be brought
 down by what a picture contains: a number is read by characters, never by a byte offset into text that
 can hold characters of more than one byte, and a rule that faulted anyway is caught where the picture
 reader calls it — a check that did not happen is the answer that keeps the picture at home, and one bad

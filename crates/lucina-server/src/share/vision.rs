@@ -714,6 +714,7 @@ const KEEP_IT_WORDS: &[&[&str]] = &[
 
 /// Whether the owner's own message says this picture is not to be seen elsewhere.
 fn asks_to_keep_it(note: &str) -> bool {
+    let note = plain_apostrophe(note);
     let words: Vec<String> = note
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric() && c != '\'')
@@ -813,12 +814,25 @@ const ID_PAPER_WORDS: &[&str] = &[
     "permesso di soggiorno",
 ];
 
+/// The mark inside a phrase, whichever of the two apostrophes a page printed. A word processor writes
+/// U+2019, and `CARTA D’IMBARCO` then splits into `carta`, `d`, `imbarco` — three words that are not the
+/// phrase on any list. Both the paper rules and the owner's own note carry phrases with a mark in them.
+fn plain_apostrophe(text: &str) -> Cow<'_, str> {
+    if text.contains('\u{2019}') {
+        Cow::Owned(text.replace('\u{2019}', "'"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 /// The words of a picture's name and text, lower-cased, one space between them and padded at both
 /// ends: a list entry is then matched at a word's start, so `visa` is not the tail of `condivisa`. An
 /// apostrophe stays inside a word, because `carta d'imbarco` is one phrase.
 fn words_of(name: &str, ocr: &str) -> String {
     // A file name hyphenates what a sentence writes apart: `codice-fiscale.png` names the same paper.
-    let words = format!("{name} {ocr}")
+    let joined = format!("{name} {ocr}");
+    let joined = plain_apostrophe(&joined);
+    let words = joined
         .split(|c: char| !c.is_alphanumeric() && c != '\'')
         .filter(|t| !t.is_empty())
         .collect::<Vec<_>>()
@@ -4014,6 +4028,73 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
                 "{text:?} went out to the cloud"
             );
         }
+    }
+
+    /// The fourth review's sixth finding: a phrase that carries an apostrophe is written on the page with
+    /// the typographic one, U+2019, and `words_of` keeps only the plain ASCII mark inside a word. The
+    /// Italian boarding pass, the French identity card and the American driving licence therefore split
+    /// into `carta d imbarco`, `carte d identite` and `driver s license`, which are not the phrases on the
+    /// lists, and the picture went out. The owner's own note has the same hole: `don’t share this` is not
+    /// `don't share this`.
+    #[test]
+    fn a_phrase_with_a_typographic_apostrophe_still_names_its_paper() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = app_with_qoder(
+            &dir,
+            Path::new("/bin/false"),
+            "http://127.0.0.1:1",
+            true,
+            20,
+        );
+        assert!(names_a_personal_document(
+            "foto.png",
+            "CARTA D\u{2019}IMBARCO e bagaglio a mano"
+        ));
+        assert!(names_a_personal_document(
+            "foto.png",
+            "Carta d\u{2019}imbarco n. 7KLA2"
+        ));
+        assert!(names_an_identity_paper("foto.png", "CARTE D\u{2019}IDENTIT\u{e9}"));
+        assert!(names_an_identity_paper(
+            "foto.png",
+            "DRIVER\u{2019}S LICENSE Class C"
+        ));
+        assert!(names_a_personal_document("carta-d\u{2019}imbarco.png", ""));
+        assert!(asks_to_keep_it("don\u{2019}t share this with anyone"));
+        assert!(asks_to_keep_it("don\u{2019}t upload"));
+        for text in [
+            "CARTA D\u{2019}IMBARCO e bagaglio a mano",
+            "CARTE D\u{2019}IDENTIT\u{e9}",
+            "DRIVER\u{2019}S LICENSE Class C",
+        ] {
+            let choice = choose_reader(
+                &st,
+                Path::new("/home/nez/photos/x.png"),
+                "",
+                "foto.png",
+                text,
+                true,
+                true,
+            );
+            assert_eq!(choice.reader, Reader::Local, "{text} went out to the cloud");
+        }
+        let choice = choose_reader(
+            &st,
+            Path::new("/home/nez/photos/x.png"),
+            "don\u{2019}t share this",
+            "foto.png",
+            "",
+            true,
+            true,
+        );
+        assert_eq!(
+            choice.reader,
+            Reader::Local,
+            "the owner\u{2019}s own words went out to the cloud"
+        );
+        // The plain mark still works, and a word that merely ends in a quote is left alone.
+        assert!(names_a_personal_document("foto.png", "carta d'imbarco"));
+        assert!(!names_an_identity_paper("foto.png", "the season\u{2019}s tickets"));
     }
 
     /// The fourth review's fourth finding: a personal number was read with a dash or a space between its
