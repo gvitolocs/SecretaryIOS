@@ -235,8 +235,11 @@ pub async fn run(d: &Arc<Delegator>, req: Request, turn_left: Option<Duration>) 
                 return Ran {
                     lang,
                     job: None,
-                    refusal: Some(Refusal::NoAgent(format!(
-                        "this turn's {}s ran out before it could be started",
+                    // The turn's clock is what stopped this, not an agent that was busy and not a
+                    // folder that is not allowed (review 4, finding 1): its own kind of refusal, so
+                    // the owner's sentence, the memory line and the API code say the same thing.
+                    refusal: Some(Refusal::OutOfTime(format!(
+                        "{}s was all it had left",
                         left.as_secs_f64()
                     ))),
                     finished: false,
@@ -643,5 +646,40 @@ mod tests {
         // And the owner is told: `job: None` with no refusal would answer him with nothing at all.
         let reply = plain_reply(&ran);
         assert!(reply.contains("ran out"), "{reply}");
+    }
+
+    /// Review 4, finding 1, with the reviewer's input ("ask Grok the latest news about Rust 1.95"
+    /// late in the owner's turn, the self-review still asking when the turn's clock fires): the cut
+    /// was reported as *someone else's* problem. An agent was free and nothing was disallowed — the
+    /// turn ran out of its own time, and that is what the owner's sentence, the memory line and the
+    /// API code say, in English and in Danish.
+    #[tokio::test]
+    async fn a_cut_start_says_the_turn_ran_out_and_not_that_no_agent_was_free() {
+        let (d, _dir) = engine(true);
+        let turn = Duration::from_millis(600);
+        let ran = run(&d, research(), Some(turn)).await;
+        assert!(ran.job.is_none(), "a start the turn cut stores no job");
+        let reply = plain_reply(&ran);
+        assert!(reply.contains("This turn ran out of time"), "{reply}");
+        assert!(reply.contains("ask again"), "{reply}");
+        assert!(!reply.contains("No agent"), "{reply}");
+        assert!(!reply.contains("folder"), "{reply}");
+        let r = ran.refusal.clone().expect("the cut is a refusal");
+        // The same kind in memory (what the next turn reads) and in the API's code field.
+        assert_eq!(r.code(), "out_of_time");
+        assert_eq!(
+            action_result(&Ran {
+                lang: "en",
+                job: None,
+                refusal: Some(r.clone()),
+                finished: false,
+            }),
+            "[delegation refused: out_of_time]"
+        );
+        let da = r.message("da");
+        assert!(da.contains("løb ud for tid"), "{da}");
+        assert!(da.contains("spørge igen"), "{da}");
+        assert!(!da.contains("Ingen agent"), "{da}");
+        assert!(!da.contains("mappe"), "{da}");
     }
 }

@@ -687,14 +687,14 @@ impl Delegator {
             .await
         {
             Ok(ws) => ws,
-            Err(e) => {
+            Err((r, e)) => {
                 job.status = JobStatus::Error;
-                job.error = Some(e.clone());
+                job.error = Some(e);
                 job.finished_at = Some(now_iso());
                 self.store(&job);
                 self.post(&job);
                 self.audit(&job, "error");
-                return refuse(Some(id), Refusal::Workspace(e));
+                return refuse(Some(id), r);
             }
         };
         job.sandbox = Some(ws.dir.to_string_lossy().into_owned());
@@ -775,25 +775,34 @@ impl Delegator {
 
     /// The clone inside what the caller's wall still holds (review M5): `None` waits as long as the
     /// clone likes, a wall that is already spent does not start one at all — §2.4's rule for a doomed
-    /// request — and a clone that outlasts the wall is reported as the workspace failure it is.
+    /// request — and a clone that outlasts the wall is reported as what it is (review 4, finding 1):
+    /// the caller's clock running out, not a folder that is not allowed. `(refusal, the card's own
+    /// line)` — the refusal is what the owner is told, the second is what the job records.
     async fn clone_sandbox(
         &self,
         left: Option<Duration>,
         job_id: &str,
         repo: Option<&std::path::Path>,
-    ) -> Result<Workspace, String> {
+    ) -> Result<Workspace, (Refusal, String)> {
         let out_of_time = |left: Duration| {
-            format!(
+            let why = format!(
                 "the sandbox clone ran out of the {}s this call was given",
                 left.as_secs_f64()
-            )
+            );
+            (Refusal::OutOfTime(why.clone()), why)
         };
+        let workspace = |e: String| (Refusal::Workspace(e.clone()), e);
         match left {
-            None => sandbox::prepare(&self.cfg, job_id, repo).await,
-            Some(left) if left.is_zero() => Err(out_of_time(left)),
-            Some(left) => tokio::time::timeout(left, sandbox::prepare(&self.cfg, job_id, repo))
+            None => sandbox::prepare(&self.cfg, job_id, repo)
                 .await
-                .unwrap_or_else(|_| Err(out_of_time(left))),
+                .map_err(workspace),
+            Some(left) if left.is_zero() => Err(out_of_time(left)),
+            Some(left) => {
+                match tokio::time::timeout(left, sandbox::prepare(&self.cfg, job_id, repo)).await {
+                    Ok(done) => done.map_err(workspace),
+                    Err(_) => Err(out_of_time(left)),
+                }
+            }
         }
     }
 
@@ -1351,22 +1360,37 @@ mod tests {
         // clone is measured against what the wall still holds, and a clone it cannot pay for is
         // refused where any other workspace failure is refused.
         let (d, _dir, repo) = code_world();
-        let why = match d
+        let r = match d
             .clone()
             .start_within(code_job(&repo), Some(Duration::ZERO))
             .await
         {
-            StartOutcome::Refused(Refusal::Workspace(why)) => why,
-            StartOutcome::Refused(other) => panic!("refused for another reason: {other:?}"),
+            StartOutcome::Refused(r) => r,
             StartOutcome::Skipped(job) => panic!("the self-review skipped it: {}", job.id),
             StartOutcome::Started(s) => panic!("a job started under a spent wall: {}", s.job.id),
+        };
+        // Review 4, finding 1: Claude was free and this repo is allowed — what stopped the hand-over
+        // is the wall the call was given, so that is the story the owner's sentence, the audit line
+        // and the API code all tell. The folder and the agents stay out of it.
+        let why = match &r {
+            Refusal::OutOfTime(why) => why.clone(),
+            other => panic!("the wall cut was reported as another refusal: {other:?}"),
         };
         assert!(
             why.contains("ran out of the 0s this call was given"),
             "the refusal names the wall that bit: {why}"
         );
+        assert_eq!(r.code(), "out_of_time");
+        let en = r.message("en");
+        assert!(en.contains("This turn ran out of time"), "{en}");
+        assert!(en.contains("ask again"), "{en}");
+        assert!(!en.contains("folder"), "{en}");
+        assert!(
+            !matches!(r, Refusal::Workspace(_) | Refusal::NoAgent(_)),
+            "not the folder's fault, no agent's absence: {r:?}"
+        );
         // Without a wall nothing changed: the clone is attempted, and it is git's own answer — not
-        // a wall — that comes back.
+        // a wall — that comes back, as the folder story it is.
         let plain = d.clone().start_within(code_job(&repo), None).await;
         if let StartOutcome::Refused(Refusal::Workspace(why)) = &plain {
             assert!(

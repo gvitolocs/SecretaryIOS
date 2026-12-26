@@ -47,6 +47,9 @@ pub enum Refusal {
     NoAgent(String),
     /// A workspace outside the sandbox rules.
     Workspace(String),
+    /// The owner's turn ran out of its own time before the hand-over could start (review 4, finding 1):
+    /// an agent was free and the folder was allowed, so neither of those may be what he is told.
+    OutOfTime(String),
 }
 
 impl Refusal {
@@ -67,6 +70,7 @@ impl Refusal {
             Refusal::Unsupported(..) => "unsupported",
             Refusal::NoAgent(_) => "no_agent",
             Refusal::Workspace(_) => "workspace",
+            Refusal::OutOfTime(_) => "out_of_time",
         }
     }
 
@@ -167,6 +171,17 @@ impl Refusal {
                     format!("Jeg arbejder ikke i den mappe: {why}.")
                 } else {
                     format!("I do not work in that folder: {why}.")
+                }
+            }
+            Refusal::OutOfTime(why) => {
+                if da {
+                    format!(
+                        "Denne tur løb ud for tid, før jeg kunne delegere den: {why} — intet blev startet, så du kan spørge igen."
+                    )
+                } else {
+                    format!(
+                        "This turn ran out of time before it could be delegated: {why} — nothing was started, so you can ask again."
+                    )
                 }
             }
         }
@@ -423,6 +438,28 @@ mod tests {
         // token shapes, unknown to the redactor
         let (out, _) = sanitize_outbound("key sk-proj-AbCdEf0123456789AbCdEf0123456789 please");
         assert!(!out.contains("sk-proj-AbCdEf0123456789"), "{out}");
+    }
+
+    /// Review 4, finding 1: the turn's clock cutting a hand-over is its own story. It says the turn
+    /// ran out and what the owner can do, and it says neither that no agent was free nor that the
+    /// folder is not allowed — the two sentences it replaced were both wrong about this host.
+    #[test]
+    fn a_turn_cut_is_told_as_the_turns_own_time_running_out() {
+        let why = "the sandbox clone ran out of the 2s this call was given";
+        let r = Refusal::OutOfTime(why.to_owned());
+        assert_eq!(r.code(), "out_of_time");
+        let en = r.message("en");
+        assert!(en.contains("This turn ran out of time"), "{en}");
+        assert!(en.contains(why), "{en}");
+        assert!(en.contains("ask again"), "{en}");
+        assert!(!en.contains("No agent"), "{en}");
+        assert!(!en.contains("folder"), "{en}");
+        let da = r.message("da");
+        assert!(da.contains("løb ud for tid"), "{da}");
+        assert!(da.contains(why), "{da}");
+        assert!(da.contains("spørge igen"), "{da}");
+        assert!(!da.contains("Ingen agent"), "{da}");
+        assert!(!da.contains("mappe"), "{da}");
     }
 
     #[test]
