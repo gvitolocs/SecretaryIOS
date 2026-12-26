@@ -797,6 +797,19 @@ fn resolve_reminder(message: &str, plan: &Value, o: &ParseOptions) -> Option<(St
     }
 }
 
+/// The tier word a fast spoken turn's calibration sample carries (TC-C038, finding N14). This route did ask
+/// JEV — `chat/voice_fast.rs` puts the difficulty question in the same call as the intent — so the word is the
+/// one read off the answer it got, and never `not_asked`, which belongs to a turn that refused nothing.
+fn sample_tier_word(verdict: &crate::voice::SharedIntent, question_on: bool) -> &'static str {
+    crate::jev_route::tier_from_verdict(
+        verdict.as_ref(),
+        true,
+        question_on,
+        crate::jev_route::hard_min(),
+    )
+    .1
+}
+
 /// Everything a turn needs once it is past validation.
 struct Turn<'a> {
     st: &'a AppState,
@@ -916,14 +929,6 @@ impl Turn<'_> {
         let text = keys.intent_text.unwrap_or(&self.message);
         let recent = crate::context::classifier_recent(self.st, &self.surface, keys, Utc::now());
         let rule = lucina_intent::tier0::classify_tier0(text, &recent, &self.st.cfg.intent);
-        // This route did ask: `chat/voice_fast.rs` put the difficulty question to JEV on this very turn, so
-        // the word of that judgement is what the sample says, not that nothing was asked (TC-C038, N14).
-        let (_, tier_word, _) = crate::jev_route::tier_from_verdict(
-            verdict.as_ref(),
-            true,
-            crate::jev_route::difficulty_enabled(),
-            crate::jev_route::hard_min(),
-        );
         crate::context::record_jev_sample(
             self.st,
             crate::context::sample_turn(&self.surface, &self.session),
@@ -931,7 +936,7 @@ impl Turn<'_> {
             text,
             self.planner_platform(),
             verdict,
-            tier_word,
+            sample_tier_word(verdict, crate::jev_route::difficulty_enabled()),
         );
     }
 
@@ -4046,6 +4051,27 @@ async fn tools_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TC-C038, finding N14: the owner speaks, the fast route asks JEV `intent_questions()` — difficulty
+    /// included — answers on that route, and the sample line used to say `not_asked` about a turn that had
+    /// just been judged. A verdict that answered the question is written with the word of that answer.
+    #[test]
+    fn a_spoken_turn_that_was_judged_does_not_say_it_was_not_asked() {
+        let hard = (
+            json!({"intent": "chat", "difficulty": "hard", "difficulty_confidence": 0.95}),
+            0.9,
+        );
+        assert_eq!(sample_tier_word(&Some(hard), true), "jev_hard");
+
+        let standard = (json!({"intent": "chat", "difficulty": "standard"}), 0.9);
+        assert_eq!(sample_tier_word(&Some(standard), true), "jev_standard");
+
+        // JEV answered the intent and not the tier: that is the third state, not an outage and not silence.
+        let no_word = (json!({"intent": "chat"}), 0.9);
+        assert_eq!(sample_tier_word(&Some(no_word.clone()), true), "difficulty_unanswered");
+        assert_eq!(sample_tier_word(&None, true), "jev_unavailable");
+        assert_eq!(sample_tier_word(&Some(no_word), false), "difficulty_off");
+    }
 
     #[test]
     fn an_agents_tool_lines_carry_its_mark() {
