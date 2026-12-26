@@ -994,6 +994,49 @@ pub fn scope_run_time(deadline: Duration) -> Duration {
     deadline.saturating_add(SCOPE_TIME_MARGIN)
 }
 
+/// Whether `name` is an executable file in some directory of `path` (a `PATH`-shaped string).
+/// Checked as a file with an execute bit, not by running something: the answer must not depend
+/// on the tool working, only on it being there to build the fence from (finding 8).
+fn resolves_in_path(name: &str, path: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::split_paths(path).any(|d| {
+        std::fs::metadata(d.join(name))
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    })
+}
+
+/// Does any directory of the read-only system tree [`PILOT_SYSTEM_RO`] exist? If none does, the
+/// fence has no program tree at all: `pilot_bwrap_args` binds nothing and the run's shebang
+/// cannot be exec'd, which is a 127 that reads as a verdict on somebody else's repository
+/// (finding 8).
+fn system_tree_present(dirs: &[&str]) -> bool {
+    dirs.iter()
+        .any(|d| std::fs::metadata(d).is_ok_and(|m| m.is_dir()))
+}
+
+/// The pieces the locked argv assumes this host has, in the order a run needs them, as the names
+/// an operator can check: the launcher (`systemd-run`), the fence (`bwrap`), the tool that sets
+/// the per-file cap **inside** the fence (`prlimit`, found on the fence's own `PATH` because
+/// nothing else is visible there), and a program tree to bind. Empty means the argv a pilot runs
+/// can actually be built here (finding 8).
+fn pilot_fence_pieces(host_path: &str, fence_path: &str) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    for (name, path) in [
+        ("systemd-run", host_path),
+        ("bwrap", host_path),
+        ("prlimit", fence_path),
+    ] {
+        if !resolves_in_path(name, path) {
+            missing.push(name);
+        }
+    }
+    if !system_tree_present(&PILOT_SYSTEM_RO) {
+        missing.push(PILOT_SYSTEM_RO[0]);
+    }
+    missing
+}
+
 /// The whole command line a locked pilot run executes, in order:
 ///
 /// `systemd-run --user --scope --unit=<unit> [-p MemoryMax=… -p TasksMax=… -p CPUQuota=… -p RuntimeMaxSec=…] --`
@@ -1209,6 +1252,23 @@ pub async fn run_with_caps(
                      fills with its own sized tmpfs: refusing to start a run whose only \
                      writable place the fence itself mounts over",
                     writable.display()
+                ));
+            }
+            // Finding 8: every piece the argument list assumes is here before anything starts.
+            // A missing `prlimit` inside the fence, a missing `bwrap`/`systemd-run` outside it,
+            // or a host with no `/usr` to bind all end in a non-zero exit and an empty stdout,
+            // which the server files as a result about the stranger's repository. This is a
+            // refusal about *this host*, and it says so.
+            let missing = pilot_fence_pieces(
+                &std::env::var("PATH").unwrap_or_default(),
+                GIT_PINNED_PATH,
+            );
+            if !missing.is_empty() {
+                return Err(format!(
+                    "the locked pilot's fence cannot be built here: {} is missing or not \
+                     executable. Refusing to start a run whose failure would read as a verdict \
+                     on the repository",
+                    missing.join(", ")
                 ));
             }
             if !pilot_scope_available() {
@@ -2264,6 +2324,74 @@ mod tests {
         assert!(!ended_by_scope_clock(&ordinary_failure, late, deadline));
     }
 
+    /// Finding 8: the refusal is built from the pieces the argument list assumes, and every one
+    /// of them is named. With no `PATH` nothing resolves — not the launcher, not the fence, not
+    /// the tool that sets the per-file cap inside it; a file without an execute bit is not a
+    /// tool, and a path entry that is not a directory finds nothing. A locked run on such a host
+    /// is refused with that list, rather than exiting 127 and being filed as a result about the
+    /// stranger's repository.
+    #[tokio::test]
+    async fn a_fence_that_cannot_be_built_is_named_whole() {
+        use std::os::unix::fs::PermissionsExt;
+        let missing = pilot_fence_pieces("", "");
+        assert!(
+            missing.contains(&"systemd-run")
+                && missing.contains(&"bwrap")
+                && missing.contains(&"prlimit"),
+            "an empty PATH hid a tool the locked argv runs: {missing:?}"
+        );
+        // `prlimit` runs *inside* the fence, so it is looked for on the fence's `PATH`.
+        let t = tempfile::tempdir().unwrap();
+        let here = t.path().display().to_string();
+        std::fs::write(t.path().join("prlimit"), "#!/bin/sh\n").unwrap();
+        assert!(
+            !resolves_in_path("prlimit", &here),
+            "a file without an execute bit resolved as a tool"
+        );
+        std::fs::set_permissions(t.path().join("prlimit"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        assert!(resolves_in_path("prlimit", &here));
+        assert!(
+            !resolves_in_path("prlimit", "/nonexistent-dir"),
+            "a path entry that is not a directory made a tool resolve"
+        );
+        // The program tree: a fence with nothing to bind has no `/bin/sh` to exec.
+        assert!(system_tree_present(&PILOT_SYSTEM_RO), "the pinned tree");
+        assert!(
+            !system_tree_present(&["/nonexistent-dir"]),
+            "an absent tree counted as present"
+        );
+        // And the locked arm refuses with exactly that list, before anything starts.
+        let w = tempfile::tempdir().unwrap();
+        let real = pilot_fence_pieces(&std::env::var("PATH").unwrap_or_default(), GIT_PINNED_PATH);
+        let e = run_with_caps(
+            Isolation::Locked,
+            Path::new("/bin/true"),
+            &[],
+            w.path(),
+            w.path(),
+            &Mounts::default(),
+            &[],
+            "",
+            Duration::from_secs(5),
+            Some(&PilotCaps::default()),
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| "the run started".to_owned());
+        if real.is_empty() {
+            assert!(
+                !e.contains("cannot be built here"),
+                "a complete fence was refused: {e}"
+            );
+        } else {
+            assert!(
+                e.contains("cannot be built here") && real.iter().all(|m| e.contains(m)),
+                "the refusal does not name the missing fence pieces {real:?}: {e}"
+            );
+        }
+    }
+
     /// Finding 4: a job directory the fence would mount over is refused **before anything
     /// starts**, with a reason that names the fence path. The paths are ones that do not exist:
     /// the refusal must not need to touch them, and a test must not write on the host's `/tmp`.
@@ -3027,16 +3155,53 @@ mod tests {
             .is_ok_and(|s| s.success())
     }
 
+    /// Runs the **real** locked argv against `/bin/true` (finding 8): the reduced probe above
+    /// passes options this host's bubblewrap may still reject — `--size`, `--disable-userns`,
+    /// `--remount-ro` — and never touches the scope or `prlimit`, so a "the fence can run here"
+    /// answer that is wrong is worse than a stated gap. `Some` means the product itself does not
+    /// start here.
+    fn pilot_argv_runs() -> Option<String> {
+        let t = match tempfile::tempdir() {
+            Ok(t) => t,
+            Err(e) => return Some(format!("no job directory for the probe: {e}")),
+        };
+        let caps = PilotCaps::default();
+        let argv = pilot_command(
+            Path::new("/bin/true"),
+            &[],
+            t.path(),
+            t.path(),
+            &Mounts::default(),
+            &pilot_unit_name(),
+            Duration::from_secs(20),
+            &caps,
+        );
+        match std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .stdin(Stdio::null())
+            .output()
+        {
+            Err(e) => Some(format!("the locked command does not start here: {e}")),
+            Ok(o) if !o.status.success() => Some(format!(
+                "the locked command failed here ({}): {}",
+                o.status,
+                String::from_utf8_lossy(&o.stderr).trim()
+            )),
+            Ok(_) => None,
+        }
+    }
+
     /// Why the live *locked pilot* fence cannot run here, or `None` when it can: the
-    /// namespaces, and the user manager that holds the scope. A green skip never hides a
-    /// broken fence (finding 2).
+    /// namespaces, the user manager that holds the scope, and the argument list a run really
+    /// executes. A green skip never hides a broken fence (finding 2); the last probe is the
+    /// product, not a copy of it (finding 8).
     fn fence_gap() -> Option<String> {
         match bwrap_namespaces_ok() {
             Some(why) => Some(why),
             None if !pilot_scope_available() => {
                 Some("no user manager for the pilot scope".to_owned())
             }
-            None => None,
+            None => pilot_argv_runs(),
         }
     }
 
