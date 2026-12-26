@@ -2192,7 +2192,7 @@ async fn screens_list_answers_when_the_store_cannot_be_written() {
 async fn an_unwritable_store_lists_no_screen_the_play_route_refuses() {
     let stale = json!({"id":"lucina-trading","name":"Trading","version":"1","sourceKind":"lucina","sourceUrl":"lucina://lucina-trading","enabled":true,"installedAt":"2020-01-01T00:00:00Z"});
     let h = harness(true).await;
-    h.seed(&[stale.clone()]);
+    h.seed(std::slice::from_ref(&stale));
     let blocked = h.data_dir.join(".plugins.json.tmp");
     std::fs::create_dir(&blocked).unwrap();
 

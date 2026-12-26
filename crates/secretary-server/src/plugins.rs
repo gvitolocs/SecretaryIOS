@@ -1205,7 +1205,7 @@ fn learn_from(p: &InstalledPlugin, catalog: Option<&Value>) -> Option<(Vec<Strin
     let adds = |held: &[String], learned: &[String]| {
         held.len() < MAX_WORDS && learned.iter().any(|w| !held.contains(w))
     };
-    (adds(&p.capabilities, &caps) || adds(&p.plays, &plays)).then(|| (caps, plays))
+    (adds(&p.capabilities, &caps) || adds(&p.plays, &plays)).then_some((caps, plays))
 }
 
 /// The words a plugin is a screen by and plays: what its own record holds. `GET /v1/screens`
@@ -1217,6 +1217,9 @@ fn screen_words(p: &InstalledPlugin) -> (Vec<String>, Vec<String>) {
     (p.capabilities.clone(), p.plays.clone())
 }
 
+/// A stale record the listing teaches: the `(id, capabilities, plays)` the caller writes back once.
+type ScreenWrite = (String, Vec<String>, Vec<String>);
+
 /// `GET /v1/screens`, the pure part: which installed plugins are screens and what a stale
 /// record should be taught. The first output is the screens list; the second is the
 /// `(id, capabilities, plays)` the caller writes back once. One pass, one catalogue, no
@@ -1224,7 +1227,7 @@ fn screen_words(p: &InstalledPlugin) -> (Vec<String>, Vec<String>) {
 fn screens_from(
     installed: &[InstalledPlugin],
     catalog: &[Value],
-) -> (Vec<Value>, Vec<(String, Vec<String>, Vec<String>)>) {
+) -> (Vec<Value>, Vec<ScreenWrite>) {
     let by_id: BTreeMap<&str, &Value> = catalog
         .iter()
         .filter_map(|c| c.get("id").and_then(Value::as_str).map(|i| (i, c)))
@@ -1377,7 +1380,7 @@ fn parse_play(body: &[u8]) -> Result<Value, String> {
         }
     }
     if let Some(pos) = req.position_ms {
-        if pos < 0 || pos > MAX_POSITION_MS {
+        if !(0..=MAX_POSITION_MS).contains(&pos) {
             return Err("positionMs is out of range".into());
         }
         out.insert("positionMs".into(), json!(pos));
