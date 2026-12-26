@@ -168,8 +168,10 @@ const LIVING = { id: "plug_chromecast", name: "Living Room TV", icon: null, play
 const KITCHEN = { id: "plug_kitchen", name: "Kitchen", icon: null, plays: ["video"], online: false };
 const BEDROOM = { id: "plug_bedroom", name: "Bedroom TV", icon: null, plays: ["video"], online: true };
 
-/** `answer` is what a press gets back, with its contract status. */
-function serveCast(screens: unknown[], answer: { status?: number; body?: unknown } = { body: { ok: true, state: "playing", item: "itm_cars" } }) {
+/** `answer` is what a press gets back, with its contract status. `gone` is what the list reads as from the second
+ *  read on: a press the gateway answers `not_a_screen` reads it again, and the screen it lost is not in it. */
+function serveCast(screens: unknown[], answer: { status?: number; body?: unknown } = { body: { ok: true, state: "playing", item: "itm_cars" } }, gone: unknown[] = screens) {
+  let reads = 0;
   return stubFetch((call) => {
     if (call.url === "/v1/media/albums?scope=films") return { body: { ok: true, albums: ALBUMS } };
     if (call.url.startsWith("/v1/media/items")) {
@@ -177,7 +179,7 @@ function serveCast(screens: unknown[], answer: { status?: number; body?: unknown
       return { body: { ok: true, items: FILMS[album] ?? [], next_cursor: null } };
     }
     if (call.url.startsWith("/v1/media/progress")) return { body: { ok: true, entries: [], acks: [] } };
-    if (call.url === "/v1/screens") return { body: { screens } };
+    if (call.url === "/v1/screens") { reads++; return { body: { screens: reads === 1 ? screens : gone } }; }
     if (call.url.startsWith("/v1/screens/")) return answer;
     return { status: 404, body: {} };
   });
@@ -309,6 +311,18 @@ describe("Films · Play on TV", () => {
     const rows = within(menu).getAllByRole("menuitem");
     expect(rows).toHaveLength(2);
     for (const row of rows) expect(row.querySelector(".cm-icon svg")).not.toBeNull();
+  });
+
+  // The refresh that drops a screen the gateway no longer knows must not drop the line that answers the press: one
+  // screen in the house, and the answer outlives the button it came from (finding 1).
+  it("keeps answering the press after the press took the screen's row away", async () => {
+    const calls = serveCast([LIVING], { status: 404, body: { ok: false, error: "not_a_screen", message: "no such plugin" } }, []);
+    renderFilms();
+    fireEvent.click(await castButtonIn("Dansk film", /^Biler/));
+    // The list came back without the plugin: the card has nothing left to press.
+    await waitFor(() => expect(screen.queryByRole("button", { name: /Play on TV/ })).toBeNull());
+    expect(calls.filter((c) => c.url === "/v1/screens")).toHaveLength(2);
+    expect(screen.getByText("The screen did not answer.")).toBeInTheDocument();
   });
 
   // The Films page's player is the app's player, and the queue is the app's: a Drive file or a phone backup playing

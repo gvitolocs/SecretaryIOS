@@ -107,8 +107,9 @@ function FilmCard(props: { film: MediaItem; album?: string; remaining?: boolean 
           </button>
           <ContextMenu request={cast.menu()} actions={cast.rows(t("screens.offline"), TvIcon)} label={t("screens.choose")} onClose={cast.close} />
         </div>
-        <Show when={cast.notice()}>{(notice) => <p class="media-muted">{t(notice().key, notice().params)}</p>}</Show>
       </Show>
+      {/* Outside the guard above: a `not_a_screen` press re-reads the list, and the line must outlive the row it answers. */}
+      <Show when={cast.notice()}>{(notice) => <p class="media-muted">{t(notice().key, notice().params)}</p>}</Show>
     </div>
   );
 }
