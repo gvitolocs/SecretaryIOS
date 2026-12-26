@@ -116,7 +116,9 @@ const NOT_A_SCREEN: &str = "no screen with that id plays media";
 /// because it goes through `/v1/plugins/{id}/api…`. Each keeps the status and words it had there,
 /// only in this route's shape ([`screens_refusal`]), so the apps switch on one closed set: the
 /// unit test `the_screens_routes_answer_with_codes_from_one_closed_list` holds every answer of
-/// these routes to it. `internal` and `not_found` come from `error.rs` and are named there.
+/// these routes to it. `internal` and `not_found` come from `error.rs` and are named there. The
+/// refusals the device gate makes before a handler runs (`unauthorized`, `csrf`, `owner_only`,
+/// `rate_limited`) are what every `/v1/plugins` route answers with, nested, and are not in this set.
 const ERR_BAD_REQUEST: &str = "bad_request";
 /// An id that is not an installed, enabled screen. The screen's own `404 not_found` says the
 /// *item* is not there: they share a status, and `message` is free text, so this code is the
