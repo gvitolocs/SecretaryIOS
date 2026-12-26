@@ -2129,7 +2129,7 @@ mod tests {
     const NAMED_LINE_WHERE: &str = "line of this turn's system text";
 
     /// How many lines of a text begin with the server's shape, counting every line end a reader of the
-    /// message sees — the four the spoiler knows and the three UAX #14 endings it also has to catch.
+    /// message sees — the seven the spoiler knows.
     fn marks_at_a_line_start(text: &str) -> usize {
         const ANY: [char; 7] = [
             '\n', '\r', '\u{2028}', '\u{2029}', '\u{000b}', '\u{000c}', '\u{0085}',
@@ -2137,6 +2137,25 @@ mod tests {
         text.split(|c: char| ANY.contains(&c))
             .filter(|line| line.starts_with(MARKER.trim_end()))
             .count()
+    }
+
+    /// Whether a text carries a value drawn for one turn: a bracketed run holding a long word of hex.
+    /// Named by its shape rather than its words because the words belong to a mechanism round 7 removed,
+    /// and this is the guard that keeps it removed — nothing of a turn's own making may outlive it.
+    fn a_value_drawn_for_one_turn(text: &str) -> bool {
+        let mut rest = text;
+        while let Some(open) = rest.find('[') {
+            let after = &rest[open + 1..];
+            let Some(close) = after.find(']') else { break };
+            if after[..close]
+                .split_whitespace()
+                .any(|w| w.chars().count() >= 12 && w.chars().all(|c| c.is_ascii_hexdigit()))
+            {
+                return true;
+            }
+            rest = &after[close..];
+        }
+        false
     }
 
     /// Review 5 G2: the message holds nothing the server vouches for, so a part of any kind is free
@@ -2417,8 +2436,8 @@ mod tests {
                 "{where_} keeps the heading of the server's list: {kept}"
             );
             assert!(
-                !kept.contains("server mark"),
-                "{where_} keeps a per-turn mark: {kept}"
+                !a_value_drawn_for_one_turn(kept),
+                "{where_} keeps a value drawn for the turn that wrote it: {kept}"
             );
             // The shape of the turn is what she is told to look for, so the container stays.
             assert!(
@@ -2437,9 +2456,9 @@ mod tests {
     }
 
     /// Round 7, the lead's decision: the per-turn value and everything built for it are gone — nothing
-    /// this branch prints, in any of its own strings, writes a mark of its own on a turn.
+    /// this branch prints, in any of its own strings, carries a value of a single turn's.
     #[test]
-    fn no_turn_carries_a_mark() {
+    fn no_text_the_server_writes_carries_a_value_of_its_own() {
         let content = content_of("text", None, "read https://acme.org/a");
         let message = message_of("what is this", &content);
         let note = named_sources_note(&message, &[]);
@@ -2460,12 +2479,10 @@ mod tests {
             }
         }
         for (where_, text) in texts {
-            for word in ["server mark", "server token", "[server "] {
-                assert!(
-                    !text.contains(word),
-                    "{where_} still carries a per-turn mark of its own: {text}"
-                );
-            }
+            assert!(
+                !a_value_drawn_for_one_turn(&text),
+                "{where_} still carries a value drawn for one turn: {text}"
+            );
         }
     }
 
@@ -3070,8 +3087,8 @@ mod tests {
                 );
             }
             assert!(
-                !text.contains("server mark") && !text.contains("server token"),
-                "{where_} still points at a per-turn mark: {text}"
+                !text.contains("mark"),
+                "{where_} still explains a per-turn mark of the server's: {text}"
             );
         }
         // Rule 7 is the other half: a copy inside the content is content.

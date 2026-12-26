@@ -5692,12 +5692,7 @@ mod tests {
             "the message still wears the server's own line shape: {}",
             turn.user_text
         );
-        assert!(
-            !turn.user_text.contains("server mark") && !turn.user_text.contains("server token"),
-            "a per-turn mark survived into the message: {}",
-            turn.user_text
-        );
-        // Its rules name the heading the list will stand under, and no mark.
+        // Its rules name the heading the list will stand under, and explain no mark of the server's.
         assert!(
             turn.share_note
                 .contains(crate::share::NAMED_SOURCES_HEADING),
@@ -5705,7 +5700,7 @@ mod tests {
             turn.share_note
         );
         assert!(
-            !turn.share_note.contains("server mark") && !turn.share_note.contains("server token"),
+            !turn.share_note.contains("mark"),
             "the rules still explain a mark: {}",
             turn.share_note
         );

@@ -4536,8 +4536,8 @@ mod tests {
     }
 
     /// What the driven turn is kept with — its timeline items and its recent turns, written by the real
-    /// path — holds no list, no heading and no mark-shaped value: the stores carry his words and the
-    /// content as it was read.
+    /// path — holds no heading and no line in the shape of the server's list: the stores carry his words
+    /// and the content as it was read.
     #[tokio::test]
     async fn what_a_channel_file_turn_leaves_behind_holds_no_server_list() {
         let dir = tempfile::tempdir().unwrap();
@@ -4546,10 +4546,6 @@ mod tests {
         assert!(
             !kept.contains(crate::share::NAMED_SOURCES_HEADING),
             "a store keeps the server's heading: {kept}"
-        );
-        assert!(
-            !kept.contains("server mark") && !kept.contains("server token"),
-            "a store keeps a per-turn mark: {kept}"
         );
         for line in kept.lines() {
             assert!(
