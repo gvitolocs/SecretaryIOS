@@ -2182,6 +2182,12 @@ mod tests {
     /// Finding 4: the total write bound is enforced *while* the run goes on. A run that
     /// writes past it is stopped, the caller removes its job directory, and a *failed*
     /// removal is reported rather than discarded (finding 3).
+    ///
+    /// This is the **supervisor's** proof, run with no bwrap and no scope so that it says
+    /// something wherever the crate is tested: `wait_run` watches one path and stops the
+    /// process group when it outgrows the bound. Where the writes themselves may go is the
+    /// fence's business, and [`bwrap_pilot_run_has_no_network`] proves that on a host that
+    /// can run it (finding 5).
     #[tokio::test(flavor = "multi_thread")]
     async fn the_write_cap_stops_the_run_and_removes_the_directory() {
         let t = tempfile::tempdir().unwrap();
@@ -2260,6 +2266,10 @@ mod tests {
     /// meter that skips errors report "still in bounds" is **stopped** anyway: the walk
     /// treats an unreadable directory as a violation. Finding 3: whatever the removal, the
     /// answer is reported honestly, not discarded.
+    ///
+    /// Like [`the_write_cap_stops_the_run_and_removes_the_directory`] this runs `sh` with no
+    /// bwrap and no scope, so it proves the supervisor and the meter, not the fence: the tree's
+    /// absence afterwards means the cap bit, not that the run could not have written elsewhere.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_write_cap_cannot_be_fooled_by_hiding_the_tree() {
         let t = tempfile::tempdir().unwrap();
@@ -2934,9 +2944,11 @@ mod tests {
                       echo sysnet=$(ls -A /sys/class/net 2>/dev/null | tr '\\n' ','); \
                       echo credential=$(test -r /home/nez/.claude/.credentials.json && echo READABLE || echo GONE); \
                       echo shadow=$(test -r /etc/shadow && echo READABLE || echo GONE); \
-                      for p in /escape /etc/lucina-escape /usr/share/lucina-escape; do \
+                      echo cg=$(cat /proc/self/cgroup); \
+                      echo fsize=$(awk '/Max file size/{print $4}' /proc/self/limits); \
+                      for p in /escape /etc/lucina-escape /usr/share/lucina-escape \"$HOME/../../escape2\"; do \
                         echo x >\"$p\" 2>/dev/null && echo \"escape-wrote $p\"; done; \
-                      echo found > report.md; test -f report.md && echo wrote";
+                      echo found > report.md; test -f report.md && echo report-wrote";
         let out = run_with_caps(
             Isolation::Locked,
             Path::new("/bin/sh"),
@@ -2981,14 +2993,28 @@ mod tests {
             "owner file readable: {o}"
         );
         assert!(!o.contains("shadow=READABLE"), "{o}");
-        // The run's own artifact is written and readable inside the job directory.
-        assert!(o.contains("wrote"), "{o}");
-        // Finding 4: the job directory is the *only* writable place, so the three writes the
-        // fence must refuse each failed — the top of the run's own filesystem, the `/etc`
-        // directory that holds the bound files, and inside the read-only `/usr` bind.
+        // The run's own artifact is written and readable inside the job directory. Finding 5:
+        // the token is `report-wrote`, so it cannot be read as the escape probe's success.
+        assert!(o.contains("report-wrote"), "{o}");
+        // Finding 4/5: the job directory is the *only* writable place, so each of the four
+        // writes the fence must refuse failed — the top of the run's own filesystem, the `/etc`
+        // directory that holds the bound files, inside the read-only `/usr` bind, and a
+        // traversal out of `$HOME`, which is the job directory.
         assert!(
             !o.contains("escape-wrote"),
             "the run wrote outside its job directory: {o}"
+        );
+        // Finding 5: proof that the fence is on *this* process, not on a shell beside it. The
+        // per-file cap `prlimit` set inside the namespace is the run's own limit, and the
+        // cgroup view it has is its namespace's root: no `.slice` of the host's tree is
+        // visible from inside `--unshare-cgroup`.
+        assert!(
+            o.contains(&format!("fsize={}", caps.fsize_bytes())),
+            "the per-file cap did not reach the run: {o}"
+        );
+        assert!(
+            o.contains("cg=0::/") && !o.contains("user.slice"),
+            "the run sees a host cgroup, not its own namespace: {o}"
         );
         assert_eq!(
             std::fs::read_to_string(t.path().join("report.md")).unwrap(),

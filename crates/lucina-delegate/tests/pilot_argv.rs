@@ -251,6 +251,24 @@ fn the_argv_of_every_isolation_kind_is_exact() {
         s(&workdir),
     ]);
     assert_eq!(pilot_bwrap_args(&workdir, &job, &mounts, &caps), fence);
+    // Finding 5: the list is *counted*, not only compared: exactly one path is bound writable,
+    // and it is the run's job directory. Everything else the fence hands out arrives read-only,
+    // as a sized tmpfs, as the run's own `/proc` and `/dev`, or as a symlink it creates.
+    let writable: Vec<&str> = fence
+        .windows(3)
+        .filter(|w| w[0] == "--bind")
+        .map(|w| w[1].as_str())
+        .collect();
+    assert_eq!(
+        writable,
+        [s(&job).as_str()],
+        "a locked run binds something writable besides its job directory"
+    );
+    assert_eq!(
+        fence.iter().filter(|t| *t == "--remount-ro").count(),
+        1,
+        "the run's root is not made read-only exactly once"
+    );
     // The rule above every other: a bind of the root appears nowhere in it.
     let fence_joined = fence.join(" ");
     assert!(!fence_joined.contains("--ro-bind / /"), "{fence_joined}");
