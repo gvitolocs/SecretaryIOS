@@ -1273,22 +1273,16 @@ pub async fn run_with_caps(
                         .to_owned(),
                 );
             }
-            // The job directory is the run's only writable place, so it may not sit on a path
-            // the fence mounts over (finding 4). Checked on the given path first, so the
-            // refusal does not depend on this host having a user manager to reach.
-            if let Some(special) = fence_occupied_dir(writable) {
-                return Err(format!(
-                    "the locked run's job directory {} is under {special}, which the fence covers \
-                     with a tmpfs of its own: refusing to start a run whose writable place the \
-                     fence itself mounts over",
-                    writable.display()
-                ));
-            }
             // Finding 8: every piece the argument list assumes is here before anything starts.
             // A missing `prlimit` inside the fence, a missing `bwrap`/`systemd-run` outside it,
             // or a host with no `/usr` to bind all end in a non-zero exit and an empty stdout,
             // which the server files as a result about the stranger's repository. This is a
             // refusal about *this host*, and it says so.
+            //
+            // These two gates come **first** (finding N4): a lane with no user manager or no
+            // bubblewrap has a broken fence, and that is the sentence an operator needs, whatever
+            // the job directory is named. A `/tmp`-rooted `TMPDIR` — a container's default — must
+            // not pre-empt it.
             let missing = pilot_fence_pieces(
                 &std::env::var("PATH").unwrap_or_default(),
                 GIT_PINNED_PATH,
@@ -1307,6 +1301,17 @@ pub async fn run_with_caps(
                      reachable): refusing to start a locked run uncapped"
                         .to_owned(),
                 );
+            }
+            // The job directory is the run's writable place, so it may not sit on a path the
+            // fence mounts over (finding 4). Checked on the given path first, so the refusal
+            // does not depend on the name resolving.
+            if let Some(special) = fence_occupied_dir(writable) {
+                return Err(format!(
+                    "the locked run's job directory {} is under {special}, which the fence covers \
+                     with a tmpfs of its own: refusing to start a run whose writable place the \
+                     fence itself mounts over",
+                    writable.display()
+                ));
             }
             // The job directory is the run's only writable place and the bound the
             // supervisor measures against; it is resolved here, for this kind only.
@@ -2044,11 +2049,30 @@ mod tests {
         // With no user manager to hold the caps, even a clean locked run is refused
         // rather than started. Where a user manager does run, the live fence is
         // exercised by `bwrap_pilot_run_has_no_network` instead.
-        if !pilot_scope_available() {
-            let e = call(t.path(), &Mounts::default(), Some(&caps))
-                .await
-                .unwrap_err();
-            assert!(e.contains("user manager"), "{e}");
+        //
+        // Finding N4, and the reason this asks about `/tmp` by name rather than about whatever
+        // `TMPDIR` happens to be: a job directory under a path the fence covers must not pre-empt
+        // the answer about *this host*. The path does not exist, so no test touches it.
+        let under_tmp = Path::new("/tmp/lucina-refusal-probe");
+        let missing = pilot_fence_pieces(&std::env::var("PATH").unwrap_or_default(), GIT_PINNED_PATH);
+        let e = call(under_tmp, &Mounts::default(), Some(&caps))
+            .await
+            .unwrap_err();
+        if !missing.is_empty() {
+            assert!(
+                e.contains("cannot be built here") && missing.iter().all(|m| e.contains(m)),
+                "the missing fence pieces {missing:?} did not answer first: {e}"
+            );
+        } else if !pilot_scope_available() {
+            assert!(
+                e.contains("user manager"),
+                "the unreachable user manager did not answer first: {e}"
+            );
+        } else {
+            assert!(
+                e.contains("the fence covers") && e.contains("/tmp"),
+                "a host with the fence and a manager did not refuse the covered path: {e}"
+            );
         }
     }
 
