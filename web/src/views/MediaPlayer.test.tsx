@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
+import { fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetScreens } from "../api/screens";
 import type { MediaItem } from "../api/player";
@@ -114,15 +114,16 @@ describe("the player's full screen", () => {
 
 const FILM: MediaItem = { id: "itm_up", kind: "video", title: "Up - Dansk dub + Dansk subs", album: "Dansk film", duration_ms: 5_400_000 };
 const LIVING = { id: "plug_chromecast", name: "Living Room TV", icon: null, plays: ["video", "photo"], online: true };
+const BEDROOM = { id: "plug_bedroom", name: "Bedroom TV", icon: null, plays: ["video"], online: true };
 const PLAY = {
   ok: true, id: "itm_up", kind: "video" as const, title: FILM.title, mode: "direct" as const,
   url: "/v1/media/f/1/itm_up/file", file_url: "/v1/media/f/1/itm_up/file", hls_url: null, poster_url: null,
   duration_ms: FILM.duration_ms, subtitles: [], bitmap_subtitles: 0, expires_at: 0, progress: null, resume_ms: 0,
 };
 
-function servePlayer(answer: { status?: number; body?: unknown } = { body: { ok: true, state: "playing", item: "itm_up" } }) {
+function servePlayer(answer: { status?: number; body?: unknown } = { body: { ok: true, state: "playing", item: "itm_up" } }, screens: unknown[] = [LIVING]) {
   return stubFetch((call) => {
-    if (call.url === "/v1/screens") return { body: { screens: [LIVING] } };
+    if (call.url === "/v1/screens") return { body: { screens } };
     if (call.url.startsWith("/v1/screens/")) return answer;
     if (call.url.endsWith("/play")) return { body: PLAY };
     if (call.url.startsWith("/v1/media/progress")) return { body: { ok: true, entries: [], acks: [] } };
@@ -130,15 +131,17 @@ function servePlayer(answer: { status?: number; body?: unknown } = { body: { ok:
   });
 }
 
-/** The player with the film at 1:36.5, playing. `load` waits for metadata jsdom never sends, so it is not awaited. */
-async function playingFilm() {
-  render(() => <Player />);
+/** The player with the film handed its folder id, playing at 1:36.5. `at` moves its minute (a `timeupdate`). */
+async function playingFilm(album = "alb_dansk") {
+  render(() => <Player album={album} />);
   void playQueue([FILM], 0);
   await waitFor(() => expect(media.current()?.id).toBe("itm_up"));
+  let clock = 96.5;
   const v = mediaElement();
-  Object.defineProperty(v, "currentTime", { configurable: true, get: () => 96.5 });
+  Object.defineProperty(v, "currentTime", { configurable: true, get: () => clock });
   fireEvent(v, new Event("timeupdate"));
   fireEvent(v, new Event("play"));
+  return { at: (seconds: number) => { clock = seconds; fireEvent(v, new Event("timeupdate")); } };
 }
 
 describe("the player's Play on TV", () => {
@@ -160,7 +163,7 @@ describe("the player's Play on TV", () => {
     fireEvent.click(await screen.findByRole("button", { name: /Play on TV/ }));
     await waitFor(() => expect(calls.some((c) => c.url === "/v1/screens/plug_chromecast/play")).toBe(true));
     expect(calls.find((c) => c.url === "/v1/screens/plug_chromecast/play")!.body).toEqual({
-      kind: "video", item: "itm_up", scope: "films", album: "Dansk film", positionMs: 96500,
+      kind: "video", item: "itm_up", scope: "films", album: "alb_dansk", positionMs: 96500,
     });
     expect(await screen.findByText("Playing on Living Room TV.")).toBeInTheDocument();
     expect(toggle).toHaveBeenCalled();
@@ -172,5 +175,48 @@ describe("the player's Play on TV", () => {
     fireEvent.click(await screen.findByRole("button", { name: /Play on TV/ }));
     expect(await screen.findByText("The screen is busy.")).toBeInTheDocument();
     expect(toggle).not.toHaveBeenCalled();
+  });
+
+  // The same album as the cards send: the id it was opened with, never the item's title (finding 4).
+  it("sends the album id it was handed, not the film's album title", async () => {
+    const calls = servePlayer();
+    await playingFilm("alb_dansk");
+    fireEvent.click(await screen.findByRole("button", { name: /Play on TV/ }));
+    await waitFor(() => expect(calls.some((c) => c.url === "/v1/screens/plug_chromecast/play")).toBe(true));
+    const body = calls.find((c) => c.url === "/v1/screens/plug_chromecast/play")!.body as Record<string, unknown>;
+    expect(body.album).toBe("alb_dansk");
+    expect(body.album).not.toBe("Dansk film");
+  });
+
+  // A 200 whose body says it failed is not a success: nothing was cast, so the picture here keeps playing (finding 7).
+  it("keeps playing here when a 200 says the screen did not take it", async () => {
+    servePlayer({ body: { ok: false, error: "busy", message: "a call is on screen" } });
+    await playingFilm();
+    fireEvent.click(await screen.findByRole("button", { name: /Play on TV/ }));
+    expect(await screen.findByText("The screen is busy.")).toBeInTheDocument();
+    expect(toggle).not.toHaveBeenCalled();
+  });
+
+  // The player's list must not be torn down on every timeupdate: it stays as it is while the film plays, keeps the
+  // keyboard's focus on its row, and can still be picked from (finding 2).
+  it("keeps an open list of screens as it is while the film plays, and still picks from it", async () => {
+    const calls = servePlayer({ body: { ok: true, state: "playing", item: "itm_up" } }, [LIVING, BEDROOM]);
+    const { at } = await playingFilm();
+    fireEvent.click(await screen.findByRole("button", { name: /Play on TV/ }));
+    const menu = await screen.findByRole("menu", { name: "Choose a screen" });
+    const first = within(menu).getByRole("menuitem", { name: "Living Room TV" });
+    // The menu opens with its first row focused, so the keyboard is already on the list.
+    await waitFor(() => expect(document.activeElement).toBe(first));
+    at(97.5);
+    at(98.2);
+    // The row survived the ticks — not a fresh node from a rebuild, which would have dropped the keyboard's place.
+    const again = within(screen.getByRole("menu", { name: "Choose a screen" })).getByRole("menuitem", { name: "Living Room TV" });
+    expect(again).toBe(first);
+    expect(document.activeElement).toBe(first);
+    // Arrow down still reaches the next row, and Enter plays the film on that screen.
+    fireEvent.keyDown(again, { key: "ArrowDown" });
+    fireEvent.keyDown(document.activeElement as Element, { key: "Enter" });
+    await waitFor(() => expect(calls.some((c) => c.url === "/v1/screens/plug_bedroom/play")).toBe(true));
+    expect(await screen.findByText("Playing on Bedroom TV.")).toBeInTheDocument();
   });
 });

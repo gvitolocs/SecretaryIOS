@@ -85,17 +85,23 @@ describe("the screen list", () => {
     await vi.waitFor(() => expect(calls).toHaveLength(2));
   });
 
-  it("keeps the screens it knew when the gateway stops answering, and does not cache a failure", async () => {
+  it("keeps the screens it knew when the gateway stops answering, and remembers a failed read for a short window", async () => {
     gateway({});
     await listScreens();
     stubFetch(() => ({ status: 500, body: {} }));
+    // A refresh that cannot be made keeps the last known list rather than replacing it with the failure.
     expect((await listScreens(true)).map((s) => s.name)).toEqual(["Living Room TV", "Kitchen", "Hall frame"]);
 
     resetScreens();
     stubFetch(() => ({ status: 503, body: {} }));
+    // Nothing was known and the read failed: an empty answer, and the failure is now remembered.
     expect(await listScreens()).toEqual([]);
     const calls = gateway({});
-    expect((await listScreens()).map((s) => s.id)).toContain("plug_chromecast");
+    // A house with no screen is not asked again on every mount: the remembered failure answers within its window.
+    expect(await listScreens()).toEqual([]);
+    expect(calls).toHaveLength(0);
+    // Coming back to the front (a refresh) asks again, and a success clears the memory.
+    expect((await listScreens(true)).map((s) => s.id)).toContain("plug_chromecast");
     expect(calls).toHaveLength(1);
   });
 
@@ -146,8 +152,8 @@ describe("asking a screen to play", () => {
     [409, { ok: false, error: "busy", message: "a call is on screen" }, "busy"],
     [415, { ok: false, error: "unsupported", message: "no HEIC here" }, "unsupported"],
     [502, { ok: false, error: "screen_unreachable", message: "connection refused" }, "screen_unreachable"],
-    // An id that is not a screen: the gateway's own 404, with no name in it.
-    [404, { ok: false, message: "Not found." }, "not_found"],
+    // An id that is not a screen: the gateway's own 404, with no error named in it. The screen is gone, not the film.
+    [404, { ok: false, message: "Not found." }, "screen_unreachable"],
   ] as const) {
     it(`keeps the contract's ${error} for a ${status}`, async () => {
       gateway(body, status);
@@ -159,6 +165,14 @@ describe("asking a screen to play", () => {
     stubFetch(() => {
       throw new TypeError("Failed to fetch");
     });
+    expect(await playOnScreen("plug_chromecast", REQ)).toMatchObject({ ok: false, error: "screen_unreachable" });
+  });
+
+  it("reads a 200 whose body says it failed as that failure, never as a success", async () => {
+    gateway({ ok: false, error: "busy", message: "a call is on screen" }, 200);
+    expect(await playOnScreen("plug_chromecast", REQ)).toMatchObject({ ok: false, error: "busy" });
+    // A 200 that failed without naming a reason is the screen itself being gone, not the film.
+    gateway({ ok: false, message: "no plugin" }, 200);
     expect(await playOnScreen("plug_chromecast", REQ)).toMatchObject({ ok: false, error: "screen_unreachable" });
   });
 });
@@ -249,6 +263,16 @@ describe("the button's state", () => {
     expect(pauses).not.toHaveBeenCalled();
   });
 
+  it("does not pause for a 200 whose body says it failed", async () => {
+    gateway({ ok: false, error: "busy", message: "a call is on screen" }, 200);
+    const pauses = vi.fn();
+    const cast = controller(() => REQ, pauses);
+    await vi.waitFor(() => expect(cast.available()).toBe(true));
+    await cast.playOn(cast.screens()[0]!);
+    expect(cast.notice()).toEqual({ key: "screens.busy" });
+    expect(pauses).not.toHaveBeenCalled();
+  });
+
   it("keeps an offline screen in the list and never plays on it", async () => {
     gateway({});
     const cast = controller(() => REQ);
@@ -276,6 +300,23 @@ describe("the button's state", () => {
       ["Kitchen · Offline", true],
     ]);
     expect(cast.rows("Offline")[0]!.id).toBe("plug_chromecast");
+  });
+
+  it("gives every row of the list its own icon", async () => {
+    gateway({});
+    const cast = controller(() => REQ);
+    await vi.waitFor(() => expect(cast.available()).toBe(true));
+    let made = 0;
+    const icon = () => {
+      made++;
+      return document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    };
+    const rows = cast.rows("Offline", icon);
+    expect(rows).toHaveLength(2);
+    // A DOM node lives in one place: handing one element to every row would leave all but the last iconless.
+    expect(rows[0]!.icon).toBeInstanceOf(SVGElement);
+    expect(rows[0]!.icon).not.toBe(rows[1]!.icon);
+    expect(made).toBe(2);
   });
 
   it("forgets the last answer when the item changes, as it does in a viewer that pages", async () => {

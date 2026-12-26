@@ -70,7 +70,11 @@ export interface ScreenRow {
 const [screenList, setScreenList] = createSignal<Screen[]>([]);
 let cached: Screen[] | null = null;
 let inflight: Promise<Screen[]> | null = null;
+let failedAt = 0;
 let watchingWake = false;
+
+/** How long a read that could not be made is remembered, so a house with no screen does not ask on every mount. */
+const FAILURE_TTL_MS = 45_000;
 
 function normalizeScreen(raw: unknown): Screen | null {
   if (!raw || typeof raw !== "object") return null;
@@ -92,9 +96,6 @@ export function screensFor(kind: ScreenKind): Screen[] {
   return [...matching.filter((s) => s.online), ...matching.filter((s) => !s.online)];
 }
 
-/** Every screen, as the last read gave them. */
-export const screens = screenList;
-
 function onWake(): void {
   if (document.visibilityState === "visible") void listScreens(true);
 }
@@ -106,6 +107,10 @@ export function listScreens(refresh = false): Promise<Screen[]> {
     document.addEventListener("visibilitychange", onWake);
   }
   if (cached && !refresh) return Promise.resolve(cached);
+  // A read that recently failed is remembered for a short window: mounting another card asks again, and a house with
+  // no screen would otherwise carry a request that cannot succeed into every render batch. A refresh (the app
+  // coming back to the front) still re-reads, so a TV that woke up is found.
+  if (!refresh && failedAt && Date.now() - failedAt < FAILURE_TTL_MS) return Promise.resolve(cached ?? []);
   if (inflight) return inflight;
   inflight = (async () => {
     let list: Screen[];
@@ -113,8 +118,10 @@ export function listScreens(refresh = false): Promise<Screen[]> {
       const page = await request<{ screens?: unknown }>("GET", "/v1/screens");
       list = (Array.isArray(page?.screens) ? page.screens : []).map(normalizeScreen).filter((s): s is Screen => !!s);
       cached = list;
+      failedAt = 0;
     } catch {
-      // No route yet, or no way to it: keep what we knew and ask again next time rather than cache the failure.
+      // No route yet, or no way to it: keep what we knew, and remember for a short window that we could not read.
+      failedAt = Date.now();
       list = cached ?? [];
     }
     setScreenList(list);
@@ -131,7 +138,16 @@ export async function playOnScreen(id: string, req: PlayRequest): Promise<PlayRe
   if (req.album) body.album = req.album;
   if (typeof req.positionMs === "number") body.positionMs = Math.max(0, Math.round(req.positionMs));
   try {
-    const answer = await request<{ state?: unknown; item?: unknown }>("POST", `/v1/screens/${encodeURIComponent(id)}/play`, { body });
+    const answer = await request<{ ok?: unknown; error?: unknown; message?: unknown; code?: unknown; state?: unknown; item?: unknown }>(
+      "POST", `/v1/screens/${encodeURIComponent(id)}/play`, { body },
+    );
+    // A pass-through that lost the status can answer 200 with a body that says it failed. It is a failure, not a
+    // success: the player must not go quiet, and the owner must not be told it is playing, when nothing was cast.
+    if (answer && typeof answer === "object" && answer.ok === false) {
+      const message = typeof answer.message === "string" ? answer.message : "";
+      const code = typeof answer.code === "string" && answer.code ? answer.code : "";
+      return { ok: false, ...failureOf({ body: answer, code, status: 200 }), message };
+    }
     return {
       ok: true,
       state: answer?.state === "opening" ? "opening" : "playing",
@@ -143,12 +159,21 @@ export async function playOnScreen(id: string, req: PlayRequest): Promise<PlayRe
   }
 }
 
+/** The shape `failureOf` reads: an `ApiError`, or a resolved body the gateway let through with a failure inside. */
+interface FailureSource {
+  body: unknown;
+  code: string;
+  status: number;
+}
+
 /** The contract's answer, or the gateway's own, or no answer at all: the one word the caller asks for. */
-function failureOf(err: ReturnType<typeof toApiError>): { error: PlayError } {
+function failureOf(err: FailureSource): { error: PlayError } {
   const named = (err.body as { error?: unknown } | undefined)?.error;
   const code = typeof named === "string" && named ? named : err.code;
   if (code === "bad_request") return { error: "bad_request" };
-  if (code === "not_found" || err.status === 404) return { error: "not_found" };
+  // A 404 that names the item (the screen's own) is "not there"; a bare 404 is the gateway's "that id is not a
+  // screen" — the screen itself is gone, so it reads as unreachable, never as "the film cannot be found".
+  if (code === "not_found") return { error: "not_found" };
   if (code === "busy" || err.status === 409) return { error: "busy" };
   if (code === "unsupported" || err.status === 415) return { error: "unsupported" };
   return { error: "screen_unreachable" };
@@ -188,20 +213,27 @@ export interface PlayOnTv {
   /** The list of names, while it is open. */
   menu: () => ScreenMenu | null;
   /** Its rows: an offline screen keeps its name with the word for it, and cannot be picked. `offline` is that word,
-   *  `icon` what each row carries — the names and the picking are here so every screen's list reads the same. */
-  rows: (offline: string, icon?: JSX.Element) => ScreenRow[];
+   *  `icon` a factory called once per row so each row carries its own node — a DOM node lives in one place, so one
+   *  element handed to every row would show only on the last. The names and the picking are here so every screen's
+   *  list reads the same. */
+  rows: (offline: string, icon?: () => JSX.Element) => ScreenRow[];
   /** The press itself: one screen plays at once, several open the list. `from` is the button. */
   press: (from: HTMLElement | null | undefined, mode: "popover" | "sheet", title?: string) => void;
   playOn: (screen: Screen) => Promise<void>;
   close: () => void;
-  clear: () => void;
 }
 
 /**
- * The button's state for one item: `item()` names what would be sent (null while there is nothing to cast),
- * and `onCast` runs once the screen has taken it — the player uses it to pause itself.
+ * The button's state for one item: `item()` names what would be sent (null while there is nothing to cast) and must
+ * read only stable state, so an open list of screens is not torn down on every tick; `onCast` runs once the screen
+ * has taken it (the player uses it to pause itself); `positionMs` is read only when a request is built, at press
+ * time — the player hands its fast-changing minute here so it never reaches the reactive getter.
  */
-export function usePlayOnTv(item: () => PlayRequest | null, onCast?: (state: "playing" | "opening") => void): PlayOnTv {
+export function usePlayOnTv(
+  item: () => PlayRequest | null,
+  onCast?: (state: "playing" | "opening") => void,
+  positionMs?: () => number | undefined,
+): PlayOnTv {
   const [notice, setNotice] = createSignal<Notice | null>(null);
   const [menu, setMenu] = createSignal<ScreenMenu | null>(null);
   const [busy, setBusy] = createSignal(false);
@@ -218,8 +250,11 @@ export function usePlayOnTv(item: () => PlayRequest | null, onCast?: (state: "pl
   const mine = () => screensFor(item()?.kind ?? "video");
 
   const playOn = async (screen: Screen): Promise<void> => {
-    const req = item();
-    if (!req || !screen.online || busy()) return;
+    const base = item();
+    if (!base || !screen.online || busy()) return;
+    // The minute is read here, at press time, never in the reactive getter — so an open list does not depend on it.
+    const pos = positionMs?.();
+    const req: PlayRequest = pos === undefined ? base : { ...base, positionMs: pos };
     setMenu(null);
     setBusy(true);
     setNotice(null);
@@ -254,11 +289,10 @@ export function usePlayOnTv(item: () => PlayRequest | null, onCast?: (state: "pl
         id: s.id,
         label: s.online ? s.name : `${s.name} · ${offline}`,
         disabled: !s.online,
-        icon,
+        icon: icon?.(),
         run: () => playOn(s),
       })),
     close: () => setMenu(null),
-    clear: () => setNotice(null),
   };
 }
 
@@ -266,5 +300,6 @@ export function usePlayOnTv(item: () => PlayRequest | null, onCast?: (state: "pl
 export function resetScreens(): void {
   cached = null;
   inflight = null;
+  failedAt = 0;
   setScreenList([]);
 }

@@ -165,6 +165,7 @@ describe("Films desktop", () => {
 
 const LIVING = { id: "plug_chromecast", name: "Living Room TV", icon: null, plays: ["video", "photo"], online: true };
 const KITCHEN = { id: "plug_kitchen", name: "Kitchen", icon: null, plays: ["video"], online: false };
+const BEDROOM = { id: "plug_bedroom", name: "Bedroom TV", icon: null, plays: ["video"], online: true };
 
 /** `answer` is what a press gets back, with its contract status. */
 function serveCast(screens: unknown[], answer: { status?: number; body?: unknown } = { body: { ok: true, state: "playing", item: "itm_cars" } }) {
@@ -241,4 +242,33 @@ describe("Films · Play on TV", () => {
       expect(await screen.findByText(line)).toBeInTheDocument();
     });
   }
+
+  // A bare gateway 404 ("that id is not a screen") is not the screen's own "the film is not there" (finding 6).
+  it("says the screen did not answer for the gateway's unnamed 404, not that the film is missing", async () => {
+    serveCast([LIVING], { status: 404, body: { ok: false, message: "Not found." } });
+    renderFilms();
+    fireEvent.click(await castButtonIn("Dansk film", /^Biler/));
+    expect(await screen.findByText("The screen did not answer.")).toBeInTheDocument();
+    expect(screen.queryByText("The screen can't find it.")).toBeNull();
+  });
+
+  // A 200 whose body says it failed is a failure, never announced as success (finding 7).
+  it("reads a 200 that says it failed as a failure, and never announces success", async () => {
+    serveCast([LIVING], { body: { ok: false, error: "busy", message: "a call is on screen" } });
+    renderFilms();
+    fireEvent.click(await castButtonIn("Dansk film", /^Biler/));
+    expect(await screen.findByText("The screen is busy.")).toBeInTheDocument();
+    expect(screen.queryByText("Playing on Living Room TV.")).toBeNull();
+  });
+
+  // Every row of the list carries its own television icon; a node shared by all rows shows on only the last (finding 1).
+  it("gives every row of the screen list its own icon", async () => {
+    serveCast([LIVING, BEDROOM]);
+    renderFilms();
+    fireEvent.click(await castButtonIn("Dansk film", /^Biler/));
+    const menu = await screen.findByRole("menu", { name: "Choose a screen" });
+    const rows = within(menu).getAllByRole("menuitem");
+    expect(rows).toHaveLength(2);
+    for (const row of rows) expect(row.querySelector(".cm-icon svg")).not.toBeNull();
+  });
 });

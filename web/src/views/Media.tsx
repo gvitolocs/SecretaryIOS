@@ -177,22 +177,27 @@ const typing = (e: KeyboardEvent) => {
   return !!el && (el.isContentEditable || ["INPUT", "SELECT", "TEXTAREA"].includes(el.tagName));
 };
 
-export function Player() {
+export function Player(props: { album?: string }) {
   let surface!: HTMLDivElement;
   onMount(() => onCleanup(attachElement(surface)));
   const item = () => media.current();
   const tracks = () => media.info()?.subtitles ?? [];
   // "Play on TV" (TC-C049): the film from the second it is at. The screen takes it over from there, so once it has
-  // answered this player goes quiet — the owner is watching it on the other screen now, not on two at once.
+  // answered this player goes quiet — the owner is watching it on the other screen now, not on two at once. The
+  // reactive getter reads only the item (never the minute, which moves several times a second and would rebuild an
+  // open list of screens on every tick); the minute is handed to a factory read when the request is built.
   const cast = usePlayOnTv(
     () => {
       const it = item();
       if (!it || it.kind !== "video") return null;
-      const ms = Math.round(media.position() * 1000);
-      return { kind: "video", item: it.id, scope: "films", album: it.album, positionMs: ms > 0 ? ms : undefined };
+      return { kind: "video", item: it.id, scope: "films", album: props.album };
     },
     () => {
       if (media.playing()) toggle();
+    },
+    () => {
+      const ms = Math.round(media.position() * 1000);
+      return ms > 0 ? ms : undefined;
     },
   );
 
@@ -341,7 +346,7 @@ export function Player() {
             >
               <TvIcon /> {t("screens.cast")}
             </button>
-            <ContextMenu request={cast.menu()} actions={cast.rows(t("screens.offline"), <TvIcon />)} label={t("screens.choose")} onClose={cast.close} />
+            <ContextMenu request={cast.menu()} actions={cast.rows(t("screens.offline"), TvIcon)} label={t("screens.choose")} onClose={cast.close} />
             <Show when={cast.notice()}>{(notice) => <span class="media-muted">{t(notice().key, notice().params)}</span>}</Show>
           </Show>
           <Show when={item()?.kind === "video"}>

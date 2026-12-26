@@ -420,7 +420,7 @@ function ViewerBody(props: GalleryViewerProps & { onStackPick?: (stack: Stack, i
         >
           <TvIcon />
         </button>
-        <ContextMenu request={cast.menu()} actions={cast.rows(t("screens.offline"), <TvIcon />)} label={t("screens.choose")} onClose={cast.close} />
+        <ContextMenu request={cast.menu()} actions={cast.rows(t("screens.offline"), TvIcon)} label={t("screens.choose")} onClose={cast.close} />
         <Show when={cast.notice()}>{(notice) => <span class="pv-count">{t(notice().key, notice().params)}</span>}</Show>
       </Show>
       <Show when={!props.trash}>

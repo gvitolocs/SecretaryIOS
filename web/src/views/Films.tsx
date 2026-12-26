@@ -50,8 +50,9 @@ function FilmCard(props: { film: MediaItem; album?: string; remaining?: boolean 
   const progress = () => progressOf(props.film);
   const finished = () => isFinished(props.film);
   const name = () => splitTitle(props.film.title);
-  // "Play on TV" (TC-C049): the film's id and its folder, never the file.
-  const cast = usePlayOnTv(() => ({ kind: "video", item: props.film.id, scope: "films", album: props.album ?? props.film.album }));
+  // "Play on TV" (TC-C049): the film's id and its folder's id, never the file and never the album's title — a screen
+  // keys its queue on this value, so every place the button lives must hand out the same one.
+  const cast = usePlayOnTv(() => ({ kind: "video", item: props.film.id, scope: "films", album: props.album }));
   const detail = () => {
     const parts: string[] = [];
     const seconds = (props.film.duration_ms ?? 0) / 1000;
@@ -104,7 +105,7 @@ function FilmCard(props: { film: MediaItem; album?: string; remaining?: boolean 
           >
             <TvIcon /> {t("screens.cast")}
           </button>
-          <ContextMenu request={cast.menu()} actions={cast.rows(t("screens.offline"), <TvIcon />)} label={t("screens.choose")} onClose={cast.close} />
+          <ContextMenu request={cast.menu()} actions={cast.rows(t("screens.offline"), TvIcon)} label={t("screens.choose")} onClose={cast.close} />
         </div>
         <Show when={cast.notice()}>{(notice) => <p class="media-muted">{t(notice().key, notice().params)}</p>}</Show>
       </Show>
@@ -261,7 +262,7 @@ export default function FilmsView() {
 
       <MiniPlayer />
       <Show when={media.open() && media.current()}>
-        <Player />
+        <Player album={albumOf().get(media.current()?.id ?? "")} />
       </Show>
     </div>
   );
