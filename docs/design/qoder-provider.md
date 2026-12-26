@@ -22,9 +22,12 @@ a failure that has nothing to do with one. `LUCINA_MODEL_PROVIDER=deepseek` also
 again, and it costs money: name it only when paying is the point.
 
 This is about *her turns*. The Notebooks pipeline is a different question, because it carries his documents and
-not her small talk: with nothing set a notebook stays on this machine — its ingest and its ask go to the local
-model gateway and to nothing else, and when the gateway does not answer the call fails saying so instead of
-falling back to the chain above (`crates/lucina-server/src/notebooks.rs`). The only way a notebook reaches a
+not her small talk: with nothing set a notebook stays on this machine — its ask, and the source words that arrive
+already written, go to the local model gateway and to nothing else, and when the gateway does not answer the call
+fails saying so instead of falling back to the chain above (`crates/lucina-server/src/notebooks.rs`). Reading a
+source that has no words is the exception this round did not close: a scan, an image or an audio file is read by
+the extractor her shares use, and that one asks `st.model` and the vision model whatever the notebook's clients
+say (`docs/design/notebooks-api.md`, "Models"). The only way a notebook reaches a
 cloud route is `LUCINA_NOTEBOOKS_MODEL` naming one, and naming a route is what sends document text off the
 machine (`docs/design/notebooks-api.md`, "Models"). `LUCINA_NOTEBOOKS` turns the pipeline on or off. The by-name
 `POST /models/try` route answers for the providers this state really holds: naming one in a request body is not

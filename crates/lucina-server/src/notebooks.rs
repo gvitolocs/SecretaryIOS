@@ -714,8 +714,10 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
         (src, s, reply)
     }
 
-    /// Nothing set: the local gateway answers the ingest and the ask, and the routes off this machine — the
-    /// chain her turns run on, Mistral, the paid host — are not reached at all (TC-C038, finding 1).
+    /// Nothing set: the local gateway answers the ingest of a text source and the ask, and the routes off this
+    /// machine — the chain her turns run on, Mistral, the paid host — are not reached at all (TC-C038, finding 1).
+    /// A source that needs *reading* is a different question, and it is written in
+    /// `docs/design/notebooks-api.md` rather than settled here.
     #[tokio::test]
     async fn a_notebook_of_its_own_stays_on_this_machine() {
         let dir = tempfile::tempdir().unwrap();
