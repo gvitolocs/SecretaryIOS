@@ -144,7 +144,8 @@ pub(crate) fn keeps_documents_local(want: Option<&str>) -> bool {
 /// The model a notebook's own calls run on — an ask, a transformation, a podcast script, and the source words
 /// that arrive already written (TC-C038, finding 1): the local gateway, which is where they stay, unless
 /// `LUCINA_NOTEBOOKS_MODEL` names a route off this machine. Reading a source that has no words of its own is the
-/// extractor's work, not this client's, and `docs/design/notebooks-api.md` says where that goes.
+/// extractor's work, and `build` hands it this same client: a read that has to ask a model asks the notebook's,
+/// never the one her turns run on.
 ///
 /// This is not about money, whatever the cost of the answer is. The free lane was picked for a notebook because
 /// it spends no credits, and it carries no promise about how long a service keeps the text it was sent
@@ -195,16 +196,22 @@ fn build(st: &AppState) -> anyhow::Result<Option<Notebooks>> {
     let mut cfg = NbConfig::new(dir);
     cfg.ffmpeg = st.cfg.video.ffmpeg.clone();
     let qwen: Option<Arc<dyn lucina_llm::ChatModel>> = local_client();
+    // The route once, for both halves of the pipeline: the model a notebook asks, and the model its reading
+    // asks. They are the same client because they answer the same question, and a source that arrives without
+    // words is not a licence to reach her turns' model (TC-C038, finding 1).
+    let primary = primary_client(st, env("LUCINA_NOTEBOOKS_MODEL").as_deref(), qwen.clone());
     let keep_url = env("LUCINA_SECRETARY_SERVER_URL").unwrap_or_else(|| "https://getsecretary.tech".into());
     let keep_token = env("LUCINA_SECRETARY_SERVICE_TOKEN_FILE").unwrap_or_default();
     let deps = Deps {
-        extractor: Arc::new(LucinaExtractor { st: st.clone() }),
+        extractor: Arc::new(LucinaExtractor { st: st.clone(), model: primary.clone() }),
+        // The embedding service is not part of this question: a notebook searches by word without
+        // it, which is how `ask` finds its passages (`lucina_notebooks::search`).
         embedder: Some(Arc::new(HttpEmbedder::new(
             env("LUCINA_NOTEBOOKS_EMBED_URL").unwrap_or_else(|| "http://127.0.0.1:8897/v1/embeddings".into()),
             "embeddinggemma-2",
         ))),
         llm: Arc::new(Clients {
-            primary: primary_client(st, env("LUCINA_NOTEBOOKS_MODEL").as_deref(), qwen.clone()),
+            primary,
             qwen,
             paid_named: paid_provider_named(st),
         }),
@@ -262,6 +269,10 @@ pub async fn route(st: &AppState, method: &Method, uri: &Uri, headers: &HeaderMa
 
 struct LucinaExtractor {
     st: AppState,
+    /// The model this notebook may ask when a source has no words of its own: the notebook's own route, which
+    /// is this machine unless `LUCINA_NOTEBOOKS_MODEL` named one off it — never the model her turns run on
+    /// (TC-C038, finding 1).
+    model: Arc<dyn lucina_llm::ChatModel>,
 }
 
 const AV_EXT: [&str; 12] = ["mp3", "m4a", "wav", "ogg", "opus", "flac", "aac", "mp4", "mkv", "mov", "webm", "m4v"];
@@ -368,7 +379,7 @@ impl Extractor for LucinaExtractor {
         if let Some(mut x) = ingest::basic_file(path, name).await? {
             // A scanned PDF has no text layer: OCR what the share pipeline can.
             if x.kind.as_deref() == Some("pdf") && x.text().chars().count() < 200 {
-                let ocr = crate::share::extract::pdf(&self.st, path).await?;
+                let ocr = crate::share::extract::pdf(&self.st, path, self.model.as_ref()).await?;
                 if ocr.text.trim().chars().count() > x.text().chars().count() {
                     x.parts = vec![Part { text: ocr.text, page: Some(1), start_s: None }];
                 }
@@ -652,7 +663,7 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
         Notebooks::open(
             cfg,
             Deps {
-                extractor: Arc::new(LucinaExtractor { st: st.clone() }),
+                extractor: Arc::new(LucinaExtractor { st: st.clone(), model: clients.primary.clone() }),
                 // The embedding service is not part of this question: a notebook searches by word without
                 // it, which is how `ask` finds its passages (`lucina_notebooks::search`).
                 embedder: None,
@@ -718,8 +729,8 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
 
     /// Nothing set: the local gateway answers the ingest of a text source and the ask, and the routes off this
     /// machine — the chain her turns run on, Mistral, the paid host — are not reached at all (TC-C038, finding 1).
-    /// A source that needs *reading* is a different question, and it is written in
-    /// `docs/design/notebooks-api.md` rather than settled here.
+    /// A source that has to be *read* is the same property and its own test,
+    /// `a_notebook_that_has_to_be_read_is_read_on_this_machine`.
     #[tokio::test]
     async fn a_notebook_of_its_own_stays_on_this_machine() {
         let dir = tempfile::tempdir().unwrap();
@@ -884,5 +895,95 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
         // A refused message reaches no model at all: not the gateway, and not a route by another name.
         assert!(local.requests().is_empty(), "a refused request still handed its text to a model");
         assert!(mistral.requests().is_empty() && paid.requests().is_empty(), "a refusal reached a cloud route");
+    }
+
+    /// A one-page PDF whose only words are a short invoice: under the 200 characters that send
+    /// `LucinaExtractor::file` to the share pipeline for the page, and holding two of the words
+    /// `structured::looks_like_invoice` counts. Both halves of a read are in the fixture — the page is read,
+    /// and the read has a text model to ask for its fields.
+    fn invoice_pdf(path: &Path) {
+        use lopdf::content::{Content, Operation};
+        use lopdf::{dictionary, Object, Stream};
+        let mut doc = lopdf::Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font = doc.add_object(dictionary! {"Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"});
+        let resources = doc.add_object(dictionary! {"Font" => dictionary! {"F1" => font}});
+        let content = Content {
+            operations: vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                Operation::new("Td", vec![20.into(), 100.into()]),
+                Operation::new("Tj", vec![Object::string_literal(
+                    "Fattura 2026/14 - totale da pagare EUR 84,30",
+                )]),
+                Operation::new("ET", vec![]),
+            ],
+        };
+        let content = doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id, "Contents" => content, "Resources" => resources,
+            "MediaBox" => vec![0.into(), 0.into(), 300.into(), 300.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {"Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1}),
+        );
+        let catalog = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages_id});
+        doc.trailer.set("Root", catalog);
+        doc.save(path).unwrap();
+    }
+
+    /// The reviewer's input, one step past a text source: a document that has to be *read*. With nothing set
+    /// the reading runs on this machine too — the extractor a notebook is opened with asks the notebook's own
+    /// model for the text work of the read, and never the model her turns run on, nor Mistral, nor the paid
+    /// host (TC-C038, finding 1; this is the route round 3 left open and `54964517` wrote into the docs).
+    #[tokio::test]
+    async fn a_notebook_that_has_to_be_read_is_read_on_this_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = server("the local gateway answered").await;
+        let mistral = server("mistral answered").await;
+        let paid = server("the paid host answered").await;
+        let log = dir.path().join("qoder-was-run");
+        let st = state(
+            dir.path(),
+            &watched_cli(dir.path(), &log),
+            &mistral.base_url,
+            &paid.base_url,
+        );
+        let gateway = local_client_on(
+            &|k| (k == "LUCINA_NOTEBOOKS_QWEN_URL").then(|| local.base_url.clone()),
+            None,
+        );
+        let nb = pipeline(
+            &st,
+            Clients {
+                primary: primary_client(&st, None, gateway.clone()),
+                qwen: gateway,
+                paid_named: paid_provider_named(&st),
+            },
+        );
+        let (_, v) = call(&nb, "POST", "/", Some(json!({ "name": "papers" }))).await;
+        let id = v["id"].as_str().unwrap().to_owned();
+        // The upload route's own shape, form aside: the file under the source's directory and the row
+        // `upload_source` writes for a PDF (`lucina-notebooks/src/api.rs:323-325`).
+        let sid = "s-read-on-this-machine";
+        let files = nb.files_dir(sid);
+        std::fs::create_dir_all(&files).unwrap();
+        invoice_pdf(&files.join("passport.pdf"));
+        nb.store()
+            .create_source(sid, "pdf", "passport", "upload:passport.pdf", "queued", "", Some("passport.pdf"), &[])
+            .unwrap();
+        nb.store().link_source(&id, sid).unwrap();
+        nb.drain().await;
+
+        let (_, source) = call(&nb, "GET", &format!("/sources/{sid}"), None).await;
+        assert_eq!(source["status"], "ready", "the read did not run: {source}");
+        assert!(
+            !local.requests().is_empty(),
+            "the notebook's own model never read the document"
+        );
+        assert!(!log.exists(), "a notebook's read ran qodercli, which is a route off this machine");
+        assert!(mistral.requests().is_empty(), "a notebook's read reached Mistral");
+        assert!(paid.requests().is_empty(), "a notebook's read reached the paid host");
     }
 }

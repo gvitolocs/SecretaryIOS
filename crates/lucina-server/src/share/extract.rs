@@ -430,7 +430,17 @@ async fn vision_jpeg(path: &Path) -> anyhow::Result<std::path::PathBuf> {
     Ok(jpg)
 }
 /// Vision description (with the model's category) plus OCR text.
-async fn image(st: &AppState, path: &Path, timing: &ShareTiming) -> anyhow::Result<Extracted> {
+///
+/// `text_model` is the model this read may ask for the fields it extracts, and the caller names it: a share
+/// asks the model her turns run on, a notebook asks the model its own route has (`notebooks.rs`, TC-C038
+/// finding 1). The picture and its words come off this machine either way — tesseract, and the vision server
+/// the GPU lease holds — so the argument is only about the text that has already been read.
+async fn image(
+    st: &AppState,
+    path: &Path,
+    timing: &ShareTiming,
+    text_model: &dyn lucina_llm::ChatModel,
+) -> anyhow::Result<Extracted> {
     let thumbnail = timing.begin("thumbnail", true);
     let jpg = vision_jpeg(path).await;
     let made = Outcome::of(&jpg);
@@ -496,12 +506,11 @@ async fn image(st: &AppState, path: &Path, timing: &ShareTiming) -> anyhow::Resu
     drop(vision_use);
     // The lease the vision server holds goes back only right before the text model is asked (it is local,
     // and 503s while the GPU is busy): the next picture of the share finds the server up, not cold.
-    let model = st.model.as_ref();
     match x.subtype.as_deref() {
         Some("receipt") => {
             lease_back(st).await;
             let phase = timing.begin("structured", false);
-            let fields = super::structured::receipt(model, &x.text).await;
+            let fields = super::structured::receipt(text_model, &x.text).await;
             phase.finish(
                 Outcome::of(&fields),
                 Sizes::chars(
@@ -516,7 +525,7 @@ async fn image(st: &AppState, path: &Path, timing: &ShareTiming) -> anyhow::Resu
         Some("document_photo") if super::structured::looks_like_invoice(&text) => {
             lease_back(st).await;
             let phase = timing.begin("structured", false);
-            let fields = super::structured::invoice(model, &text).await;
+            let fields = super::structured::invoice(text_model, &text).await;
             phase.finish(
                 Outcome::of(&fields),
                 Sizes::chars(
@@ -538,7 +547,13 @@ async fn image(st: &AppState, path: &Path, timing: &ShareTiming) -> anyhow::Resu
     }
     Ok(x)
 }
-pub(crate) async fn pdf(st: &AppState, path: &Path) -> anyhow::Result<Extracted> {
+/// The words of a PDF: its text layer, plus a page read of the first page when the file is a scan. The model
+/// that turns those words into invoice fields is the caller's, for the same reason [`image`] takes one.
+pub(crate) async fn pdf(
+    st: &AppState,
+    path: &Path,
+    text_model: &dyn lucina_llm::ChatModel,
+) -> anyhow::Result<Extracted> {
     let path_owned = path.to_owned();
     let (text, pages, images) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let doc = lopdf::Document::load(&path_owned)?;
@@ -611,7 +626,9 @@ pub(crate) async fn pdf(st: &AppState, path: &Path) -> anyhow::Result<Extracted>
         let page = if i == 0 {
             // The page read of a PDF is not an image share: it writes no timing lines of its own,
             // the read of the whole file does.
-            image(st, &img, ShareTiming::silent()).await.map(|p| p.text)
+            image(st, &img, ShareTiming::silent(), text_model)
+                .await
+                .map(|p| p.text)
         } else {
             ocr(&img).await
         };
@@ -625,7 +642,7 @@ pub(crate) async fn pdf(st: &AppState, path: &Path) -> anyhow::Result<Extracted>
         // The page reads above release on their own way out, but a failed one returns before it does, so
         // the lease is given back here too: the fields come from the local text model.
         lease_back(st).await;
-        let fields = super::structured::invoice(st.model.as_ref(), &x.text)
+        let fields = super::structured::invoice(text_model, &x.text)
             .await
             .unwrap_or(Value::Null);
         if !fields.is_null() {
@@ -1067,8 +1084,8 @@ pub(super) async fn read(
         tokio::task::spawn_blocking(move || f(&path, &arg))
     };
     let mut x = match routed {
-        "image" => image(st, &path, timing).await?,
-        "pdf" => pdf(st, &path).await?,
+        "image" => image(st, &path, timing, st.model.as_ref()).await?,
+        "pdf" => pdf(st, &path, st.model.as_ref()).await?,
         "document" | "slides" => {
             let p = path.clone();
             let mut x = Extracted::new(routed);
@@ -1372,7 +1389,7 @@ mod tests {
         let path = dir.path().join("test.pdf");
         small_pdf(&path);
         let st = crate::AppState::build(crate::Config::for_data_dir(dir.path()), None).unwrap();
-        let x = pdf(&st, &path).await.unwrap();
+        let x = pdf(&st, &path, st.model.as_ref()).await.unwrap();
         assert!(x.text.contains("PDF, 1 pages"), "{}", x.text);
         assert!(x.text.contains("Hello PDF document"), "{}", x.text);
         assert_eq!(x.title.as_deref(), Some("Hello PDF document"));
@@ -1508,7 +1525,7 @@ mod tests {
             assert!(made.success());
             pictures.push(file);
         }
-        let first = image(&st, &pictures[0], ShareTiming::silent())
+        let first = image(&st, &pictures[0], ShareTiming::silent(), st.model.as_ref())
             .await
             .unwrap();
         assert!(first.text.contains("A white square"), "{}", first.text);
@@ -1516,7 +1533,7 @@ mod tests {
             test_support::alive(pid),
             "the first picture handed the lease back with nothing asking the text model"
         );
-        let second = image(&st, &pictures[1], ShareTiming::silent())
+        let second = image(&st, &pictures[1], ShareTiming::silent(), st.model.as_ref())
             .await
             .unwrap();
         assert!(second.text.contains("A white square"), "{}", second.text);

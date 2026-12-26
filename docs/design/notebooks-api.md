@@ -126,23 +126,23 @@ with the matching HTTP status.
 
 ## Models
 
-- **Where the bytes go, not what they cost.** A notebook holds the owner's documents, so with nothing set the
-  answering of a notebook — an ask, a transformation, a podcast script, and the source words that arrive already
-  written — goes to the local model gateway on this machine (`LUCINA_NOTEBOOKS_QWEN_URL`, `127.0.0.1:11436` unless
-  he says otherwise, under the GPU lease) and to nothing else. Whether the gateway is there is decided by asking
-  it and never by whether a key file exists: a keyless gateway is the normal case. When it does not answer, the
-  notebook's call fails with the plain sentence that the local model is not available; it does not fall back to
-  the model Lucina's turns run on, to Qoder, to Mistral, or to any other cloud route by itself (TC-C038,
-  finding 1).
-- **One part of this is not held, and it is the ingest of a source that has no words.** A notebook is opened with
-  the same extractor a share uses (`crates/lucina-server/src/notebooks.rs`, `LucinaExtractor`), and reading a
-  scanned page, an image or an audio file is that extractor's work, not the notebook's: it goes to her vision
-  model and to `st.model` — the chain her turns run on (`crates/lucina-server/src/share/extract.rs`: `image` at
-  `:433` asking `st.model` at `:499`, and the scanned-PDF pass at `:541,628`) —
-  whoever the notebook's own clients are. Text a source already carries never takes that route, and neither does
-  an ask. Closing it means the extractor being handed the notebook's clients instead of the app's, which touches
-  `share/` and is a round whose file set holds it; until then "a notebook reaches only the local gateway" is true
-  of the answering and false of the reading.
+- **Where the bytes go, not what they cost.** A notebook holds the owner's documents, so with nothing set every
+  model a notebook asks — the ingest of a source, an ask, a transformation, a podcast script — goes to the local
+  model gateway on this machine (`LUCINA_NOTEBOOKS_QWEN_URL`, `127.0.0.1:11436` unless he says otherwise, under
+  the GPU lease) and to nothing else. Whether the gateway is there is decided by asking it and never by whether a
+  key file exists: a keyless gateway is the normal case. When it does not answer, the notebook's call fails with
+  the plain sentence that the local model is not available; it does not fall back to the model Lucina's turns run
+  on, to Qoder, to Mistral, or to any other cloud route by itself (TC-C038, finding 1).
+- **That covers a source that has no words of its own.** Reading one is the extractor's work, not the models
+  above: a notebook is opened with `LucinaExtractor`, the same reader her shares use, and it is handed the
+  notebook's own route (`notebooks.rs`, `build`) instead of the app's. So the text work of a read — the invoice
+  and receipt fields `share::extract::pdf`/`image` pull out of the words they have read — asks the model the
+  caller names, which is `st.model` for a share and the notebook's client for a notebook
+  (`crates/lucina-server/src/share/extract.rs`). What a read does without a chat model is on this machine in
+  both cases: tesseract for the words, this machine's picture model under the GPU lease for the look, local
+  Whisper for a recording. The one setting that moves a picture elsewhere is the share's own
+  `LUCINA_SHARE_VISION_URL`: an endpoint named there reads a notebook's images as it reads a share's, which is
+  what writing it down says he wants.
 - `LUCINA_NOTEBOOKS_MODEL` is the one setting that sends a notebook's documents off this machine, and only these
   words do it: `turn` (the model her own turns run on — the free chain today: Qoder, then Mistral, then the
   tailnet model, `docs/design/qoder-provider.md`), and the named routes `free`, `qoder`, `mistral`, `deepseek`,
