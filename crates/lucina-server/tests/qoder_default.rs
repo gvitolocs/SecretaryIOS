@@ -93,24 +93,18 @@ impl Respond for JevByMessage {
 fn recording_cli(dir: &std::path::Path) -> std::path::PathBuf {
     let bin = dir.join("qodercli");
     let log = dir.join("lanes.log");
-    std::fs::write(
-        &bin,
-        format!(
-            concat!(
-                "#!/bin/sh\n",
-                "in=$(cat)\n",
-                "model=unknown\n",
-                "while [ $# -gt 0 ]; do\n",
-                "    [ \"$1\" = \"-m\" ] && model=\"$2\"\n",
-                "    shift\n",
-                "done\n",
-                "echo \"$model\" >> '{}'\n",
-                "printf '{{\"result\":\"lane-is-$model\",\"is_error\":false,\"total_credits\":0}}'\n"
-            ),
-            log.display()
-        ),
-    )
-    .unwrap();
+    let script = r#"#!/bin/sh
+cat >/dev/null
+model=unknown
+while [ $# -gt 0 ]; do
+    [ "$1" = "-m" ] && model="$2"
+    shift
+done
+echo "$model" >> '@LOG@'
+echo "{\"result\":\"lane-is-$model\",\"is_error\":false,\"total_credits\":0}"
+"#
+    .replace("@LOG@", &log.display().to_string());
+    std::fs::write(&bin, script).unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     bin
 }
@@ -129,9 +123,7 @@ async fn free_default() -> (
     let cli = recording_cli(dir.path());
     let lanes_at = dir.path().to_path_buf();
     let h = harness(
-        script(json!({"rules": [
-            {"kind": "reply", "content": "dalla chiave pagata"}
-        ]})),
+        script(json!({"default": {"content": "dalla chiave pagata"}})),
         move |c: &mut Config| {
             c.model_provider = ModelProvider::Qoder;
             c.qoder.enabled = true;
@@ -218,7 +210,10 @@ async fn the_shipped_default_answers_from_the_cli_and_asks_jev_once() {
         "a request was made for the tier by itself: {mine:#?}"
     );
     let body = intent_calls[0];
-    let asked: Vec<String> = body["questions"].as_object().unwrap().keys().cloned().collect();
+    // Sorted, because the request keeps the order the questions were asked in (`intent_questions`'s), and
+    // which of the five came first is not this finding's subject — that all five are in one body is.
+    let mut asked: Vec<String> = body["questions"].as_object().unwrap().keys().cloned().collect();
+    asked.sort();
     assert_eq!(
         asked,
         ["difficulty", "intent", "needs_memory", "needs_tools", "scope"],
