@@ -7,7 +7,8 @@
 //! rule needs: for the two kinds that existed before this change the arguments, the
 //! mounts and the environment are this list, token for token, in this order. And for
 //! the locked kind the list is what a stranger's run really gets — no agent state
-//! directory, a cleared environment, no network.
+//! directory, a cleared environment, no network — and the three allowlists it is built from are
+//! pinned here as literals too, so widening one has to be done twice, in two files (finding 6).
 //!
 //! One test in this binary owns `HOME`, the way `tests/sandbox_parity.rs` does, so
 //! nothing else reads it concurrently.
@@ -197,13 +198,58 @@ fn the_argv_of_every_isolation_kind_is_exact() {
         "--cap-drop".into(),
         "ALL".into(),
     ];
-    for d in PILOT_SYSTEM_RO {
+    // Finding 6: the three allowlists are **literal** in this file, not taken from the crate's
+    // constants. Building the expectation from the same lists the builder reads makes the
+    // comparison a tautology: add a token to `PILOT_ETC_RO` — a file a run should never be handed —
+    // and the argv test above still passes, because both sides grew. So the lists are pinned here,
+    // and the builder is required to hand out exactly these names in this order.
+    const SYSTEM_RO: [&str; 1] = ["/usr"];
+    const SYSTEM_SYMLINKS: [(&str, &str); 4] = [
+        ("usr/lib", "/lib"),
+        ("usr/lib64", "/lib64"),
+        ("usr/bin", "/bin"),
+        ("usr/sbin", "/sbin"),
+    ];
+    const ETC_RO: [&str; 10] = [
+        "/etc/ld.so.cache",
+        "/etc/ld.so.conf",
+        "/etc/ld.so.conf.d",
+        "/etc/alternatives",
+        "/etc/ssl/certs",
+        "/etc/os-release",
+        "/etc/passwd",
+        "/etc/group",
+        "/etc/mime.types",
+        "/etc/localtime",
+    ];
+    assert_eq!(
+        PILOT_SYSTEM_RO,
+        SYSTEM_RO.as_slice(),
+        "the system tree the run is given is no longer this list"
+    );
+    assert_eq!(
+        PILOT_SYSTEM_SYMLINKS,
+        SYSTEM_SYMLINKS.as_slice(),
+        "the symlinks recreated in the run's root are no longer this list"
+    );
+    assert_eq!(
+        PILOT_ETC_RO,
+        ETC_RO.as_slice(),
+        "the configuration the run is handed is no longer this list"
+    );
+    // The same existence filters the builder uses: a system directory bound only if it is
+    // a real directory, an allowlist file bound only if it resolves at all.
+    for d in SYSTEM_RO {
         if real_dir(d) {
-            fence.extend(["--ro-bind".into(), (*d).into(), (*d).into()]);
+            fence.extend(["--ro-bind".into(), d.to_string(), d.to_string()]);
         }
     }
-    for (target, link) in PILOT_SYSTEM_SYMLINKS {
-        fence.extend(["--symlink".into(), (*target).into(), (*link).into()]);
+    for (target, link) in SYSTEM_SYMLINKS {
+        fence.extend([
+            "--symlink".into(),
+            target.to_string(),
+            link.to_string(),
+        ]);
     }
     fence.extend([
         "--proc".into(),
@@ -217,7 +263,7 @@ fn the_argv_of_every_isolation_kind_is_exact() {
         "--tmpfs".into(),
         "/dev/shm".into(),
     ]);
-    for f in PILOT_ETC_RO {
+    for f in ETC_RO {
         if real_any(f) {
             fence.extend(["--ro-bind".into(), (*f).into(), (*f).into()]);
         }
