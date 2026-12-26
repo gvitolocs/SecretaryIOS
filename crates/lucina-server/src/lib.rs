@@ -147,8 +147,10 @@ pub struct Inner {
     /// The model a plain turn answers under, in the words its one line uses: the paid primary's name, or
     /// the Qoder lane a turn JEV did not judge hard runs on.
     pub turn_model: String,
-    /// What `hard` raises the turn's model to, or `None` when nothing does: a paid primary has no lanes
-    /// to choose between, and today `efficient` is the only free Qoder lane, so the tier buys the deadline.
+    /// What `hard` sends a turn to when this state's chain has a Qoder leg, or `None` when it has none —
+    /// under any provider, since the CLI picks its lane from the tier and not from the owner's setting
+    /// (TC-C038, finding 2). Only a state that runs its turns on the chain says this name in its line
+    /// (`turn_lane`); a paid primary keeps its own, with the chain waiting behind it.
     pub turn_hard_model: Option<String>,
     pub deepseek_has_key: KeyProbe,
     pub grocery: Option<Arc<GroceryRepo>>,
@@ -274,7 +276,10 @@ impl Inner {
             }
         }
         match tier {
-            lucina_llm::Tier::Hard => self
+            // The hard lane is a lane of the chain, so only a state that runs its turns on the chain names
+            // it: a paid primary answers its own turns at every tier, and its budget growing for the call
+            // the chain behind it may make (TC-C038, finding 2) must not put a free lane in its line.
+            lucina_llm::Tier::Hard if self.fallback.is_none() => self
                 .turn_hard_model
                 .as_deref()
                 .unwrap_or(&self.turn_model)
@@ -470,6 +475,9 @@ impl AppState {
             };
         // What a turn answers under, and what a tier JEV called hard would change it to: the names the
         // turn's one line says. A paid primary has no lanes to choose between, so `hard` names nothing.
+        // The chain answers this state when nothing the owner named costs: then the leg a turn asks first
+        // is the model its turns run on, which is what the line below has to say (TC-C038, finding 4).
+        let chain_answers = !has_test_override && answering.is_none();
         let turn_model = if has_test_override {
             "injected".to_string()
         } else if let Some(a) = answering {
@@ -479,23 +487,35 @@ impl AppState {
                 .map(|q| q.model_name(lucina_llm::Tier::Standard))
                 .unwrap_or_else(|| free.first_name().to_string())
         };
-        let turn_hard_model = match cfg.model_provider {
-            ModelProvider::Qoder if !has_test_override => {
-                free.qoder().map(|q| q.model_name(lucina_llm::Tier::Hard))
-            }
-            _ => None,
+        // A state whose chain has a Qoder leg answers a hard turn on the CLI's hard lane whichever provider
+        // the owner named: `resolve_model` and the CLI's own timeout look at the tier and not at the
+        // provider (TC-C038, finding 2), so a budget that grew only under `qoder` cancelled, at its old
+        // length, the very call the lane was chosen to make.
+        let turn_hard_model = (!has_test_override)
+            .then(|| free.qoder())
+            .flatten()
+            .map(|q| q.model_name(lucina_llm::Tier::Hard));
+        let behind: Vec<&'static str> = if has_test_override {
+            Vec::new()
+        } else if chain_answers {
+            // Only the legs behind the one that answers: naming the first leg twice, or naming a model the
+            // turn does not ask at all, is what sent an operator to the wrong account (TC-C038, finding 4).
+            free.behind()
+        } else {
+            free.names()
         };
-        let behind: Vec<&'static str> = match cfg.model_provider {
-            ModelProvider::Qoder => free.behind(),
-            _ if has_test_override => Vec::new(),
-            _ => free.names(),
-        };
-        // One line at start, and nothing more about providers until a turn says otherwise (TC-C038).
+        // One line at start, and nothing more about providers until a turn says otherwise (TC-C038). The
+        // hard lane is named only where a hard turn really changes the model: a paid primary answers its own
+        // turns at every tier, the chain standing behind it for a failure (`turn_lane`, finding N12).
         tracing::info!(
             provider = cfg.model_provider.label(),
             first = %turn_model,
             behind = ?behind,
-            hard = turn_hard_model.as_deref().unwrap_or(""),
+            hard = if chain_answers {
+                turn_hard_model.as_deref().unwrap_or("")
+            } else {
+                ""
+            },
             local = model_is_local,
             "turn model: which provider answers first, and which stand behind it"
         );
@@ -1486,12 +1506,51 @@ mod tests {
             "the turn cancels the deadline it was raised for: {hard:?}"
         );
 
-        // A named paid primary has no hard lane, so its turns never grow on a Qoder setting's account.
+        // A named paid primary, with the chain standing behind it: the primary answers, so the line says the
+        // primary's name at every tier (`turn_lane`, finding N12) — and the turn still grows for a hard tier,
+        // because the leg that can be reached after a primary failure is the CLI with its 180 s call
+        // (TC-C038, finding 2).
         let mut cfg = cfg.clone();
         cfg.model_provider = ModelProvider::DeepSeek;
         let srv = paid_fake().await;
         keyed(&mut cfg, &srv);
+        let paid_name = cfg.deepseek.model.clone();
+        let st = AppState::build(cfg.clone(), None).unwrap();
+        assert_eq!(st.turn_hard_model.as_deref(), Some("efficient"));
+        assert_eq!(st.turn_lane(lucina_llm::Tier::Hard), paid_name);
+        assert!(
+            lucina_llm::with_turn_tier(judged(lucina_llm::Tier::Hard), async {
+                st.turn_deadline()
+            })
+            .await
+                >= st.cfg.qoder.hard_timeout,
+            "the chain behind a paid primary is cut off by the turn it falls back inside"
+        );
+
+        // The same under `raffy`, the provider this round made meaningful: the tailnet model is a leg of the
+        // chain, the CLI is its first leg, and a hard turn runs there for 180 s.
+        let mut cfg = cfg.clone();
+        cfg.model_provider = ModelProvider::Raffy;
+        let r = local_fake().await;
+        cfg.raffy = lucina_llm::DeepSeekConfig {
+            base_url: r.base_url.clone(),
+            key: lucina_llm::KeySource::Inline("fake-key".into()),
+            max_retries: 0,
+            ..Default::default()
+        };
         let st = AppState::build(cfg, None).unwrap();
+        assert_eq!(st.turn_hard_model.as_deref(), Some("efficient"));
+        assert!(
+            lucina_llm::with_turn_tier(judged(lucina_llm::Tier::Hard), async {
+                st.turn_deadline()
+            })
+            .await
+                >= st.cfg.qoder.hard_timeout,
+            "a hard turn under `raffy` is cancelled at the plain deadline it was widened past"
+        );
+
+        // A state with no Qoder leg grows on nobody's account: it has no hard lane to be widened for.
+        let st = AppState::build(Config::for_data_dir(dir.path()), None).unwrap();
         assert_eq!(st.turn_hard_model, None);
         assert_eq!(
             lucina_llm::with_turn_tier(judged(lucina_llm::Tier::Hard), async {
@@ -1726,7 +1785,12 @@ mod tests {
             "the paid primary has the chain behind it"
         );
         assert_eq!(st.turn_model, paid_name);
-        assert_eq!(st.turn_hard_model, None, "a paid primary has no free lanes");
+        // The CLI stands behind the primary and a hard turn that reaches it runs the hard lane, so the
+        // turn's budget grows for its 180 s call (TC-C038, finding 2). Growing the budget does not put a
+        // free lane in the name this state's turns are reported under (finding N12), which is what the two
+        // lines below are the test of.
+        assert_eq!(st.turn_hard_model.as_deref(), Some("efficient"));
+        assert_eq!(st.turn_lane(lucina_llm::Tier::Hard), paid_name);
         let r = st
             .model
             .complete(lucina_llm::ChatRequest::default())
@@ -1937,5 +2001,91 @@ mod tests {
         for tier in [lucina_llm::Tier::Standard, lucina_llm::Tier::Hard] {
             assert_eq!(st2.turn_lane(tier), paid_name, "{tier:?} named a free lane");
         }
+    }
+
+    /// TC-C038, finding 4: the start-up line names the model a turn really asks. Under `raffy` the tailnet
+    /// model is a leg of the chain and the CLI is the leg it asks first: a line naming the tailnet model, or
+    /// naming the answering leg again as its own backup, points an operator at a call that was never made.
+    #[tokio::test]
+    async fn the_start_up_line_names_the_model_a_turn_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let tailnet = local_fake().await;
+        let mut cfg = Config::for_data_dir(dir.path());
+        cfg.model_provider = ModelProvider::Raffy;
+        cfg.qoder.enabled = true;
+        cfg.qoder.bin = free_cli(dir.path());
+        cfg.qoder.cwd = dir.path().to_path_buf();
+        cfg.raffy = lucina_llm::DeepSeekConfig {
+            base_url: tailnet.base_url.clone(),
+            model: "qwen3-4b-on-the-tailnet".into(),
+            key: lucina_llm::KeySource::Inline("fake-key".into()),
+            max_retries: 0,
+            ..Default::default()
+        };
+        let tailnet_model = cfg.raffy.model.clone();
+        let mut built: Option<AppState> = None;
+        let text = logged(|| {
+            built = Some(AppState::build(cfg.clone(), None).unwrap());
+        });
+        let st = built.unwrap();
+        let line = text
+            .lines()
+            .find(|l| l.contains("turn model: which provider answers first"))
+            .unwrap_or_else(|| panic!("no start-up line: {text}"));
+        // The leg that answers, named once, with only what stands behind it in the backup list.
+        assert!(line.contains("first=efficient"), "{line}");
+        assert!(!line.contains(&tailnet_model), "{line} names a leg a turn does not ask");
+        let behind = behind_of(line);
+        assert!(
+            !behind.contains("qoder-free"),
+            "the line lists the answering leg as its own backup: {line}"
+        );
+        assert!(behind.contains("raffy"), "the tailnet leg is off the line: {line}");
+        // And the line agrees with the call: the CLI answers, and the tailnet model is never asked.
+        let r = st
+            .model
+            .complete(lucina_llm::ChatRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(r.message.text(), "ok");
+        assert!(
+            tailnet.requests().is_empty(),
+            "the tailnet model answered the turn the line says the CLI answers"
+        );
+
+        // A named paid primary: its own turns answer under its own name, so the line says it and names no
+        // hard lane — the chain, CLI first, stands behind it for a failure, which is what it lists.
+        let mut cfg = Config::for_data_dir(dir.path());
+        cfg.model_provider = ModelProvider::DeepSeek;
+        cfg.qoder.enabled = true;
+        cfg.qoder.bin = free_cli(dir.path());
+        cfg.qoder.cwd = dir.path().to_path_buf();
+        let srv = paid_fake().await;
+        keyed(&mut cfg, &srv);
+        let paid_name = cfg.deepseek.model.clone();
+        let mut built: Option<AppState> = None;
+        let text = logged(|| {
+            built = Some(AppState::build(cfg.clone(), None).unwrap());
+        });
+        let st = built.unwrap();
+        let line = text
+            .lines()
+            .find(|l| l.contains("turn model: which provider answers first"))
+            .unwrap_or_else(|| panic!("no start-up line: {text}"));
+        assert!(line.contains(&format!("first={paid_name}")), "{line}");
+        assert!(
+            !line.contains("efficient"),
+            "the line names a free lane this state's turns do not switch to: {line}"
+        );
+        assert!(
+            behind_of(line).contains("qoder-free"),
+            "the chain behind the paid primary is off the line: {line}"
+        );
+        assert_eq!(st.turn_lane(lucina_llm::Tier::Hard), paid_name);
+    }
+
+    /// What the start-up line lists as standing behind the model that answers.
+    fn behind_of(line: &str) -> &str {
+        line.split("behind=").nth(1).unwrap_or_default()
     }
 }
