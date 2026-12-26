@@ -1150,6 +1150,217 @@ mod tests {
         ));
     }
 
+    /// TC-C044 review 2 N4: the review's two tables — its 53 messages and its 77 more — as one table
+    /// of 130 rows carrying the decision each row must get: `looks_like_reminder_request`, the switch
+    /// every finding of this round moves. The expected value is the review's tip column — the tree's own
+    /// answer for its 53 — with its fourteen finding rows changed: the six lost real requests (B22,
+    /// B56-B60) read true again, and the four turns N2 armed (B29, B37, B61, B62) and the four
+    /// move-or-cancel requests (B63-B66) read false. Unlike the corpus sweep this table can fail for the
+    /// shapes of this round: four of its rows are past the 80-unit cap, and 24 carry a `?`, 14 of them
+    /// requests that must keep the reminder whatever follows it. Four rows are pinned to the tree's
+    /// answer rather than the review's and say so where they sit: two where the port left out the event
+    /// veto (B30, B31), two that the port itself calls unreproducible (B41, B74).
+    #[test]
+    fn the_two_review_tables_keep_the_decision_each_row_must_get() {
+        const ROWS: &[(&str, bool)] = &[
+            (r"remind me at 08:00 to call the dentist", true), // 1
+            (r"remind me at 08:00 to call the dentist?", true), // 2
+            (r"set a reminder at 09:00 for the invoice", true), // 3
+            (r"can you remind me at 20:00 to lock the door?", true), // 4
+            (r"ricordami alle 18:30 di chiamare la mamma", true), // 5
+            (r"mi ricordi alle 09:00 di firmare il foglio", true), // 6
+            (r"avvisami alle 07:00 che il corriere passa", true), // 7
+            (r"mandami un promemoria alle 10:00 per la bolletta", true), // 8
+            (r"promemoria per domani alle 17 di chiamare", true), // 9
+            (r"Timer 20 minutes", true),                       // 10
+            (r"remind me in 2 hours to stretch", true),        // 11
+            (r"tra 20 minuti di spegnere il forno", true),     // 12
+            (r"after 2 days pay the bill", true),              // 13
+            (r"remind me every monday at 09:00 to log weight", true), // 14
+            (r"ricordami domani alle 9 di pagare l'affitto", true), // 15
+            (r"alle 18:30", true),                             // 16
+            (r"at 08:00 the pills", true),                     // 17
+            (r"alle 18:30 in palestra", true),                 // 18
+            (r"alle 09:00 chiamare il dentista?", true),       // 19
+            (r"at 7:30 gym", true),                            // 20
+            (r"alle 21:30 di fare la doccia", true),           // 21
+            (r"call the dentist at 09:00", true),              // 22
+            (r"mum at 15:30 school pickup", true),             // 23
+            (r"2026-08-28 — call mum", true),                  // 24
+            (r"28 August 2026 — pay the rent", true),          // 25
+            (r"is that the post you shared on iOS at 13:51 today?", false), // 26
+            (r"the model card he shared on iOS at 13:51 today", false), // 27
+            (r"il post che ha condiviso alle 13:51", false),   // 28
+            (r"ha pubblicato il post alle 13:51", false),      // 29
+            (r"han skrev det at 13:51 i dag", false),          // 30
+            (r"hun var her at 17:30", false),                  // 31
+            (r"che cosa è successo alle 18:00", false),        // 32
+            (r"did the post go out at 13:51", false),          // 33
+            (r"puoi ricordarmi alle 18:00 di pagare la bolletta?", true), // 34
+            (r"when you get a chance, call the plumber at 09:00", true), // 35
+            (r"when the shop opens at 09:00, buy the stamps", true), // 36
+            (r"come da accordi, pagare le bollette alle 18:00", true), // 37
+            (r"quanto prima, comprare il pane alle 10:00", true), // 38
+            (r"how about we leave at 07:30 tomorrow", true),   // 39
+            (r"Anna ha il dentista alle 17:00", true),         // 40
+            (r"Giulia ha scuola alle 08:00", true),            // 41
+            (r"kan du huske at ringe til tandlægen at 17:00?", true), // 42
+            (r"quando puoi, paga il bollo alle 18:00", true),  // 43
+            (r"post the news at 18:00?", false),               // 44
+            (r"pubblica la news alle 18:00?", false),          // 45
+            (r"controlla lo stato del server alle 09:00?", false), // 46
+            (r"scrivi sul foglio le ore alle 19:00?", false),  // 47
+            (r"husk at ringe tandlægen at 17:00", true),       // 48
+            (r"hvad har jeg i kalenderen kl 09:00 i morgen", false), // 49
+            (r"påmind mig om at ringe kl 09:00", true),        // 50
+            (r"alle 08:00 mød Lise", true),                    // 51
+            (r"is the licence MIT-NC at 13:51", true),         // 52
+            (r"at 12:30 on 6 november?", true),                // 53
+            (r"remind me to take the pills tonight", true),    // B1
+            (r"remind me at 07:15 to move the car", true),     // B2
+            (r"put the pills on my calendar for friday at 09:00", true), // B3
+            (r"add the dentist to my calendar at 8:30 tomorrow", false), // B4
+            (
+                r"add lunch with Marco to my calendar tomorrow at 1pm",
+                false,
+            ), // B5
+            (r"schedule a call to my calendar at 23:59", true), // B6
+            (r"did you post the update at 09:00?", false),     // B7
+            (r"the report went out at 11:20 today", true),     // B8
+            (r"what was the number you quoted at 14:00", false), // B9
+            (r"he arrived at 22:00 but left again", true),     // B10
+            (r"can you see the reminders at 09:00 today", true), // B11
+            (r"list my reminders for tomorrow at 10:00", true), // B12
+            (r"when does the shop close at 18:00", false),     // B13
+            (r"at 06:00", true),                               // B14
+            (r"2026-11-03 — renew the passport", true),        // B15
+            (r"post the release notes at 18:00", true),        // B16
+            (r"the meeting moved to 09:00 friday", false),     // B17
+            (r"who set the alarm at 05:30", true),             // B18
+            (r"I need a reminder at 09:00 to sign the paper", true), // B19
+            (r"could you check whether it went out at 10:00", true), // B20
+            (r"ricordami alle 18:00 di pagare la bolletta", true), // B21
+            (r"mi puoi ricordare alle 07:30 di chiudere la porta?", true), // B22
+            (
+                r"potresti ricordarmi alle 9:00 di prendere le chiavi?",
+                true,
+            ), // B23
+            (r"ricordati alle 18:00 di spegnere il forno", true), // B24
+            (r"alle 08:00 prendere le chiavi", true),          // B25
+            (r"cosa succede alle 09:00 oggi", true),           // B26
+            (r"hai già mandato il pacco alle 16:00?", false),  // B27
+            (r"il corriere passa alle 11:00", true),           // B28
+            (
+                r"aggiungi in calendario la revisione dell'auto venerdì alle 17:30 e fammi un grafico delle spese del mese",
+                false,
+            ), // B29
+            // B30 and B31: the review's port decided these by the clock branch and the calendar
+            // arm. An event word with a day is the veto above every arm, and `calendar.rs` is in
+            // no commit of this branch, so both answer false here as they do on trunk: the
+            // appointment goes to the calendar, which is where an appointment belongs.
+            (r"metti la dentista in agenda per giovedì alle 15:00", false), // B30
+            (
+                r"aggiungi il dentista al calendario alle 9:30 di venerdì",
+                false,
+            ), // B31
+            (r"inserisci la pausa nel calendario alle 15:00", true),        // B32
+            (
+                r"aggiungi in calendario di portare il cane dal veterinario alle 19:00",
+                true,
+            ), // B33
+            (r"non aggiungere niente al calendario alle 8:00", true),       // B34
+            (r"promemoria alle 9:00 pagare l'affitto", true),               // B35
+            (r"quale promemoria hai per le 9:00", false),                   // B36
+            (r"quali promemoria ho alle 9:00", false),                      // B37
+            (r"grazie per il promemoria delle 07:00", false),               // B38
+            (
+                r"il promemoria che mi hai dato alle 10:00 era sbagliato, puoi rifarlo",
+                false,
+            ), // B39
+            (
+                r"ho bisogno di un promemoria per le 08:30 di prendere la medicina",
+                true,
+            ), // B40
+            // B41: the review says its port cannot see parse_relative, and reads the row as no rule.
+            // The tree reads it as the timer it is, through looks_like_timer — the same arm
+            // `Timer 20 minutes` is pinned on.
+            (r"tra un'ora chiudi la finestra", true), // B41
+            (r"husk at ringe tandlægen at 17:00", true), // B42
+            (r"påmind mig om at ringe kl 09:00", true), // B43
+            (r"sæt tandlæge i kalenderen kl. 9.30 i morgen", false), // B44
+            (r"husk at jeg skal have møde kl 10:00", true), // B45
+            (r"han sendte det kl 09:00 i går", false), // B46
+            (r"kan du huske at hente pakker i morgen kl 15:00?", true), // B47
+            (
+                r"fjern mødet fra kalenderen og husk at ringe bagefter",
+                true,
+            ), // B48
+            (r"did the fix land at 11:20", false),    // B49
+            (r"it shipped at 09:00 without me", true), // B50
+            (r"the build failed at 04:00 last night", true), // B51
+            (r"he said the docs are at 09:00 version", false), // B52
+            (r"ricorda di chiamare l'idraulico alle 10:00", true), // B53
+            (r"ricordami di chiamare il veterinario", true), // B54
+            (
+                r"aggiungi in calendario la cena con Anna sabato alle 20:00 e preparami un riepilogo della settimana con tutti i numeri che ti ho chiesto ieri sera",
+                false,
+            ), // B55
+            (r"potresti ricordare alle 20:00 di spegnere tutto?", true), // B56
+            (r"puoi ricordare al tecnico di passare alle 09:00?", true), // B57
+            (r"mi può ricordare alle 11:00 di firmare?", true), // B58
+            (r"add a reminder at 09:00 to log the weight?", true), // B59
+            (r"crea un reminder alle 07:00?", true),  // B60
+            (
+                r"grazie per il promemoria di ieri, ma quello che mi hai mandato alle 22:00 non era corretto: la visita era spostata, quindi non serve più nulla per quella sera",
+                false,
+            ), // B61
+            (
+                r"metti in calendario la revisione della caldaia venerdì alle 17:30 e poi preparami una bozza del messaggio da mandare al tecnico per confermare l'orario",
+                false,
+            ), // B62
+            (r"sposta il dentista in calendario alle 9:30", false), // B63
+            (r"sposta il promemoria alle 10:00", false), // B64
+            (r"rimanda il promemoria alle 10:00", false), // B65
+            (r"modify the reminder at 10:00 to 11:00", false), // B66
+            (
+                r"aggiungi in calendario la revisione dell'auto venerdì",
+                false,
+            ), // B67
+            (r"ricordami domani", true),              // B68
+            (r"metti in agenda il dentista", false),  // B69
+            (r"hai messo il dentista in calendario alle 9:30?", false), // B70
+            (r"sposta l'appuntamento in calendario alle 9:30, ok?", false), // B71
+            (
+                r"aggiungi in calendario la cena che ho prenotato alle 20:00",
+                false,
+            ), // B72
+            (r"il mio compleanno è il 30/10 alle 18:00", false), // B73
+            // B74: the review flags this row as one its port cannot decide. It is the dated-time
+            // veto, trunk's own code, and it answers false whatever the year.
+            (r"6 november at 12:30", false),                // B74
+            (r"Mentor session 6 november at 12:30", false), // B75
+            (
+                r"il volo per Barcellona parte alle 09:00, me lo dici?",
+                false,
+            ), // B76
+            (r"poko didn't post the news, retry at 08:00", true), // B77
+        ];
+        let mut wrong = Vec::new();
+        for (text, want) in ROWS {
+            let got = looks_like_reminder_request(text);
+            if got != *want {
+                wrong.push(format!("{text:?}: wanted {want}, got {got}"));
+            }
+        }
+        assert_eq!(ROWS.len(), 130, "the review's 53 rows plus its 77");
+        assert!(
+            wrong.is_empty(),
+            "{} rows differ:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+
     #[test]
     fn travel_complex_and_recall() {
         assert!(looks_like_travel_info("voli per Roma a dicembre"));
