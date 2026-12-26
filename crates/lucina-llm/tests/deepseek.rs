@@ -259,8 +259,7 @@ async fn an_endpoint_that_takes_no_key_is_still_asked() {
         .respond_with(|req: &Request| {
             assert!(
                 req.headers.get("authorization").is_none(),
-                "a call built to carry no credential carried {:?}",
-                req.headers.get("authorization").map(|h| h.to_string())
+                "a call built to carry no credential carried one anyway"
             );
             ResponseTemplate::new(200).set_body_json(json!({
                 "model": "qwen3.8:27b-128k",

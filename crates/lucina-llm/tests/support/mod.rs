@@ -62,7 +62,7 @@ impl Recorder {
 
 // The captures open on this thread, innermost last: the recorder an event emitted here lands in.
 thread_local! {
-    static CAPTURES: RefCell<Vec<Arc<Recorder>>> = RefCell::new(Vec::new());
+    static CAPTURES: RefCell<Vec<Arc<Recorder>>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The subscriber of the whole test binary: every event goes to the capture open on the thread that
@@ -179,5 +179,7 @@ pub async fn with_log_lines<F: std::future::Future>(f: F) -> (F::Output, Vec<Str
 #[path = "../../../lucina-agentd/src/testutil.rs"]
 mod agentd;
 
-#[allow(dead_code)]
+/// The helper, for every suite that compiles this module in. A suite that writes no fake tool has no use
+/// for it, which is a fact about that binary and not a reason to leave the others without the re-export.
+#[allow(dead_code, unused_imports)]
 pub use agentd::write_exec;

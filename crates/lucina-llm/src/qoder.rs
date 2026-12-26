@@ -993,7 +993,7 @@ impl ChatModel for QoderFree {
             && message
                 .content
                 .as_deref()
-                .is_some_and(|t| crate::has_tool_markup(t))
+                .is_some_and(crate::has_tool_markup)
         {
             tracing::warn!(
                 provider = "qoder-free",
