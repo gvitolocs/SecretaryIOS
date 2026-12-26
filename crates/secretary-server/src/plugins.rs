@@ -1652,7 +1652,11 @@ async fn screen_play(
                             String::from_utf8_lossy(&bytes)
                         ),
                     );
-                    screen_answer(StatusCode::BAD_GATEWAY, ERR_SCREEN_UNREACHABLE, SCREEN_QUIET)
+                    screen_answer(
+                        StatusCode::BAD_GATEWAY,
+                        ERR_SCREEN_UNREACHABLE,
+                        SCREEN_QUIET,
+                    )
                 }
                 Err(_) => {
                     log_unreachable(
@@ -1663,21 +1667,35 @@ async fn screen_play(
                             parts.status.as_u16()
                         ),
                     );
-                    screen_answer(StatusCode::BAD_GATEWAY, ERR_SCREEN_UNREACHABLE, SCREEN_QUIET)
+                    screen_answer(
+                        StatusCode::BAD_GATEWAY,
+                        ERR_SCREEN_UNREACHABLE,
+                        SCREEN_QUIET,
+                    )
                 }
             }
         }
         // Only a screen that does not answer is the contract's unreachable screen, and
         // it says the contract's sentence, never a reason from inside the gateway.
-        Err(e) if e.code == PLUGIN_UNAVAILABLE => {
-            screen_answer(StatusCode::BAD_GATEWAY, ERR_SCREEN_UNREACHABLE, SCREEN_QUIET)
-        }
+        Err(e) if e.code == PLUGIN_UNAVAILABLE => screen_answer(
+            StatusCode::BAD_GATEWAY,
+            ERR_SCREEN_UNREACHABLE,
+            SCREEN_QUIET,
+        ),
         // A failure of the gateway, not an answer of the screen: the same story for the app — this
         // screen did not answer — and the reason goes to the log, where the owner reads it. Never the
         // code the relay used, which is one of the screen's own.
         Err(e) if never_reached_the_screen(&e) => {
-            log_unreachable(screen, failure_site(&e.code), &format!("{} {}", e.code, e.message));
-            screen_answer(StatusCode::BAD_GATEWAY, ERR_SCREEN_UNREACHABLE, SCREEN_QUIET)
+            log_unreachable(
+                screen,
+                failure_site(&e.code),
+                &format!("{} {}", e.code, e.message),
+            );
+            screen_answer(
+                StatusCode::BAD_GATEWAY,
+                ERR_SCREEN_UNREACHABLE,
+                SCREEN_QUIET,
+            )
         }
         // Any other refusal was an answer of `/v1/plugins/{id}/api…` before this route existed
         // and stays one — its status, its code, its message — but told in this route's shape, so
@@ -2498,10 +2516,7 @@ mod tests {
             json!({"id": "off", "online": true}),
         ];
         let (screens, writes) = screens_from(&[tv, note, off, web], &catalog);
-        let ids: Vec<&str> = screens
-            .iter()
-            .map(|s| s["id"].as_str().unwrap())
-            .collect();
+        let ids: Vec<&str> = screens.iter().map(|s| s["id"].as_str().unwrap()).collect();
         assert_eq!(ids, ["tv", "web"], "only enabled play-media plugins");
         assert!(writes.is_empty(), "these records already know their caps");
         // A Lucina screen is online as the catalogue says; one we hold is present.
@@ -2516,7 +2531,11 @@ mod tests {
         let tv = screen_plugin("tv", "lucina", true, &["play-media"], &["video"]);
         let (screens, _) = screens_from(&[tv], &[]);
         assert_eq!(screens.len(), 1, "installed and play-media is a screen");
-        assert_eq!(screens[0]["online"], json!(false), "no catalogue entry, no online");
+        assert_eq!(
+            screens[0]["online"],
+            json!(false),
+            "no catalogue entry, no online"
+        );
     }
 
     #[tokio::test]
@@ -2543,20 +2562,33 @@ mod tests {
 
         // The catalogue names them: a write is due, and the record is listed as a screen only
         // once the store holds what was written — which is the order `screens_list` keeps.
-        let cat = vec![json!({"id": "tv", "online": true, "capabilities": ["play-media"], "plays": ["video", "photo"]})];
+        let cat = vec![
+            json!({"id": "tv", "online": true, "capabilities": ["play-media"], "plays": ["video", "photo"]}),
+        ];
         let (screens, writes) = screens_from(&store.list().unwrap(), &cat);
         assert!(
             screens.is_empty(),
             "nothing is advertised before the store was taught: {screens:?}"
         );
-        assert_eq!(writes, vec![("tv".to_owned(), vec!["play-media".to_owned()], vec!["video".to_owned(), "photo".to_owned()])]);
+        assert_eq!(
+            writes,
+            vec![(
+                "tv".to_owned(),
+                vec!["play-media".to_owned()],
+                vec!["video".to_owned(), "photo".to_owned()]
+            )]
+        );
 
         // The write goes through the store's own atomic write and touches nothing else.
         for (id, caps, plays) in &writes {
             store.learn_capabilities(id, caps, plays).unwrap();
         }
         let (screens, _) = screens_from(&store.list().unwrap(), &cat);
-        assert_eq!(screens.len(), 1, "listed now that the record holds its caps");
+        assert_eq!(
+            screens.len(),
+            1,
+            "listed now that the record holds its caps"
+        );
         assert_eq!(screens[0]["plays"], json!(["video", "photo"]));
         let after = store.get("tv").unwrap().unwrap();
         assert_eq!(after.capabilities, ["play-media"]);
@@ -2613,7 +2645,10 @@ mod tests {
             "capabilities": ["play-media", "cast"], "plays": ["video", "photo"],
         })];
         let (screens, writes) = screens_from(&store.list().unwrap(), &cat);
-        assert!(screens.is_empty(), "a disabled plugin is no screen: {screens:?}");
+        assert!(
+            screens.is_empty(),
+            "a disabled plugin is no screen: {screens:?}"
+        );
         assert_eq!(
             writes,
             vec![(
@@ -2700,13 +2735,7 @@ mod tests {
 
         // The same counting on a record that can learn: one listing writes, the next does not.
         store
-            .put(screen_plugin(
-                "tv2",
-                "lucina",
-                true,
-                &["cast"],
-                &["photo"],
-            ))
+            .put(screen_plugin("tv2", "lucina", true, &["cast"], &["photo"]))
             .unwrap();
         let cat2 = vec![json!({
             "id": "tv2", "online": true,
@@ -2752,28 +2781,31 @@ mod tests {
         assert_eq!(full["positionMs"], 1234);
 
         // An empty album is the same as none; a zero position is kept.
-        let al = parse_play(br#"{"kind":"video","item":"a","scope":"films","album":"  ","positionMs":0}"#).unwrap();
+        let al = parse_play(
+            br#"{"kind":"video","item":"a","scope":"films","album":"  ","positionMs":0}"#,
+        )
+        .unwrap();
         assert!(al.get("album").is_none());
         assert_eq!(al["positionMs"], 0);
 
         // Each kind of bad body is refused, not relayed.
         let long = "i".repeat(MAX_PLAY_FIELD + 1);
         let bad = vec![
-            "{}".to_owned(),                                                     // missing everything
-            r#"{"kind":"audio","item":"a","scope":"films"}"#.into(),             // kind not in the set
-            r#"{"kind":"video","item":"a","scope":"music"}"#.into(),             // scope not in the set
-            r#"{"kind":"video","scope":"films"}"#.into(),                        // item missing
-            r#"{"item":"a","scope":"films"}"#.into(),                            // kind missing
-            r#"{"kind":"video","item":"a"}"#.into(),                             // scope missing
-            r#"{"kind":"video","item":"a","scope":"films","extra":1}"#.into(),    // unknown field
-            r#"{"kind":"video","item":5,"scope":"films"}"#.into(),               // item wrong type
-            r#"{"kind":"video","item":"a","scope":null}"#.into(),                // scope wrong type
+            "{}".to_owned(),                                         // missing everything
+            r#"{"kind":"audio","item":"a","scope":"films"}"#.into(), // kind not in the set
+            r#"{"kind":"video","item":"a","scope":"music"}"#.into(), // scope not in the set
+            r#"{"kind":"video","scope":"films"}"#.into(),            // item missing
+            r#"{"item":"a","scope":"films"}"#.into(),                // kind missing
+            r#"{"kind":"video","item":"a"}"#.into(),                 // scope missing
+            r#"{"kind":"video","item":"a","scope":"films","extra":1}"#.into(), // unknown field
+            r#"{"kind":"video","item":5,"scope":"films"}"#.into(),   // item wrong type
+            r#"{"kind":"video","item":"a","scope":null}"#.into(),    // scope wrong type
             r#"{"kind":"video","item":"a","scope":"films","positionMs":1.5}"#.into(), // not an integer
-            r#"{"kind":"video","item":"a","scope":"films","positionMs":-1}"#.into(),   // negative
-            r#"{"kind":"video","item":"   ","scope":"films"}"#.into(),           // blank item
-            format!(r#"{{"kind":"video","item":"{long}","scope":"films"}}"#),    // oversized item
-            r#"{"kind":["video"],"item":"a","scope":"films"}"#.into(),           // kind wrong type
-            "not json".into(),                                                   // not JSON at all
+            r#"{"kind":"video","item":"a","scope":"films","positionMs":-1}"#.into(),  // negative
+            r#"{"kind":"video","item":"   ","scope":"films"}"#.into(),                // blank item
+            format!(r#"{{"kind":"video","item":"{long}","scope":"films"}}"#), // oversized item
+            r#"{"kind":["video"],"item":"a","scope":"films"}"#.into(),        // kind wrong type
+            "not json".into(),                                                // not JSON at all
         ];
         for b in &bad {
             assert!(parse_play(b.as_bytes()).is_err(), "refused: {b}");
@@ -2811,7 +2843,10 @@ mod tests {
             let line = play_log(raw, "video", StatusCode::OK);
             assert!(line.contains("screen=-"), "{raw:?} was named: {line}");
             assert_eq!(line.lines().count(), 1, "{raw:?}: {line}");
-            assert!(!line.contains('\n') && !line.contains('\u{1b}'), "{raw:?}: {line}");
+            assert!(
+                !line.contains('\n') && !line.contains('\u{1b}'),
+                "{raw:?}: {line}"
+            );
             assert!(line.len() < 120, "an unbounded line: {}", line.len());
         }
         // A plugin id is named as it is, and so is the same string a record holds.
@@ -2855,8 +2890,7 @@ mod tests {
         for c in SCREEN_ERROR_CODES {
             assert!(!c.is_empty(), "an empty code");
             assert!(
-                c.chars()
-                    .all(|ch| ch.is_ascii_lowercase() || ch == '_'),
+                c.chars().all(|ch| ch.is_ascii_lowercase() || ch == '_'),
                 "{c} is not a code the apps may switch on"
             );
         }
@@ -2959,7 +2993,10 @@ mod tests {
         let never = [
             ApiError::not_found(),
             plugin_missing("tv"),
-            bad("apiBase", "local and private addresses are not allowed here"),
+            bad(
+                "apiBase",
+                "local and private addresses are not allowed here",
+            ),
         ];
         for e in &never {
             assert!(
@@ -3012,30 +3049,78 @@ mod tests {
         for (status, body) in [
             (200, r#"{"ok": true, "state": "playing", "item": "m1"}"#),
             (200, r#"{"ok": true, "state": "opening", "item": "m1"}"#),
-            (400, r#"{"ok": false, "error": "bad_request", "message": "not the table"}"#),
-            (404, r#"{"ok": false, "error": "not_found", "message": "no item"}"#),
-            (409, r#"{"ok": false, "error": "busy", "message": "playing something else"}"#),
-            (415, r#"{"ok": false, "error": "unsupported", "message": "not this file"}"#),
+            (
+                400,
+                r#"{"ok": false, "error": "bad_request", "message": "not the table"}"#,
+            ),
+            (
+                404,
+                r#"{"ok": false, "error": "not_found", "message": "no item"}"#,
+            ),
+            (
+                409,
+                r#"{"ok": false, "error": "busy", "message": "playing something else"}"#,
+            ),
+            (
+                415,
+                r#"{"ok": false, "error": "unsupported", "message": "not this file"}"#,
+            ),
         ] {
-            assert!(row(status, body), "the contract's own answer was refused: {status} {body}");
+            assert!(
+                row(status, body),
+                "the contract's own answer was refused: {status} {body}"
+            );
         }
 
         // Everything else. The first six are what `lucina-server` and this server's own machinery
         // answer with, verbatim; the rest are the ordinary shapes of whatever else stands at a stored
         // address. None of them is a word the apps were promised.
         for (status, body) in [
-            (503, r#"{"ok": false, "error": "plugin_unavailable", "message": "the plugin service is not answering"}"#),
-            (404, r#"{"ok": false, "error": "plugin_not_found", "message": "no such plugin"}"#),
-            (400, r#"{"ok": false, "error": "plugin_path_unsafe", "message": "no"}"#),
-            (400, r#"{"ok": false, "error": "plugin_api_missing", "message": "no"}"#),
-            (503, r#"{"ok": false, "error": "lucina_not_configured", "message": "no"}"#),
-            (403, r#"{"ok": false, "error": "owner_only", "message": "no"}"#),
+            (
+                503,
+                r#"{"ok": false, "error": "plugin_unavailable", "message": "the plugin service is not answering"}"#,
+            ),
+            (
+                404,
+                r#"{"ok": false, "error": "plugin_not_found", "message": "no such plugin"}"#,
+            ),
+            (
+                400,
+                r#"{"ok": false, "error": "plugin_path_unsafe", "message": "no"}"#,
+            ),
+            (
+                400,
+                r#"{"ok": false, "error": "plugin_api_missing", "message": "no"}"#,
+            ),
+            (
+                503,
+                r#"{"ok": false, "error": "lucina_not_configured", "message": "no"}"#,
+            ),
+            (
+                403,
+                r#"{"ok": false, "error": "owner_only", "message": "no"}"#,
+            ),
             // A code of the contract at the wrong status, and a status of it with the wrong code.
-            (404, r#"{"ok": false, "error": "busy", "message": "a 404 wearing a 409"}"#),
-            (409, r#"{"ok": false, "error": "not_found", "message": "a 409 wearing a 404"}"#),
-            (400, r#"{"ok": true, "error": "bad_request", "message": "refused and ok"}"#),
-            (502, r#"{"ok": false, "error": "screen_unreachable", "message": "already this route's"}"#),
-            (500, r#"{"ok": false, "error": "internal", "message": "a gateway failure"}"#),
+            (
+                404,
+                r#"{"ok": false, "error": "busy", "message": "a 404 wearing a 409"}"#,
+            ),
+            (
+                409,
+                r#"{"ok": false, "error": "not_found", "message": "a 409 wearing a 404"}"#,
+            ),
+            (
+                400,
+                r#"{"ok": true, "error": "bad_request", "message": "refused and ok"}"#,
+            ),
+            (
+                502,
+                r#"{"ok": false, "error": "screen_unreachable", "message": "already this route's"}"#,
+            ),
+            (
+                500,
+                r#"{"ok": false, "error": "internal", "message": "a gateway failure"}"#,
+            ),
             // A 200 that is not the contract's 200.
             (200, r#"{"ok": true, "item": "m1"}"#),
             (200, r#"{"ok": true, "state": "buffering"}"#),
@@ -3085,7 +3170,11 @@ mod tests {
             screens.is_empty(),
             "the catalogue alone does not make it a screen: the play route reads the record"
         );
-        assert_eq!(writes.len(), 1, "the record's missing capabilities are due a write");
+        assert_eq!(
+            writes.len(),
+            1,
+            "the record's missing capabilities are due a write"
+        );
         for (id, caps, plays) in &writes {
             store.learn_capabilities(id, caps, plays).unwrap();
         }

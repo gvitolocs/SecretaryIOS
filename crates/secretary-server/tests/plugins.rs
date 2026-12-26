@@ -190,7 +190,10 @@ async fn lucina(
                 404,
                 Some(json!({"ok": false, "error": "not_found", "message": "no item"})),
             ),
-            "want409" => (409, Some(json!({"ok": false, "error": "busy", "message": "busy"}))),
+            "want409" => (
+                409,
+                Some(json!({"ok": false, "error": "busy", "message": "busy"})),
+            ),
             "want415" => (
                 415,
                 Some(json!({"ok": false, "error": "unsupported", "message": "cannot play"})),
@@ -200,11 +203,15 @@ async fn lucina(
             // (`:539-545`) — the reviewer's common input, and the code this route's own relay uses.
             "want-down" => (
                 503,
-                Some(json!({"ok": false, "error": "plugin_unavailable", "message": "the plugin service is not answering"})),
+                Some(
+                    json!({"ok": false, "error": "plugin_unavailable", "message": "the plugin service is not answering"}),
+                ),
             ),
             "want-absent" => (
                 404,
-                Some(json!({"ok": false, "error": "plugin_not_found", "message": "no such plugin"})),
+                Some(
+                    json!({"ok": false, "error": "plugin_not_found", "message": "no such plugin"}),
+                ),
             ),
             // A body that is the contract's shape and not the contract's row: the code of a 409 at a
             // 404, and a `200` that never says what state it is in.
@@ -213,7 +220,10 @@ async fn lucina(
                 Some(json!({"ok": false, "error": "busy", "message": "a 404 wearing a 409 code"})),
             ),
             "want-nostate" => (200, Some(json!({"ok": true, "item": item}))),
-            "want-redirect" => (302, Some(json!({"ok": true, "state": "playing", "item": item}))),
+            "want-redirect" => (
+                302,
+                Some(json!({"ok": true, "state": "playing", "item": item})),
+            ),
             // The bodies that are not the contract's JSON, at the statuses they come with.
             "want-empty" => (200, None),
             "want-page" => (502, None),
@@ -496,7 +506,11 @@ impl H {
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK, "a device token makes a session");
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "a device token makes a session"
+        );
         resp.headers()
             .get(header::SET_COOKIE)
             .unwrap()
@@ -1023,7 +1037,10 @@ async fn screens_list_filters_and_learns_from_the_catalogue_once() {
     let ids = ids_of(&screens);
     assert!(ids.contains(&"lucina-trading"), "learned its caps: {ids:?}");
     assert!(ids.contains(&"tv2") && ids.contains(&"web1"), "{ids:?}");
-    assert!(!ids.contains(&"off1"), "a disabled plugin is not a screen: {ids:?}");
+    assert!(
+        !ids.contains(&"off1"),
+        "a disabled plugin is not a screen: {ids:?}"
+    );
     assert!(
         !ids.contains(&"nocap"),
         "no capabilities and the catalogue is silent: {ids:?}"
@@ -1040,7 +1057,11 @@ async fn screens_list_filters_and_learns_from_the_catalogue_once() {
     assert_eq!(get("lucina-trading")["online"], json!(true));
     assert_eq!(get("lucina-trading")["plays"], json!(["video", "photo"]));
     assert_eq!(get("web1")["online"], json!(true));
-    assert_eq!(get("tv2")["online"], json!(false), "installed but not online");
+    assert_eq!(
+        get("tv2")["online"],
+        json!(false),
+        "installed but not online"
+    );
 
     // Exactly one catalogue request for the whole list, never one per screen.
     let calls = h.lucina.calls();
@@ -1058,7 +1079,10 @@ async fn screens_list_filters_and_learns_from_the_catalogue_once() {
         .unwrap();
     assert_eq!(trading["capabilities"], json!(["play-media"]));
     assert_eq!(trading["plays"], json!(["video", "photo"]));
-    assert_eq!(trading["name"], "Trading", "nothing else in the record changed");
+    assert_eq!(
+        trading["name"], "Trading",
+        "nothing else in the record changed"
+    );
     assert_eq!(
         h.read_plugins()
             .into_iter()
@@ -1105,7 +1129,11 @@ async fn screens_play_relays_exactly_the_contract_fields() {
         .map(String::as_str)
         .collect();
     keys.sort();
-    assert_eq!(keys, ["item", "kind", "scope"], "only the fields it was sent");
+    assert_eq!(
+        keys,
+        ["item", "kind", "scope"],
+        "only the fields it was sent"
+    );
 
     // The optional fields ride along when present.
     let (status, _) = h
@@ -1116,7 +1144,12 @@ async fn screens_play_relays_exactly_the_contract_fields() {
         .await;
     assert_eq!(status, StatusCode::OK);
     let sent = h.last_play_body();
-    let mut keys: Vec<&str> = sent.as_object().unwrap().keys().map(String::as_str).collect();
+    let mut keys: Vec<&str> = sent
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
     keys.sort();
     assert_eq!(keys, ["album", "item", "kind", "positionMs", "scope"]);
     assert_eq!(sent["positionMs"], 4200);
@@ -1205,11 +1238,7 @@ async fn only_a_contract_answer_passes_the_play_relay() {
     // bounded, and never a line the answer itself wrote. `want-newline` is an answer with a whole
     // forged gateway entry in it, and `want-huge` three thousand characters of message.
     let lines = unreachable_lines("behind");
-    assert_eq!(
-        lines.len(),
-        10,
-        "one reason per refusal above: {lines:?}"
-    );
+    assert_eq!(lines.len(), 10, "one reason per refusal above: {lines:?}");
     for line in &lines {
         assert_eq!(line.lines().count(), 1, "more than one line: {line}");
         assert!(line.contains("screen=behind"), "{line}");
@@ -1305,14 +1334,24 @@ async fn screens_play_refuses_a_kind_it_does_not_play() {
     let h = harness(true).await;
     h.seed(&[rec("phototv", "lucina", true, &["play-media"], &["photo"])]);
     let (status, ans) = h
-        .play("phototv", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .play(
+            "phototv",
+            json!({"kind": "video", "item": "mid", "scope": "films"}),
+        )
         .await;
     assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{ans}");
     assert_eq!(ans["error"], "unsupported");
-    assert_eq!(h.play_calls(), 0, "a kind it does not play never reaches it");
+    assert_eq!(
+        h.play_calls(),
+        0,
+        "a kind it does not play never reaches it"
+    );
 
     let (status, _) = h
-        .play("phototv", json!({"kind": "photo", "item": "mid", "scope": "gallery"}))
+        .play(
+            "phototv",
+            json!({"kind": "photo", "item": "mid", "scope": "gallery"}),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "a kind it does play relays");
     assert_eq!(h.play_calls(), 1);
@@ -1323,7 +1362,13 @@ async fn screens_play_refuses_an_id_that_is_not_a_screen() {
     let h = harness(true).await;
     h.install(json!({"lucinaId": "lucina-trading"})).await;
     h.seed(&[
-        rec("lucina-trading", "lucina", true, &["play-media"], &["video", "photo"]),
+        rec(
+            "lucina-trading",
+            "lucina",
+            true,
+            &["play-media"],
+            &["video", "photo"],
+        ),
         rec("plain", "lucina", true, &["cast"], &["video"]),
     ]);
     for id in ["nope", "plain"] {
@@ -1346,7 +1391,13 @@ async fn a_play_404_names_the_screen_it_misses_not_the_item() {
     let h = harness(true).await;
     h.install(json!({"lucinaId": "lucina-trading"})).await;
     h.seed(&[
-        rec("lucina-trading", "lucina", true, &["play-media"], &["video", "photo"]),
+        rec(
+            "lucina-trading",
+            "lucina",
+            true,
+            &["play-media"],
+            &["video", "photo"],
+        ),
         rec("plain", "lucina", true, &["cast"], &["video"]),
         rec("off1", "lucina", false, &["play-media"], &["video"]),
     ]);
@@ -1394,7 +1445,10 @@ async fn screens_play_502_when_the_screen_does_not_answer() {
     let h = harness(false).await; // no Lucina: the relay cannot reach the plugin
     h.seed(&[rec("tv", "lucina", true, &["play-media"], &["video"])]);
     let (status, ans) = h
-        .play("tv", json!({"kind": "video", "item": "a", "scope": "films"}))
+        .play(
+            "tv",
+            json!({"kind": "video", "item": "a", "scope": "films"}),
+        )
         .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{ans}");
     assert_eq!(ans["ok"], json!(false));
@@ -1456,7 +1510,9 @@ async fn only_the_owner_apps_touch_screens() {
         assert_eq!(body["ok"], json!(false), "{path}: {body}");
         assert_eq!(body["error"], json!("owner_only"), "{path}: {body}");
         assert!(
-            body["message"].as_str().is_some_and(|m| !m.trim().is_empty()),
+            body["message"]
+                .as_str()
+                .is_some_and(|m| !m.trim().is_empty()),
             "{path}: {body}"
         );
     }
@@ -1512,7 +1568,10 @@ async fn screens_play_never_writes_the_callers_id_into_the_log() {
         assert_eq!(ans["error"], "not_a_screen", "{seg}");
         // And a perfectly good body is refused for the same reason.
         let (status, ans) = h
-            .play(seg, json!({"kind": "video", "item": "mid", "scope": "films"}))
+            .play(
+                seg,
+                json!({"kind": "video", "item": "mid", "scope": "films"}),
+            )
             .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{seg}: {ans}");
     }
@@ -1524,10 +1583,19 @@ async fn screens_play_never_writes_the_callers_id_into_the_log() {
         log.contains("screens: play screen=- kind=- status=404"),
         "the refusal was never logged: {log}"
     );
-    assert!(!log.contains("MARKER"), "the caller's segment reached the log");
-    assert!(!log.contains("OWNER SHELL OPENED"), "a forged entry was logged");
+    assert!(
+        !log.contains("MARKER"),
+        "the caller's segment reached the log"
+    );
+    assert!(
+        !log.contains("OWNER SHELL OPENED"),
+        "a forged entry was logged"
+    );
     // The id is not echoed into the answer either.
-    assert!(!log.contains(&"t".repeat(200)), "an unbounded line was logged");
+    assert!(
+        !log.contains(&"t".repeat(200)),
+        "an unbounded line was logged"
+    );
 }
 
 /// F2/F3: what the list advertises for a screen and what a play request accepts are the same
@@ -1561,7 +1629,10 @@ async fn a_listed_screen_offers_only_what_the_play_gate_accepts() {
     // The gate agrees with the list, both ways: each kind it advertised is accepted ...
     for kind in ["photo", "video"] {
         let (status, ans) = h
-            .play("lucina-trading", json!({"kind": kind, "item": "mid", "scope": "gallery"}))
+            .play(
+                "lucina-trading",
+                json!({"kind": kind, "item": "mid", "scope": "gallery"}),
+            )
             .await;
         assert_eq!(status, StatusCode::OK, "{kind}: {ans}");
     }
@@ -1582,10 +1653,17 @@ async fn a_listed_screen_offers_only_what_the_play_gate_accepts() {
         .expect("an installed enabled screen");
     assert_eq!(tv["plays"], json!(["photo"]), "{tv}");
     let (status, ans) = h
-        .play("tv", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .play(
+            "tv",
+            json!({"kind": "video", "item": "mid", "scope": "films"}),
+        )
         .await;
     assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{ans}");
-    assert_eq!(h.play_calls(), 2, "a kind the list does not name was relayed");
+    assert_eq!(
+        h.play_calls(),
+        2,
+        "a kind the list does not name was relayed"
+    );
 }
 
 /// F3, the reviewer's steps 1–4: a plugin installed before it could play anything, updated on
@@ -1599,7 +1677,10 @@ async fn an_updated_plugin_learns_the_screen_word_without_a_reinstall() {
 
     // Before the listing: not a screen, and the play route says so without asking the plugin.
     let (status, ans) = h
-        .play("lucina-trading", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .play(
+            "lucina-trading",
+            json!({"kind": "video", "item": "mid", "scope": "films"}),
+        )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{ans}");
     assert_eq!(ans["error"], "not_a_screen", "{ans}");
@@ -1613,13 +1694,20 @@ async fn an_updated_plugin_learns_the_screen_word_without_a_reinstall() {
         "the kinds it held, then the kinds it learned"
     );
     let stored = h.read_plugins()[0].clone();
-    assert_eq!(stored["capabilities"], json!(["cast", "play-media"]), "{stored}");
+    assert_eq!(
+        stored["capabilities"],
+        json!(["cast", "play-media"]),
+        "{stored}"
+    );
     assert_eq!(stored["plays"], json!(["photo", "video"]), "{stored}");
     assert_eq!(stored["enabled"], json!(true), "{stored}");
 
     // The play that was refused now relays, and the next listing changes nothing.
     let (status, ans) = h
-        .play("lucina-trading", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .play(
+            "lucina-trading",
+            json!({"kind": "video", "item": "mid", "scope": "films"}),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{ans}");
     assert_eq!(h.play_calls(), 1, "{ans}");
@@ -1639,7 +1727,10 @@ async fn screens_play_keeps_the_relays_own_answer_for_other_failures() {
     for kind in ["bundle", "manifest_url"] {
         h.seed(&[rec("tv", kind, true, &["play-media"], &["video"])]);
         let (status, ans) = h
-            .play("tv", json!({"kind": "video", "item": "mid", "scope": "films"}))
+            .play(
+                "tv",
+                json!({"kind": "video", "item": "mid", "scope": "films"}),
+            )
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{kind}: {ans}");
         assert_eq!(ans["error"], "plugin_api_missing", "{kind}: {ans}");
@@ -1666,7 +1757,11 @@ async fn every_refusal_of_the_screens_routes_has_the_contract_shape() {
             ["error", "message", "ok"],
             "{what}: not the contract's three fields: {ans}"
         );
-        assert_eq!(obj["ok"], json!(false), "{what}: a refusal without ok: {ans}");
+        assert_eq!(
+            obj["ok"],
+            json!(false),
+            "{what}: a refusal without ok: {ans}"
+        );
         assert_eq!(
             obj["error"].as_str(),
             Some(code),
@@ -1701,17 +1796,27 @@ async fn every_refusal_of_the_screens_routes_has_the_contract_shape() {
         assert_eq!(listed["plays"], json!(["video"]), "{id}");
     }
     let (status, ans) = h
-        .play("tv", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .play(
+            "tv",
+            json!({"kind": "video", "item": "mid", "scope": "films"}),
+        )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{ans}");
     assert_flat(&ans, "plugin_api_missing", "a screen with no API");
     // F1: a request the gateway could not carry is the contract's screen that did not answer, in
     // the contract's shape — never the `404 not_found` that means "the screen cannot find the item".
     let (status, ans) = h
-        .play("odd", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .play(
+            "odd",
+            json!({"kind": "video", "item": "mid", "scope": "films"}),
+        )
         .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{ans}");
-    assert_flat(&ans, "screen_unreachable", "a screen this server cannot reach");
+    assert_flat(
+        &ans,
+        "screen_unreachable",
+        "a screen this server cannot reach",
+    );
     assert_names_no_internal_reason(&ans, "nothing of this request left the server");
 
     // The refusals this handler makes of its own.
@@ -1721,16 +1826,24 @@ async fn every_refusal_of_the_screens_routes_has_the_contract_shape() {
         rec("plain", "lucina", true, &["cast"], &["video"]),
     ]);
     let (status, ans) = h
-        .play("tv", json!({"kind": "photo", "item": "mid", "scope": "gallery"}))
+        .play(
+            "tv",
+            json!({"kind": "photo", "item": "mid", "scope": "gallery"}),
+        )
         .await;
     assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{ans}");
     assert_flat(&ans, "unsupported", "a kind this screen does not play");
     let (status, ans) = h
-        .play("plain", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .play(
+            "plain",
+            json!({"kind": "video", "item": "mid", "scope": "films"}),
+        )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{ans}");
     assert_flat(&ans, "not_a_screen", "a plugin that plays no media");
-    let (status, ans) = h.play("tv", json!({"kind": "video", "scope": "films"})).await;
+    let (status, ans) = h
+        .play("tv", json!({"kind": "video", "scope": "films"}))
+        .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{ans}");
     assert_flat(&ans, "bad_request", "a body that does not fit the table");
     // A screen that does not answer, and one that answers 404 about its item: the two 404s
@@ -1738,7 +1851,10 @@ async fn every_refusal_of_the_screens_routes_has_the_contract_shape() {
     let h = harness(false).await;
     h.seed(&[rec("tv", "lucina", true, &["play-media"], &["video"])]);
     let (status, ans) = h
-        .play("tv", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .play(
+            "tv",
+            json!({"kind": "video", "item": "mid", "scope": "films"}),
+        )
         .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{ans}");
     assert_flat(&ans, "screen_unreachable", "a screen that does not answer");
@@ -1754,7 +1870,10 @@ async fn every_refusal_of_the_screens_routes_has_the_contract_shape() {
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     assert_flat(&body, "internal", "an unreadable store, listed");
     let (status, ans) = h
-        .play("tv", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .play(
+            "tv",
+            json!({"kind": "video", "item": "mid", "scope": "films"}),
+        )
         .await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{ans}");
     assert_flat(&ans, "internal", "an unreadable store, played");
@@ -1820,7 +1939,10 @@ async fn a_play_to_an_address_that_cannot_carry_the_play_path_is_screen_unreacha
     h.seed(&[odd, prefix]);
     for id in ["odd", "prefixed"] {
         let (status, ans) = h
-            .play(id, json!({"kind": "video", "item": "mid", "scope": "films"}))
+            .play(
+                id,
+                json!({"kind": "video", "item": "mid", "scope": "films"}),
+            )
             .await;
         assert_eq!(status, StatusCode::BAD_GATEWAY, "{id}: {ans}");
         assert_play_refusal(&ans, "screen_unreachable", "{id}'s address carries no play");
@@ -1865,7 +1987,10 @@ async fn a_play_to_a_screen_at_an_address_the_guard_turns_down_is_screen_unreach
     priv_base["apiBase"] = json!("https://127.0.0.1/api/");
     h.seed(&[priv_base]);
     let (status, ans) = h
-        .play("guardtv", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .play(
+            "guardtv",
+            json!({"kind": "video", "item": "mid", "scope": "films"}),
+        )
         .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{ans}");
     assert_play_refusal(&ans, "screen_unreachable", "an apiBase behind the guard");
@@ -1908,10 +2033,17 @@ async fn a_screen_unreachable_names_its_reason_in_the_log() {
     prefix["apiPrefix"] = json!("/tv api");
     h.seed(&[prefix]);
     let (status, ans) = h
-        .play("pathtv", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .play(
+            "pathtv",
+            json!({"kind": "video", "item": "mid", "scope": "films"}),
+        )
         .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{ans}");
-    assert_play_refusal(&ans, "screen_unreachable", "an apiPrefix that cannot carry play");
+    assert_play_refusal(
+        &ans,
+        "screen_unreachable",
+        "an apiPrefix that cannot carry play",
+    );
     assert_names_no_internal_reason(&ans, "a path this server could not build");
     let lines = unreachable_lines("pathtv");
     assert_eq!(
@@ -1919,10 +2051,7 @@ async fn a_screen_unreachable_names_its_reason_in_the_log() {
         1,
         "no reason for this press was logged where the owner reads: {lines:?}"
     );
-    let line = lines
-        .first()
-        .map(String::as_str)
-        .unwrap_or_default();
+    let line = lines.first().map(String::as_str).unwrap_or_default();
     assert!(line.contains("screen=pathtv"), "{line}");
     assert!(line.contains("site=path"), "{line}");
     assert!(line.contains("not_found"), "{line}");
@@ -1936,9 +2065,7 @@ async fn a_screen_unreachable_names_its_reason_in_the_log() {
 fn unreachable_lines(screen: &str) -> Vec<String> {
     log_text()
         .lines()
-        .filter(|l| {
-            l.contains(&format!("screens: play screen={screen}")) && l.contains(" reason=")
-        })
+        .filter(|l| l.contains(&format!("screens: play screen={screen}")) && l.contains(" reason="))
         .map(str::to_owned)
         .collect()
 }
@@ -1953,7 +2080,10 @@ async fn a_play_with_an_unparsable_api_base_is_the_gateways_own_failure() {
     broken["apiBase"] = json!("not a url");
     h.seed(&[broken]);
     let (status, ans) = h
-        .play("tv", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .play(
+            "tv",
+            json!({"kind": "video", "item": "mid", "scope": "films"}),
+        )
         .await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{ans}");
     assert_play_refusal(&ans, "internal", "an apiBase that is not a URL");
@@ -1969,7 +2099,10 @@ async fn screens_play_502_is_only_for_a_screen_that_does_not_answer() {
     let h = harness_without_token().await;
     h.seed(&[rec("tv", "lucina", true, &["play-media"], &["video"])]);
     let (status, ans) = h
-        .play("tv", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .play(
+            "tv",
+            json!({"kind": "video", "item": "mid", "scope": "films"}),
+        )
         .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{ans}");
     assert_eq!(ans["error"], "lucina_not_configured", "{ans}");
@@ -1979,7 +2112,10 @@ async fn screens_play_502_is_only_for_a_screen_that_does_not_answer() {
     let h = harness(false).await;
     h.seed(&[rec("tv", "lucina", true, &["play-media"], &["video"])]);
     let (status, ans) = h
-        .play("tv", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .play(
+            "tv",
+            json!({"kind": "video", "item": "mid", "scope": "films"}),
+        )
         .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{ans}");
     assert_eq!(ans["ok"], json!(false));
@@ -1987,7 +2123,10 @@ async fn screens_play_502_is_only_for_a_screen_that_does_not_answer() {
     let message = ans["message"].as_str().unwrap_or_default();
     assert!(!message.is_empty(), "{ans}");
     for internal in ["TOKEN_FILE", "plugins.json", "apiBase", "store"] {
-        assert!(!message.contains(internal), "an internal reason was passed on: {message}");
+        assert!(
+            !message.contains(internal),
+            "an internal reason was passed on: {message}"
+        );
     }
 }
 
@@ -2003,7 +2142,11 @@ async fn screens_list_answers_when_the_store_cannot_be_written() {
     std::fs::create_dir(&blocked).unwrap();
     let (status, body) = h.json(reqwest::Method::GET, "/v1/screens", None).await;
     std::fs::remove_dir(&blocked).unwrap();
-    assert_eq!(status, StatusCode::OK, "a failed write is not a failed list: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a failed write is not a failed list: {body}"
+    );
     assert_eq!(
         body["ok"],
         json!(true),
@@ -2033,7 +2176,11 @@ async fn screens_list_answers_when_the_store_cannot_be_written() {
         json!(["play-media"]),
         "retried, not lost"
     );
-    assert_eq!(screens[0]["plays"], json!(["video", "photo"]), "{screens:?}");
+    assert_eq!(
+        screens[0]["plays"],
+        json!(["video", "photo"]),
+        "{screens:?}"
+    );
 }
 
 /// N3: the listing and the play gate take their words from the same records in the same request,
@@ -2089,7 +2236,10 @@ async fn an_unwritable_store_lists_no_screen_the_play_route_refuses() {
             "round {round}: advertised from the catalogue while the record holds nothing: {screens:?}"
         );
         let (status, ans) = h
-            .play("lucina-trading", json!({"kind": "video", "item": "mid", "scope": "films"}))
+            .play(
+                "lucina-trading",
+                json!({"kind": "video", "item": "mid", "scope": "films"}),
+            )
             .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{ans}");
         assert_eq!(ans["error"], "not_a_screen", "{ans}");
@@ -2102,7 +2252,10 @@ async fn an_unwritable_store_lists_no_screen_the_play_route_refuses() {
     let screens = h.screens().await;
     assert!(ids_of(&screens).contains(&"lucina-trading"), "{screens:?}");
     let (status, ans) = h
-        .play("lucina-trading", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .play(
+            "lucina-trading",
+            json!({"kind": "video", "item": "mid", "scope": "films"}),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{ans}");
     assert_eq!(h.play_calls(), 1, "{ans}");
@@ -2120,7 +2273,10 @@ async fn a_screen_that_knows_no_kinds_learns_them_from_the_catalogue() {
 
     // The state the finding is about: an online screen that refuses every kind.
     let (status, ans) = h
-        .play("lucina-trading", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .play(
+            "lucina-trading",
+            json!({"kind": "video", "item": "mid", "scope": "films"}),
+        )
         .await;
     assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{ans}");
     assert_eq!(ans["error"], "unsupported", "{ans}");
@@ -2141,7 +2297,10 @@ async fn a_screen_that_knows_no_kinds_learns_them_from_the_catalogue() {
 
     // The gate agrees with the list on the same call: what it took to be refused now plays.
     let (status, ans) = h
-        .play("lucina-trading", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .play(
+            "lucina-trading",
+            json!({"kind": "video", "item": "mid", "scope": "films"}),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{ans}");
     assert_eq!(h.play_calls(), 1, "{ans}");
@@ -2149,7 +2308,11 @@ async fn a_screen_that_knows_no_kinds_learns_them_from_the_catalogue() {
     // And it is learned once: a record that holds both lists is not rewritten on the next call.
     let before = h.read_plugins();
     let screens = h.screens().await;
-    assert_eq!(screens[0]["plays"], json!(["video", "photo"]), "{screens:?}");
+    assert_eq!(
+        screens[0]["plays"],
+        json!(["video", "photo"]),
+        "{screens:?}"
+    );
     assert_eq!(before, h.read_plugins(), "no write without a lesson");
 }
 
@@ -2179,7 +2342,13 @@ async fn screens_play_relays_to_the_screen_it_names() {
     let h = harness(true).await;
     h.seed(&[
         rec("tvone", "lucina", true, &["play-media"], &["video"]),
-        rec("tvtwo", "lucina", true, &["play-media"], &["video", "photo"]),
+        rec(
+            "tvtwo",
+            "lucina",
+            true,
+            &["play-media"],
+            &["video", "photo"],
+        ),
     ]);
     let (status, ans) = h
         .play(
@@ -2197,7 +2366,10 @@ async fn screens_play_relays_to_the_screen_it_names() {
     assert_eq!(h.last_play_body()["item"], "mid-2");
     // Playing the other screen addresses the other plugin.
     let (status, _) = h
-        .play("tvone", json!({"kind": "video", "item": "f1", "scope": "films"}))
+        .play(
+            "tvone",
+            json!({"kind": "video", "item": "f1", "scope": "films"}),
+        )
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
@@ -2269,11 +2441,22 @@ async fn a_play_answer_is_inert_and_carries_no_cookie() {
 async fn an_overstated_manifest_is_bounded_on_the_install_route() {
     let h = harness(true).await;
     let (status, body) = h.install(json!({"lucinaId": "lucina-odd"})).await;
-    assert_eq!(status, StatusCode::OK, "a manifest is never refused for overstating: {body}");
-    let caps = body["plugin"]["capabilities"].as_array().cloned().unwrap_or_default();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a manifest is never refused for overstating: {body}"
+    );
+    let caps = body["plugin"]["capabilities"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     assert_eq!(caps.len(), 16, "MAX_WORDS, and no more: {caps:?}");
     assert_eq!(caps[0], json!("play-media"), "in the manifest's own order");
-    assert_eq!(caps[1], json!("cast"), "the odd values in between were dropped");
+    assert_eq!(
+        caps[1],
+        json!("cast"),
+        "the odd values in between were dropped"
+    );
     assert_eq!(caps[2], json!("w0"));
     assert_eq!(caps[15], json!("w13"));
     assert_eq!(
@@ -2298,7 +2481,10 @@ async fn an_overstated_manifest_is_bounded_on_the_install_route() {
     assert_eq!(odd["plays"], json!([]));
     for kind in ["video", "photo"] {
         let (status, ans) = h
-            .play("lucina-odd", json!({"kind": kind, "item": "mid", "scope": "films"}))
+            .play(
+                "lucina-odd",
+                json!({"kind": kind, "item": "mid", "scope": "films"}),
+            )
             .await;
         assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{kind}: {ans}");
     }
@@ -2322,7 +2508,10 @@ async fn screens_play_refuses_a_control_character_in_a_field() {
     assert_eq!(h.play_calls(), 0, "nothing odd was relayed");
     // An ordinary space inside the id is not odd, and reaches the screen as it was given.
     let (status, _) = h
-        .play("lucina-trading", json!({"kind": "video", "item": "mid 1", "scope": "films"}))
+        .play(
+            "lucina-trading",
+            json!({"kind": "video", "item": "mid 1", "scope": "films"}),
+        )
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(h.last_play_body()["item"], "mid 1");
@@ -2418,11 +2607,13 @@ async fn screens_routes_are_rate_limited_per_device() {
         .iter()
         .filter(|s| **s == StatusCode::TOO_MANY_REQUESTS)
         .count();
-    assert!(limited > 0, "the device's bucket never filled: {statuses:?}");
+    assert!(
+        limited > 0,
+        "the device's bucket never filled: {statuses:?}"
+    );
     assert_eq!(
         statuses.iter().filter(|s| **s == StatusCode::OK).count(),
         h.play_calls(),
         "every request the limit let through was relayed once, and no other was"
     );
 }
-

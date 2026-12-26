@@ -830,8 +830,7 @@ mod tests {
     #[tokio::test]
     async fn a_manifest_without_capabilities_names_none() {
         // A plain plugin's entry simply carries no capability fields.
-        let svc =
-            Mock::spawn(&[("/plugin.json", r#"{"id":"p1","name":"P","version":"1"}"#)]).await;
+        let svc = Mock::spawn(&[("/plugin.json", r#"{"id":"p1","name":"P","version":"1"}"#)]).await;
         let reg = vec![svc.plugin("p1")];
         let (_, body) =
             read(call(&reg, Method::GET, "/api/secretary/plugins", Body::empty()).await).await;
@@ -860,10 +859,18 @@ mod tests {
             read(call(&reg, Method::GET, "/api/secretary/plugins", Body::empty()).await).await;
         assert_eq!(status, 200);
         let v: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(v["plugins"][0]["online"], json!(true), "the manifest was read");
+        assert_eq!(
+            v["plugins"][0]["online"],
+            json!(true),
+            "the manifest was read"
+        );
         let words = v["plugins"][0]["capabilities"].as_array().unwrap();
         assert_eq!(words.len(), MAX_WORDS, "truncated to the bound: {words:?}");
-        assert_eq!(words[0], json!("c0"), "in the manifest's order, dups dropped");
+        assert_eq!(
+            words[0],
+            json!("c0"),
+            "in the manifest's order, dups dropped"
+        );
         assert!(
             words.iter().all(|w| w.as_str().unwrap().len() <= MAX_WORD),
             "{words:?}"
