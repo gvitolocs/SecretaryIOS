@@ -237,3 +237,72 @@ fn the_request_keeps_question_and_option_order() {
     assert!(body.find("\"zeta\"").unwrap() < body.find("\"alpha\"").unwrap());
     assert!(body.find("\"open_app\"").unwrap() < body.find("\"back\"").unwrap());
 }
+
+/// TC-C038, finding 5: a question that rides on another purpose's request can be marked optional, and
+/// optionality means *absence is forgiven* — a Jev that does not know the turn's tier question still delivers
+/// the intent it did answer. A wrong answer to an optional question is still wrong, and a required question
+/// that is missing is still an error.
+#[test]
+fn an_unanswered_optional_question_costs_only_itself() {
+    let mut qs = questions();
+    qs.push((
+        "difficulty",
+        Question::choice("How much work?", [("standard", "plain"), ("hard", "much")]),
+    ));
+
+    // The verdict of a Jev that never heard of the fifth question.
+    let v = answer();
+    assert!(matches!(
+        parse_decision(&v, &qs),
+        Err(JevError::Malformed(m)) if m.contains("difficulty")
+    ));
+    let d = parse_decision_with(&v, &qs, &["difficulty"]).expect("the intent survives the tier");
+    assert_eq!(d.choice("intent"), Some(("reminder", 0.97)));
+    assert_eq!(d.yes("greeting"), Some(0.98));
+    assert_eq!(d.choice("difficulty"), None);
+
+    // An optional question answered wrongly is not an unanswered one.
+    let mut lied = answer();
+    lied["answers"]["difficulty"] =
+        json!({"type": "choice", "choice": "impossible", "confidence": 0.9});
+    assert!(matches!(
+        parse_decision_with(&lied, &qs, &["difficulty"]),
+        Err(JevError::Malformed(m)) if m.contains("impossible")
+    ));
+
+    // The optional set belongs to the caller, not to the question: a required answer is still required.
+    let mut without = answer();
+    without["answers"]
+        .as_object_mut()
+        .unwrap()
+        .remove("greeting");
+    assert!(matches!(
+        parse_decision_with(&without, &qs, &["difficulty"]),
+        Err(JevError::Malformed(m)) if m.contains("greeting")
+    ));
+}
+
+/// The call that asked an optional question is not a failed call when the answer does not come: the counts
+/// say it answered, and the breaker stays shut.
+#[tokio::test]
+async fn a_jev_that_skips_an_optional_question_is_not_a_failure() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(answer()))
+        .mount(&server)
+        .await;
+    let mut qs = questions();
+    qs.push((
+        "difficulty",
+        Question::choice("How much work?", [("standard", "plain"), ("hard", "much")]),
+    ));
+    let jev = client(&server.uri());
+    let d = jev
+        .decide_optional("intent", json!({"message": "x"}), &qs, &["difficulty"])
+        .await
+        .expect("the tier question went unanswered, the intent did not");
+    assert_eq!(d.choice("intent"), Some(("reminder", 0.97)));
+    assert_eq!(d.choice("difficulty"), None);
+    assert_eq!(jev.stats()["failed"], 0, "{}", jev.stats());
+    assert!(jev.available(), "an optional absence is not a Jev failure");
+}

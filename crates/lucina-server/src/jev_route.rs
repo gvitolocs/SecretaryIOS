@@ -179,7 +179,9 @@ pub async fn classify_intent(jev: &Jev, t: &TurnInput<'_>) -> Option<(Value, f64
     let recent: String = t.memory.chars().take(1500).collect();
     let state = intent_state(t, &recent);
     let d = jev
-        .decide("intent", state, &intent_questions())
+        // The tier question rides on this request, and it is the request's only *optional* answer: a Jev
+        // that does not give it must not cost the turn the intent it did answer with (TC-C038, finding 5).
+        .decide_optional("intent", state, &intent_questions(), &["difficulty"])
         .await
         .ok()?;
     intent_json(&d)
@@ -279,6 +281,31 @@ pub fn tier_of(answer: Option<(&str, f64)>, min: f64) -> (lucina_llm::Tier, &'st
         "simple" => (Tier::Simple, "jev_simple"),
         "standard" => (Tier::Standard, "jev_standard"),
         _ => (Tier::Standard, "jev_unknown_answer"),
+    }
+}
+
+/// The turn's tier, its `why` word and the confidence to say with it, read off the verdict the turn already
+/// has: the four kinds of "no tier" are kept apart, because the turn's line is what the owner reads.
+/// `asked` says the turn put a question to JEV at all, `question_on` that the tier was one of them
+/// (`LUCINA_JEV_DIFFICULTY`), and a verdict that came back without the word is `difficulty_unanswered` — a
+/// JEV that answered the intent and not the tier, which is not the outage `jev_unavailable` claims
+/// (TC-C038, finding 9). Pure: the threshold is the caller's, like [`tier_of`]'s.
+pub fn tier_from_verdict(
+    verdict: Option<&(Value, f64)>,
+    asked: bool,
+    question_on: bool,
+    min: f64,
+) -> (lucina_llm::Tier, &'static str, Option<f64>) {
+    use lucina_llm::Tier;
+    match verdict.and_then(|(v, _)| difficulty_of(v)) {
+        Some(a) => {
+            let (tier, why) = tier_of(Some(a), min);
+            (tier, why, Some(a.1))
+        }
+        None if !asked => (Tier::Standard, "not_asked", None),
+        None if !question_on => (Tier::Standard, "difficulty_off", None),
+        None if verdict.is_some() => (Tier::Standard, "difficulty_unanswered", None),
+        None => (Tier::Standard, "jev_unavailable", None),
     }
 }
 
@@ -1420,7 +1447,7 @@ mod tests {
         assert_eq!(
             tier_of(difficulty_of(&v), HARD_MIN),
             (lucina_llm::Tier::Standard, "jev_unknown_answer"),
-            "an answer outside the three is named for what it is"
+            "an answer outside the two it was offered is named for what it is"
         );
         let v = verdict([("intent", "chat"), ("difficulty", "hard")]);
         assert_eq!(
@@ -1428,8 +1455,72 @@ mod tests {
             (lucina_llm::Tier::Hard, "jev_hard"),
             "and a word inside them decides the tier"
         );
-        // No difficulty answer in the verdict: no word, and nothing invented for one.
+        // No difficulty answer in the verdict: no word, and nothing invented for one — the intent the same
+        // request did answer stands (`classify_intent` asks the tier as an optional question).
         let v = verdict([("intent", "chat"), ("scope", "all")]);
         assert_eq!(difficulty_of(&v), None);
+        assert_eq!(v["intent"], "chat");
+        assert_eq!(v["difficulty"], Value::Null);
+    }
+
+    /// TC-C038, finding 9: the kinds of "no tier" are separate words on the turn's line. A JEV that answered
+    /// the turn's intent and left the tier question out was not down, and the owner switching the question
+    /// out of the request is a third thing again; before this a turn whose JEV skipped the tier said
+    /// `jev_unavailable`, which reads as an outage that never happened.
+    #[test]
+    fn a_turn_says_which_kind_of_no_tier_it_got() {
+        // A verdict of the shape `intent_json` writes, holding one difficulty answer.
+        let word = |w: &str, c: f64| {
+            let v = json!({"intent": "chat", "difficulty": w, "difficulty_confidence": c});
+            (v, c)
+        };
+        let no_word = (
+            json!({"intent": "chat", "difficulty": Value::Null, "difficulty_confidence": Value::Null}),
+            0.9,
+        );
+        let said = |v: &(Value, f64), asked: bool, on: bool| {
+            let (t, w, c) = tier_from_verdict(Some(v), asked, on, HARD_MIN);
+            (t.name(), w, c)
+        };
+
+        // An answer that came decides the tier, and the confidence said is the tier's own, not the intent's.
+        assert_eq!(said(&word("hard", 0.9), true, true), ("hard", "jev_hard", Some(0.9)));
+        // The answers `tier_of` already sorted keep their words through here: the threshold, a word outside
+        // the two offered, and the `simple` nobody asks for any more.
+        assert_eq!(
+            said(&word("hard", 0.4), true, true),
+            ("standard", "hard_below_threshold", Some(0.4))
+        );
+        assert_eq!(
+            said(&word("extreme", 0.9), true, true),
+            ("standard", "jev_unknown_answer", Some(0.9)),
+            "a word outside the two offered is named for the word it is"
+        );
+        assert_eq!(
+            said(&word("simple", 0.95), true, true),
+            ("simple", "jev_simple", Some(0.95))
+        );
+        // The kinds of no tier, which is what finding 9 is about: three different states of the world, and
+        // one of them is not an outage.
+        assert_eq!(
+            said(&no_word, true, true),
+            ("standard", "difficulty_unanswered", None),
+            "a tier JEV did not answer is not a JEV that is down"
+        );
+        assert_eq!(
+            tier_from_verdict(None, true, true, HARD_MIN).1,
+            "jev_unavailable",
+            "and the outage word is kept for one"
+        );
+        assert_eq!(
+            said(&no_word, true, false),
+            ("standard", "difficulty_off", None),
+            "a question the owner switched out of the request is neither of those"
+        );
+        assert_eq!(
+            tier_from_verdict(None, false, true, HARD_MIN).1,
+            "not_asked",
+            "a turn that never asked JEV refused nothing"
+        );
     }
 }

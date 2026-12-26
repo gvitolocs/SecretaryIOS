@@ -226,19 +226,14 @@ pub async fn classify(
         None
     };
     // The turn's tier, said once (`jev_route`'s one line): what Jev answered, the model it chose, and why it
-    // did not when there was no tier. A question the owner switched off is not an outage (finding 9), and a
-    // word outside the three is named by `tier_of`, which sees the answer as Jev gave it.
-    let (tier, why, confidence) = match jev.as_ref().and_then(|(v, _)| crate::jev_route::difficulty_of(v)) {
-        Some(a) => {
-            let (chosen, reason) = crate::jev_route::tier_of(Some(a), crate::jev_route::hard_min());
-            (chosen, reason, Some(a.1))
-        }
-        None if !wants_jev => (lucina_llm::Tier::Standard, "not_asked", None),
-        None if !crate::jev_route::difficulty_enabled() => {
-            (lucina_llm::Tier::Standard, "difficulty_off", None)
-        }
-        None => (lucina_llm::Tier::Standard, "jev_unavailable", None),
-    };
+    // did not when there was no tier. Which kind of "no tier" it was is `tier_from_verdict`'s to tell, so a
+    // JEV that answered the intent and skipped the question is not logged as an outage (finding 9).
+    let (tier, why, confidence) = crate::jev_route::tier_from_verdict(
+        jev.as_ref(),
+        wants_jev,
+        crate::jev_route::difficulty_enabled(),
+        crate::jev_route::hard_min(),
+    );
     st.set_turn_tier(tier, why, confidence);
     record_jev_sample(
         st,

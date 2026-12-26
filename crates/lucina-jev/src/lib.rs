@@ -404,7 +404,21 @@ impl Jev {
         state: Value,
         questions: &[(&str, Question)],
     ) -> Result<Decision, JevError> {
-        let r = self.decide_inner(purpose, state, questions).await;
+        self.decide_optional(purpose, state, questions, &[]).await
+    }
+
+    /// The same, where the questions named in `optional` may go unanswered: their absence leaves them out
+    /// of the verdict instead of failing the call. This is for a question that rides on a request made for
+    /// another purpose (TC-C038: the turn's tier joins its intent request), where a Jev that does not know
+    /// the extra question must not cost the caller the answers it does give.
+    pub async fn decide_optional(
+        &self,
+        purpose: &'static str,
+        state: Value,
+        questions: &[(&str, Question)],
+        optional: &[&str],
+    ) -> Result<Decision, JevError> {
+        let r = self.decide_inner(purpose, state, questions, optional).await;
         let mut bp = self.by_purpose.lock().unwrap();
         let e = bp.entry(purpose).or_insert([0, 0]);
         match &r {
@@ -419,6 +433,7 @@ impl Jev {
         purpose: &'static str,
         state: Value,
         questions: &[(&str, Question)],
+        optional: &[&str],
     ) -> Result<Decision, JevError> {
         let Some(key) = self.cfg.key.as_deref().filter(|_| self.cfg.enabled) else {
             self.counters.skipped.fetch_add(1, Ordering::Relaxed);
@@ -439,10 +454,12 @@ impl Jev {
         let started = Instant::now();
         let out = self.send(key, &body).await;
         let elapsed_ms = started.elapsed().as_millis() as u64;
-        let out = out.and_then(|v| parse_decision(&v, questions)).map(|mut d| {
-            d.elapsed_ms = elapsed_ms;
-            d
-        });
+        let out = out
+            .and_then(|v| parse_decision_with(&v, questions, optional))
+            .map(|mut d| {
+                d.elapsed_ms = elapsed_ms;
+                d
+            });
         match &out {
             Ok(d) => {
                 self.counters.ok.fetch_add(1, Ordering::Relaxed);
@@ -615,14 +632,28 @@ fn probabilities(v: &Value, what: &str) -> Result<BTreeMap<String, f64>, JevErro
 /// be answered with its own type, and a choice must name one of its options.
 /// A missing or wrong answer is an error, never a default.
 pub fn parse_decision(v: &Value, questions: &[(&str, Question)]) -> Result<Decision, JevError> {
+    parse_decision_with(v, questions, &[])
+}
+
+/// The same, with the names in `optional` allowed to go unanswered — they are simply absent from
+/// [`Decision::answers`] rather than a `Malformed`. See [`Jev::decide_optional`].
+pub fn parse_decision_with(
+    v: &Value,
+    questions: &[(&str, Question)],
+    optional: &[&str],
+) -> Result<Decision, JevError> {
     let answers = v["answers"]
         .as_object()
         .ok_or_else(|| JevError::Malformed("no answers object".into()))?;
     let mut out = BTreeMap::new();
     for (name, q) in questions {
-        let a = answers
-            .get(*name)
-            .ok_or_else(|| JevError::Malformed(format!("{name}: missing")))?;
+        let Some(a) = answers.get(*name) else {
+            if optional.contains(name) {
+                continue;
+            }
+            return Err(JevError::Malformed(format!("{name}: missing")));
+        };
+        let a = &a;
         let answer = match q {
             Question::Choice { options, .. } => {
                 let choice = a["choice"]
