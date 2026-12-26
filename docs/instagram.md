@@ -150,6 +150,32 @@ public account, the stories: two backend calls, both read-only (nothing is ever 
 could count as "seen"), then what else is out of date (reels down to the first known one, the tray). All of
 it goes into the store and its media on the download queue, so the owner's next visit is instant.
 
+**A check that could not be made is not a check** (2026-12-26). When a refresh fails because the backend
+was not ready, stood down, was unreachable or answered a server error, the account keeps a short retry of
+its own — `INSTAGRAM_WATCH_RETRY_SECS` (300 s, never under 60) plus a few seconds of jitter — its `status`
+says `backend_unavailable`, and `lastCheck` stays the last check that *did* answer. A reason about the
+account itself keeps the ordinary interval: a name that answers 404, or one that turned private, is tried
+again tomorrow, and a 429 keeps the pause. Before this, one outage pushed every watched account a whole
+interval per failed pass, so a four-day backend failure left most of the list showing week-old content the
+day it came back.
+
+While the backend's state is not `ok` the warmer checks **nothing** and moves no schedule: the gate that
+refuses the owner's requests (`Upstream::may_ask`, applied at the top of `api_get_inner`) refuses every
+account request too, so a pass would spend calls to learn nothing and write off an account for a failure
+that is not the account's. The same pass is what learns the backend recovered — the warmer re-asks the
+capped `GET /health` while it waits, so a recovery is noticed with nobody looking at a page.
+
+**The backlog is caught up a gap at a time.** Once the state is `ok`, overdue accounts are worked off at
+most **one per `INSTAGRAM_WATCH_CATCHUP_SECS`** (300 s, never under 60), in this order: the account the
+owner opened most recently, then the longest overdue. The spacing applies whenever two or more are overdue
+at once — a backend coming back, a restart, a changed interval — so a service that was off for a week, or
+that starts right after an outage, never checks its accounts back to back; the pattern that gets accounts
+restricted is requests without the hours between them. A single overdue account is a check on its own
+schedule: it goes on the pass that finds it and arms no gap. (The gap is measured in milliseconds on
+purpose: a gap measured in seconds can let two checks out 0.0 s apart, one on each side of a second
+boundary.) Twenty-six watched accounts a week stale are therefore caught up over about 125 minutes, not in
+the first minute after the start.
+
 **Auto-save.** Each refresh saves the stories that are up and not saved yet (images and videos, the
 original file through our CDN fetcher) into the Gallery through lucina-media's `POST /internal/v1/ingest`:
 source `instagram`, album `Instagram · @user`, caption `@user …`, `taken_at` from the story, `move: true`.
@@ -181,7 +207,7 @@ a name taken over by another account shows as "now belongs to a different accoun
 
 | Route | `data` |
 |---|---|
-| `GET /watch` | `[{username, autoSave, lastCheck, nextCheck, newStories, newPosts, private, fullName, picUrl, isVerified, gone, status, archived}]` (`lastCheck`, `nextCheck`: unix seconds) |
+| `GET /watch` | `[{username, autoSave, lastCheck, nextCheck, newStories, newPosts, private, fullName, picUrl, isVerified, gone, status, archived}]` (`lastCheck`, `nextCheck`: unix seconds; `status`: `not_found` / `error` / `rate_limited` / `backend_unavailable`, else absent) |
 | `GET /watch-settings` | `{intervalHours, defaultHours, jitterMinutes, choices:[6,12,23]}` (`intervalHours`: the owner's choice, else `defaultHours`) |
 | `PUT /watch-settings {intervalHours}` | the same; 1-23, else 400 `bad_request`. Saved in `watch.json`; every account's next check is moved to the new interval. (Not `/watch/settings`: that is the account `settings`.) |
 | `PUT /watch/{user} {autoSave?}` | the entry (creates it; an empty body keeps the switch) |
@@ -300,7 +326,7 @@ as any request has reached it — even an answer that named no state.
 
 | Route | `data` |
 |---|---|
-| `GET /backend` | `{state, since}` — always an answer, including `ok`, so a client can ask and learn it is well again |
+| `GET /backend` | `{state, since, catch_up}` — always an answer, including `ok`, so a client can ask and learn it is well again. `catch_up` is how many watched accounts are overdue and waiting to be caught up (it says the backlog, not a new kind of state); a client that ignores it reads exactly what it did before |
 
 A page answer that already carries `refreshing` also carries `backend: {state, since}` while the
 state is not `ok`: the profile bundle (at its top and on `posts`), the posts/reels/stories/highlight
