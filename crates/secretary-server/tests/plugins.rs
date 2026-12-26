@@ -8,8 +8,9 @@
 //! API reach Lucina with the *server's* token and never the caller's; and an
 //! outside source is HTTPS to a public address or nothing at all.
 
+use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -18,13 +19,47 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use secretary_server::config::Config;
 use secretary_server::devices::DeviceStore;
-use secretary_server::plugins::SANDBOX_CSP;
+use secretary_server::plugins::{API_CSP, SANDBOX_CSP};
 use secretary_server::{app, serve_on, AppState};
 use serde_json::{json, Value};
 
 const LUCINA_TOKEN: &str = "lucina-server-secret";
 const TRADING_HTML: &str =
     "<!doctype html><html><head><title>Trading</title></head><body><p>p</p></body></html>";
+
+/// Everything this binary logged at `info` and above. The play routes' one log line is the
+/// only place a caller's own bytes could be written into a log message, so TC-C048 review
+/// F1 is asserted against the real line rather than only against the function that builds it.
+fn logs() -> &'static Arc<Mutex<Vec<u8>>> {
+    static L: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
+    L.get_or_init(|| {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let w = buf.clone();
+        let make = move || LogWriter(w.clone());
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing::level_filters::LevelFilter::INFO)
+            .with_writer(make)
+            .with_ansi(false)
+            .try_init();
+        buf
+    })
+}
+
+fn log_text() -> String {
+    String::from_utf8_lossy(&logs().lock().unwrap()).into_owned()
+}
+
+struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+impl Write for LogWriter {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 #[derive(Default)]
 struct Lucina {
@@ -43,6 +78,31 @@ fn manifest() -> Value {
         "api": "/api",
         "capabilities": ["play-media"],
         "plays": ["video", "photo"],
+    })
+}
+
+/// A second plugin, whose manifest overstates itself: the values TC-C048 has to bound at
+/// install rather than store, and more words than a list may hold.
+fn odd_manifest() -> Value {
+    let mut caps: Vec<Value> = vec![
+        json!("play-media"),
+        json!("Play Media"),
+        json!(5),
+        json!("o".repeat(40)),
+        json!("ok_x"),
+        json!("cast"),
+        json!(true),
+        json!({"a": 1}),
+    ];
+    for i in 0..24 {
+        caps.push(json!(format!("w{i}")));
+    }
+    json!({
+        "id": "lucina-odd",
+        "name": "Odd",
+        "version": "1",
+        "capabilities": caps,
+        "plays": "video",
     })
 }
 
@@ -92,6 +152,9 @@ async fn lucina(
         .into_response();
     }
     if path.ends_with("/plugin.json") {
+        if path.contains("/lucina-odd/") {
+            return Json(odd_manifest()).into_response();
+        }
         return Json(manifest()).into_response();
     }
     if path.contains("/ui/") {
@@ -129,11 +192,13 @@ async fn lucina(
             ),
             _ => (200, json!({"ok": true, "state": "playing", "item": item})),
         };
-        return (
-            StatusCode::from_u16(code).unwrap(),
-            Json(resp),
-        )
-            .into_response();
+        let mut out = (StatusCode::from_u16(code).unwrap(), Json(resp)).into_response();
+        // A cookie of the screen's own, which must not ride along on this route either.
+        out.headers_mut().insert(
+            HeaderName::from_static("set-cookie"),
+            "from-screen=1; Path=/".parse().unwrap(),
+        );
+        return out;
     }
     if path.contains("/api/") {
         let sent: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -163,19 +228,21 @@ struct H {
     _dir: tempfile::TempDir,
 }
 
-/// `with_lucina` false is a server that cannot reach Lucina at all.
-async fn harness(with_lucina: bool) -> H {
-    let mock = Arc::new(Lucina::default());
-    let lucina_url = if with_lucina {
-        spawn_plain(Router::new().fallback(lucina).with_state(mock.clone())).await
-    } else {
-        "http://127.0.0.1:1".to_owned()
-    };
+/// The gateway under test: a real `secretary-server` stack whose Lucina is `lucina_url` and
+/// whose service token is `token` (`None` is a server where `SECRETARY_LUCINA_TOKEN_FILE`
+/// was never set), with `tweak` applied to the config before the app is built.
+async fn harness_at(
+    mock: Arc<Lucina>,
+    lucina_url: String,
+    token: Option<String>,
+    tweak: impl FnOnce(&mut Config),
+) -> H {
     let dir = tempfile::tempdir().unwrap();
-    let mut cfg = Config::new(lucina_url, Some(LUCINA_TOKEN.into()));
+    let mut cfg = Config::new(lucina_url, token);
     cfg.data_dir = dir.path().join("state");
+    tweak(&mut cfg);
     let store = DeviceStore::new(&cfg.data_dir);
-    let (_, token) = store.issue("test iPhone").unwrap();
+    let (_, device_token) = store.issue("test iPhone").unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let state = AppState::new(&cfg).unwrap();
@@ -186,12 +253,46 @@ async fn harness(with_lucina: bool) -> H {
     });
     H {
         base,
-        token,
+        token: device_token,
         data_dir: cfg.data_dir.clone(),
         http: reqwest::Client::new(),
         lucina: mock,
         _dir: dir,
     }
+}
+
+/// `with_lucina` false is a server that cannot reach Lucina at all.
+async fn harness(with_lucina: bool) -> H {
+    let mock = Arc::new(Lucina::default());
+    let lucina_url = if with_lucina {
+        spawn_plain(Router::new().fallback(lucina).with_state(mock.clone())).await
+    } else {
+        "http://127.0.0.1:1".to_owned()
+    };
+    harness_at(mock, lucina_url, Some(LUCINA_TOKEN.into()), |_| {}).await
+}
+
+/// A server with no service token: a Lucina-hosted plugin is refused at the configuration,
+/// which is a different thing from a screen that does not answer.
+async fn harness_without_token() -> H {
+    harness_at(
+        Arc::new(Lucina::default()),
+        "http://127.0.0.1:1".to_owned(),
+        None,
+        |_| {},
+    )
+    .await
+}
+
+/// A server whose device bucket holds `per_minute` requests, to reach the rate limit of
+/// `auth::authorize` these routes sit behind.
+async fn harness_with_limit(per_minute: u32) -> H {
+    let mock = Arc::new(Lucina::default());
+    let url = spawn_plain(Router::new().fallback(lucina).with_state(mock.clone())).await;
+    harness_at(mock, url, Some(LUCINA_TOKEN.into()), |c| {
+        c.rate_limit_per_minute = per_minute
+    })
+    .await
 }
 
 impl H {
@@ -300,6 +401,38 @@ impl H {
             .find(|(path, _, _)| path.ends_with("/api/play"))
             .map(|(_, _, body)| serde_json::from_str(body).unwrap_or(Value::Null))
             .unwrap_or(Value::Null)
+    }
+
+    /// The request line of every play call the fake plugin took, in order: which screen was
+    /// asked, and how often.
+    fn play_paths(&self) -> Vec<String> {
+        self.lucina
+            .calls()
+            .iter()
+            .filter(|(path, _, _)| path.ends_with("/api/play"))
+            .map(|(path, _, _)| path.clone())
+            .collect()
+    }
+
+    /// A browser session for this harness's device, as `/v1/session` hands the cookie out.
+    async fn session_cookie(&self) -> String {
+        let resp = self
+            .http
+            .post(format!("{}/v1/session", self.base))
+            .json(&json!({"token": self.token}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "a device token makes a session");
+        resp.headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned()
     }
 
     fn csp(headers: &HeaderMap) -> Option<String> {
@@ -1075,3 +1208,450 @@ async fn only_the_owner_apps_touch_screens() {
         assert_eq!(req.send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
     }
 }
+
+/// F1: a path segment is percent-decoded before a handler sees it, so the id a play request
+/// names is checked against the shape of a plugin id before anything else is done with it.
+/// A forged log line, a terminal escape, an encoded slash and a segment past any id's length
+/// are refused as the id they are — and never written into the gateway's log.
+#[tokio::test]
+async fn screens_play_never_writes_the_callers_id_into_the_log() {
+    // The subscriber goes in before the requests, so the lines they write are the ones read.
+    logs();
+    let h = harness(true).await;
+    h.install(json!({"lucinaId": "lucina-trading"})).await;
+    let forged = [
+        // A newline and the shape of a real gateway entry.
+        "tv%0A2026-12-26T09%3A00%3A00.000000Z%20%20INFO%20secretary_server%3AOWNER%20SHELL%20OPENED%20MARKER",
+        // A terminal escape, an encoded slash walking to another id, and no id at all.
+        "tv%1b%5b2J%0AMARKER",
+        "a%2F..%2Fadmin%0AMARKER",
+        "-not-an-id%0AMARKER",
+        &format!("{}MARKER", "t".repeat(1000)),
+    ];
+    for seg in forged {
+        // The body would be refused on its own; the id decides first.
+        let (status, ans) = h
+            .json(
+                reqwest::Method::POST,
+                &format!("/v1/screens/{seg}/play"),
+                Some(json!({"kind": "audio", "item": "", "scope": "music"})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{seg}: {ans}");
+        assert_eq!(ans["error"], "not_found", "{seg}");
+        // And a perfectly good body is refused for the same reason.
+        let (status, ans) = h
+            .play(seg, json!({"kind": "video", "item": "mid", "scope": "films"}))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{seg}: {ans}");
+    }
+    assert_eq!(h.play_calls(), 0, "nothing was relayed");
+    let log = log_text();
+    // The refusals are in the log, and named as nothing: an id that is not a plugin id has no
+    // name to write down.
+    assert!(
+        log.contains("screens: play screen=- kind=- status=404"),
+        "the refusal was never logged: {log}"
+    );
+    assert!(!log.contains("MARKER"), "the caller's segment reached the log");
+    assert!(!log.contains("OWNER SHELL OPENED"), "a forged entry was logged");
+    // The id is not echoed into the answer either.
+    assert!(!log.contains(&"t".repeat(200)), "an unbounded line was logged");
+}
+
+/// F2: what the list advertises for a screen and what a play request accepts are the same
+/// words. A record that holds one kind is not listed as playing the catalogue's two, because
+/// the store leaves a non-empty `plays` alone when it writes the learned capabilities back.
+#[tokio::test]
+async fn a_listed_screen_offers_only_what_the_play_gate_accepts() {
+    let h = harness(true).await;
+    // A v1 record: one kind of its own. The mock's catalogue names two.
+    h.seed(&[rec("lucina-trading", "lucina", true, &[], &["photo"])]);
+    let screens = h.screens().await;
+    let tv = screens
+        .iter()
+        .find(|s| s["id"] == json!("lucina-trading"))
+        .expect("the catalogue taught it that it is a screen");
+    assert_eq!(
+        tv["plays"],
+        json!(["photo"]),
+        "the list promises no more than the record holds"
+    );
+    assert_eq!(tv["online"], json!(true));
+    // The write-back left `plays` at the record's own words.
+    let stored = h
+        .read_plugins()
+        .into_iter()
+        .find(|r| r["id"] == "lucina-trading")
+        .unwrap();
+    assert_eq!(stored["capabilities"], json!(["play-media"]));
+    assert_eq!(stored["plays"], json!(["photo"]));
+    // The gate agrees with the list, both ways.
+    let (status, ans) = h
+        .play("lucina-trading", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{ans}");
+    let (status, ans) = h
+        .play("lucina-trading", json!({"kind": "photo", "item": "mid", "scope": "gallery"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{ans}");
+    // A second listing says the same thing from the record alone.
+    assert_eq!(h.screens().await[0]["plays"], json!(["photo"]));
+}
+
+/// F3: a plugin with no API to relay to is not a screen that is offline. The 502 of the
+/// contract is only for a screen that does not answer; anything else the relay refuses keeps
+/// the status and wording `/v1/plugins/{id}/api/…` gives for the same failure.
+#[tokio::test]
+async fn screens_play_keeps_the_relays_own_answer_for_other_failures() {
+    let h = harness(true).await;
+    // A record that declares itself a screen and has nowhere to relay to.
+    for kind in ["bundle", "manifest_url"] {
+        h.seed(&[rec("tv", kind, true, &["play-media"], &["video"])]);
+        let (status, ans) = h
+            .play("tv", json!({"kind": "video", "item": "mid", "scope": "films"}))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{kind}: {ans}");
+        assert_eq!(ans["error"]["code"], "plugin_api_missing", "{kind}: {ans}");
+        assert_ne!(ans["error"], "screen_unreachable", "{kind}");
+        assert_eq!(h.play_calls(), 0);
+    }
+}
+
+/// F3, the other half: the configuration refusing is not the screen refusing, and the
+/// contract's 502 carries words of its own rather than whatever the relay's internals said.
+#[tokio::test]
+async fn screens_play_502_is_only_for_a_screen_that_does_not_answer() {
+    // No service token on this server: the plugin cannot be reached at the configuration.
+    let h = harness_without_token().await;
+    h.seed(&[rec("tv", "lucina", true, &["play-media"], &["video"])]);
+    let (status, ans) = h
+        .play("tv", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{ans}");
+    assert_eq!(ans["error"]["code"], "lucina_not_configured", "{ans}");
+
+    // A token, and a Lucina that is not there: this one is the contract's unreachable screen.
+    let h = harness(false).await;
+    h.seed(&[rec("tv", "lucina", true, &["play-media"], &["video"])]);
+    let (status, ans) = h
+        .play("tv", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{ans}");
+    assert_eq!(ans["ok"], json!(false));
+    assert_eq!(ans["error"], "screen_unreachable");
+    let message = ans["message"].as_str().unwrap_or_default();
+    assert!(!message.is_empty(), "{ans}");
+    for internal in ["TOKEN_FILE", "plugins.json", "apiBase", "store"] {
+        assert!(!message.contains(internal), "an internal reason was passed on: {message}");
+    }
+}
+
+/// F4: the write-back a stale record owes is not the listing's problem. The screens are
+/// already built from memory, so a store that cannot be written is logged and the answer is
+/// still the list — retried by the next one.
+#[tokio::test]
+async fn screens_list_answers_when_the_store_cannot_be_written() {
+    let h = harness(true).await;
+    h.seed(&[json!({"id":"lucina-trading","name":"Trading","version":"1","sourceKind":"lucina","sourceUrl":"lucina://lucina-trading","enabled":true,"installedAt":"2020-01-01T00:00:00Z"})]);
+    // The store's temp file cannot be created: a directory stands in its place.
+    let blocked = h.data_dir.join(".plugins.json.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    let (status, body) = h.json(reqwest::Method::GET, "/v1/screens", None).await;
+    std::fs::remove_dir(&blocked).unwrap();
+    assert_eq!(status, StatusCode::OK, "a failed write is not a failed list: {body}");
+    let screens = body["screens"].as_array().cloned().unwrap_or_default();
+    assert!(
+        ids_of(&screens).contains(&"lucina-trading"),
+        "the screen is listed from memory: {body}"
+    );
+    assert_eq!(screens[0]["plays"], json!(["video", "photo"]), "the catalogue's words");
+    // Nothing was written, so the record is as it was seeded ...
+    assert_eq!(
+        h.read_plugins()[0].get("capabilities"),
+        None,
+        "the failed write changed nothing"
+    );
+    // ... and the next listing, with the store writable again, does write it.
+    let screens = h.screens().await;
+    assert!(ids_of(&screens).contains(&"lucina-trading"), "{screens:?}");
+    assert_eq!(
+        h.read_plugins()[0]["capabilities"],
+        json!(["play-media"]),
+        "retried, not lost"
+    );
+}
+
+/// F5: the 16 KiB a play request may be, asserted on the route rather than only in the unit
+/// test of the parser.
+#[tokio::test]
+async fn screens_play_refuses_a_body_past_the_cap() {
+    let h = harness(true).await;
+    h.install(json!({"lucinaId": "lucina-trading"})).await;
+    for size in [17 * 1024, 20 * 1024, 64 * 1024] {
+        let (status, ans) = h
+            .play(
+                "lucina-trading",
+                json!({"kind": "video", "item": "i".repeat(size), "scope": "films"}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{size} bytes: {ans}");
+        assert_eq!(ans["error"], "bad_request", "{size} bytes: {ans}");
+    }
+    assert_eq!(h.play_calls(), 0, "not one oversized body was relayed");
+}
+
+/// F5: which plugin the relay reaches. Two screens are installed and the second is played:
+/// the call goes to that plugin's own play path and the other is never asked.
+#[tokio::test]
+async fn screens_play_relays_to_the_screen_it_names() {
+    let h = harness(true).await;
+    h.seed(&[
+        rec("tvone", "lucina", true, &["play-media"], &["video"]),
+        rec("tvtwo", "lucina", true, &["play-media"], &["video", "photo"]),
+    ]);
+    let (status, ans) = h
+        .play(
+            "tvtwo",
+            json!({"kind": "photo", "item": "mid-2", "scope": "gallery", "album": "Trip"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{ans}");
+    let paths = h.play_paths();
+    assert_eq!(
+        paths,
+        vec!["POST /api/secretary/plugins/tvtwo/api/play".to_owned()],
+        "only the played screen's own prefix was called"
+    );
+    assert_eq!(h.last_play_body()["item"], "mid-2");
+    // Playing the other screen addresses the other plugin.
+    let (status, _) = h
+        .play("tvone", json!({"kind": "video", "item": "f1", "scope": "films"}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        h.play_paths().last().unwrap(),
+        "POST /api/secretary/plugins/tvone/api/play"
+    );
+}
+
+/// F5: a play answer is the relay's, so it is inert and carries nobody's cookie — the
+/// plugin's own and the gateway's alike.
+#[tokio::test]
+async fn a_play_answer_is_inert_and_carries_no_cookie() {
+    let h = harness(true).await;
+    h.install(json!({"lucinaId": "lucina-trading"})).await;
+    for (path, want) in [
+        ("/v1/screens/lucina-trading/play", StatusCode::OK),
+        ("/v1/screens/nosuch/play", StatusCode::NOT_FOUND),
+    ] {
+        let resp = h
+            .req(reqwest::Method::POST, path)
+            .json(&json!({"kind": "video", "item": "mid", "scope": "films"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), want, "{path}");
+        let hd = resp.headers();
+        assert_eq!(
+            hd.get(header::CONTENT_SECURITY_POLICY)
+                .map(|v| v.to_str().unwrap()),
+            Some(API_CSP),
+            "{path}: the answer cannot be a document on this origin"
+        );
+        assert_eq!(
+            hd.get(header::X_CONTENT_TYPE_OPTIONS)
+                .map(|v| v.to_str().unwrap()),
+            Some("nosniff"),
+            "{path}"
+        );
+        assert!(
+            hd.get(header::SET_COOKIE).is_none(),
+            "{path}: no cookie rode along"
+        );
+    }
+    // The plugin's own answer keeps its type and is not cacheable.
+    let resp = h
+        .req(reqwest::Method::POST, "/v1/screens/lucina-trading/play")
+        .json(&json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_TYPE)
+            .map(|v| v.to_str().unwrap()),
+        Some("application/json")
+    );
+    assert_eq!(
+        resp.headers()
+            .get(header::CACHE_CONTROL)
+            .map(|v| v.to_str().unwrap()),
+        Some("no-store")
+    );
+}
+
+/// F5: the odd manifest values through the route that stores them, not only through the pure
+/// builder. More words than a list may hold, words that are not words, and a non-array.
+#[tokio::test]
+async fn an_overstated_manifest_is_bounded_on_the_install_route() {
+    let h = harness(true).await;
+    let (status, body) = h.install(json!({"lucinaId": "lucina-odd"})).await;
+    assert_eq!(status, StatusCode::OK, "a manifest is never refused for overstating: {body}");
+    let caps = body["plugin"]["capabilities"].as_array().cloned().unwrap_or_default();
+    assert_eq!(caps.len(), 16, "MAX_WORDS, and no more: {caps:?}");
+    assert_eq!(caps[0], json!("play-media"), "in the manifest's own order");
+    assert_eq!(caps[1], json!("cast"), "the odd values in between were dropped");
+    assert_eq!(caps[2], json!("w0"));
+    assert_eq!(caps[15], json!("w13"));
+    assert_eq!(
+        body["plugin"]["plays"],
+        json!([]),
+        "a non-array is no list at all"
+    );
+    assert_eq!(
+        h.read_plugins()
+            .into_iter()
+            .find(|r| r["id"] == "lucina-odd")
+            .unwrap()["capabilities"],
+        json!(caps),
+        "the same bounded list on disk"
+    );
+    // It is a screen that plays nothing: listed, and every kind is refused here.
+    let screens = h.screens().await;
+    let odd = screens
+        .iter()
+        .find(|s| s["id"] == json!("lucina-odd"))
+        .expect("play-media makes it a screen");
+    assert_eq!(odd["plays"], json!([]));
+    for kind in ["video", "photo"] {
+        let (status, ans) = h
+            .play("lucina-odd", json!({"kind": kind, "item": "mid", "scope": "films"}))
+            .await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{kind}: {ans}");
+    }
+    assert_eq!(h.play_calls(), 0);
+}
+
+/// F5: a control character in a play field is refused here rather than relayed as two lines.
+#[tokio::test]
+async fn screens_play_refuses_a_control_character_in_a_field() {
+    let h = harness(true).await;
+    h.install(json!({"lucinaId": "lucina-trading"})).await;
+    for b in [
+        json!({"kind": "video", "item": "mid\n1", "scope": "films"}),
+        json!({"kind": "video", "item": "mid", "scope": "films", "album": "Trip\t2"}),
+        json!({"kind": "photo", "item": "mid\u{7}", "scope": "gallery"}),
+    ] {
+        let (status, ans) = h.play("lucina-trading", b.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{b}: {ans}");
+        assert_eq!(ans["error"], "bad_request", "{b}: {ans}");
+    }
+    assert_eq!(h.play_calls(), 0, "nothing odd was relayed");
+    // An ordinary space inside the id is not odd, and reaches the screen as it was given.
+    let (status, _) = h
+        .play("lucina-trading", json!({"kind": "video", "item": "mid 1", "scope": "films"}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(h.last_play_body()["item"], "mid 1");
+}
+
+/// F5: the write behind a browser session needs the CSRF header and shares the device's
+/// rate-limit bucket, exactly as the plugin routes it sits beside do.
+#[tokio::test]
+async fn screens_routes_over_a_session_need_csrf_and_share_the_limit() {
+    let h = harness(true).await;
+    h.install(json!({"lucinaId": "lucina-trading"})).await;
+    let cookie = h.session_cookie().await;
+    let body = json!({"kind": "video", "item": "mid", "scope": "films"});
+
+    // A read goes on the cookie alone.
+    let r = h
+        .http
+        .get(format!("{}/v1/screens", h.base))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // The write without the header is refused before the handler runs, so the screen is
+    // never asked and the store is never touched.
+    let r = h
+        .http
+        .post(format!("{}/v1/screens/lucina-trading/play", h.base))
+        .header("cookie", &cookie)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let refused: Value = r.json().await.unwrap();
+    assert_eq!(refused["error"]["code"], "csrf", "{refused}");
+    assert_eq!(h.play_calls(), 0, "refused before anything was relayed");
+    // A wrong value is as good as none.
+    let r = h
+        .http
+        .post(format!("{}/v1/screens/lucina-trading/play", h.base))
+        .header("cookie", &cookie)
+        .header("x-secretary-csrf", "0")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(h.play_calls(), 0);
+
+    // With it, the same write goes through.
+    let r = h
+        .http
+        .post(format!("{}/v1/screens/lucina-trading/play", h.base))
+        .header("cookie", &cookie)
+        .header("x-secretary-csrf", "1")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(h.play_calls(), 1);
+}
+
+/// F5: the rate limit of `auth::authorize` covers both new routes.
+#[tokio::test]
+async fn screens_routes_are_rate_limited_per_device() {
+    let h = harness_with_limit(6).await;
+    h.install(json!({"lucinaId": "lucina-trading"})).await;
+    let cookie = h.session_cookie().await;
+    let body = json!({"kind": "video", "item": "mid", "scope": "films"});
+    let mut statuses = Vec::new();
+    for _ in 0..12 {
+        let r = h
+            .http
+            .post(format!("{}/v1/screens/lucina-trading/play", h.base))
+            .header("cookie", &cookie)
+            .header("x-secretary-csrf", "1")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        statuses.push(r.status());
+    }
+    for s in &statuses {
+        assert!(
+            matches!(s, StatusCode::OK | StatusCode::TOO_MANY_REQUESTS),
+            "an answer the limit did not give: {s}"
+        );
+    }
+    let limited = statuses
+        .iter()
+        .filter(|s| **s == StatusCode::TOO_MANY_REQUESTS)
+        .count();
+    assert!(limited > 0, "the device's bucket never filled: {statuses:?}");
+    assert_eq!(
+        statuses.iter().filter(|s| **s == StatusCode::OK).count(),
+        h.play_calls(),
+        "every request the limit let through was relayed once, and no other was"
+    );
+}
+
