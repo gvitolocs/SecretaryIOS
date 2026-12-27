@@ -848,7 +848,8 @@ struct Turn<'a> {
     extra_system: String,
     /// The share pipeline's tool loop, and whose file a channel turn was built on.
     share: ShareKind,
-    /// What the owner wrote with the attachment: his request (empty: a bare file).
+    /// What was written with the attachment, by whoever wrote it: the owner's request, or a chat sender's
+    /// caption (empty: a bare file). Never the container's words, which is what it is asked about instead.
     share_note: String,
     /// `None`: the Secretary app.
     origin: Option<Arc<ChannelOrigin>>,
@@ -1278,12 +1279,15 @@ async fn run_turn_scoped(
     } else {
         extra_system
     };
+    // The caption is what a file turn's sender wrote, whoever that was: the turn's own words, beside the
+    // container the server built (round 10, finding 4). It is kept for the two readers of a share turn's
+    // request — the classifier, and the pipeline the owner's own file goes through.
     let share_note = if normal_share {
         secrets_text.clone().unwrap_or_default()
     } else {
         origin
             .as_ref()
-            .filter(|o| o.share.is_owner_share())
+            .filter(|o| o.share.is_container())
             .and_then(|o| o.timeline_text.clone())
             .unwrap_or_default()
     };
@@ -1359,8 +1363,8 @@ async fn run_turn_scoped(
                 recent_key: t.recent_key(),
                 peer: t.peer(),
                 voice: t.channel == VOICE_CHANNEL,
-                // A share's intent is his note, never the shared content's words.
-                intent_text: t.share.is_owner_share().then_some(t.share_note.as_str()),
+                // A share's intent is the sender's own note, never the shared content's words.
+                intent_text: t.share.is_container().then_some(t.share_note.as_str()),
                 device: t.device(),
             };
             let prepare = crate::context::prepare_keyed(
@@ -5030,6 +5034,10 @@ mod tests {
         dc-0123abcd4567? Who called from +4512345678, is it spam? And where is Aarhus University \
         building 1532, stanza 316?";
 
+    /// The caption the channel records above those words — `ChannelOrigin::timeline_text`, which is what
+    /// the turn is asked about from round 10 (finding 4), whatever else the turn's record says.
+    const ROUTE_CAPTION: &str = "what is this";
+
     /// A channel's file turn of that container, driven: the caption above, the words inside. The two
     /// booleans are the two questions round 10 separated (finding 2) — whose the sender of the file is,
     /// and what the chat is — which on Telegram are not the same answer.
@@ -5040,7 +5048,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (st, model) = a_state_that_records(dir.path());
         let message = crate::share::turn_message(
-            "che ne pensi?",
+            ROUTE_CAPTION,
             "en",
             &format!("Text from the file:\n{ROUTE_WORDS}"),
         );
@@ -5112,11 +5120,41 @@ mod tests {
         );
     }
 
+    /// Round 10, finding 4: what the turn is classified on. A file turn is asked about as the caption the
+    /// sender wrote with it, never as the wrapper the server built around the file's text — the wrapper is
+    /// the server's own English and a stranger's document, and it is the same words whoever sent the file.
+    fn assert_asked_about_the_caption(calls: &[lucina_llm::ChatRequest], where_: &str) {
+        let asked: Vec<&lucina_llm::ChatRequest> =
+            calls.iter().filter(|r| r.purpose == "intent").collect();
+        assert!(
+            !asked.is_empty(),
+            "{where_}: the turn made no intent call, so this checked nothing"
+        );
+        for r in asked {
+            let user = r
+                .messages
+                .iter()
+                .filter(|m| m.role != lucina_llm::Role::System)
+                .map(lucina_llm::Message::text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                user.contains(ROUTE_CAPTION),
+                "{where_}: the classifier was not asked about the caption: {user}"
+            );
+            assert!(
+                !user.contains("<Shared content>") && !user.contains(ROUTE_WORDS),
+                "{where_}: the classifier was asked about the container, which is a file's words: {user}"
+            );
+        }
+    }
+
     /// The owner's own file, in his own chat: his share, read by the share pipeline, and nothing else.
     #[tokio::test]
     async fn the_owners_file_turn_in_his_own_chat_reaches_no_word_route() {
         let (calls, reply) = a_file_turn_of_route_words(true, true).await;
         assert_no_word_route_answered(&calls, &reply, "the owner's file in his own chat");
+        assert_asked_about_the_caption(&calls, "the owner's file in his own chat");
     }
 
     /// The owner's file in a group he allowed: the sender is who he is, so it stays his share, and the
@@ -5125,6 +5163,7 @@ mod tests {
     async fn the_owners_file_turn_in_an_allowed_group_reaches_no_word_route() {
         let (calls, reply) = a_file_turn_of_route_words(true, false).await;
         assert_no_word_route_answered(&calls, &reply, "the owner's file in an allowed group");
+        assert_asked_about_the_caption(&calls, "the owner's file in an allowed group");
     }
 
     /// A chat sender's file in an allowed group: not the owner's share, but a container all the same, and
@@ -5133,5 +5172,6 @@ mod tests {
     async fn a_chat_senders_file_turn_in_an_allowed_group_reaches_no_word_route() {
         let (calls, reply) = a_file_turn_of_route_words(false, false).await;
         assert_no_word_route_answered(&calls, &reply, "a chat sender's file in an allowed group");
+        assert_asked_about_the_caption(&calls, "a chat sender's file in an allowed group");
     }
 }
