@@ -332,7 +332,27 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
             }
             Some(f)
         }
-        Ok(_) | Err(_) => None,
+        Ok(out) => {
+            // The turn's clock cut the loop (review 7, finding 1): a reading note it saved is in his
+            // Notes now, so the arm says what ran (with the gallery the search found, which is what
+            // `effects_to_finish` carries) instead of the turn answering "ask me again". Nothing
+            // writable ran: the fall-through is honest.
+            let Some(text) = super::cut_loop_answer(&reg, &out) else {
+                return None;
+            };
+            let mut f = super::effects_to_finish(&ctx.effects(), text);
+            f.action = "media".into();
+            t.note_loop(&mut f, &out, budget);
+            let done = out.records.iter().filter(|r| r.name == "media").count();
+            f.action_result = format!("[media {done} call(s)]");
+            Some(f)
+        }
+        // A failed loop carries no records (`agent::run` returns the error, not the outcome), so no
+        // effect of it can be named here; a cut by the clock is the `Ok` arm above.
+        Err(e) => {
+            tracing::warn!(error = %e, "media turn failed");
+            None
+        }
     }
 }
 

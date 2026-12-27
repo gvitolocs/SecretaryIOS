@@ -118,7 +118,26 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
             f.action_result = format!("[memos {calls} call(s)]");
             Some(f)
         }
-        Ok(_) | Err(_) => None,
+        Ok(out) => {
+            // The turn's clock cut the loop (review 7, finding 1): a `tasks add` that already ran is a
+            // task he now has, so the arm says what did run rather than letting the turn answer
+            // "ask me again" and him asking for the task twice. Nothing writable ran: fall through.
+            let Some(text) = super::cut_loop_answer(&reg, &out) else {
+                return None;
+            };
+            let mut f = super::effects_to_finish(&ctx.effects(), text);
+            f.action = "memos".into();
+            t.note_loop(&mut f, &out, budget);
+            let calls = out.records.iter().filter(|r| r.name == "tasks").count();
+            f.action_result = format!("[memos cut: {calls} task call(s)]");
+            Some(f)
+        }
+        // A failed loop carries no records (`agent::run` returns the error, not the outcome), so no
+        // effect of it can be named here; a cut by the clock is the `Ok` arm above.
+        Err(e) => {
+            tracing::warn!(error = %e, "memo turn failed");
+            None
+        }
     }
 }
 

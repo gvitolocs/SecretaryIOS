@@ -29,7 +29,7 @@ use lucina_store::timeline::{Meta, TimelineTurn};
 use lucina_store::timeutil::{iso_ms, now_iso, utf16_len};
 use lucina_tools::agent::{self, AgentConfig, ToolRecord};
 use lucina_tools::pending::{classify_reply, settle, Settle};
-use lucina_tools::{Ctx, Effect, Origin};
+use lucina_tools::{Ctx, Effect, Origin, Registry, SideEffect};
 use serde_json::{json, Value};
 
 use crate::api::{optional_string, owner_reminders, ApiError, PLATFORM_LABEL, USER_LABEL};
@@ -3914,6 +3914,36 @@ fn effects_to_finish(effects: &[Effect], reply: String) -> Finish {
     f
 }
 
+/// What a sub-turn's tool loop says when the turn's clock cut it before it had an answer of its own
+/// (review 7, finding 1): the calls that ran are the owner's whether or not a sentence about them got
+/// written. His clock bounds *waiting* — a model call, a retry, a hand-over's wait — and never falls
+/// between a call that changed something and the line that tells him about it, so the arms this names
+/// are the only honest fall-throughs: `None` means nothing of the loop had an effect.
+///
+/// Durability is the tool's own declaration (`Tool::side_effect`: `None` reads, anything else writes),
+/// not [`Ctx::effects`], because six of these loops write through tools that report no display effect
+/// at all (`drive` move/trash, `tasks` add, `about_me` add, the reach send, `secret_tile`, the `juno_*`
+/// plays). What a loop does report as an effect rides on the `Finish` built from this text, exactly as
+/// in the plan's own tool loop ([`effects_to_finish`]).
+pub(super) fn cut_loop_answer(reg: &Registry, out: &agent::AgentOutcome) -> Option<String> {
+    let ran: Vec<String> = out
+        .records
+        .iter()
+        .filter(|r| r.executed() && r.ok)
+        .filter(|r| {
+            reg.get(&r.name)
+                .is_some_and(|tool| tool.side_effect() != SideEffect::None)
+        })
+        .map(|r| r.summary.clone())
+        .collect();
+    (!ran.is_empty()).then(|| {
+        format!(
+            "My turn ran out before I finished. This did run: {}. Nothing else of it ran.",
+            ran.join("; ")
+        )
+    })
+}
+
 fn tool_item_text(r: &ToolRecord) -> String {
     format!("🔧 {} → {}", r.summary, if r.ok { "ok" } else { "error" })
 }
@@ -5101,10 +5131,15 @@ mod composer_clock_tests {
                 loops,
                 "{site} leaves no loop config to a budget of its own"
             );
+            // Every way the file hands an outcome of its loop to the owner reports the loop's clock:
+            // the answer, and the cut that says what ran instead of one (review 7, finding 1). Counting
+            // the arms of the loop rather than the loops keeps the equality sharp either way: an answer
+            // path added without `note_loop` — a cut arm that returns `None` on a call that acted — breaks
+            // it, and so does a report on an outcome the file never answers from.
             assert_eq!(
+                body.matches("Ok(out").count(),
                 body.matches("note_loop(&mut f, &out, budget)").count(),
-                loops,
-                "{site} reports its loops against the budget it bounded them with"
+                "{site} answers its loop without the loop's clock, or reports a clock it did not answer from"
             );
         }
         // Juno builds its config through a helper of its own, so its remainder goes in as the
@@ -5130,10 +5165,13 @@ mod composer_clock_tests {
             1,
             "and hands its loop what the turn has left"
         );
+        // Two reports for its one loop: the answer, and the cut that says what ran instead of it
+        // (review 7, finding 1). The file's third `Ok(out` is `keep_loop`, which carries messages and
+        // answers nobody.
         assert_eq!(
             juno.matches("note_loop(&mut f, &out, budget)").count(),
-            1,
-            "juno reports its loop against the budget it bounded it with"
+            2,
+            "juno reports the loop's clock on both of the answers it gives from it"
         );
     }
 
@@ -5555,6 +5593,428 @@ mod composer_clock_tests {
         assert!(
             au.contains("Status::Unavailable => w.down"),
             "au no longer has a deterministic AU-Find-is-down line"
+        );
+    }
+
+    // ---- review 7, finding 1: a sub-turn tool loop that ends with no sentence of its own ----
+
+    use lucina_llm::{ChatRequest, ChatResponse, FunctionCall, LlmError, Role, ToolCall};
+    use lucina_tools::pending::PendingAction;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// What the model of these tests does after its one tool call. `Silence` is never answered again,
+    /// so the loop ends where the owner's clock ends it; `Empty` answers the next round with no text —
+    /// the same empty outcome, for the one loop whose own budget (media's 420 s) is longer than a test
+    /// can wait out.
+    enum After {
+        Silence,
+        Empty,
+    }
+
+    /// Round 1 is one tool call, round 2 is [`After`]. Nothing here reaches a provider: this is the
+    /// `ChatModel` the arm's loop talks to, and the tools it names run on a temp dir or a loopback
+    /// stub.
+    struct OneCallThen {
+        tool: &'static str,
+        args: Value,
+        after: After,
+        asked: AtomicUsize,
+    }
+
+    impl OneCallThen {
+        fn silence(tool: &'static str, args: Value) -> Arc<Self> {
+            Arc::new(Self {
+                tool,
+                args,
+                after: After::Silence,
+                asked: AtomicUsize::new(0),
+            })
+        }
+        fn empty(tool: &'static str, args: Value) -> Arc<Self> {
+            Arc::new(Self {
+                tool,
+                args,
+                after: After::Empty,
+                asked: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ChatModel for OneCallThen {
+        async fn complete(&self, _: ChatRequest) -> Result<ChatResponse, LlmError> {
+            let round = self.asked.fetch_add(1, Ordering::SeqCst);
+            if round > 0 {
+                return match self.after {
+                    After::Silence => std::future::pending().await,
+                    After::Empty => Ok(answer("")),
+                };
+            }
+            Ok(ChatResponse {
+                message: Message {
+                    role: Role::Assistant,
+                    content: None,
+                    tool_calls: Some(vec![ToolCall {
+                        id: "call_1".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: self.tool.into(),
+                            arguments: self.args.to_string(),
+                        },
+                    }]),
+                    tool_call_id: None,
+                    reasoning_content: None,
+                },
+                finish_reason: Some("tool_calls".into()),
+                usage: None,
+                model: "one-call".into(),
+            })
+        }
+    }
+
+    fn answer(text: &str) -> ChatResponse {
+        ChatResponse {
+            message: Message::assistant(text),
+            finish_reason: Some("stop".into()),
+            usage: None,
+            model: "one-call".into(),
+        }
+    }
+
+    /// A model that neither answers nor calls anything: the loop ends with no records, so the arm's
+    /// fall-through is the honest one (the mirror of every cut below).
+    #[derive(Default)]
+    struct NoCall;
+
+    #[async_trait::async_trait]
+    impl ChatModel for NoCall {
+        async fn complete(&self, _: ChatRequest) -> Result<ChatResponse, LlmError> {
+            Ok(answer(""))
+        }
+    }
+
+    /// A state on a temp dir, with this test's model and a turn short enough that a loop of it is cut
+    /// by the clock while the test still waits under a second.
+    fn cut_state(model: Arc<dyn ChatModel>) -> (AppState, tempfile::TempDir) {
+        cut_state_with(model, |_, _| {})
+    }
+
+    fn cut_state_with(
+        model: Arc<dyn ChatModel>,
+        setup: impl FnOnce(&mut crate::Config, &std::path::Path),
+    ) -> (AppState, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::Config::for_data_dir(dir.path());
+        cfg.memory_mode = lucina_memory::MemoryMode::Off;
+        cfg.about.enabled = true;
+        cfg.turn_deadline = Duration::from_millis(1200);
+        setup(&mut cfg, dir.path());
+        (AppState::build(cfg, Some(model)).unwrap(), dir)
+    }
+
+    fn turn_saying<'a>(st: &'a AppState, message: &str) -> Turn<'a> {
+        let mut t = turn(st);
+        t.message = message.to_owned();
+        t
+    }
+
+    /// What every arm owes the owner when its loop ends with no sentence: the call that ran named, the
+    /// turn's own ran-out line absent, and the ledger filled (`action`, its memo, the loop's clock).
+    fn assert_tells_what_ran(f: &Finish, action: &str, ran: &str) {
+        assert!(
+            f.reply.contains(ran),
+            "the answer does not name the call that ran: {:?}",
+            f.reply
+        );
+        let ran_out = plan_ran_out_text();
+        assert!(
+            !f.reply.contains(ran_out) && !f.reply.contains("ask me again"),
+            "the arm answers {:?} over a turn that did act: {:?}",
+            ran_out,
+            f.reply
+        );
+        assert_eq!(f.action, action, "the answer is not ledged to its arm");
+        assert!(
+            !f.action_result.is_empty(),
+            "the answer carries no ledger memo: {:?}",
+            f.action_result
+        );
+        assert!(
+            f.turn_left.is_some(),
+            "the answer of a cut loop does not carry the loop's clock, so the composer is given its \
+             timeout after the fact"
+        );
+    }
+
+    /// The rule of the nine loops, on the shapes a loop can hand it (review 7, finding 1): a call that
+    /// ran and acts is named; a read, a call that failed, a call deferred for his yes, a call of a tool
+    /// the arm never registered and no call at all are not — those arms fall through as before.
+    #[test]
+    fn the_cut_answer_names_only_a_call_that_ran_and_acted() {
+        struct Fake {
+            name: &'static str,
+            writes: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl lucina_tools::Tool for Fake {
+            fn name(&self) -> &'static str {
+                self.name
+            }
+            fn description(&self) -> &'static str {
+                "a test tool"
+            }
+            fn parameters(&self) -> Value {
+                json!({"type": "object"})
+            }
+            fn side_effect(&self) -> SideEffect {
+                if self.writes {
+                    SideEffect::Local
+                } else {
+                    SideEffect::None
+                }
+            }
+            fn summarize(&self, _: &Value) -> String {
+                self.name.into()
+            }
+            async fn call(&self, _: Value, _: &Ctx) -> lucina_tools::ToolResult {
+                Ok(json!({}))
+            }
+        }
+
+        let mut reg = Registry::new();
+        reg.register(Arc::new(Fake {
+            name: "wrote",
+            writes: true,
+        }))
+        .unwrap();
+        reg.register(Arc::new(Fake {
+            name: "read",
+            writes: false,
+        }))
+        .unwrap();
+
+        let rec = |name: &str, ok: bool, deferred: bool| agent::ToolRecord {
+            call_id: "c1".into(),
+            name: name.into(),
+            args: json!({}),
+            ok,
+            output: json!({}),
+            summary: format!("{name} the thing"),
+            pending: deferred.then(|| PendingAction {
+                id: "p1".into(),
+                session_id: "secretary_app".into(),
+                tool: name.into(),
+                args: json!({}),
+                summary: format!("{name} the thing"),
+                created_at: String::new(),
+                expires_at: String::new(),
+            }),
+            ms: 1,
+        };
+        let ended = |records: Vec<agent::ToolRecord>| agent::AgentOutcome {
+            text: String::new(),
+            rounds: 2,
+            records,
+            stop: agent::Stop::Deadline,
+            messages: Vec::new(),
+        };
+
+        let said = cut_loop_answer(&reg, &ended(vec![rec("wrote", true, false)]))
+            .expect("a call that ran and acted is said");
+        assert!(said.contains("wrote the thing"), "{said}");
+        assert!(
+            !said.contains(plan_ran_out_text()),
+            "the cut answer is the turn's ran-out line: {said}"
+        );
+        assert!(
+            cut_loop_answer(&reg, &ended(vec![rec("read", true, false)])).is_none(),
+            "a read is nothing to report"
+        );
+        assert!(
+            cut_loop_answer(&reg, &ended(vec![rec("wrote", false, false)])).is_none(),
+            "a call that failed changed nothing"
+        );
+        assert!(
+            cut_loop_answer(&reg, &ended(vec![rec("wrote", true, true)])).is_none(),
+            "a call deferred for his yes has not run"
+        );
+        assert!(
+            cut_loop_answer(&reg, &ended(vec![rec("elsewhere", true, false)])).is_none(),
+            "a call of a tool this arm never registered is not its write"
+        );
+        assert!(
+            cut_loop_answer(&reg, &ended(Vec::new())).is_none(),
+            "a loop that called nothing has nothing to say"
+        );
+    }
+
+    /// Review 7, finding 1, driven: the about loop stores his fact, then the turn's clock cuts its next
+    /// round. He is told what was stored — and the store really holds it — instead of reading "ask me
+    /// again" and repeating himself.
+    #[tokio::test]
+    async fn a_cut_about_loop_says_the_fact_it_stored() {
+        let m = OneCallThen::silence(
+            "about_me",
+            json!({"action": "add", "text": "He starts at Novo in January.", "category": "work"}),
+        );
+        let (st, _d) = cut_state(m.clone());
+        let t = turn_saying(&st, "Remember that I start at Novo in January");
+        let f = about_turn::try_turn(&t, "")
+            .await
+            .expect("a stored fact is told, not asked again");
+        assert_tells_what_ran(&f, about_turn::ACTION, "about_me add");
+        assert_eq!(f.action_result, "[about me: 1 call(s)]");
+        assert_eq!(
+            f.meta.as_ref().and_then(|m| m.kind.as_deref()),
+            Some("about_turn")
+        );
+        assert!(f.over_budget, "the turn ran past its own deadline");
+        assert_eq!(
+            m.asked.load(Ordering::SeqCst),
+            2,
+            "the call, then the cut round"
+        );
+        assert!(
+            st.about
+                .facts_for(&t.session)
+                .iter()
+                .any(|x| x.text.contains("Novo")),
+            "the arm reports a fact the memory does not hold"
+        );
+    }
+
+    /// The mirror, same arm: the loop acted on nothing, so the arm still falls through to the turn.
+    #[tokio::test]
+    async fn a_cut_about_loop_that_stored_nothing_falls_through() {
+        let (st, _d) = cut_state(Arc::<NoCall>::default());
+        let t = turn_saying(&st, "Remember that I start at Novo in January");
+        assert!(
+            about_turn::try_turn(&t, "").await.is_none(),
+            "an empty loop with no call has nothing to report"
+        );
+        assert!(st.about.facts_for(&t.session).is_empty());
+    }
+
+    /// Review 7, finding 1, driven: the secret loop opens his card, then the clock cuts it. The card is
+    /// under his message now, so the arm says so.
+    #[tokio::test]
+    async fn a_cut_secret_loop_says_the_card_it_opened() {
+        let m = OneCallThen::silence(
+            "secret_tile",
+            json!({"name": "HOME_WIFI_PSK", "project": "home", "environment": "prod", "path": "/"}),
+        );
+        let (st, _d) = cut_state(m);
+        let t = turn_saying(&st, "Here's my wifi password");
+        let f = secret_turn::try_turn(&t, "")
+            .await
+            .expect("an open card is told, not asked again");
+        assert_tells_what_ran(&f, secret_turn::ACTION, "secret_tile HOME_WIFI_PSK");
+        assert_eq!(f.action_result, "[secret request: 1 call(s)]");
+        assert!(
+            st.secret_cards
+                .queue(&t.session)
+                .open_requests()
+                .iter()
+                .any(|(name, ..)| name.as_str() == "HOME_WIFI_PSK"),
+            "the arm reports a card the queue does not hold"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cut_secret_loop_that_opened_nothing_falls_through() {
+        let (st, _d) = cut_state(Arc::<NoCall>::default());
+        let t = turn_saying(&st, "Here's my wifi password");
+        assert!(secret_turn::try_turn(&t, "").await.is_none());
+        assert!(st.secret_cards.queue(&t.session).open_requests().is_empty());
+    }
+
+    /// Review 7, finding 1, driven: the reading note the media loop saved is in his Notes, and the
+    /// answer carries the note's own meta (the button and the slug), which is the effect the turn used
+    /// to drop on the floor. Media bounds its loop at 420 s, so the miss here is the model answering
+    /// with nothing after the call: the same empty-text outcome the clock produces.
+    #[tokio::test]
+    async fn a_cut_media_loop_says_the_note_it_saved() {
+        let m = OneCallThen::empty(
+            "save_reading_note",
+            json!({"title": "Lecture 7: file carving", "content": "The slides list the carve depths."}),
+        );
+        let (st, _d) = cut_state(m);
+        let t = turn_saying(&st, "What did the pdf say?");
+        let f = media_turn::try_turn(&t, "")
+            .await
+            .expect("a saved note is told, not asked again");
+        assert_tells_what_ran(&f, "media", "save_reading_note");
+        assert!(
+            f.reply.contains("Lecture 7: file carving"),
+            "the answer does not say which note it saved: {:?}",
+            f.reply
+        );
+        assert_eq!(f.action_result, "[media 0 call(s)]");
+        let saved = std::fs::read_dir(_d.path().join("notes"))
+            .map(|d| d.filter_map(|x| x.ok()).collect::<Vec<_>>())
+            .unwrap_or_default();
+        assert!(
+            !saved.is_empty(),
+            "the arm reports a note the store does not have"
+        );
+    }
+
+    /// Review 7, finding 1, driven, on the tool whose write goes to another service: the plugin loop
+    /// put an account on his watchlist (the stub saw the call), then the clock cut it.
+    #[tokio::test]
+    async fn a_cut_plugin_loop_says_the_account_it_watched() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/v1/instagram/watch/nordiskdesign"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"watching": true})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let m = OneCallThen::silence("instagram_watch", json!({"username": "@nordiskdesign"}));
+        let (st, _d) = cut_state_with(m, |cfg, dir| {
+            let secret = dir.join("instagram-gateway.key");
+            std::fs::write(&secret, "a-gateway-key\n").unwrap();
+            cfg.plugins.instagram_url = Some(server.uri());
+            cfg.plugins.instagram_secret_file = Some(secret);
+        });
+        let t = turn_saying(&st, "Add nordiskdesign to my instagram watchlist");
+        let f = plugin_turn::try_turn(&t, "")
+            .await
+            .expect("a watchlist change is told, not asked again");
+        assert_tells_what_ran(&f, PRIVATE_ACTION, "instagram_watch");
+        assert_eq!(f.action_result, "[plugins 1 call(s)]");
+    }
+
+    /// The same arm when the call ran and was refused: a write that did not happen is not one the
+    /// owner is told about, so the turn falls through as it did before.
+    #[tokio::test]
+    async fn a_cut_plugin_loop_whose_call_was_refused_falls_through() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/v1/instagram/watch/nordiskdesign"))
+            .respond_with(
+                ResponseTemplate::new(500).set_body_json(json!({"error": {"message": "plugin is down"}})),
+            )
+            .mount(&server)
+            .await;
+        let m = OneCallThen::silence("instagram_watch", json!({"username": "@nordiskdesign"}));
+        let (st, _d) = cut_state_with(m, |cfg, dir| {
+            let secret = dir.join("instagram-gateway.key");
+            std::fs::write(&secret, "a-gateway-key\n").unwrap();
+            cfg.plugins.instagram_url = Some(server.uri());
+            cfg.plugins.instagram_secret_file = Some(secret);
+        });
+        let t = turn_saying(&st, "Add nordiskdesign to my instagram watchlist");
+        assert!(
+            plugin_turn::try_turn(&t, "").await.is_none(),
+            "a refused write is not reported as one that ran"
         );
     }
 

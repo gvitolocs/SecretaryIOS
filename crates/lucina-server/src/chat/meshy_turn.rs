@@ -364,6 +364,12 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
             }
             Some(f)
         }
+        // Nothing durable can fall between this clock and a sentence about it. A spending action of
+        // this loop is never run by it: `MeshyTool::needs_confirmation` defers it for the owner's yes,
+        // and that yes is served by the pending arm at the head of this function, which bounds its own
+        // relay and answers with a fixed sentence when the model is cut. What runs here is `plan`,
+        // `status` and `list`, which spend nothing, or a call over the credit limits, which `call`
+        // refuses without spending. A failed loop carries no records at all, so it names nothing either.
         Ok(_) | Err(_) => None,
     }
 }

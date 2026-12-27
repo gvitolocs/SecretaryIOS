@@ -127,7 +127,23 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
             t.note_loop(&mut f, &out, budget);
             Some(f)
         }
-        Ok(_) => None,
+        Ok(out) => {
+            // The turn's clock cut the loop (review 7, finding 1): a fact he told her and she stored is
+            // stored whether or not the sentence about it got written, so the arm says what did run
+            // instead of letting the turn answer "ask me again" and him repeating it. Nothing ran: out.
+            let Some(text) = super::cut_loop_answer(&reg, &out) else {
+                return None;
+            };
+            let mut f = super::effects_to_finish(&ctx.effects(), text).with(
+                format!("[about me: {} call(s)]", out.records.len()),
+                Some(Meta::kind("about_turn")),
+            );
+            f.action = ACTION.into();
+            t.note_loop(&mut f, &out, budget);
+            Some(f)
+        }
+        // A failed loop carries no records (`agent::run` returns the error, not the outcome), so no
+        // effect of it can be named here; a cut by the clock is the `Ok` arm above.
         Err(e) => {
             tracing::warn!(error = %e, "about-me turn failed");
             None

@@ -118,7 +118,24 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
             t.note_loop(&mut f, &out, budget);
             Some(f)
         }
-        Ok(_) => None,
+        Ok(out) => {
+            // The turn's clock cut the loop (review 7, finding 1): the card it opened is under his
+            // message, and a secret it moved is moved, so the arm says what ran instead of letting the
+            // turn answer "ask me again" to a request it had already acted on. Nothing ran: out.
+            let Some(text) = super::cut_loop_answer(&reg, &out) else {
+                return None;
+            };
+            let calls = out.records.len();
+            let mut f = super::effects_to_finish(&ctx.effects(), text).with(
+                format!("[secret request: {calls} call(s)]"),
+                Some(Meta::kind("secret_turn")),
+            );
+            f.action = ACTION.into();
+            t.note_loop(&mut f, &out, budget);
+            Some(f)
+        }
+        // A failed loop carries no records (`agent::run` returns the error, not the outcome), so no
+        // effect of it can be named here; a cut by the clock is the `Ok` arm above.
         Err(e) => {
             tracing::warn!(error = %e, "secret turn failed");
             None
