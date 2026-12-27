@@ -697,13 +697,18 @@ fn names_one_without_a_verb(text: &str) -> bool {
 /// when it left the phrase list: "add a reminder at 09:00 to log the weight?" and "crea un reminder alle
 /// 07:00?" are not lost for wanting a word the arm never had (2026-12-26, TC-C044 review 2 N1).
 fn speaks_of_one_at_an_hour(text: &str) -> bool {
-    carries_a_clock_time(text)
-        && (re!(
-            r"(?<![\p{L}\p{N}_])(?:promemoria|reminder|påmindelse|ricordare)(?![\p{L}\p{N}_])",
-            "i"
-        )
-        .test(text)
-            || names_a_calendar_add(text))
+    carries_a_clock_time(text) && (names_an_entry_noun(text) || names_a_calendar_add(text))
+}
+
+/// The reminder nouns, alone: what [`speaks_of_one_at_an_hour`] pairs with a clock time and what
+/// [`a_turn_that_quotes_a_request`] looks for between a pair of quote marks. One list for both, because a
+/// noun the quote guard did not know is an ask it objects to (2026-12-27, TC-C044 review 6 finding 6).
+fn names_an_entry_noun(text: &str) -> bool {
+    re!(
+        r"(?<![\p{L}\p{N}_])(?:promemoria|reminder|påmindelse|ricordare)(?![\p{L}\p{N}_])",
+        "i"
+    )
+    .test(text)
 }
 
 /// The guards, asked once for the whole message above every arm: a refusal or negation of the ask, a
@@ -877,12 +882,30 @@ fn looks_like_a_report(text: &str) -> bool {
 /// Only the double quote is a quote mark here: the owner writes `l'idraulico` and `dell'auto` with an
 /// apostrophe in every second message, and `tests/agent_text.rs` pins two of them.
 fn a_turn_that_quotes_or_reports(text: &str) -> bool {
-    re!(r#"["“”«»][^"“”«»\n]{1,160}["“”«»]"#).test(text)
+    a_turn_that_quotes_a_request(text)
         || re!(
             r"(?<![\p{L}\p{N}_])(?:dice|diceva|dicevano|dicono|ha\s+detto|aveva\s+detto|said|says|told|writes|skriver|scrive)(?![\p{L}\p{N}_])[^.!?\n]{0,8}:",
             "i"
         )
         .test(text)
+}
+
+/// The quoted-ask reading on its own: a pair of quote marks objects only when the *request* is what stands
+/// between them — the ask's own wording ([`asks_to_be_reminded`]) or one of the reminder nouns of
+/// [`speaks_of_one_at_an_hour`]. Quotation marks anywhere else carry the thing the entry is about, not
+/// someone else's instruction: `remind me to buy "Dune" at 18:00`, `promemoria alle 09:00 per
+/// "la bolletta"` and `ricordami alle 09:00 di rispondere a "Gaia"` are the owner's own asks, armed on
+/// trunk, and a guard that read the pair wherever it stood took the entry from them
+/// (2026-12-27, TC-C044 review 6 finding 6). The quoted refusals stay: `remind me` is inside the marks in
+/// `she said "remind me at 09:00 to stretch"` and `ricordami` in the structural test's
+/// `, e la nota dice: "ricordami"`.
+fn a_turn_that_quotes_a_request(text: &str) -> bool {
+    let Some(caps) = re!(r#"["“”«»]([^"“”«»\n]{1,160})["“”«»]"#).exec(text)
+    else {
+        return false;
+    };
+    let quoted = crate::jsre::group(&caps, 1);
+    asks_to_be_reminded(quoted) || names_an_entry_noun(quoted)
 }
 
 /// The hour the message names has gone by: a past marker in the clause that carries the clock time —
@@ -2003,6 +2026,52 @@ mod tests {
                 looks_like_reminder_request(t),
                 "review 5 finding 4: {t} must arm"
             );
+        }
+    }
+
+    /// TC-C044 review 6 finding 6: round 6 read a pair of quote marks wherever it stood, so an explicit
+    /// request that carries a quoted *title* lost the entry the owner asked for — the one sentence class
+    /// this branch armed *worse* than trunk, which had no quote guard at all. The guard is for a request
+    /// that is quoted, so the ask's wording has to be what stands between the marks: the three rows below
+    /// arm again, and `she said "remind me at 09:00 to stretch"` keeps its refusal.
+    #[test]
+    fn a_quoted_title_leaves_the_ask_it_quotes_nothing() {
+        let s = Settings {
+            fast_chat: true,
+            ..Settings::default()
+        };
+        for t in [
+            "remind me to buy \"Dune\" at 18:00",
+            "promemoria alle 09:00 per \"la bolletta\"",
+            "ricordami alle 09:00 di rispondere a \"Gaia\"",
+        ] {
+            assert!(
+                !a_turn_that_quotes_a_request(t),
+                "review 6 finding 6: {t} quotes a title, not an ask"
+            );
+            assert!(
+                looks_like_reminder_request(t),
+                "review 6 finding 6: {t} must arm, as it did on trunk"
+            );
+            assert_eq!(
+                crate::tier0::classify_tier0(t, "", &s)
+                    .map(|c| c.intent)
+                    .as_deref(),
+                Some("schedule_reminder"),
+                "review 6 finding 6: {t} must keep its route"
+            );
+        }
+        // The shape the guard is for, and the pair the structural test appends: the ask inside the marks.
+        for t in [
+            "she said \"remind me at 09:00 to stretch\"",
+            ", e la nota dice: \"ricordami\"",
+            "luca ha scritto: \"promemoria alle 09:00\"",
+        ] {
+            assert!(
+                a_turn_that_quotes_a_request(t),
+                "review 6 finding 6: {t} quotes the ask itself"
+            );
+            assert!(!looks_like_reminder_request(t), "review 6 finding 6: {t}");
         }
     }
 
