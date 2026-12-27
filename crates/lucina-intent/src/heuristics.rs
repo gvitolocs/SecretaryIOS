@@ -707,10 +707,12 @@ fn speaks_of_one_at_an_hour(text: &str) -> bool {
 }
 
 /// The guards, asked once for the whole message above every arm: a refusal or negation of the ask, a
-/// report of something done, a question about the entries he has, and a change or cancel of one of them.
-/// A message that any of them catches is undecided and reaches the classifier; the pattern path arms
-/// nothing, whatever wording the arms would have matched (2026-12-27, TC-C044 review 5's finding 1, whose
-/// dated note read none of them because an arm could be reached without asking).
+/// report of something done, the hour as one that has gone by, an ask that is quoted or reported rather
+/// than asked, a question about the entries he has, a change or cancel of one of them, and a turn that
+/// states he will do the reminding. A message that any of them catches is undecided and reaches the
+/// classifier; the pattern path arms nothing, whatever wording the arms would have matched (2026-12-27,
+/// TC-C044 review 5's finding 1, whose dated note read none of them because an arm could be reached
+/// without asking, and finding 4, whose vetoes were read on one of the three clock shapes only).
 ///
 /// Two guards step aside, and both exemptions are the *guard's* to read with the row that forces it
 /// written beside it — never as an arm that skips the call:
@@ -727,14 +729,19 @@ fn speaks_of_one_at_an_hour(text: &str) -> bool {
 ///   `sposta il promemoria alle 10:00` (Table B row 6), and for a note that opens with the hour it is
 ///   about without naming an entry he has: `at 16:00 change the battery` (Table A row 21).
 ///
-/// The refusal steps aside for nothing. Not the `?` at the end of a message either: that is what a second
+/// Nothing else steps aside. The refusal is read on a quoted turn too, and the past is a fact about the
+/// hour rather than about the wording, so `I already set a reminder at 09:00` is refused although `set a
+/// reminder` is the ask's own wording. Not the `?` at the end of a message either: that is what a second
 /// ask looks like, and [`looks_like_question`] cannot be consulted from [`names_a_reminder`] because it
 /// asks that predicate back.
 fn a_guard_objects(text: &str) -> bool {
     refuses_the_ask(text)
         || reports_something_done(text)
+        || sets_the_entry_in_the_past(text)
+        || a_turn_that_quotes_or_reports(text)
         || asks_about_the_entries_he_has(text)
         || changes_one_he_has(text)
+        || states_he_will_remind(text)
 }
 
 /// Guard: the turn reports something done. A message that asks in its own words is not a report of the
@@ -831,12 +838,55 @@ pub fn names_a_calendar_add(text: &str) -> bool {
 /// rows 11, 29 and 30 arm: *arrived*, *left*, *shipped* and *failed* are the words an owner uses about a
 /// thing that already went out, and none of them was in a list written from the Node file (2026-12-26,
 /// TC-C044 review 3 §4).
+///
+/// The four stems at the end are the same lesson read as morphology instead of as a word list: Italian
+/// puts the past in a participle the list never carried, so `mi ha ricordato alle 09:00 di pagare la
+/// bolletta`, `ho impostato il promemoria alle 09:00` and `l'ho spostato alle 09:00` armed the entry they
+/// report (2026-12-27, TC-C044 review 5 finding 4). `ricordat[oa]` cannot reach the imperative
+/// `ricordati`, which is an ask.
 fn looks_like_a_report(text: &str) -> bool {
     re!(
-        r"(?<![\p{L}\p{N}_])(?:applied|fixed|did|done|was|were|happened|finished|started|restarted|restarts|deployed|added|returned|received|since|ho|abbiamo|hai|è stato|sono stat[oi]|fatto|risolto|sistemato|applicato|finito|shared|posted|published|sent|said|wrote|asked|told|grazie|thanks|thank|ha (?:condivis|pubblicat|dett|scritt|mess|inviat)[oaie]|condivis[oa]|pubblicat[oa]|inviat[oa]|dett[oa]|scritt[oa]|chiest[oa]|var|blev|havde|sendte|skrev|spurgte|arrived|left|shipped|failed)(?![\p{L}\p{N}_])",
+        r"(?<![\p{L}\p{N}_])(?:applied|fixed|did|done|was|were|happened|finished|started|restarted|restarts|deployed|added|returned|received|since|ho|abbiamo|hai|è stato|sono stat[oi]|fatto|risolto|sistemato|applicato|finito|shared|posted|published|sent|said|wrote|asked|told|grazie|thanks|thank|ha (?:condivis|pubblicat|dett|scritt|mess|inviat)[oaie]|condivis[oa]|pubblicat[oa]|inviat[oa]|dett[oa]|scritt[oa]|chiest[oa]|var|blev|havde|sendte|skrev|spurgte|arrived|left|shipped|failed|ricordat[oa]|impostat[oa]|spostat[oa]|fissat[oa])(?![\p{L}\p{N}_])",
         "i"
     )
     .test(text)
+}
+
+/// A turn whose ask is not this one's: it stands inside a pair of quotes, or behind a verb of saying with
+/// its colon. `she said "remind me at 09:00 to stretch"` and `the note says: remind me at 09:00 to
+/// stretch` forward someone else's instruction, which is the second of the Lead's guards and the one no
+/// round had written (2026-12-27, TC-C044 review 5 finding 4).
+///
+/// Only the double quote is a quote mark here: the owner writes `l'idraulico` and `dell'auto` with an
+/// apostrophe in every second message, and `tests/agent_text.rs` pins two of them.
+fn a_turn_that_quotes_or_reports(text: &str) -> bool {
+    re!(r#"["“”«»][^"“”«»\n]{1,160}["“”«»]"#).test(text)
+        || re!(
+            r"(?<![\p{L}\p{N}_])(?:dice|diceva|dicevano|dicono|ha\s+detto|aveva\s+detto|said|says|told|writes|skriver|scrive)(?![\p{L}\p{N}_])[^.!?\n]{0,8}:",
+            "i"
+        )
+        .test(text)
+}
+
+/// The hour the message names has gone by: a past marker in the clause that carries the clock time —
+/// `I already set a reminder at 09:00`, `ho già un promemoria alle 09:00`, `yesterday at 09:00`,
+/// `the build failed at 04:00 last night` (2026-12-27, TC-C044 review 5 finding 4, whose row 9 the report
+/// guard could not reach because `set a reminder` is the ask's own wording and the ask exempts the report).
+///
+/// A wording test only. Whether a bare `alle 09:00` is behind the wall clock is not this predicate's and
+/// not the pattern path's: `parse_at_time` (`lucina-store/src/parser.rs:122-126`) moves a due time that
+/// has passed on by a day, which is where the Lead's "the time is not in the past" is enforced.
+fn sets_the_entry_in_the_past(text: &str) -> bool {
+    re!(
+        r"(?<![\p{L}\p{N}_])(?:gia|già|already|ieri|l'altro giorno|yesterday|last\s+(?:night|morning|evening|week|month|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|(?:settimana|settimane|giorno|giorni|mese|mesi|ora|ore|week|weeks|day|days|hour|hours)\s+(?:scors[oa]|fa|ago)|passat[oa])(?![\p{L}\p{N}_])[^.!?\n]{0,24}?\b(?:alle|at)\s+\d{1,2}[:.]\d{2}\b",
+        "i"
+    )
+    .test(text)
+        || re!(
+            r"\b(?:alle|at)\s+\d{1,2}[:.]\d{2}\b[^.!?\n]{0,24}?(?<![\p{L}\p{N}_])(?:gia|già|already|ieri|l'altro giorno|yesterday|last\s+(?:night|morning|evening|week|month|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|(?:settimana|settimane|giorno|giorni|mese|mesi|ora|ore|week|weeks|day|days|hour|hours)\s+(?:scors[oa]|fa|ago)|passat[oa])(?![\p{L}\p{N}_])",
+            "i"
+        )
+        .test(text)
 }
 
 /// A text that asks something rather than asking for something done, in either of two shapes, each
@@ -901,8 +951,9 @@ fn an_arm_matches(text: &str) -> bool {
 
 /// A message carrying a bare `alle/at HH:MM`. Both halves are one shape read by one set of terms, so a term
 /// cannot be added to the mid-sentence half and missed by the time-first half the way review 5's finding 4
-/// found: the guards are already above this ([`reminder_pattern_arms`]), and what is left here is the hour's
-/// position and the size the mid-sentence hour has always read.
+/// found: the guards are above this ([`reminder_pattern_arms`]) and read the whole message whichever half
+/// answers, and what is left here is the hour's position, the size the mid-sentence hour has always read,
+/// and the `?` only the mid-sentence half may see.
 ///
 /// The two halves differ because they say different things. A note that opens with its hour is the oldest
 /// shape here and runs on whatever length he wrote it (`tests/agent_text.rs` pins one of 189 units), and a
@@ -917,7 +968,7 @@ fn note_at_its_hour(text: &str) -> bool {
     if opens_with_its_hour(text) {
         return !a_self_question_at_the_hour(text);
     }
-    fits_the_naming_shape(text) && !text.contains('?') && !states_he_will_remind(text)
+    fits_the_naming_shape(text) && !text.contains('?')
 }
 
 /// `alle/at HH:MM` anywhere in the message.
@@ -1834,7 +1885,8 @@ mod tests {
             );
         }
         // The rows the shape is pinned on: two of them are the parity golden's, and the third is a
-        // 130-table row. None carries a refusal, a report word, or a change beside an entry noun.
+        // 130-table row. None carries a refusal, a report word, a change beside an entry noun, a quoted
+        // ask, or an hour that has gone by.
         for t in [
             "28 August 2026 — unsubscribe from Google AI Plus",
             "2026-11-03 — rinnovare il passaporto",
@@ -1845,6 +1897,66 @@ mod tests {
                 looks_like_reminder_request(t),
                 "review 5 finding 1: the pinned dated note {t} must arm"
             );
+        }
+    }
+
+    /// TC-C044 review 5 finding 4: a veto the clock branch read on one of its two halves only, a report
+    /// list that grew word by word where the morphology was the finding, and no guard at all for an ask
+    /// that is quoted, reported, or set at an hour that has gone by. Every input is the reviewer's own
+    /// sentence from the table of §3(d); the rows the reviewer's fix does not reach are the residual class
+    /// the finding tells this round to report rather than claim (§4 of `TC-C044-FIX6-REPORT.md`).
+    #[test]
+    fn a_statement_a_quote_and_a_gone_hour_arm_no_entry() {
+        let s = Settings {
+            fast_chat: true,
+            ..Settings::default()
+        };
+        for t in [
+            // Row 14: the turn states that he will do the reminding, on the half that never asked.
+            "at 09:00 I'll remind you to stretch",
+            // Row 10: the past of `ricordare`, which no wording in the list carried.
+            "mi ha ricordato alle 09:00 di pagare la bolletta",
+            "ho impostato il promemoria alle 09:00",
+            "l'ho spostato alle 09:00",
+            // Row 9: the entry as one that exists, which the ask's own wording cannot exempt.
+            "I already set a reminder at 09:00",
+            "ho già un promemoria alle 09:00",
+            "alle 09:00 l'avevi già messa tu",
+            // Rows 7 and 8: the ask is quoted or reported, not asked. Both carry `remind me`, which is
+            // why the guard is the quote and not the report list.
+            "she said \"remind me at 09:00 to stretch\"",
+            "the note says: remind me at 09:00 to stretch",
+            // The hour behind him rather than the wording: Table B row 51 and a dated turn of the same shape.
+            "yesterday at 09:00 he called the office",
+        ] {
+            assert!(
+                !looks_like_reminder_request(t),
+                "review 5 finding 4: {t} must not arm"
+            );
+            assert_ne!(
+                crate::tier0::classify_tier0(t, "", &s)
+                    .map(|c| c.intent)
+                    .as_deref(),
+                Some("schedule_reminder"),
+                "review 5 finding 4: {t} must not be armed by the pattern path"
+            );
+        }
+        // Which guard answers each: the quote, the past, and the stem underneath the report.
+        assert!(a_turn_that_quotes_or_reports("she said \"remind me at 09:00 to stretch\""));
+        assert!(a_turn_that_quotes_or_reports(
+            "the note says: remind me at 09:00 to stretch"
+        ));
+        assert!(sets_the_entry_in_the_past("I already set a reminder at 09:00"));
+        assert!(looks_like_a_report("mi ha ricordato alle 09:00"));
+        // What the same guards must not reach: an hour that has not gone by, a question the owner asks
+        // about his own doing, and the ask that keeps its wording.
+        for t in [
+            "remind me at 09:00 to stretch",
+            "call the dentist at 09:00",
+            "promemoria alle 18:30 per la bolletta",
+            "aggiungi in calendario dentista domani alle 9:30 e cosa c è in lista?",
+        ] {
+            assert!(looks_like_reminder_request(t), "review 5 finding 4: {t} must arm");
         }
     }
 
