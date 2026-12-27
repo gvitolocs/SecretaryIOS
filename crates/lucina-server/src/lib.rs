@@ -36,6 +36,7 @@ pub mod delivery_monitor;
 pub mod desk;
 pub mod device;
 pub mod discord;
+pub mod facts;
 pub mod fake;
 pub mod flaws;
 pub mod geocode;
@@ -643,6 +644,21 @@ impl AppState {
                     lucina_tools::tools::sources::ResolveSourceTool::default(),
                 ))
                 .expect("resolve_source registers");
+        }
+        // The house facts sheet (§3-e): machines, runtimes, gateways, GPU budget,
+        // boundaries — read-only, and the owner's own house (F6: `NO_MCP_TOOLS`).
+        // The file is host config the owner writes himself, and the installer seeds
+        // nothing (N1, N6). The constructor is handed `cfg.data_dir` — the same directory
+        // the refresh and every other state file of this server resolve against — and it
+        // applies `LUCINA_HOUSE_FACTS_DIR` itself, through the one function, so the sheet
+        // the agent reads is the sheet the refresh writes (N8). (P13: that resolution is
+        // inside the constructor, because a caller that could set `dir` directly was the bug.)
+        if cfg.tools.allows("house_facts") {
+            registry
+                .register(Arc::new(
+                    lucina_tools::tools::house::HouseFactsTool::for_data_dir(&cfg.data_dir),
+                ))
+                .expect("house_facts registers");
         }
         // Lucina's own computers (LUCINA_COMPUTER_USE_ENABLED=true, crate lucina_computer_use).
         // The Jev engine there words its typing and answers with her text model.

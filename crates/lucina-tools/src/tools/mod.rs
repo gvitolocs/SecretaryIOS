@@ -12,6 +12,7 @@ pub mod delegate;
 pub mod diagnostics;
 pub mod drive;
 pub mod flaw;
+pub mod house;
 pub mod juno;
 pub mod mail;
 pub mod media;
