@@ -610,30 +610,120 @@ fn the_argv_of_every_isolation_kind_is_exact() {
     // slave lands in the **host's** `/dev/pts` — host state no `PilotCaps` field counts — while the
     // run's own `openpty()` dies on `/dev/pts/<N>`, which is the wrong-reason breakage finding 8 is
     // about. Read out of both lists, so a builder and a literal that move together cannot bring it
-    // back; the `--dev` check above it keeps the rule from reading nothing.
+    // back. The rule is a function below, with its own guards against reading nothing, and the input
+    // that shows it reads **every** option that can carry a node is the test after this one.
     for (where_, list) in [
         ("the pinned literal", full.as_slice()),
         ("the argv the product builds", argv.as_slice()),
     ] {
+        let found = ptmx_rule_finds(where_, list);
         assert!(
-            list.windows(2).any(|w| w == ["--dev", "/dev"]),
-            "{where_} hands the run no device view of its own, so the rule below reads nothing: \
-             {list:?}"
+            found.is_empty(),
+            "the pinned fence fails its own ptmx rule:\n  {}",
+            found.join("\n  ")
         );
-        for i in 0..list.len() {
-            if !matches!(list[i].as_str(), "--dev-bind" | "--dev-bind-try") {
-                continue;
-            }
-            for side in [i + 1, i + 2] {
-                assert_ne!(
-                    list.get(side).map(String::as_str),
-                    Some("/dev/ptmx"),
-                    "the fence binds the host's /dev/ptmx into the run in {where_}, so a stranger \
-                     allocates ptys on the host and gets no pty of its own: {list:?}"
-                );
+    }
+}
+
+/// Review 6's finding 3, written as a rule the file can point at an input. The host's multiplexer
+/// reaches a run through **any** option that hands it a path, not only through the two the first
+/// version of this rule read: `--bind /dev/ptmx /dev/ptmx` is the same node bound the same way, the
+/// order rule above enumerates every destination-taking option, and the writable-count rule counts
+/// only `--bind` sources — of which there are none under `/dev` — so a `--dev-bind` renamed to a
+/// plain bind was checked by nothing but the transcription assert. This reads `--bind`, `--ro-bind`,
+/// `--dev-bind` and `--dev-bind-try`, and it answers with its findings instead of panicking so a test
+/// can show it rejecting an argv the pinned lists do not hold.
+///
+/// Two guards keep a green answer from being an unread one, the way the rules beside it do: the argv
+/// has to give the run a device view of its own, and it has to name at least one bind, because an
+/// option renamed out of the list would leave this reading nothing and reporting a clean fence.
+fn ptmx_rule_finds(where_: &str, list: &[String]) -> Vec<String> {
+    if !list.windows(2).any(|w| w == ["--dev", "/dev"]) {
+        return vec![format!(
+            "{where_} hands the run no device view of its own, so the rule below reads nothing"
+        )];
+    }
+    let mut found = Vec::new();
+    let mut binds = 0;
+    for i in 0..list.len() {
+        if !matches!(
+            list[i].as_str(),
+            "--bind" | "--ro-bind" | "--dev-bind" | "--dev-bind-try"
+        ) {
+            continue;
+        }
+        binds += 1;
+        for side in [i + 1, i + 2] {
+            if list.get(side).map(String::as_str) == Some("/dev/ptmx") {
+                found.push(format!(
+                    "the fence binds the host's /dev/ptmx into the run in {where_} with {}, so a \
+                     stranger allocates ptys on the host and gets no pty of its own",
+                    list[i]
+                ));
             }
         }
     }
+    if binds == 0 {
+        found.push(format!(
+            "{where_} names no bind option at all, so the ptmx rule reads nothing and its silence \
+             is not a pass"
+        ));
+    }
+    found
+}
+
+/// The input of review 6's finding 3: the node handed back as one of the two bind options the rule
+/// did not read, in both of the positions a bind takes. Every option that can carry a host path into
+/// the run answers here, so a builder edit and a literal refresh that move together cannot choose the
+/// spelling this rule happens not to look at.
+#[test]
+fn the_ptmx_rule_reads_every_option_that_can_carry_a_node() {
+    let list = |ops: &[&str]| -> Vec<String> { ops.iter().map(|t| t.to_string()).collect() };
+    for op in ["--bind", "--ro-bind", "--dev-bind", "--dev-bind-try"] {
+        let found = ptmx_rule_finds(
+            "a fence that binds the node back",
+            &list(&[
+                "--dev",
+                "/dev",
+                op,
+                "/dev/pts",
+                "/dev/pts",
+                op,
+                "/dev/ptmx",
+                "/dev/ptmx",
+            ]),
+        );
+        assert!(
+            found.iter().any(|f| f.contains("/dev/ptmx into the run")),
+            "the rule read {op} past the host's multiplexer and answered clean: {found:?}"
+        );
+    }
+    // The two guards, each on the argv that would otherwise make the rule read nothing.
+    let no_device_view = ptmx_rule_finds(
+        "a fence with no device view of its own",
+        &list(&["--bind", "/dev/ptmx", "/dev/ptmx"]),
+    );
+    assert!(
+        no_device_view.iter().any(|f| f.contains("no device view")),
+        "a fence that never gets a /dev answers as a pass: {no_device_view:?}"
+    );
+    let renamed = ptmx_rule_finds(
+        "a fence whose binds were renamed",
+        &list(&[
+            "--dev",
+            "/dev",
+            "--symlink",
+            "usr/bin",
+            "/bin",
+            "--tmpfs",
+            "/dev/shm",
+        ]),
+    );
+    assert!(
+        renamed.iter().any(|f| f.contains("no bind option")),
+        "every bind option renamed out of the rule's list leaves it reading nothing, and it \
+         reported a clean fence: {renamed:?}"
+    );
 }
 
 /// Finding N2, written out rather than derived: the three answers the fence can give for a classic
