@@ -2380,7 +2380,7 @@ fn waited_after(svc: &Service, user: &str) -> i64 {
 
 /// Wait for the second the last failure was stamped in to pass. Both dates TC-C057 compares are whole
 /// seconds, and the rule is *since*: a backend answered well in a later second than the failure. These
-/// tests ask twice in a row a real deployment would ask five minutes apart, so without this the excuse
+/// tests ask twice in a row what a deployment would ask five minutes apart, so without this the excuse
 /// would land in the failure's own second and be inside it, and the name would be blamed on the backend.
 async fn after_the_failure(svc: &Service, user: &str) {
     let Some(at) = svc.watch.get(user).and_then(|a| a.last_failure) else {
@@ -2393,6 +2393,21 @@ async fn after_the_failure(svc: &Service, user: &str) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("the clock never passed the failure at {at}");
+}
+
+/// Wait for the whole second to advance from wherever the clock stands now. `after_the_failure` crosses the
+/// boundary a *failure* needs; this is the same thing for a mark the backend left, which is not stored on
+/// any account. Both dates TC-C057 compares are whole seconds, so a fixed millisecond sleep promises
+/// nothing: only a crossing makes "since" mean what the rule takes it to mean (round 2, F1).
+async fn cross_a_second() {
+    let at = chrono::Utc::now().timestamp();
+    for _ in 0..300 {
+        if chrono::Utc::now().timestamp() > at {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the clock never passed the second {at}");
 }
 
 /// The backend answers the watch list and refuses one name with a `500`. That refusal is about the name,
@@ -2591,8 +2606,9 @@ async fn an_outage_blames_nobody_and_is_nobody_s_backoff() {
 
 /// A restart in the middle of the doubling: the count is kept with the account in `watch.json`, so the
 /// second process carries on from the fortieth minute rather than starting the five again (TC-C057,
-/// point 4). Since round 4 it keeps the *wait* too, and its second failure runs on the fresh health question
-/// rather than on the probe at the head of the pass (round 4, F2, F3).
+/// point 4). Since round 4 the *wait* is kept with it, and the two failures the new process makes are
+/// there to show where each answer comes from: the first rides the probe at the head of the pass, the
+/// second can only be carried by the fresh question (round 4, F2, F3).
 #[tokio::test]
 async fn a_restart_in_the_middle_of_the_doubling_keeps_the_count() {
     let o = backoff_opts();
@@ -2682,11 +2698,26 @@ async fn a_restart_in_the_middle_of_the_doubling_keeps_the_count() {
     );
 
     // The new process has heard nothing about the backend, so its first pass learns it from the health
-    // question at the head of the pass (TC-C052's `refresh_backend_if_unheard`, not TC-C057's): that answer
-    // is later than the stored failure, so the mark answers and the arm asks nothing (round 4, F3). What the
-    // arm cannot get from the head a second time is why the next failure is here.
+    // question at the head of the pass (TC-C052's `refresh_backend_if_unheard`, not TC-C057's), and the
+    // neighbour read it makes moves the same mark with it. That answer at the head is the only one this
+    // process will ever get there, and the first failure after the boot is built to ride on it.
     let health_before = requests_to(&e, "/health").await.len();
-    after_the_failure(&svc2, "u9").await;
+    check_now(&svc2, "u0").await;
+    assert_eq!(
+        requests_to(&e, "/health").await.len(),
+        health_before + 1,
+        "the one question of the new process's first pass was the head's, because it had heard nothing"
+    );
+
+    // A restart that takes a moment to come back leaves the failure on the disk behind the answer the new
+    // process reads now, and that is the case the first failure is about. The harness has compressed
+    // forty-five minutes into milliseconds, so here the gap is written rather than waited out (round 4, F3).
+    svc2.watch.update("u9", |a| {
+        a.last_failure = Some(chrono::Utc::now().timestamp() - 600);
+    });
+    // And this failure has to be stamped in a second later than the mark above, or the pass below it cannot
+    // say which of the two answers carried it.
+    cross_a_second().await;
     check_now(&svc2, "u9").await;
     assert_eq!(
         waited_after(&svc2, "u9"),
@@ -2695,22 +2726,24 @@ async fn a_restart_in_the_middle_of_the_doubling_keeps_the_count() {
     );
     assert_eq!(svc2.watch.get("u9").unwrap().failed, 4);
     assert_eq!(
-        requests_to(&e, "/health").await.len() - health_before,
-        1,
-        "and the one question of that pass was the head's: the mark it stamped answered for the failure"
+        requests_to(&e, "/health").await.len(),
+        health_before + 1,
+        "and it went on without asking anything: the head's answer is later than the failure the disk \
+         carried, so the mark settles whose it was by itself (round 4, F3)"
     );
 
-    // The next failure, in the same process: the head's probe is spent for the life of it, and the mark
-    // stands at the second that probe was read — not later than the failure this pass stamps. Only the
-    // round-3 question can carry the doubling on, so this is the pass that needs it.
-    tokio::time::sleep(Duration::from_millis(240)).await;
+    // The next failure in the same process has nothing left to lean on. The probe at the head is spent for
+    // the life of the process, the refused read said nothing about the backend, and the mark stands in a
+    // second that is not later than the failure `cross_a_second` put behind it — and a well-signal that is
+    // not later excuses nobody (round 2, F1). Only the round-3 question can carry the doubling from here, so
+    // this is the pass it is pinned on (round 4, F3).
     let health_before = requests_to(&e, "/health").await.len();
     after_the_failure(&svc2, "u9").await;
     check_now(&svc2, "u9").await;
     assert_eq!(
         requests_to(&e, "/health").await.len(),
         health_before + 1,
-        "the backend was asked again, and it was the failure that asked (round 3, F1)"
+        "the backend was asked again, and it was the failure that asked"
     );
     assert_eq!(
         waited_after(&svc2, "u9"),
