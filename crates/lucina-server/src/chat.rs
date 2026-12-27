@@ -6098,6 +6098,52 @@ mod composer_clock_tests {
         );
     }
 
+    /// Review 7, finding 1, driven, on the loop of a shared file: his note asked for a note to be kept,
+    /// the note was kept, and the loop was cut before it wrote a sentence. The owner is told which note,
+    /// the note's own meta rides on the answer, and the job is still ledged as the share's.
+    #[tokio::test]
+    async fn a_cut_share_loop_says_the_note_it_kept() {
+        let m = OneCallThen::empty(
+            "notes",
+            json!({"action": "create", "title": "File carving", "content": "The slides list the depths."}),
+        );
+        let (st, _d) = cut_state(m);
+        let mut t = turn_saying(&st, "keep these slides as a note");
+        t.share_note = "Keep the slides of this lecture as a note".to_owned();
+        let f = share_turn::run(&t, "").await;
+        assert!(
+            f.reply.contains("notes create File carving"),
+            "the share's cut loop hides the note it wrote: {:?}",
+            f.reply
+        );
+        let ran_out = plan_ran_out_text();
+        assert!(
+            !f.reply.contains(ran_out) && !f.reply.contains("couldn't produce a reply"),
+            "the share answers its cut loop with a line that claims it did nothing: {:?}",
+            f.reply
+        );
+        assert_eq!(
+            f.action, "share_error",
+            "the job is not ledged as the share's"
+        );
+        assert!(
+            f.turn_left.is_some(),
+            "the cut loop leaves the composer no clock"
+        );
+        let kept = std::fs::read_dir(_d.path().join("notes"))
+            .map(|d| {
+                d.filter_map(|x| x.ok())
+                    .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        assert!(
+            kept.iter()
+                .any(|s| s.contains("The slides list the depths.")),
+            "the share reports a note its store does not have: {kept:?}"
+        );
+    }
+
     /// A state on a temp dir, and a turn built the way `run_turn_scoped` builds one: enough for the
     /// clocks, which are the only thing here that reads it (the composer itself needs the whole
     /// server, which is why the tests above go from the same fields to `rich::compose` directly).
