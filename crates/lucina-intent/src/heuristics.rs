@@ -769,13 +769,15 @@ fn changes_one_he_has(text: &str) -> bool {
 /// A turn that refuses the entry instead of asking for one: a negation opening the message in front of a
 /// word for putting something in (`non aggiungere niente al calendario alle 8:00`, `don't put it in the
 /// calendar`, `non mi ricordare alle 09:00`), a negation in front of nothing at all (`tilføj ikke
-/// noget i kalenderen`), or a negation in front of a wanting/needing verb that governs the reminder noun
-/// (`non voglio un promemoria alle 09:00`, `non mi serve un promemoria alle 09:00`) — the declination that
-/// puts the *no* on the entry itself, which the first two clauses missed (2026-12-26, TC-C044 review 4
-/// finding 1). The exemption is `non … dimenticare`/`don't forget`: negated forgetting is the
-/// ask, which is why this reads a shape and not a word list. It exempts nothing else — an ask in the
-/// message's own words is still a refusal when the message refuses it, and `ricordami` inside `non mi
-/// ricordare …` is the reading round 3 armed (2026-12-26, TC-C044 review 3 finding 5).
+/// noget i kalenderen`), or a negation anywhere in a clause in front of a wanting/needing verb that
+/// governs the reminder noun (`non voglio un promemoria alle 09:00`, `non mi serve un promemoria alle
+/// 09:00`, `ok, non voglio un promemoria alle 09:00`) — the declination that puts the *no* on the entry
+/// itself, which the first two clauses missed (2026-12-26, TC-C044 review 4 finding 1), and which read
+/// only the message's first word until review 5's finding 2. The exemption is `non …
+/// dimenticare`/`don't forget`: negated forgetting is the ask, which is why this reads a shape and not a
+/// word list. It exempts nothing else — an ask in the message's own words is still a refusal when the
+/// message refuses it, and `ricordami` inside `non mi ricordare …` is the reading round 3 armed
+/// (2026-12-26, TC-C044 review 3 finding 5).
 fn refuses_the_ask(text: &str) -> bool {
     let text = text.trim();
     re!(
@@ -788,8 +790,12 @@ fn refuses_the_ask(text: &str) -> bool {
             "i"
         )
         .test(text)
+        // Review 5's finding 2: the refusal is not only the first word of a turn — "ok, non voglio un
+        // promemoria alle 09:00" refuses it in its second clause. Bounded to one clause the way the
+        // clause above already is: a full stop ends the veto's reach, so "l'ho eliminato, non voglio
+        // più notifiche. Promemoria alle 09:00 per la bolletta." still arms.
         || re!(
-            r"^(?:non|don'?t|do not|does not|never|ikke)(?![\p{L}\p{N}_])[^.!?\n]{0,15}?(?<![\p{L}\p{N}_])(?:voglio|vogliamo|serve|servono|need|want|har|have|behov)(?![\p{L}\p{N}_])[^.!?\n]{0,30}?(?<![\p{L}\p{N}_])(?:promemoria|reminder|påmindelse|påmindelser)(?![\p{L}\p{N}_])",
+            r"(?<![\p{L}\p{N}_])(?:non|no|don'?t|do not|does not|never|ikke)(?![\p{L}\p{N}_])(?![^.!?\n]{0,30}?(?<![\p{L}\p{N}_])(?:forget\w*|dimentic\w*)(?![\p{L}\p{N}_]))[^.!?\n]{0,20}?(?<![\p{L}\p{N}_])(?:vogli\w*|serve|servono|need|want|har|have|behov)(?![\p{L}\p{N}_])[^.!?\n]{0,30}?(?<![\p{L}\p{N}_])(?:promemoria|reminder|påmindelse|påmindelser)(?![\p{L}\p{N}_])",
             "i"
         )
         .test(text)
@@ -1315,6 +1321,39 @@ mod tests {
         // A time-first note reads the veto too: the short-circuit is a shape, not a licence.
         assert!(!looks_like_reminder_request(
             "alle 09:00 non aggiungere niente"
+        ));
+
+        // Review 5's finding 2: the refusal may sit in any clause of the turn, not only behind its first
+        // word. Each row below armed until the third reading was anchored to `^`.
+        for t in [
+            "no, don't want a reminder at 09:00",
+            "ok, non voglio un promemoria alle 09:00",
+            "basta, non voglio più promemoria alle 09:00",
+            "non ho voglia di un promemoria alle 09:00",
+        ] {
+            assert!(
+                refuses_the_ask(t),
+                "{t}: the veto reads a clause, not the message's first word"
+            );
+            assert!(!looks_like_reminder_request(t), "{t}");
+            assert_ne!(
+                crate::tier0::classify_tier0(
+                    t,
+                    "",
+                    &Settings {
+                        fast_chat: true,
+                        ..Settings::default()
+                    }
+                )
+                .map(|c| c.intent)
+                .as_deref(),
+                Some("schedule_reminder"),
+                "{t}: the veto must reach the route as well as the predicate"
+            );
+        }
+        // A full stop ends a refusal's reach, so the ask in the sentence after it is still an ask.
+        assert!(!refuses_the_ask(
+            "Non voglio più notifiche. Promemoria alle 09:00 per la bolletta."
         ));
         // Negated forgetting is the ask: `don't forget to call the dentist at 09:00` is a request, which is
         // why the veto is this shape and not a list of the word `non`.
