@@ -74,12 +74,11 @@ async fn stories(e: &Env, user: &str) -> Resp {
 async fn parked(e: &Env, user: &str) {
     let now = chrono::Utc::now().timestamp();
     let svc = &e.st.service;
-    svc.store
-        .update_profile(user, |d| {
-            d.fetched_at = now;
-            d.highlights_at = now;
-            d.gone = true;
-        });
+    svc.store.update_profile(user, |d| {
+        d.fetched_at = now;
+        d.highlights_at = now;
+        d.gone = true;
+    });
     for kind in [FeedKind::Stories, FeedKind::Posts, FeedKind::Reels] {
         svc.store.update_feed(kind, user, |f| f.fetched_at = now);
     }
@@ -134,7 +133,10 @@ async fn a_refusal_that_dates_itself_in_words_is_understood_too() {
             "challenge required: confirm the account in the Instagram app",
             "needs_account_check",
         ),
-        ("Instagram session expired, please sign in again", "session_expired"),
+        (
+            "Instagram session expired, please sign in again",
+            "session_expired",
+        ),
         ("upstream unavailable for now", "unknown"),
     ] {
         let e = env().await;
@@ -158,7 +160,9 @@ async fn a_refusal_that_dates_itself_in_words_is_understood_too() {
 async fn the_moment_it_began_may_be_a_date() {
     let e = env().await;
     let then = chrono::Utc::now().timestamp() - 1_800;
-    let stamp = chrono::DateTime::from_timestamp(then, 0).unwrap().to_rfc3339();
+    let stamp = chrono::DateTime::from_timestamp(then, 0)
+        .unwrap()
+        .to_rfc3339();
     refuse(
         &e.server,
         json!({"state": "session_expired", "since": stamp}),
@@ -222,7 +226,11 @@ async fn a_storm_of_pages_costs_one_health_ask_and_no_api_calls() {
         ..Default::default()
     })
     .await;
-    refuse(&e.server, json!({"state": "throttled", "since": 1_700_000_000})).await;
+    refuse(
+        &e.server,
+        json!({"state": "throttled", "since": 1_700_000_000}),
+    )
+    .await;
     health(&e.server, json!({"state": "throttled"})).await;
     for i in 0..12 {
         assert_eq!(
@@ -230,7 +238,11 @@ async fn a_storm_of_pages_costs_one_health_ask_and_no_api_calls() {
             StatusCode::BAD_GATEWAY
         );
     }
-    assert_eq!(asked(&e, "/health").await, 1, "one ask stands for the whole minute");
+    assert_eq!(
+        asked(&e, "/health").await,
+        1,
+        "one ask stands for the whole minute"
+    );
     assert_eq!(
         asked(&e, "/api/v1/users/").await,
         1,
@@ -270,7 +282,11 @@ async fn a_storm_while_it_waits_for_the_holder_costs_one_health_ask_and_no_api_c
                 "{state}"
             );
         }
-        assert_eq!(asked(&e, "/health").await, 1, "{state}: one ask for the minute");
+        assert_eq!(
+            asked(&e, "/health").await,
+            1,
+            "{state}: one ask for the minute"
+        );
         assert_eq!(
             asked(&e, "/api/v1/users/").await,
             1,
@@ -296,7 +312,11 @@ async fn the_next_health_ask_comes_with_the_next_interval() {
     tokio::time::sleep(Duration::from_millis(60)).await;
     stories(&e, "u2").await;
     assert_eq!(asked(&e, "/health").await, 2);
-    assert_eq!(asked(&e, "/api/v1/users/").await, 1, "it is still not ready");
+    assert_eq!(
+        asked(&e, "/api/v1/users/").await,
+        1,
+        "it is still not ready"
+    );
 }
 
 /// An older backend, which has no `/health` at all: a request is let through to try, but it spends
@@ -354,7 +374,10 @@ async fn requests_resume_when_health_says_the_backend_is_ready() {
     // A refusal from another account puts the backend in `no_session`.
     assert_eq!(stories(&e, "hold").await.status, StatusCode::BAD_GATEWAY);
     // A parked page reads the remembered state without spending the health slot.
-    assert_eq!(stories(&e, "natgeo").await.json["data"]["backend"]["state"], "no_session");
+    assert_eq!(
+        stories(&e, "natgeo").await.json["data"]["backend"]["state"],
+        "no_session"
+    );
     // The next request asks health once, hears `ok`, and goes.
     mount_json(&e.server, "/api/v1/users/ready/stories", page(vec![], None)).await;
     assert_eq!(stories(&e, "ready").await.status, StatusCode::OK);
@@ -368,15 +391,15 @@ async fn an_answer_sets_the_state_back_to_ok() {
     let e = env().await;
     // The refusal is what the first request meets; after that it is spent, and the answer mounted for
     // `back` is the only mock left for a stories path.
-    refuse_n(&e.server, json!({"state": "session_expired", "since": 1}), 1).await;
-    assert_eq!(stories(&e, "natgeo").await.status, StatusCode::BAD_GATEWAY);
-    assert_eq!(backend(&e).await["state"], "session_expired");
-    mount_json(
+    refuse_n(
         &e.server,
-        "/api/v1/users/back/stories",
-        page(vec![], None),
+        json!({"state": "session_expired", "since": 1}),
+        1,
     )
     .await;
+    assert_eq!(stories(&e, "natgeo").await.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(backend(&e).await["state"], "session_expired");
+    mount_json(&e.server, "/api/v1/users/back/stories", page(vec![], None)).await;
     assert_eq!(stories(&e, "back").await.status, StatusCode::OK);
     assert_eq!(backend(&e).await["state"], "ok");
     assert!(backend(&e).await["since"].as_i64().unwrap() > 1_700_000_000);
@@ -392,7 +415,11 @@ async fn the_state_route_is_for_the_owner_only() {
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{gw:?}");
         assert_eq!(r.json["error"], "unauthorized");
     }
-    assert_eq!(asked(&e, "/api/v1/").await, 0, "the mock backend was not touched");
+    assert_eq!(
+        asked(&e, "/api/v1/").await,
+        0,
+        "the mock backend was not touched"
+    );
     let b = backend(&e).await;
     assert_eq!(b["state"], "ok");
     assert!(b["since"].as_i64().unwrap() > 1_700_000_000);
@@ -421,7 +448,11 @@ async fn a_page_answer_carries_the_state_only_while_it_is_not_ok() {
     // Another account is refused in the name of its owner. An in-range stamp so the page carries it
     // verbatim (finding 8 would clamp an absurd one).
     let since = chrono::Utc::now().timestamp() - 300;
-    refuse(&e.server, json!({"state": "needs_account_check", "since": since})).await;
+    refuse(
+        &e.server,
+        json!({"state": "needs_account_check", "since": since}),
+    )
+    .await;
     assert_eq!(stories(&e, "hold").await.status, StatusCode::BAD_GATEWAY);
     let seen = stories(&e, "natgeo").await;
     assert_eq!(seen.status, StatusCode::OK);
@@ -461,18 +492,12 @@ async fn the_profile_answer_carries_it_too_and_the_field_goes_with_the_state() {
     assert_eq!(b.status, StatusCode::OK);
     assert_eq!(b.json["data"]["backend"]["state"], "session_expired");
     assert_eq!(
-        b.json["data"]["posts"]["backend"]["state"],
-        "session_expired",
+        b.json["data"]["posts"]["backend"]["state"], "session_expired",
         "the page inside the bundle says it too"
     );
 
     // It answers again: the state is well and the answers lose the field.
-    mount_json(
-        &e.server,
-        "/api/v1/users/back/stories",
-        page(vec![], None),
-    )
-    .await;
+    mount_json(&e.server, "/api/v1/users/back/stories", page(vec![], None)).await;
     assert_eq!(stories(&e, "back").await.status, StatusCode::OK);
     assert_eq!(backend(&e).await["state"], "ok");
     assert_eq!(
@@ -496,7 +521,12 @@ async fn the_owner_hears_once_after_ten_minutes_and_once_more_when_it_ends() {
     // It keeps refusing for the stretch — four requests: the one that finds the outage and the three
     // "nothing more is told" passes. Then it is spent, because the answer mounted for `back` at the end
     // has to be the one that holds, whatever order the fake server matches its mocks in.
-    refuse_n(&e.server, json!({"state": "needs_account_check", "since": ago}), 4).await;
+    refuse_n(
+        &e.server,
+        json!({"state": "needs_account_check", "since": ago}),
+        4,
+    )
+    .await;
     let svc = &e.st.service;
     // Nothing has been heard yet, so there is nothing to tell.
     svc.watch_tick().await;
@@ -513,7 +543,10 @@ async fn the_owner_hears_once_after_ten_minutes_and_once_more_when_it_ends() {
         "Instagram asks you to confirm the account in the Instagram app"
     );
     assert_eq!(body["route"], "/instagram");
-    assert_eq!(body["dedupKey"], format!("instagram:backend:needs_account_check:{ago}"));
+    assert_eq!(
+        body["dedupKey"],
+        format!("instagram:backend:needs_account_check:{ago}")
+    );
 
     // It keeps refusing: nothing more is queued, however many passes go by.
     for _ in 0..3 {
@@ -524,12 +557,7 @@ async fn the_owner_hears_once_after_ten_minutes_and_once_more_when_it_ends() {
     assert_eq!(svc.watch.notices().len(), 0, "and the queue is empty again");
 
     // When it answers again, one more: the stretch is over.
-    mount_json(
-        &e.server,
-        "/api/v1/users/back/stories",
-        page(vec![], None),
-    )
-    .await;
+    mount_json(&e.server, "/api/v1/users/back/stories", page(vec![], None)).await;
     assert_eq!(stories(&e, "back").await.status, StatusCode::OK);
     svc.watch_tick().await;
     let sent = notified(&e).await;
@@ -547,7 +575,11 @@ async fn a_refusal_that_passes_quickly_says_nothing_to_the_owner() {
     let e = env().await;
     mount_notify(&e).await;
     let now = chrono::Utc::now().timestamp();
-    refuse(&e.server, json!({"state": "session_expired", "since": now - 60})).await;
+    refuse(
+        &e.server,
+        json!({"state": "session_expired", "since": now - 60}),
+    )
+    .await;
     let svc = &e.st.service;
     stories(&e, "natgeo").await;
     svc.watch_tick().await;
@@ -585,26 +617,44 @@ async fn a_restart_during_an_outage_does_not_claim_a_recovery() {
     // is left unmounted so the send fails and the notice stays in the queue to be looked at.
     let t = chrono::Utc::now().timestamp();
     let ago = t - 700;
-    assert!(svc.watch.note_backend("needs_account_check", ago, t).is_some());
+    assert!(svc
+        .watch
+        .note_backend("needs_account_check", ago, t)
+        .is_some());
     let q = svc.watch.notices();
     assert_eq!(q.len(), 1);
-    assert_eq!(q[0].text, "Instagram asks you to confirm the account in the Instagram app");
+    assert_eq!(
+        q[0].text,
+        "Instagram asks you to confirm the account in the Instagram app"
+    );
 
     // The first warmer pass of the restarted process: its backend state is the untouched `ok`, with
     // nothing heard from the backend yet. It must not read that default as the recovery it owed.
     svc.watch_tick().await;
     let q = svc.watch.notices();
-    assert_eq!(q.len(), 1, "an unheard `ok` must not queue a false recovery (finding 4)");
+    assert_eq!(
+        q.len(),
+        1,
+        "an unheard `ok` must not queue a false recovery (finding 4)"
+    );
     assert!(
         q.iter().all(|n| n.text != "Instagram is refreshing again"),
         "no recovery notice before the backend has been heard"
     );
 
     // Once the backend is actually heard, and it still refuses, the same stretch is not told twice.
-    refuse(&e.server, json!({"state": "needs_account_check", "since": ago})).await;
+    refuse(
+        &e.server,
+        json!({"state": "needs_account_check", "since": ago}),
+    )
+    .await;
     assert_eq!(stories(&e, "natgeo").await.status, StatusCode::BAD_GATEWAY);
     svc.watch_tick().await;
-    assert_eq!(svc.watch.notices().len(), 1, "the stretch is not told twice across a restart");
+    assert_eq!(
+        svc.watch.notices().len(),
+        1,
+        "the stretch is not told twice across a restart"
+    );
 }
 
 /// A restart inside an outage the owner was already told about, then an answer that names no state —
@@ -652,14 +702,22 @@ async fn a_nameless_answer_after_a_restart_says_nothing_to_the_owner() {
     );
 
     // When the backend next names the very stretch the owner was told about, he is not told a second time.
-    refuse(&e.server, json!({"state": "needs_account_check", "since": ago})).await;
+    refuse(
+        &e.server,
+        json!({"state": "needs_account_check", "since": ago}),
+    )
+    .await;
     assert_eq!(stories(&e, "natgeo").await.status, StatusCode::BAD_GATEWAY);
     svc.watch_tick().await;
     assert!(
         svc.watch.notices().is_empty(),
         "the same stretch is not told twice across a restart"
     );
-    assert_eq!(notified(&e).await.len(), 0, "nothing new was pushed to the owner");
+    assert_eq!(
+        notified(&e).await.len(),
+        0,
+        "nothing new was pushed to the owner"
+    );
 }
 
 /// The other half of a restart in an outage: what the apps are *shown*. `GET /backend` answers the
@@ -677,7 +735,8 @@ async fn a_warmer_pass_asks_before_a_fresh_process_says_ok() {
     Mock::given(method("GET"))
         .and(path("/health"))
         .respond_with(
-            ResponseTemplate::new(503).set_body_json(json!({"state": "needs_account_check", "since": since})),
+            ResponseTemplate::new(503)
+                .set_body_json(json!({"state": "needs_account_check", "since": since})),
         )
         .mount(&e.server)
         .await;
@@ -688,8 +747,16 @@ async fn a_warmer_pass_asks_before_a_fresh_process_says_ok() {
         "the pass earned the answer it gives (N5)"
     );
     assert_eq!(b["since"], since, "and it kept the backend's own moment");
-    assert_eq!(asked(&e, "/api/v1/users/").await, 0, "it asked health, not the backend");
-    assert_eq!(asked(&e, "/health").await, 1, "and once is the whole interval's share");
+    assert_eq!(
+        asked(&e, "/api/v1/users/").await,
+        0,
+        "it asked health, not the backend"
+    );
+    assert_eq!(
+        asked(&e, "/health").await,
+        1,
+        "and once is the whole interval's share"
+    );
 }
 
 /// A whole warmer pass, once the backend has said its piece: it folds the same state in, has nothing
@@ -708,7 +775,8 @@ async fn a_quiet_warmer_pass_writes_no_watch_file() {
     Mock::given(method("GET"))
         .and(path("/api/v1/users/wait/stories"))
         .respond_with(
-            ResponseTemplate::new(503).set_body_json(json!({"state": "needs_account_check", "since": since})),
+            ResponseTemplate::new(503)
+                .set_body_json(json!({"state": "needs_account_check", "since": since})),
         )
         .mount(&e.server)
         .await;
@@ -738,7 +806,11 @@ async fn a_health_that_answers_non_2xx_but_names_the_state_is_honoured() {
         ..Default::default()
     })
     .await;
-    refuse(&e.server, json!({"state": "needs_account_check", "since": 1})).await;
+    refuse(
+        &e.server,
+        json!({"state": "needs_account_check", "since": 1}),
+    )
+    .await;
     // A degraded backend names its problem on `/health` with a 503, the shape the brief describes.
     Mock::given(method("GET"))
         .and(path("/health"))
@@ -754,7 +826,11 @@ async fn a_health_that_answers_non_2xx_but_names_the_state_is_honoured() {
         stories(&e, &format!("u{i}")).await;
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
-    assert_eq!(asked(&e, "/api/v1/users/").await, 1, "only the request that found the outage went");
+    assert_eq!(
+        asked(&e, "/api/v1/users/").await,
+        1,
+        "only the request that found the outage went"
+    );
     assert_eq!(backend(&e).await["state"], "needs_account_check");
 }
 
@@ -776,7 +852,11 @@ async fn the_backend_route_re_asks_health_so_a_recovery_is_learned_without_traff
     // the next `/backend` asks health and learns the recovery on its own.
     health(&e.server, json!({"state": "ok"})).await;
     tokio::time::sleep(Duration::from_millis(60)).await;
-    assert_eq!(backend(&e).await["state"], "ok", "GET /backend re-checks health (finding 6)");
+    assert_eq!(
+        backend(&e).await["state"],
+        "ok",
+        "GET /backend re-checks health (finding 6)"
+    );
 }
 
 /// The `GET /backend` poll that learned nothing leaves the minute it claimed to the owner's pages:
@@ -792,9 +872,10 @@ async fn the_minute_poll_leaves_the_health_probe_to_the_pages() {
     // An older backend: it refuses in words, and its `/health` names no state (there is no route).
     Mock::given(method("GET"))
         .and(path("/api/v1/users/wait/stories"))
-        .respond_with(ResponseTemplate::new(503).set_body_string(
-            "challenge required: confirm the account in the Instagram app",
-        ))
+        .respond_with(
+            ResponseTemplate::new(503)
+                .set_body_string("challenge required: confirm the account in the Instagram app"),
+        )
         .mount(&e.server)
         .await;
     assert_eq!(stories(&e, "wait").await.status, StatusCode::BAD_GATEWAY);
@@ -845,10 +926,16 @@ async fn a_429_during_a_not_ok_stretch_is_still_a_rate_limit() {
         .await;
     tokio::time::sleep(Duration::from_millis(40)).await;
     let r = stories(&e, "b").await;
-    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "the 429 is not swallowed into a 502");
+    assert_eq!(
+        r.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the 429 is not swallowed into a 502"
+    );
     assert_eq!(r.json["error"], "rate_limited");
     assert_eq!(
-        r.headers.get("retry-after").map(|v| v.to_str().unwrap().to_string()),
+        r.headers
+            .get("retry-after")
+            .map(|v| v.to_str().unwrap().to_string()),
         Some("120".into()),
         "the block the backend asked for is passed on"
     );
@@ -870,7 +957,8 @@ async fn a_429_inside_the_retry_cap_while_it_waits_is_one_request() {
     Mock::given(method("GET"))
         .and(path("/api/v1/users/wait/stories"))
         .respond_with(
-            ResponseTemplate::new(503).set_body_json(json!({"state": "needs_account_check", "since": 1})),
+            ResponseTemplate::new(503)
+                .set_body_json(json!({"state": "needs_account_check", "since": 1})),
         )
         .mount(&e.server)
         .await;
@@ -891,7 +979,10 @@ async fn a_429_inside_the_retry_cap_while_it_waits_is_one_request() {
     let r = stories(&e, "late").await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(r.json["error"], "rate_limited");
-    assert_eq!(r.json["retryAfter"], 1, "the contract of a 429 stands (finding 7)");
+    assert_eq!(
+        r.json["retryAfter"], 1,
+        "the contract of a 429 stands (finding 7)"
+    );
     assert_eq!(
         asked(&e, "/api/v1/users/late/stories").await,
         1,
@@ -912,7 +1003,11 @@ async fn an_absurd_since_is_clamped_into_the_window() {
     let now = chrono::Utc::now().timestamp();
     // A clock ahead of ours: the stamp would postpone the notice for ever and print a future date.
     let e = env().await;
-    refuse(&e.server, json!({"state": "session_expired", "since": now + 999_999})).await;
+    refuse(
+        &e.server,
+        json!({"state": "session_expired", "since": now + 999_999}),
+    )
+    .await;
     stories(&e, "natgeo").await;
     let b = backend(&e).await;
     assert!(
@@ -926,7 +1021,10 @@ async fn an_absurd_since_is_clamped_into_the_window() {
     stories(&e2, "natgeo").await;
     let b2 = backend(&e2).await;
     let since = b2["since"].as_i64().unwrap();
-    assert!(since > 1_700_000_000, "0 is clamped up off the epoch floor: {b2}");
+    assert!(
+        since > 1_700_000_000,
+        "0 is clamped up off the epoch floor: {b2}"
+    );
     assert!(since <= chrono::Utc::now().timestamp());
 }
 
@@ -946,14 +1044,17 @@ async fn a_refusal_that_names_ok_does_not_clear_a_waiting_state() {
     Mock::given(method("GET"))
         .and(path("/api/v1/users/a/stories"))
         .respond_with(
-            ResponseTemplate::new(503).set_body_json(json!({"state": "needs_account_check", "since": 1})),
+            ResponseTemplate::new(503)
+                .set_body_json(json!({"state": "needs_account_check", "since": 1})),
         )
         .mount(&e.server)
         .await;
     let now = chrono::Utc::now().timestamp();
     Mock::given(method("GET"))
         .and(path("/api/v1/users/b/stories"))
-        .respond_with(ResponseTemplate::new(503).set_body_json(json!({"state": "ok", "since": now})))
+        .respond_with(
+            ResponseTemplate::new(503).set_body_json(json!({"state": "ok", "since": now})),
+        )
         .mount(&e.server)
         .await;
     assert_eq!(stories(&e, "a").await.status, StatusCode::BAD_GATEWAY);
@@ -988,9 +1089,10 @@ async fn polling_the_backend_route_does_not_outpace_the_health_interval() {
     // hands it back. Each answer is named by its own path, not by the order the mocks were mounted.
     Mock::given(method("GET"))
         .and(path("/api/v1/users/wait/stories"))
-        .respond_with(ResponseTemplate::new(503).set_body_string(
-            "challenge required: confirm the account in the Instagram app",
-        ))
+        .respond_with(
+            ResponseTemplate::new(503)
+                .set_body_string("challenge required: confirm the account in the Instagram app"),
+        )
         .mount(&e.server)
         .await;
     Mock::given(method("GET"))
@@ -1000,7 +1102,11 @@ async fn polling_the_backend_route_does_not_outpace_the_health_interval() {
         .await;
     assert_eq!(stories(&e, "wait").await.status, StatusCode::BAD_GATEWAY);
     assert_eq!(backend(&e).await["state"], "needs_account_check");
-    assert_eq!(asked(&e, "/health").await, 1, "the first poll asked once and handed the minute back");
+    assert_eq!(
+        asked(&e, "/health").await,
+        1,
+        "the first poll asked once and handed the minute back"
+    );
 
     // Two more polls in a row, with no page between them: the first took the handed-back minute and
     // kept it (it asked and learned nothing), so a third finds no minute left and asks nothing. The
@@ -1020,7 +1126,11 @@ async fn polling_the_backend_route_does_not_outpace_the_health_interval() {
         asked(&e, "/health").await <= 2,
         "however fast a client polls the state route, `GET /health` stays capped at twice an interval"
     );
-    assert_eq!(asked(&e, "/api/v1/users/").await, 1, "no page reached the backend beyond the first");
+    assert_eq!(
+        asked(&e, "/api/v1/users/").await,
+        1,
+        "no page reached the backend beyond the first"
+    );
 }
 
 /// The fresh-process health probe (N5) runs while nothing has been heard from the backend. Any answer
@@ -1043,8 +1153,16 @@ async fn the_fresh_process_probe_stops_at_the_first_answer_that_names_no_state()
         .mount(&e.server)
         .await;
     svc.watch_tick().await;
-    assert_eq!(asked(&e, "/health").await, 1, "a process that has heard nothing probes once");
-    assert_eq!(backend(&e).await["state"], "ok", "a health that names nothing sets no state");
+    assert_eq!(
+        asked(&e, "/health").await,
+        1,
+        "a process that has heard nothing probes once"
+    );
+    assert_eq!(
+        backend(&e).await["state"],
+        "ok",
+        "a health that names nothing sets no state"
+    );
 
     // The backend answers a page with a plain 404: no state named, nothing stored — but it is contact.
     // (A page that answered 200 would already have marked the backend heard through `set_state`, so it
@@ -1055,7 +1173,11 @@ async fn the_fresh_process_probe_stops_at_the_first_answer_that_names_no_state()
         .mount(&e.server)
         .await;
     stories(&e, "seen").await;
-    assert_eq!(asked(&e, "/api/v1/users/seen/stories").await, 1, "the page reached the backend");
+    assert_eq!(
+        asked(&e, "/api/v1/users/seen/stories").await,
+        1,
+        "the page reached the backend"
+    );
 
     // Several passes over the intervals that follow: the probe has stopped, so no further health
     // question, even though no state was ever named.
@@ -1068,5 +1190,9 @@ async fn the_fresh_process_probe_stops_at_the_first_answer_that_names_no_state()
         1,
         "the first answer was contact: the probe stops even when no state was named (finding 2)"
     );
-    assert_eq!(asked(&e, "/api/v1/users/").await, 1, "no page reached the backend beyond that one");
+    assert_eq!(
+        asked(&e, "/api/v1/users/").await,
+        1,
+        "no page reached the backend beyond that one"
+    );
 }
