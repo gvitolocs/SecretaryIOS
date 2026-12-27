@@ -1180,13 +1180,22 @@ mod tests {
     #[test]
     fn the_owner_hears_of_a_refusal_only_once_it_has_stood_ten_minutes() {
         let mut ep = BackendEpisode::default();
-        assert_eq!(note_backend_state(&mut ep, "needs_account_check", 1_000, 1_000), None);
-        assert_eq!(note_backend_state(&mut ep, "needs_account_check", 1_000, 1_599), None);
+        assert_eq!(
+            note_backend_state(&mut ep, "needs_account_check", 1_000, 1_000),
+            None
+        );
+        assert_eq!(
+            note_backend_state(&mut ep, "needs_account_check", 1_000, 1_599),
+            None
+        );
         assert_eq!(
             note_backend_state(&mut ep, "needs_account_check", 1_000, 1_600),
             Some(BackendAlert::NeedsOwner)
         );
-        assert_eq!(ep.told, true, "the minute it turns ten is the minute he is told");
+        assert_eq!(
+            ep.told, true,
+            "the minute it turns ten is the minute he is told"
+        );
     }
 
     #[test]
@@ -1194,16 +1203,35 @@ mod tests {
         let mut ep = BackendEpisode::default();
         note_backend_state(&mut ep, "session_expired", 1_000, 1_700).unwrap();
         // The same stretch, however often it is folded and however the backend stamps it.
-        assert_eq!(note_backend_state(&mut ep, "session_expired", 1_000, 5_000), None);
-        assert_eq!(note_backend_state(&mut ep, "session_expired", 4_000, 9_000), None);
+        assert_eq!(
+            note_backend_state(&mut ep, "session_expired", 1_000, 5_000),
+            None
+        );
+        assert_eq!(
+            note_backend_state(&mut ep, "session_expired", 4_000, 9_000),
+            None
+        );
         // A different name for the same problem is the same stretch: no second notice.
-        assert_eq!(note_backend_state(&mut ep, "needs_account_check", 6_000, 9_000), None);
+        assert_eq!(
+            note_backend_state(&mut ep, "needs_account_check", 6_000, 9_000),
+            None
+        );
         // Back to well: the one recovery notice.
-        assert_eq!(note_backend_state(&mut ep, "ok", 9_500, 9_500), Some(BackendAlert::Recovered));
-        assert_eq!(note_backend_state(&mut ep, "ok", 9_600, 9_600), None, "and no repeat");
+        assert_eq!(
+            note_backend_state(&mut ep, "ok", 9_500, 9_500),
+            Some(BackendAlert::Recovered)
+        );
+        assert_eq!(
+            note_backend_state(&mut ep, "ok", 9_600, 9_600),
+            None,
+            "and no repeat"
+        );
         // A new stretch tells again, once.
         note_backend_state(&mut ep, "session_expired", 10_000, 11_000).unwrap();
-        assert_eq!(note_backend_state(&mut ep, "session_expired", 10_000, 12_000), None);
+        assert_eq!(
+            note_backend_state(&mut ep, "session_expired", 10_000, 12_000),
+            None
+        );
     }
 
     #[test]
@@ -1212,8 +1240,14 @@ mod tests {
         // A backend that stamps every refusal with a newer clock must not restart the ten minutes,
         // nor postpone the notice for ever.
         note_backend_state(&mut ep, "needs_account_check", 1_000, 1_100);
-        assert_eq!(note_backend_state(&mut ep, "session_expired", 1_200, 1_300), None);
-        assert_eq!(ep.since, 1_000, "the stretch keeps the minute it began, not the newest stamp");
+        assert_eq!(
+            note_backend_state(&mut ep, "session_expired", 1_200, 1_300),
+            None
+        );
+        assert_eq!(
+            ep.since, 1_000,
+            "the stretch keeps the minute it began, not the newest stamp"
+        );
         assert_eq!(
             note_backend_state(&mut ep, "session_expired", 1_400, 1_700),
             Some(BackendAlert::NeedsOwner),
@@ -1225,14 +1259,25 @@ mod tests {
     fn a_state_that_is_not_the_owner_s_business_says_nothing() {
         let mut ep = BackendEpisode::default();
         for state in ["throttled", "no_session", "unknown"] {
-            assert_eq!(note_backend_state(&mut ep, state, 1_000, 99_000), None, "{state}");
-            assert_eq!(ep, BackendEpisode::default(), "{state} leaves nothing pending");
+            assert_eq!(
+                note_backend_state(&mut ep, state, 1_000, 99_000),
+                None,
+                "{state}"
+            );
+            assert_eq!(
+                ep,
+                BackendEpisode::default(),
+                "{state} leaves nothing pending"
+            );
         }
         // It does not end a stretch that is waiting on him, and it owes no recovery notice.
         note_backend_state(&mut ep, "needs_account_check", 1_000, 1_700).unwrap();
         assert_eq!(note_backend_state(&mut ep, "throttled", 2_000, 2_000), None);
         assert_eq!(ep.state, "needs_account_check");
-        assert_eq!(note_backend_state(&mut ep, "ok", 3_000, 3_000), Some(BackendAlert::Recovered));
+        assert_eq!(
+            note_backend_state(&mut ep, "ok", 3_000, 3_000),
+            Some(BackendAlert::Recovered)
+        );
     }
 
     #[test]
@@ -1245,7 +1290,10 @@ mod tests {
             BackendAlert::NeedsOwner.text("session_expired"),
             "The Instagram sign-in expired"
         );
-        assert_eq!(BackendAlert::Recovered.text("ok"), "Instagram is refreshing again");
+        assert_eq!(
+            BackendAlert::Recovered.text("ok"),
+            "Instagram is refreshing again"
+        );
     }
 
     #[test]
@@ -1253,20 +1301,32 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("watch.json");
         let store = WatchStore::open(Some(p.clone())).unwrap();
-        assert!(store.note_backend("needs_account_check", 1_000, 1_000).is_none());
+        assert!(store
+            .note_backend("needs_account_check", 1_000, 1_000)
+            .is_none());
         assert_eq!(store.notices().len(), 0, "ten minutes have not passed");
-        store.note_backend("needs_account_check", 1_000, 1_700).unwrap();
+        store
+            .note_backend("needs_account_check", 1_000, 1_700)
+            .unwrap();
         let told = store.notices();
         assert_eq!(told.len(), 1);
-        assert_eq!(told[0].text, "Instagram asks you to confirm the account in the Instagram app");
+        assert_eq!(
+            told[0].text,
+            "Instagram asks you to confirm the account in the Instagram app"
+        );
         assert_eq!(told[0].route, "/instagram");
         assert_eq!(told[0].key, "instagram:backend:needs_account_check:1000");
-        assert_eq!(store.note_backend("needs_account_check", 1_000, 4_000), None);
+        assert_eq!(
+            store.note_backend("needs_account_check", 1_000, 4_000),
+            None
+        );
         assert_eq!(store.notices().len(), 1, "one per stretch");
         // A restart does not tell him twice about the same stretch.
         let again = WatchStore::open(Some(p.clone())).unwrap();
         assert_eq!(again.notices().len(), 1, "the queue survives");
-        assert!(again.note_backend("needs_account_check", 1_000, 9_000).is_none());
+        assert!(again
+            .note_backend("needs_account_check", 1_000, 9_000)
+            .is_none());
         assert_eq!(again.notices().len(), 1);
         // And the recovery tells once, then is quiet.
         again.note_backend("ok", 9_500, 9_500).unwrap();
@@ -1290,7 +1350,9 @@ mod tests {
         let ino = std::fs::metadata(&p).unwrap().ino();
         // The same state folded again with ten minutes still to run: the episode does not move and
         // no notice is owed, so nothing is written.
-        assert!(store.note_backend("needs_account_check", 1_000, 1_100).is_none());
+        assert!(store
+            .note_backend("needs_account_check", 1_000, 1_100)
+            .is_none());
         assert_eq!(
             std::fs::metadata(&p).unwrap().ino(),
             ino,

@@ -1087,13 +1087,13 @@ async fn the_archive_lists_saved_items_and_serves_them_from_the_gallery() {
     // this machine still has it (see `a_saved_item_already_on_disk…`), and what is left for the
     // Gallery to answer is this file.
     let media_dir = e.st.service.cache.root().join("media");
-    let s2 = e.st
-        .service
-        .archive
-        .find("itm_2")
-        .unwrap()
-        .cache_key
-        .unwrap();
+    let s2 =
+        e.st.service
+            .archive
+            .find("itm_2")
+            .unwrap()
+            .cache_key
+            .unwrap();
     std::fs::remove_file(media_dir.join(format!("{s2}.jpg"))).unwrap();
     let r = send(&e.app, "GET", &url, None, None, &[]).await;
     assert_eq!(r.status, StatusCode::OK);
@@ -1250,7 +1250,8 @@ async fn a_saved_item_on_another_machine_is_fetched_over_http_and_cached() {
     let key = cache_key("archive:itm_remote");
     assert!(e.st.service.cache.has_media(&key));
     assert!(e.st.service.cache.is_pinned(&key));
-    assert!(e.st
+    assert!(e
+        .st
         .service
         .cache
         .root()
@@ -1333,9 +1334,24 @@ async fn mount_ready<'a>(e: &Env, users: impl IntoIterator<Item = &'a str>) {
         .mount(&e.server)
         .await;
     for u in users {
-        mount_json(&e.server, &format!("/api/v1/users/{u}/bundle"), bundle_of(u)).await;
-        mount_json(&e.server, &format!("/api/v1/users/{u}/stories"), page(vec![], None)).await;
-        mount_json(&e.server, &format!("/api/v1/users/{u}/highlights"), json!([])).await;
+        mount_json(
+            &e.server,
+            &format!("/api/v1/users/{u}/bundle"),
+            bundle_of(u),
+        )
+        .await;
+        mount_json(
+            &e.server,
+            &format!("/api/v1/users/{u}/stories"),
+            page(vec![], None),
+        )
+        .await;
+        mount_json(
+            &e.server,
+            &format!("/api/v1/users/{u}/highlights"),
+            json!([]),
+        )
+        .await;
     }
 }
 
@@ -1364,7 +1380,10 @@ async fn ten_overdue(e: &Env, stale: i64) -> Vec<String> {
 fn assert_caught_up(names: &[String], checked: &[(String, Duration)], gap: Duration) {
     let order: Vec<&str> = checked.iter().map(|(u, _)| u.as_str()).collect();
     let want: Vec<&str> = names.iter().map(String::as_str).collect();
-    assert_eq!(order, want, "the one opened most recently, then the longest overdue");
+    assert_eq!(
+        order, want,
+        "the one opened most recently, then the longest overdue"
+    );
     assert_eq!(checked.len(), names.len(), "every account was caught up");
     // The gate is armed at the end of a catch-up check and no later pass may pick before it opens, so two
     // recorded passes are a gap apart — give or take the work a pass does before it asks the gate (the
@@ -1392,7 +1411,9 @@ fn assert_caught_up(names: &[String], checked: &[(String, Duration)], gap: Durat
     // finish inside one gap, and the old "a failed check waits a whole interval" never finished at all.
     // The deterministic "all ten in ten gaps" claim is the pure-logic test in `watch.rs`.
     assert!(
-        checked.last().is_some_and(|(_, at)| *at <= gap * 11 + Duration::from_secs(6)),
+        checked
+            .last()
+            .is_some_and(|(_, at)| *at <= gap * 11 + Duration::from_secs(6)),
         "the backlog took far more than ten gaps: {:?}",
         checked.last().map(|(_, at)| *at)
     );
@@ -1430,8 +1451,15 @@ async fn while_the_backend_is_not_ready_the_warmer_checks_nothing_and_moves_noth
     );
     for (u, (last, due)) in names.iter().zip(&before) {
         let a = svc.watch.get(u).unwrap();
-        assert_eq!(a.last_check, Some(*last), "{u} still shows when it was last checked");
-        assert_eq!(a.next_due, *due, "{u} is still overdue: nothing was pushed a day away");
+        assert_eq!(
+            a.last_check,
+            Some(*last),
+            "{u} still shows when it was last checked"
+        );
+        assert_eq!(
+            a.next_due, *due,
+            "{u} is still overdue: nothing was pushed a day away"
+        );
         assert_eq!(a.status, None, "{u} has nothing to report about itself");
     }
     assert_eq!(
@@ -1489,7 +1517,10 @@ async fn the_backlog_of_an_outage_is_caught_up_one_per_gap_in_the_right_order() 
         let a = svc.watch.get(u).unwrap();
         assert!(a.last_check.unwrap() > now - stale, "{u} is checked afresh");
         assert!(a.next_due > *due, "{u} was overdue all through the outage");
-        assert!(a.next_due > now + 86_000, "{u} is a full interval ahead now");
+        assert!(
+            a.next_due > now + 86_000,
+            "{u} is a full interval ahead now"
+        );
         assert_eq!(a.status, None, "{u} answers well: nothing is owed about it");
     }
 }
@@ -1522,16 +1553,19 @@ async fn a_restart_that_finds_the_whole_list_overdue_catches_up_without_a_burst(
     // turns every account checked more than an interval ago into one that is due.
     let svc = std::sync::Arc::new(
         Service::new(
-            secretary_instagram::upstream::Upstream::new(secretary_instagram::upstream::UpstreamConfig {
-                base: e.server.uri(),
-                // Same rule as the harness: nothing this service fetches leaves the box.
-                media_base_override: Some(format!("{}/cdn", e.server.uri())),
-                api_interval: o.api_interval,
-                health_interval: o.health_interval,
-                ..Default::default()
-            })
+            secretary_instagram::upstream::Upstream::new(
+                secretary_instagram::upstream::UpstreamConfig {
+                    base: e.server.uri(),
+                    // Same rule as the harness: nothing this service fetches leaves the box.
+                    media_base_override: Some(format!("{}/cdn", e.server.uri())),
+                    api_interval: o.api_interval,
+                    health_interval: o.health_interval,
+                    ..Default::default()
+                },
+            )
             .unwrap(),
-            secretary_instagram::cache::DiskCache::new(e.dir.path().join("cache3"), 1 << 20).unwrap(),
+            secretary_instagram::cache::DiskCache::new(e.dir.path().join("cache3"), 1 << 20)
+                .unwrap(),
             secretary_instagram::recent::Recent::open(e.dir.path().join("recent3.json")),
             secretary_instagram::media::Signer::new(KEY.to_vec()),
             {
@@ -1564,7 +1598,11 @@ async fn a_restart_that_finds_the_whole_list_overdue_catches_up_without_a_burst(
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
-    assert_eq!(checked.len(), names.len(), "the restart never caught up the backlog");
+    assert_eq!(
+        checked.len(),
+        names.len(),
+        "the restart never caught up the backlog"
+    );
     assert_caught_up(&names, &checked, GAP);
 }
 
@@ -1588,12 +1626,20 @@ async fn one_account_overdue_on_its_own_is_checked_at_once_and_arms_no_gap() {
         TickOutcome::Checked("natgeo".into()),
         "it was overdue: this pass is the one that catches it up"
     );
-    assert_eq!(svc.watch_tick().await, TickOutcome::Idle, "and it is the only one there is");
+    assert_eq!(
+        svc.watch_tick().await,
+        TickOutcome::Idle,
+        "and it is the only one there is"
+    );
 
     // Overdue again at once: no gap is waited, because nothing was catching up.
     let before = svc.watch.get("natgeo").unwrap().last_check.unwrap();
-    svc.watch.update("natgeo", |a| a.next_due = chrono::Utc::now().timestamp());
-    assert_eq!(svc.watch_tick().await, TickOutcome::Checked("natgeo".into()));
+    svc.watch
+        .update("natgeo", |a| a.next_due = chrono::Utc::now().timestamp());
+    assert_eq!(
+        svc.watch_tick().await,
+        TickOutcome::Checked("natgeo".into())
+    );
     assert!(svc.watch.get("natgeo").unwrap().last_check.unwrap() >= before);
 }
 
@@ -1649,7 +1695,8 @@ async fn a_new_account_is_checked_at_once_while_a_backlog_drains() {
     // A new account is watched; its promised first-check wait has now passed, so it is due — and never
     // checked, which is what puts it ahead of the armed gap.
     assert_eq!(watch(&e, "new", json!({})).await.status, StatusCode::OK);
-    svc.watch.update("new", |a| a.next_due = chrono::Utc::now().timestamp());
+    svc.watch
+        .update("new", |a| a.next_due = chrono::Utc::now().timestamp());
     assert!(svc.watch.get("new").unwrap().last_check.is_none());
     assert_eq!(
         svc.watch_tick().await,
@@ -1787,7 +1834,10 @@ async fn the_state_route_counts_the_accounts_waiting_to_be_caught_up() {
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
     assert_eq!(caught, 3);
-    assert_eq!(get(&e.app, "/v1/instagram/backend").await.json["data"]["catch_up"], 7);
+    assert_eq!(
+        get(&e.app, "/v1/instagram/backend").await.json["data"]["catch_up"],
+        7
+    );
 }
 
 /// A check that failed because the backend answered a server error is not written off with a whole
@@ -1812,9 +1862,16 @@ async fn a_check_the_backend_answered_with_a_server_error_is_retried_short() {
         a.next_due = now - 86_400;
     });
 
-    assert_eq!(svc.watch_tick().await, TickOutcome::Checked("natgeo".into()));
+    assert_eq!(
+        svc.watch_tick().await,
+        TickOutcome::Checked("natgeo".into())
+    );
     let a = svc.watch.get("natgeo").unwrap();
-    assert_eq!(a.last_check, Some(last_good), "a check the backend could not make is not a check");
+    assert_eq!(
+        a.last_check,
+        Some(last_good),
+        "a check the backend could not make is not a check"
+    );
     assert_eq!(a.status.as_deref(), Some("backend_unavailable"));
     let wait = a.next_due - chrono::Utc::now().timestamp();
     assert!(
@@ -1859,8 +1916,18 @@ async fn a_wordless_refusal_does_not_stop_the_warmer_for_good() {
         .up_to_n_times(1)
         .mount(&e.server)
         .await;
-    mount_json(&e.server, "/api/v1/users/natgeo/bundle", bundle_of("natgeo")).await;
-    mount_json(&e.server, "/api/v1/users/natgeo/stories", page(vec![], None)).await;
+    mount_json(
+        &e.server,
+        "/api/v1/users/natgeo/bundle",
+        bundle_of("natgeo"),
+    )
+    .await;
+    mount_json(
+        &e.server,
+        "/api/v1/users/natgeo/stories",
+        page(vec![], None),
+    )
+    .await;
     mount_json(&e.server, "/api/v1/users/natgeo/highlights", json!([])).await;
     let svc = &e.st.service;
     assert_eq!(watch(&e, "natgeo", json!({})).await.status, StatusCode::OK);
@@ -1872,16 +1939,29 @@ async fn a_wordless_refusal_does_not_stop_the_warmer_for_good() {
 
     // The warmer's first pass reaches the backend and is answered the bare `503`: the remembered state
     // is now `unknown`, which reading the state alone would treat as "check nothing" for ever.
-    assert_eq!(svc.watch_tick().await, TickOutcome::Checked("natgeo".into()));
-    assert_eq!(svc.up.backend_status().0, BackendState::Unknown, "a wordless 503 sets unknown");
-    assert_eq!(requests_to(&e, "/api/v1/users/natgeo/bundle").await.len(), 1);
+    assert_eq!(
+        svc.watch_tick().await,
+        TickOutcome::Checked("natgeo".into())
+    );
+    assert_eq!(
+        svc.up.backend_status().0,
+        BackendState::Unknown,
+        "a wordless 503 sets unknown"
+    );
+    assert_eq!(
+        requests_to(&e, "/api/v1/users/natgeo/bundle").await.len(),
+        1
+    );
 
     // Overdue again; past the health interval the warmer asks what the request path asks, and this time
     // the one attempt reaches the backend, which answers `200` and clears the state.
-    svc.watch.update("natgeo", |a| a.next_due = chrono::Utc::now().timestamp());
+    svc.watch
+        .update("natgeo", |a| a.next_due = chrono::Utc::now().timestamp());
     tokio::time::sleep(Duration::from_millis(160)).await;
     let started = Instant::now();
-    while svc.up.backend_status().0 != BackendState::Ok && started.elapsed() < Duration::from_secs(6) {
+    while svc.up.backend_status().0 != BackendState::Ok
+        && started.elapsed() < Duration::from_secs(6)
+    {
         svc.watch_tick().await;
         tokio::time::sleep(Duration::from_millis(40)).await;
     }

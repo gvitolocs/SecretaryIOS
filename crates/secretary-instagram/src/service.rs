@@ -762,7 +762,10 @@ impl Service {
             Value::Object(o) => o,
             other => return other,
         };
-        o.insert("backend".into(), json!({"state": state.as_str(), "since": since}));
+        o.insert(
+            "backend".into(),
+            json!({"state": state.as_str(), "since": since}),
+        );
         Value::Object(o)
     }
 
@@ -965,7 +968,9 @@ impl Service {
             if f.fetched_at == 0
                 || (f.next_cursor.is_none()
                     && f.items.len() <= bundle.posts.items.len()
-                    && bundle.posts.next_cursor
+                    && bundle
+                        .posts
+                        .next_cursor
                         .as_deref()
                         .is_some_and(|c| !c.is_empty()))
             {
@@ -2509,7 +2514,12 @@ impl Service {
         let local_key = saved
             .cache_key
             .as_deref()
-            .filter(|k| !k.is_empty() && k.len() <= 64 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+            .filter(|k| {
+                !k.is_empty()
+                    && k.len() <= 64
+                    && k.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            })
             .map(str::to_string)
             .unwrap_or_else(|| cache_key(&format!("archive:{media_id}")));
         if let Some(f) = self.cached_media(&local_key) {
@@ -2523,7 +2533,10 @@ impl Service {
             let guard = flight.owner.lock().await;
             let r = match self.cached_media(&local_key) {
                 Some(f) => Ok(f),
-                None => self.fetch_gallery_file(media_id, &saved, &local_key, up_key).await,
+                None => {
+                    self.fetch_gallery_file(media_id, &saved, &local_key, up_key)
+                        .await
+                }
             };
             drop(guard);
             drop(slot);
@@ -2605,7 +2618,9 @@ impl Service {
         self.cache.pin(key);
         let tmp = self.cache.tmp_media(key);
         let mut part = crate::cache::PartGuard::new(tmp.clone());
-        let mut f = tokio::fs::File::create(&tmp).await.map_err(gallery_failed)?;
+        let mut f = tokio::fs::File::create(&tmp)
+            .await
+            .map_err(gallery_failed)?;
         const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
         let mut written: u64 = 0;
         while let Some(chunk) = resp.chunk().await.map_err(gallery_failed)? {
@@ -2621,7 +2636,10 @@ impl Service {
         if written == 0 {
             return Err(SignedError::Service(ServiceError::Upstream));
         }
-        let path = self.cache.commit_media(&tmp, key, ext).map_err(gallery_failed)?;
+        let path = self
+            .cache
+            .commit_media(&tmp, key, ext)
+            .map_err(gallery_failed)?;
         part.disarm();
         let len = std::fs::metadata(&path).map_err(gallery_failed)?.len();
         let ctype = ctype_for_ext(ext).unwrap_or("application/octet-stream");
@@ -2731,7 +2749,8 @@ impl Service {
             // Keep a short retry of its own, say why, and leave the last successful check untouched
             // (`check_account` only moves it on an observation) (TC-C052, fix 5, point 1).
             Err(e) if backend_caused(e) => {
-                self.watch.update(&user, |a| a.status = Some("backend_unavailable".into()));
+                self.watch
+                    .update(&user, |a| a.status = Some("backend_unavailable".into()));
                 self.cfg.watch.backend_retry.as_secs() as i64 + jitter(15) as i64
             }
             // A reason about the account itself (not found, private, a body that would not parse)

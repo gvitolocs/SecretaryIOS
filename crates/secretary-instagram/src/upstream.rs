@@ -144,7 +144,10 @@ impl BackendState {
 
     /// The two states the owner can do something about, from here (TC-C052).
     pub fn needs_owner(self) -> bool {
-        matches!(self, BackendState::NeedsAccountCheck | BackendState::SessionExpired)
+        matches!(
+            self,
+            BackendState::NeedsAccountCheck | BackendState::SessionExpired
+        )
     }
 
     /// What a refusal says about the backend: its `state` field, or for a backend that sends none,
@@ -152,7 +155,11 @@ impl BackendState {
     fn from_body(body: &str) -> (BackendState, Option<i64>) {
         let said: Option<serde_json::Value> = serde_json::from_str(body).ok();
         if let Some(v) = &said {
-            if let Some(s) = v.get("state").and_then(|s| s.as_str()).and_then(Self::parse) {
+            if let Some(s) = v
+                .get("state")
+                .and_then(|s| s.as_str())
+                .and_then(Self::parse)
+            {
                 return (s, since_of(v));
             }
         }
@@ -359,7 +366,10 @@ impl Upstream {
     /// `reached` only, never `seen`: an answer this service cannot place is contact, but it names no state
     /// and so is not the recovery the owner's notices watch for. Reads no state and logs nothing.
     fn mark_heard(&self) {
-        self.status.lock().unwrap_or_else(|e| e.into_inner()).reached = true;
+        self.status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reached = true;
     }
 
     /// Move the backend to `state` and mark that the backend was heard. The `since` it gives is
@@ -376,7 +386,12 @@ impl Upstream {
             let reached = g.reached;
             g.seen = true;
             if changed {
-                *g = BackendStatus { state, since, seen: true, reached };
+                *g = BackendStatus {
+                    state,
+                    since,
+                    seen: true,
+                    reached,
+                };
             }
             changed
         };
