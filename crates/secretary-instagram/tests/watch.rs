@@ -2378,6 +2378,23 @@ fn waited_after(svc: &Service, user: &str) -> i64 {
     a.next_due - a.last_failure.expect("a failed check left its moment")
 }
 
+/// Wait for the second the last failure was stamped in to pass. Both dates TC-C057 compares are whole
+/// seconds, and the rule is *since*: a backend answered well in a later second than the failure. These
+/// tests ask twice in a row a real deployment would ask five minutes apart, so without this the excuse
+/// would land in the failure's own second and be inside it, and the name would be blamed on the backend.
+async fn after_the_failure(svc: &Service, user: &str) {
+    let Some(at) = svc.watch.get(user).and_then(|a| a.last_failure) else {
+        return; // nothing has failed yet: there is no second to be later than
+    };
+    for _ in 0..300 {
+        if chrono::Utc::now().timestamp() > at {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the clock never passed the failure at {at}");
+}
+
 /// The backend answers the watch list and refuses one name with a `500`. That refusal is about the
 /// name, so the name's own waits double — five minutes, ten, twenty, forty — until a whole interval,
 /// while the accounts it answers keep the schedule they had (TC-C057, points 1, 2 and 4).
@@ -2407,9 +2424,10 @@ async fn a_name_the_backend_refuses_while_it_answers_the_rest_doubles_its_own_wa
     let last_good = svc.watch.get("u9").unwrap().last_check;
     let mut waits = vec![waited_after(svc, "u9")];
 
-    // Eleven failures of the one name in all. A healthy account is checked before each: the backend
-    // answering *somebody* since the last failure is what makes this one about the account (point 1).
+    // Eleven failures of the one name in all. A healthy account is read before each, in a later second
+    // than the last failure: that is what makes this one about the account rather than the backend's.
     for _ in 1..11 {
+        after_the_failure(svc, "u9").await;
         check_now(svc, "u0").await;
         check_now(svc, "u9").await;
         waits.push(waited_after(svc, "u9"));
@@ -2592,6 +2610,7 @@ async fn a_restart_in_the_middle_of_the_doubling_keeps_the_count() {
     });
 
     for want in [300, 600, 1_200] {
+        after_the_failure(&svc, "u9").await;
         check_now(&svc, "u0").await;
         check_now(&svc, "u9").await;
         assert_eq!(
@@ -2641,6 +2660,9 @@ async fn a_restart_in_the_middle_of_the_doubling_keeps_the_count() {
     );
     assert!(a.last_failure.is_some(), "and when it last failed");
 
+    // The new process has to be *told* the backend is well — its mark starts empty, and the count it
+    // read from the file is not evidence — and in a later second than the failure it is excusing.
+    after_the_failure(&svc2, "u9").await;
     check_now(&svc2, "u0").await;
     check_now(&svc2, "u9").await;
     assert_eq!(
