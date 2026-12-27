@@ -190,15 +190,6 @@ impl lucina_llm::ChatModel for NothingHere {
     }
 }
 
-/// Whether the owner's setting put the paid provider in front of this server: the only thing that makes the
-/// wire word `deepseek` mean what it says (`crates/lucina-notebooks/src/api.rs`, TC-C038 finding 1).
-pub(crate) fn paid_provider_named(st: &AppState) -> bool {
-    matches!(
-        st.cfg.model_provider,
-        crate::config::ModelProvider::DeepSeek
-    )
-}
-
 fn build(st: &AppState) -> anyhow::Result<Option<Notebooks>> {
     if env("LUCINA_NOTEBOOKS").as_deref() == Some("off") {
         return Ok(None);
@@ -228,11 +219,7 @@ fn build(st: &AppState) -> anyhow::Result<Option<Notebooks>> {
                 .unwrap_or_else(|| "http://127.0.0.1:8897/v1/embeddings".into()),
             "embeddinggemma-2",
         ))),
-        llm: Arc::new(Clients {
-            primary,
-            qwen,
-            paid_named: paid_provider_named(st),
-        }),
+        llm: Arc::new(Clients { primary, qwen }),
         keep: Arc::new(HttpKeep::new(keep_url, keep_token)),
         tts: Arc::new(Kokoro::new(
             env("LUCINA_NOTEBOOKS_TTS_URL").unwrap_or_else(|| "http://127.0.0.1:18880".into()),
@@ -754,6 +741,18 @@ mod route_tests {
             .unwrap()
     }
 
+    /// [`server`], reporting `name` for itself: the name an endpoint says about itself is what a reply is
+    /// labelled with, so a test can read which route answered (TC-C038, round 6, finding 5).
+    async fn named_server(words: &str, name: &str) -> crate::fake::Fake {
+        let script: crate::fake::Script = serde_json::from_value(json!({
+            "default": { "content": words, "model": name }
+        }))
+        .unwrap();
+        crate::fake::spawn("127.0.0.1:0".parse().unwrap(), script, None)
+            .await
+            .unwrap()
+    }
+
     /// The free `qodercli`, noting in `log` every time it was run. A notebook that reached it reached a
     /// service whose retention the repo marks UNKNOWN, which is the thing finding 1 refuses.
     fn watched_cli(dir: &Path, log: &Path) -> PathBuf {
@@ -896,6 +895,22 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
         (src, s, reply)
     }
 
+    /// A chat of its own and one message sent with the model word a client carries — the request the apps
+    /// already installed on a phone send, whose default is the word `deepseek`.
+    async fn ask_with_word(nb: &Notebooks, word: &str) -> (StatusCode, Value) {
+        let (_, v) = call(nb, "POST", "/", Some(json!({ "name": "papers" }))).await;
+        let id = v["id"].as_str().unwrap().to_owned();
+        let (_, chat) = call(nb, "POST", &format!("/{id}/chats"), Some(json!({}))).await;
+        let c = chat["id"].as_str().unwrap().to_owned();
+        call(
+            nb,
+            "POST",
+            &format!("/chats/{c}/messages"),
+            Some(json!({ "text": "what is in here?", "model": word })),
+        )
+        .await
+    }
+
     /// Nothing set: the local gateway answers the ingest of a text source and the ask, and the routes off this
     /// machine — the chain her turns run on, Mistral, the paid host — are not reached at all (TC-C038, finding 1).
     /// A source that has to be *read* is the same property and its own test,
@@ -922,7 +937,6 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
             Clients {
                 primary: primary_client(&st, None, gateway.clone()),
                 qwen: gateway,
-                paid_named: paid_provider_named(&st),
             },
         );
 
@@ -987,7 +1001,6 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
             Clients {
                 primary: primary_client(&st, None, gateway.clone()),
                 qwen: gateway,
-                paid_named: paid_provider_named(&st),
             },
         );
 
@@ -1038,25 +1051,44 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
         );
     }
 
-    /// The setting that names a route off the machine is the owner's, and a word in a request body is not:
-    /// `deepseek` is refused unless `LUCINA_MODEL_PROVIDER` put the paid provider here, and it is never
-    /// accepted as a selector that silently means something else (TC-C038, finding 1).
+    /// The setting that names a route off the machine is the owner's, and a word in a request body is not a
+    /// selector of anything. The word `deepseek` is what the apps already installed on a phone send as their
+    /// default, and round 4 made the server refuse it — which left those apps unable to ask. It means the
+    /// default here, the notebook's own route answers it, and the reply is labelled with the route that
+    /// answered (TC-C038, round 6, finding 1).
     #[tokio::test]
-    async fn a_request_cannot_name_the_paid_route_the_owner_did_not_choose() {
+    async fn the_paid_word_of_an_installed_app_is_answered_on_the_notebook_s_own_route() {
         use lucina_notebooks::llm::Model;
-        // The words, as the crate's router reads them.
+        // The words, as the crate's router reads them: the apps' default word is the default, and a word that
+        // names no route of this server is still refused.
         assert_eq!(
-            Model::parse(Some("deepseek"), false),
-            None,
-            "the paid word was accepted where it is not a route"
+            Model::parse(Some("deepseek")),
+            Some(Model::Deepseek),
+            "the word the shipped apps send as their default was refused"
         );
-        assert_eq!(Model::parse(Some("deepseek"), true), Some(Model::Deepseek));
-        for word in [None, Some(""), Some("default"), Some("qwen"), Some("local")] {
+        assert_eq!(
+            Model::parse(Some("deepseek")),
+            Model::parse(None),
+            "the apps' default word no longer means the default"
+        );
+        for word in [
+            None,
+            Some(""),
+            Some("default"),
+            Some("deepseek"),
+            Some("qwen"),
+            Some("local"),
+        ] {
             assert!(
-                Model::parse(word, false).is_some(),
-                "{word:?} is a word the notebooks route took before and this check does not refuse"
+                Model::parse(word).is_some(),
+                "{word:?} is a word an app sends and this server has a route for"
             );
         }
+        assert_eq!(
+            Model::parse(Some("gpt")),
+            None,
+            "a word for no route of this server was taken"
+        );
         // Which words the owner's own setting takes for a route off the machine.
         assert!(!keeps_documents_local(Some("turn")));
         assert!(!keeps_documents_local(Some("DEEPSEEK ")));
@@ -1071,14 +1103,17 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
             "a misspelling is not permission to send a notebook out"
         );
 
-        // And through the route: a message naming the paid model on a server that does not answer with it.
+        // And through the route: the request an app on a phone sends, to a server whose provider setting is the
+        // default. The two stand-ins name themselves differently, so the label on the answer says which of
+        // them answered it (finding 5).
         let dir = tempfile::tempdir().unwrap();
-        let local = server("the local gateway answered").await;
+        let local = named_server("the local gateway answered", "qwen3.8:27b-128k").await;
         let mistral = server("mistral answered").await;
-        let paid = server("the paid host answered").await;
+        let paid = named_server("the paid host answered", "deepseek-chat").await;
+        let log = dir.path().join("qoder-was-run");
         let st = state(
             dir.path(),
-            &watched_cli(dir.path(), &dir.path().join("qoder-was-run")),
+            &watched_cli(dir.path(), &log),
             &mistral.base_url,
             &paid.base_url,
         );
@@ -1091,40 +1126,88 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
             Clients {
                 primary: primary_client(&st, None, gateway.clone()),
                 qwen: gateway,
-                paid_named: paid_provider_named(&st),
             },
         );
-        let (_, v) = call(&nb, "POST", "/", Some(json!({ "name": "papers" }))).await;
-        let id = v["id"].as_str().unwrap().to_owned();
-        let (_, chat) = call(&nb, "POST", &format!("/{id}/chats"), Some(json!({}))).await;
-        let c = chat["id"].as_str().unwrap().to_owned();
-        let (s, v) = call(
-            &nb,
-            "POST",
-            &format!("/chats/{c}/messages"),
-            Some(json!({ "text": "hello", "model": "deepseek" })),
-        )
-        .await;
+        let (s, v) = ask_with_word(&nb, "deepseek").await;
         assert_eq!(
             s,
-            StatusCode::BAD_REQUEST,
-            "the paid word was not refused: {v}"
+            StatusCode::OK,
+            "the default word of an installed app was refused: {v}"
+        );
+        assert!(
+            v["reply"]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("the local gateway answered"),
+            "the apps' word did not answer on the notebook's own route: {v}"
+        );
+        assert_eq!(
+            v["reply"]["model"], "qwen3.8:27b-128k",
+            "an answer of this machine is badged with another route's name: {v}"
+        );
+        assert!(!local.requests().is_empty(), "the gateway was never asked");
+        assert!(mistral.requests().is_empty(), "a notebook reached Mistral");
+        assert!(
+            paid.requests().is_empty(),
+            "the apps' default word reached the paid host"
+        );
+        assert!(
+            !log.exists(),
+            "the apps' default word ran the free CLI, which is a route off this machine"
+        );
+    }
+
+    /// The same request with the local gateway down: the plain sentence about the local model, and no route off
+    /// this machine hears the question (TC-C038, round 6, finding 1).
+    #[tokio::test]
+    async fn the_apps_word_with_the_gateway_down_says_so_and_reaches_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let mistral = server("mistral answered").await;
+        let paid = named_server("the paid host answered", "deepseek-chat").await;
+        let log = dir.path().join("qoder-was-run");
+        let st = state(
+            dir.path(),
+            &watched_cli(dir.path(), &log),
+            &mistral.base_url,
+            &paid.base_url,
+        );
+        let url = format!("http://{dead}/v1");
+        let gateway = local_client_on(
+            &|k| (k == "LUCINA_NOTEBOOKS_QWEN_URL").then(|| url.clone()),
+            None,
+        );
+        let nb = pipeline(
+            &st,
+            Clients {
+                primary: primary_client(&st, None, gateway.clone()),
+                qwen: gateway,
+            },
+        );
+        let (s, v) = ask_with_word(&nb, "deepseek").await;
+        assert_ne!(
+            s,
+            StatusCode::OK,
+            "an app asked with no gateway to answer it: {v}"
         );
         assert!(
             v["error"]["message"]
                 .as_str()
                 .unwrap_or_default()
-                .contains("paid"),
-            "the refusal does not say what it refuses: {v}"
+                .contains("the local model is not available"),
+            "the failure does not say the plain sentence: {v}"
         );
-        // A refused message reaches no model at all: not the gateway, and not a route by another name.
+        assert!(mistral.requests().is_empty(), "a notebook reached Mistral");
         assert!(
-            local.requests().is_empty(),
-            "a refused request still handed its text to a model"
+            paid.requests().is_empty(),
+            "a notebook reached the paid host for want of a gateway"
         );
         assert!(
-            mistral.requests().is_empty() && paid.requests().is_empty(),
-            "a refusal reached a cloud route"
+            !log.exists(),
+            "a notebook ran the free CLI for want of a gateway"
         );
     }
 
@@ -1197,7 +1280,6 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
             Clients {
                 primary: primary_client(&st, None, gateway.clone()),
                 qwen: gateway,
-                paid_named: paid_provider_named(&st),
             },
         );
         let (_, v) = call(&nb, "POST", "/", Some(json!({ "name": "papers" }))).await;
@@ -1370,7 +1452,6 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
             Clients {
                 primary: primary_client(&st, None, gateway.clone()),
                 qwen: gateway,
-                paid_named: paid_provider_named(&st),
             },
         );
         let sid = upload_scan(&nb, dir.path()).await;
@@ -1450,7 +1531,6 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
             Clients {
                 primary: primary_client(&st, None, gateway.clone()),
                 qwen: gateway,
-                paid_named: paid_provider_named(&st),
             },
         );
         let sid = upload_scan(&nb, dir.path()).await;

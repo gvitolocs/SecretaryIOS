@@ -1638,16 +1638,15 @@ mod tests {
         );
 
         // The pipeline itself, not only the client under it: a notebook ask that names no model is
-        // `Model::parse(None, paid)`, which used to mean the paid DeepSeek (finding 1). Asked through the
+        // `Model::parse(None)`, which used to mean the paid DeepSeek (finding 1). Asked through the
         // real `Clients` with the gateway under it, it answers from there and the paid host hears nothing.
         let gateway = local_fake().await;
         let nb = lucina_notebooks::llm::Clients {
             primary: crate::notebooks::primary_client(&st, None, Some(local_client(&gateway))),
             qwen: None,
-            paid_named: crate::notebooks::paid_provider_named(&st),
         };
         let ask = lucina_notebooks::llm::Ask {
-            model: lucina_notebooks::llm::Model::parse(None, false).unwrap(),
+            model: lucina_notebooks::llm::Model::parse(None).unwrap(),
             turns: vec![lucina_notebooks::llm::Turn::user("what is in here?")],
             ..Default::default()
         };
@@ -1741,14 +1740,32 @@ mod tests {
             "a notebook found another route by itself: {e}"
         );
 
-        // The wire word, refused on a server that does not answer with the paid provider.
+        // The word the apps on a phone send as their default. It means the default, and the default is this
+        // machine: the notebook's own route answers it, and the paid host hears nothing of it (TC-C038,
+        // round 6, finding 1).
         assert_eq!(
-            lucina_notebooks::llm::Model::parse(
-                Some("deepseek"),
-                crate::notebooks::paid_provider_named(&st)
-            ),
+            lucina_notebooks::llm::Model::parse(Some("deepseek")),
+            lucina_notebooks::llm::Model::parse(None),
+            "the apps' default word stopped meaning the default"
+        );
+        let nb = lucina_notebooks::llm::Clients {
+            primary: crate::notebooks::primary_client(&st, None, Some(local_client(&local))),
+            qwen: None,
+        };
+        let (text, _) = lucina_notebooks::llm::Llm::complete(
+            &nb,
+            lucina_notebooks::llm::Ask {
+                model: lucina_notebooks::llm::Model::parse(Some("deepseek")).unwrap(),
+                turns: vec![lucina_notebooks::llm::Turn::user("what is in here?")],
+                ..Default::default()
+            },
             None,
-            "the paid word was accepted as a selector the owner never chose"
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            text, "the local gateway answered",
+            "the apps' default word did not answer on this machine"
         );
         assert!(
             paid.requests().is_empty(),

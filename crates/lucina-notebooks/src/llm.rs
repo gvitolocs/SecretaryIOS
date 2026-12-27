@@ -12,7 +12,7 @@ use lucina_llm::{ChatModel, ChatRequest, Message as LlmMessage};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Model {
-    /// The deployment's primary model: the free chain today, the paid DeepSeek when the owner named it.
+    /// The notebook's own route: this machine's gateway, unless `LUCINA_NOTEBOOKS_MODEL` named a route off it.
     /// The wire word stays `deepseek`, which is what the clients already send.
     #[default]
     Deepseek,
@@ -20,16 +20,16 @@ pub enum Model {
 }
 
 impl Model {
-    /// The words a request may name, and which of them this server is allowed to mean.
+    /// The words a request may name.
     ///
-    /// `paid` is the owner's `LUCINA_MODEL_PROVIDER` putting DeepSeek in front of this Lucina. Without it the
-    /// word `deepseek` is refused instead of answered by something else: a notebook's documents go where the
-    /// owner's setting says, and a wire word that quietly means the free chain — or, since TC-C038's finding 1,
-    /// the local gateway — is a route he never chose.
-    pub fn parse(s: Option<&str>, paid: bool) -> Option<Self> {
+    /// `deepseek` is what the apps already installed on a phone send as their default, and the answer to it is
+    /// the notebook's own route: the word never selects the paid provider, and never a cloud route — that is
+    /// the owner's `LUCINA_MODEL_PROVIDER` and `LUCINA_NOTEBOOKS_MODEL` alone, and this crate holds no client
+    /// for the paid provider unless his setting built one (`crates/lucina-server/src/notebooks.rs`, TC-C038
+    /// round 6, finding 1). A word that names no route of this server is refused.
+    pub fn parse(s: Option<&str>) -> Option<Self> {
         match s.map(str::trim).unwrap_or("") {
-            "" | "default" => Some(Self::Deepseek),
-            "deepseek" if paid => Some(Self::Deepseek),
+            "" | "default" | "deepseek" => Some(Self::Deepseek),
             "qwen" | "local" => Some(Self::Qwen),
             _ => None,
         }
@@ -85,13 +85,10 @@ pub type Delta = Box<dyn FnMut(&str) + Send + 'static>;
 
 #[async_trait]
 pub trait Llm: Send + Sync {
-    /// Whether a request may name the paid model, which is the owner's setting and not the request's
-    /// (`Model::parse`, TC-C038 finding 1). A deployment that answers with something else refuses the word.
-    fn paid_named(&self) -> bool {
-        false
-    }
-
     /// The answer text and the model's name. `on_delta` (when given) gets the text as it streams.
+    ///
+    /// The name is the one the answering route reports for itself, never the word the request carried: an
+    /// answer this machine gave is never badged with a paid provider's name (TC-C038, round 6, finding 5).
     async fn complete(&self, ask: Ask, on_delta: Option<Delta>)
         -> anyhow::Result<(String, String)>;
 }
@@ -100,12 +97,9 @@ pub trait Llm: Send + Sync {
 pub struct Clients {
     /// Where a notebook's documents go: the local gateway unless `LUCINA_NOTEBOOKS_MODEL` named a route off
     /// this machine (`crates/lucina-server/src/notebooks.rs`, TC-C038 finding 1). `Model::Deepseek` selects
-    /// this slot, which is why the slot's wire word needs the check below.
+    /// this slot, which is the route the shipped apps' default word means.
     pub primary: Arc<dyn ChatModel>,
     pub qwen: Option<Arc<dyn ChatModel>>,
-    /// Whether `LUCINA_MODEL_PROVIDER` named the paid provider: the only thing that makes the request word
-    /// `deepseek` mean what it says (finding 1).
-    pub paid_named: bool,
 }
 
 /// Reasoning models may answer `<think>…</think>` first; that never reaches a user.
@@ -122,10 +116,6 @@ pub fn strip_think(s: &str) -> String {
 
 #[async_trait]
 impl Llm for Clients {
-    fn paid_named(&self) -> bool {
-        self.paid_named
-    }
-
     async fn complete(
         &self,
         ask: Ask,
@@ -160,6 +150,8 @@ impl Llm for Clients {
             Some(mut f) => client.complete_streaming(req, &mut |d| f(d)).await?,
             None => client.complete(req).await?,
         };
+        // The name the answering route gives itself, which is what a reply is labelled with: the word the
+        // request carried says nothing about who answered it (finding 5).
         Ok((strip_think(resp.message.text()), resp.model))
     }
 }
@@ -192,7 +184,13 @@ pub mod fake {
             ask: Ask,
             on_delta: Option<Delta>,
         ) -> anyhow::Result<(String, String)> {
-            let model = format!("{:?}", ask.model).to_lowercase();
+            // The slot that answers, named as the slot: the word `deepseek` reaching this one is the
+            // notebook's own route, and a reply never carries a route that did not answer it (finding 5).
+            let model = match ask.model {
+                Model::Deepseek => "primary",
+                Model::Qwen => "qwen",
+            }
+            .to_owned();
             self.asked.lock().unwrap().push(ask);
             let r = self.replies.lock().unwrap().pop().unwrap_or_default();
             if let Some(mut f) = on_delta {
@@ -213,11 +211,14 @@ mod tests {
     fn think_blocks_are_dropped() {
         assert_eq!(strip_think("<think>hmm</think>\nAnswer"), "Answer");
         assert_eq!(strip_think("No think"), "No think");
-        assert_eq!(Model::parse(Some("qwen"), false), Some(Model::Qwen));
-        assert_eq!(Model::parse(None, false), Some(Model::Deepseek));
-        assert_eq!(Model::parse(Some("gpt"), false), None);
-        // The paid word is a route the owner chose, never one a request picks (TC-C038, finding 1).
-        assert_eq!(Model::parse(Some("deepseek"), false), None);
-        assert_eq!(Model::parse(Some("deepseek"), true), Some(Model::Deepseek));
+        assert_eq!(Model::parse(Some("qwen")), Some(Model::Qwen));
+        assert_eq!(Model::parse(None), Some(Model::Deepseek));
+        assert_eq!(Model::parse(Some("gpt")), None);
+        // The word the apps on a phone send as their default is taken as the default, on every server and not
+        // only on one whose provider setting names the paid provider: it is a word for the notebook's own
+        // route, never a selector of a paid client (TC-C038, round 6, finding 1).
+        assert_eq!(Model::parse(Some("deepseek")), Some(Model::Deepseek));
+        assert_eq!(Model::parse(Some(" deepseek ")), Some(Model::Deepseek));
+        assert_eq!(Model::parse(Some("deepseek")), Model::parse(None));
     }
 }

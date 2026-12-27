@@ -153,10 +153,13 @@ with the matching HTTP status.
   leg of the chain is chosen because it costs no credits; it carries no retention promise
   (`docs/design/message-delete.md` lists it as UNKNOWN), which is why reaching it is a word the owner has to say
   and never something a notebook works out on its own.
-- The wire word `deepseek` names the paid provider. A client may use it only when the owner's own setting is that
-  provider (`LUCINA_MODEL_PROVIDER=deepseek`); otherwise a request carrying it is refused with a clear error, and
-  it is never accepted as a selector that silently means something else. `qwen` (or `local`) asks the local
-  gateway and fails with the sentence above when there is none.
+- The wire words a chat may carry are `qwen` (or `local`) for this machine's gateway and empty for the notebook's
+  own route, which is the row the picker shows first. The word `deepseek` is what the apps already installed on a
+  phone send as their default, and it means that default here: the notebook's own route answers it, and no word in
+  a request body selects the paid provider or any other route off this machine — that is
+  `LUCINA_MODEL_PROVIDER` and `LUCINA_NOTEBOOKS_MODEL` alone. A word that names no route of this server is refused.
+  A reply is labelled with the name the answering route reports for itself, never with the word the request
+  carried (TC-C038, round 6). `qwen` fails with the sentence above when no gateway is configured.
 - Chat, transformations and podcast scripts on a notebook the owner sent off the machine: the model his turns run
   on, under `LUCINA_MODEL_PROVIDER`. The paid DeepSeek answers a notebook only when he names it as the provider;
   nothing here reaches for his key on its own.

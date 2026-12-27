@@ -19,7 +19,9 @@
 //! model). A request with `"stream": true` is answered as SSE `chat.completion.chunk` events, the
 //! content cut into words (`chunkDelayMs` between them), so the streaming client can be tested.
 //! A rule with `status` answers with that HTTP status and this `body` instead of a completion, so a
-//! provider that refuses the call (402, 401/403, 429, 5xx) can be tested.
+//! provider that refuses the call (402, 401/403, 429, 5xx) can be tested. A rule with `model` says that in the
+//! answer's `model` field, which is the name a reply is labelled with; without it the field reads
+//! `fake-deepseek`.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -61,6 +63,10 @@ pub struct Rule {
     /// The body of a refused request. Never shown to the owner by the chat turn (LA-C060).
     #[serde(default)]
     pub body: Option<String>,
+    /// Say this in the answer's `model` field instead of `fake-deepseek`: what an endpoint reports about
+    /// itself, which is what a reply is labelled with (`lucina-notebooks`, TC-C038 round 6).
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -155,11 +161,13 @@ fn completion(rule: Option<&Rule>, n: usize) -> Value {
         message["tool_calls"] = Value::Array(c);
         message["content"] = Value::Null;
     }
-    json!({
-        "id": format!("fake-{n}"), "object": "chat.completion", "model": "fake-deepseek",
+    let json = json!({
+        "id": format!("fake-{n}"), "object": "chat.completion",
+        "model": rule.and_then(|r| r.model.clone()).unwrap_or_else(|| "fake-deepseek".into()),
         "choices": [{"index": 0, "finish_reason": finish, "message": message}],
         "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-    })
+    });
+    json
 }
 
 /// The completion as SSE chunks: the content word by word, the tool calls in one chunk, then the usage.
