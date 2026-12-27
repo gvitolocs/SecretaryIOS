@@ -228,9 +228,11 @@ pub struct Ran {
 /// Bounded at its own call sites, not here: the plan this turn is asked with, through
 /// `asked_in_time(t.turn_left(), …)` in `chat::json_turn_planner` (`chat.rs`, the `plan_response` and
 /// `route_classified` calls), and the three sub-turns that answer from their own files —
-/// `expansions_turn`, `ops_turn`, `au_turn` — whose dispatch `chat::json_turn` wraps the same way
-/// (review 5, finding 4). Those two files hold every model call the planner path makes after the
-/// turn's start, and every one of them is under the turn's clock.
+/// `expansions_turn`, `ops_turn`, `au_turn` — which `chat::json_turn` awaits bare, each one putting the
+/// bound on its own reply calls in its own file, so the answers it gives without a model still reach the
+/// owner (review 5, finding 4; moved off the dispatch by review 6, finding 2). Those four files —
+/// `chat.rs` and the three arms — hold every model call the planner path makes after the turn's start,
+/// and every one of them is under the turn's clock.
 ///
 /// What is asked before the plan has no bound of the turn's, and it is these five and nothing else,
 /// each with the number it does have (review 4, finding 3, closed as its list rather than a count):
