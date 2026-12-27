@@ -3180,7 +3180,7 @@ mod picture_tests {
         let p = read_picture(
             &st,
             &picture(dir.path()),
-            Path::new("/home/nez/photos/x.png"),
+            Path::new("/home/owner/photos/x.png"),
             "",
             "x.png",
             "",
@@ -3203,7 +3203,7 @@ mod picture_tests {
         let p = read_picture(
             &st,
             &picture(dir.path()),
-            Path::new("/home/nez/photos/x.png"),
+            Path::new("/home/owner/photos/x.png"),
             "",
             "x.png",
             "",
@@ -3222,7 +3222,7 @@ mod picture_tests {
         let p = read_picture(
             &st,
             &picture(dir.path()),
-            Path::new("/home/nez/photos/x.png"),
+            Path::new("/home/owner/photos/x.png"),
             "",
             "x.png",
             "",
@@ -3248,7 +3248,7 @@ mod picture_tests {
         let p = read_picture(
             &st,
             &picture(dir.path()),
-            Path::new("/home/nez/photos/a.png"),
+            Path::new("/home/owner/photos/a.png"),
             "",
             "a.png",
             "",
@@ -3262,7 +3262,7 @@ mod picture_tests {
         assert_eq!(
             choose_reader(
                 &st,
-                Path::new("/home/nez/photos/b.png"),
+                Path::new("/home/owner/photos/b.png"),
                 "",
                 "b.png",
                 "",
@@ -3276,7 +3276,7 @@ mod picture_tests {
         let p = read_picture(
             &st,
             &picture(dir.path()),
-            Path::new("/home/nez/photos/b.png"),
+            Path::new("/home/owner/photos/b.png"),
             "",
             "b.png",
             "",
@@ -3490,20 +3490,20 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         let st = AppState::build(cfg, Some(std::sync::Arc::new(ScriptedModel::new()))).unwrap();
         assert!(in_a_secret_tree(&st, &dir.path().join("not-shared/x.png")));
         assert!(in_a_secret_tree(&st, &dir.path().join("scan-me/x.png")));
-        assert!(in_a_secret_tree(&st, Path::new("/home/nez/.ssh/id.png")));
+        assert!(in_a_secret_tree(&st, Path::new("/home/owner/.ssh/id.png")));
         assert!(in_a_secret_tree(
             &st,
-            Path::new("/home/nez/Documents/secrets/x.png")
+            Path::new("/home/owner/Documents/secrets/x.png")
         ));
         assert!(in_a_secret_tree(
             &st,
-            Path::new("/home/nez/photos/id_ed25519.png")
+            Path::new("/home/owner/photos/id_ed25519.png")
         ));
         assert!(in_a_secret_tree(&st, Path::new("/etc/ssl/x.png")));
         assert!(!in_a_secret_tree(&st, &dir.path().join("photos/x.png")));
         assert!(!in_a_secret_tree(
             &st,
-            Path::new("/home/nez/Downloads/receipt.png")
+            Path::new("/home/owner/Downloads/receipt.png")
         ));
     }
 
@@ -3530,7 +3530,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         let st = app_with_qoder(&dir, &cli, &local.uri(), true, 20);
         let jpg = picture(dir.path());
         // A photo of his own kitchen, opened from the media library: nothing marks it private.
-        let library = Path::new("/home/nez/mnt/mybook/lucina-media/2026/IMG_0411.jpg");
+        let library = Path::new("/srv/library/2026/IMG_0411.jpg");
         let handed = choose_reader(&st, library, "", "IMG_0411.jpg", "", true, true);
         assert_eq!(handed.reader, Reader::Qoder);
         assert_eq!(handed.reason, "nothing marks it private");
@@ -3618,7 +3618,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             true,
             20,
         );
-        let source = Path::new("/home/nez/photos/x.png");
+        let source = Path::new("/home/owner/photos/x.png");
         let kept_home = [
             ("card.png", "Visa 4111 1111 1111 1111 exp 12/28"),
             ("bank.png", "DK5000400440116243 Nordea"),
@@ -3671,7 +3671,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             true,
             20,
         );
-        let source = Path::new("/home/nez/photos/x.png");
+        let source = Path::new("/home/owner/photos/x.png");
         let long_numbers = [
             // A news or shop page that prints its own update time as Unix seconds.
             ("page.png", "Kurs 1 USD = 0,87 EUR. Oppdatert 1766025600"),
@@ -3771,7 +3771,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             true,
             20,
         );
-        let source = Path::new("/home/nez/photos/x.png");
+        let source = Path::new("/home/owner/photos/x.png");
         let kept_now = [
             // A photo caption: the year and the price, seven digits in all.
             "Sommerhus 2024 — 350 kr",
@@ -3826,7 +3826,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             true,
             20,
         );
-        let source = Path::new("/home/nez/photos/x.png");
+        let source = Path::new("/home/owner/photos/x.png");
         let pictures = [
             // A picture with no text at all.
             ("IMG_0411.jpg", ""),
@@ -3868,7 +3868,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             true,
             20,
         );
-        let source = Path::new("/home/nez/photos/x.png");
+        let source = Path::new("/home/owner/photos/x.png");
         // The line itself, with no digit or space in the text to help or spoil it.
         assert!(
             !carries_more_than_a_caption(&"a".repeat(59)),
@@ -4028,7 +4028,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             );
             let choice = choose_reader(
                 &st,
-                Path::new("/home/nez/photos/x.png"),
+                Path::new("/home/owner/photos/x.png"),
                 "",
                 "kort.png",
                 text,
@@ -4045,7 +4045,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             );
             let choice = choose_reader(
                 &st,
-                Path::new("/home/nez/photos/x.png"),
+                Path::new("/home/owner/photos/x.png"),
                 "what did I spend",
                 "betaling.png",
                 text,
@@ -4180,7 +4180,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             privacy(
                 &st,
-                Path::new("/home/nez/photos/x.png"),
+                Path::new("/home/owner/photos/x.png"),
                 "",
                 "foto.png",
                 PRIVACY_FAULT,
@@ -4190,7 +4190,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         .is_err());
         let choice = choose_reader(
             &st,
-            Path::new("/home/nez/photos/x.png"),
+            Path::new("/home/owner/photos/x.png"),
             "",
             "foto.png",
             PRIVACY_FAULT,
@@ -4210,7 +4210,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         // is in and nothing after it.
         let noted = choose_reader(
             &st,
-            Path::new("/home/nez/photos/x.png"),
+            Path::new("/home/owner/photos/x.png"),
             PRIVACY_FAULT,
             "foto.png",
             "TOTAL 12.50",
@@ -4220,7 +4220,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         assert_eq!(noted.reader, Reader::Local);
         let after = choose_reader(
             &st,
-            Path::new("/home/nez/photos/x.png"),
+            Path::new("/home/owner/photos/x.png"),
             "",
             "total.png",
             "TOTAL 12.50",
@@ -4262,7 +4262,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             assert!(carries_more_than_a_caption(text), "{text} is a long number");
             let choice = choose_reader(
                 &st,
-                Path::new("/home/nez/photos/x.png"),
+                Path::new("/home/owner/photos/x.png"),
                 "",
                 "wallet.png",
                 text,
@@ -4312,7 +4312,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             );
             let choice = choose_reader(
                 &st,
-                Path::new("/home/nez/photos/x.png"),
+                Path::new("/home/owner/photos/x.png"),
                 "",
                 "wallet.png",
                 text,
@@ -4350,7 +4350,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             assert!(carries_more_than_a_caption(text), "{text} is counted");
             let choice = choose_reader(
                 &st,
-                Path::new("/home/nez/photos/x.png"),
+                Path::new("/home/owner/photos/x.png"),
                 "",
                 "wallet.png",
                 text,
@@ -4403,7 +4403,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         ] {
             let choice = choose_reader(
                 &st,
-                Path::new("/home/nez/photos/x.png"),
+                Path::new("/home/owner/photos/x.png"),
                 "",
                 "foto.png",
                 text,
@@ -4414,7 +4414,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         }
         let choice = choose_reader(
             &st,
-            Path::new("/home/nez/photos/x.png"),
+            Path::new("/home/owner/photos/x.png"),
             "don\u{2019}t share this",
             "foto.png",
             "",
@@ -4461,7 +4461,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             );
             let choice = choose_reader(
                 &st,
-                Path::new("/home/nez/photos/x.png"),
+                Path::new("/home/owner/photos/x.png"),
                 "",
                 "foto.png",
                 &text,
@@ -4539,7 +4539,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             assert!(carries_more_than_a_caption(text), "{text} is a long number");
             let choice = choose_reader(
                 &st,
-                Path::new("/home/nez/photos/x.png"),
+                Path::new("/home/owner/photos/x.png"),
                 "",
                 "id-kort.png",
                 text,
@@ -4617,7 +4617,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             );
             let choice = choose_reader(
                 &st,
-                Path::new("/home/nez/photos/x.png"),
+                Path::new("/home/owner/photos/x.png"),
                 "",
                 "statement.png",
                 text,
@@ -4790,7 +4790,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             );
             let choice = choose_reader(
                 &st,
-                Path::new("/home/nez/photos/x.png"),
+                Path::new("/home/owner/photos/x.png"),
                 "",
                 "wallet.png",
                 text,
@@ -4824,7 +4824,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             assert!(!names_a_personal_document("foto.png", text), "{text}");
             let choice = choose_reader(
                 &st,
-                Path::new("/home/nez/photos/x.png"),
+                Path::new("/home/owner/photos/x.png"),
                 "",
                 "betalning.png",
                 text,
@@ -4928,7 +4928,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             );
             let choice = choose_reader(
                 &st,
-                Path::new("/home/nez/photos/x.png"),
+                Path::new("/home/owner/photos/x.png"),
                 "",
                 "foto.png",
                 text,
@@ -5425,7 +5425,7 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
             let p = read_picture(
                 &st,
                 &picture(dir.path()),
-                Path::new("/home/nez/photos/x.png"),
+                Path::new("/home/owner/photos/x.png"),
                 "",
                 "x.png",
                 "",
