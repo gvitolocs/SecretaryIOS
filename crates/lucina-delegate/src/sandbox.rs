@@ -1413,27 +1413,50 @@ fn pilot_fence_refusal(argv: &[String], tools: &PilotTools, unit: &str) -> Optio
     ))
 }
 
-/// The memoised answer of [`pilot_fence_refusal`] for this process: `None` means the fence has been
-/// proven here, so the question is asked of the host **once** no matter how many runs start.
+/// The memoised answer of [`pilot_fence_refusal`] for this process: it holds **only the answer that
+/// the fence works**, so the question is asked of the host once for a host that accepts it (finding
+/// N3) and again after a refusal (finding 2, round 7 — see [`pilot_fence_answer_once`]).
 static PILOT_FENCE_ANSWER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 
-/// Ask the host the question `memo` holds: the first caller starts the scoped shell and every later
-/// one reads the same answer. Split out from [`pilot_fence_accepts`], which passes the process static,
-/// so the "asked **once**" half of finding N3 is provable without asking a real host.
+/// Ask the host the question `memo` holds, and keep only a good answer in it.
+///
+/// A refusal is *not* memoised. Every way a start can fail — a spawn error, a non-zero exit, no
+/// answer within [`PILOT_PROBE_LIMIT`], a thread that died — is an answer about this host's
+/// configuration only when the cause is configuration, and several causes are momentary: the user
+/// manager mid-reload (`Transaction is being processed`), a D-Bus timeout under load, `TasksMax` at
+/// the user slice's limit because twenty builds are running, a scope start that lost a race. This
+/// library is used inside the long-lived server, so a failure kept forever would refuse **every**
+/// locked run of the process's life with the first bad moment's stale sentence, until the server is
+/// restarted — the mirror of finding N3, for a fence that is present and buildable. What is
+/// remembered, then, is one thing only: this host ran the real argv once. For how long: until the
+/// process ends (a `static`). What is not remembered: any refusal, which costs the next locked run
+/// one more bounded probe.
+///
+/// The consequence of dropping `OnceLock::get_or_init` is stated for the record: concurrent first
+/// callers may each start a probe rather than queueing behind one, and each probe is bounded by
+/// [`PILOT_PROBE_LIMIT`] and the scope's own clock.
 fn pilot_fence_answer_once(
     memo: &std::sync::OnceLock<Option<String>>,
     argv: &[String],
     tools: &PilotTools,
     unit: &str,
 ) -> Option<String> {
-    memo.get_or_init(|| pilot_fence_refusal(argv, tools, unit))
-        .clone()
+    if let Some(kept) = memo.get() {
+        // Only ever a `None` was stored, so this is the host that ran the fence.
+        return kept.clone();
+    }
+    let answer = pilot_fence_refusal(argv, tools, unit);
+    if answer.is_none() {
+        let _ = memo.set(None);
+    }
+    answer
 }
 
-/// Ask this host whether it accepts the locked fence, once per process, by starting
-/// [`PILOT_PROBE_PROGRAM`] in the real argument list (see [`pilot_fence_refusal`]). `Some(text)` is
-/// the reason a locked run must be refused here, in the tool's own words; `None` is a host that ran
-/// it.
+/// Ask this host whether it accepts the locked fence, by starting [`PILOT_PROBE_PROGRAM`] in the real
+/// argument list (see [`pilot_fence_refusal`]). `Some(text)` is the reason a locked run must be refused
+/// here, in the tool's own words; `None` is a host that ran it. A host that ran it is asked **once per
+/// process**; a host that refused is asked again by the next run, because a refusal is as likely to be
+/// a busy manager as a broken fence (see [`pilot_fence_answer_once`], finding 2 of review 5).
 ///
 /// `job_dir` is the directory the run would get — already canonicalised and already cleared of the
 /// paths the fence mounts over — so the probe builds the *same* binds and the same `--chdir`, and a
@@ -1708,9 +1731,11 @@ pub async fn run_with_caps(
             // A unique scope per run, so two concurrent pilots are stopped separately
             // and one run's lifetime cannot be shared with another's (finding 3).
             let u = pilot_unit_name();
-            // Finding N3: the host is asked in the argument list itself, once per process, before
-            // the run whose verdict a failure would explain. Files being present is not the
-            // question; this bubblewrap taking these options and this manager taking this scope is.
+            // Finding N3: the host is asked in the argument list itself, before the run whose verdict a
+            // failure would explain. Files being present is not the question; this bubblewrap taking
+            // these options and this manager taking this scope is. A host that ran it answers once per
+            // process; a refusal is re-asked by the next run, so one busy manager does not stand as
+            // this process's answer forever (review 5's finding 2).
             if let Some(why) = pilot_fence_accepts(&job_dir, caps, &tools) {
                 return Err(format!(
                     "the locked pilot's fence does not run on this host: {why}. Refusing to start a \
@@ -3233,59 +3258,87 @@ mod tests {
         );
     }
 
-    /// Finding N3, the other half: the host is asked **once**. A probe per run would pay for a scope
-    /// every job and let two runs on an unchanged host disagree about it. The launcher here is a
-    /// stand-in that counts the times it is started, so the number of questions asked is the tool's
-    /// answer and not the test's opinion: one start, one refusal text, handed to every caller.
-    #[test]
-    fn the_fence_answer_is_asked_of_the_host_once() {
-        use std::os::unix::fs::PermissionsExt;
-        let t = tempfile::tempdir().unwrap();
-        let log = t.path().join("starts");
-        let helper = t.path().join("systemd-run");
-        std::fs::write(
-            &helper,
-            format!("#!/bin/sh\necho x >> '{}'\nexit 1\n", log.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    /// A stand-in launcher that counts the times it is started and answers with `body`: the memo
+    /// tests below need the **number of questions asked** to be the tool's own record, not the
+    /// test's opinion. The launcher is `/bin/sh` running a counting script rather than a script the
+    /// test writes for itself, because an executable file closed a moment ago answers `ETXTBSY` to
+    /// the spawn that follows it. `systemctl` is `/bin/true` so the refusal path's `stop_scope` costs
+    /// nothing.
+    fn stand_in_launcher(dir: &Path, body: &str) -> (PilotTools, PathBuf, Vec<String>, String) {
+        let log = dir.join("starts");
         let tools = PilotTools {
-            systemd_run: helper.clone(),
-            bwrap: helper.clone(),
-            prlimit: helper,
+            systemd_run: PathBuf::from("/bin/sh"),
+            bwrap: PathBuf::from("/bin/sh"),
+            prlimit: PathBuf::from("/bin/sh"),
             systemctl: PathBuf::from("/bin/true"),
         };
-        let unit = "lucina-probe-once.scope";
-        let argv: Vec<String> = vec![
-            tools.systemd_run.to_string_lossy().into_owned(),
-            "--user".into(),
-            "--scope".into(),
-            format!("--unit={unit}"),
-            "--".into(),
-            PILOT_PROBE_PROGRAM.into(),
-            "-c".into(),
-            PILOT_PROBE_ARGS.into(),
+        let unit = "lucina-probe-memo.scope".to_owned();
+        let argv = vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            format!("echo x >> '{}'; {body}", log.display()),
         ];
-        let memo = std::sync::OnceLock::new();
-        let first = pilot_fence_answer_once(&memo, &argv, &tools, unit)
-            .expect("a launcher that failed its start is a refusal, not a host that works");
-        let second = pilot_fence_answer_once(&memo, &argv, &tools, unit);
-        assert_eq!(
-            second.as_deref(),
-            Some(first.as_str()),
-            "the second caller got a different answer than the first"
-        );
-        assert!(
-            first.contains("exited 1"),
-            "the refusal is not the tool's own answer: {first}"
-        );
-        // The count is the stand-in's own: the launcher was started once, and the caller that got the
-        // memoised second answer never asked again.
-        let asked = std::fs::read_to_string(&log)
+        (tools, log, argv, unit)
+    }
+
+    /// How many times the stand-in launcher was started.
+    fn starts(log: &Path) -> usize {
+        std::fs::read_to_string(log)
             .unwrap_or_default()
             .lines()
-            .count();
-        assert_eq!(asked, 1, "the host was asked {asked} times about one fact");
+            .count()
+    }
+
+    /// Finding N3, the other half, read together with review 5's finding 2: the host is asked **once**
+    /// for the answer that the fence works. A probe per run would pay for a scope every job and let
+    /// two runs on an unchanged host disagree about it.
+    #[test]
+    fn a_fence_that_works_is_asked_of_the_host_once() {
+        let t = tempfile::tempdir().unwrap();
+        let (tools, log, argv, unit) = stand_in_launcher(t.path(), "exit 0");
+        let memo = std::sync::OnceLock::new();
+        for i in 0..10 {
+            assert_eq!(
+                pilot_fence_answer_once(&memo, &argv, &tools, &unit),
+                None::<String>,
+                "caller {i} was told a host that ran the fence is broken"
+            );
+        }
+        // The count is the stand-in's own: one start, and the nine callers after it never asked.
+        assert_eq!(
+            starts(&log),
+            1,
+            "a host that accepts the fence was asked {} times about one fact",
+            starts(&log)
+        );
+    }
+
+    /// Review 5's finding 2, the half the once-test used to assert the other way: **a failure is not
+    /// cached.** Several of the ways a probe can fail are momentary — the user manager mid-reload
+    /// ("Transaction is being processed"), a D-Bus timeout under load, `TasksMax` at the user slice's
+    /// limit because twenty builds are running, a scope start that lost a race — and the delegate
+    /// library lives inside the long-lived server, so an answer remembered forever refuses every
+    /// locked run of that process's life on the first bad moment. A refusal therefore costs one more
+    /// bounded probe on the next run instead of standing as the host's answer.
+    #[test]
+    fn a_transient_fence_failure_is_asked_again() {
+        let t = tempfile::tempdir().unwrap();
+        let (tools, log, argv, unit) = stand_in_launcher(t.path(), "exit 1");
+        let memo = std::sync::OnceLock::new();
+        let first = pilot_fence_answer_once(&memo, &argv, &tools, &unit)
+            .expect("a launcher that failed its start is a refusal, not a host that works");
+        let second = pilot_fence_answer_once(&memo, &argv, &tools, &unit)
+            .expect("a momentary failure became the host's standing answer");
+        assert!(
+            first.contains("exited 1") && second.contains("exited 1"),
+            "a refusal lost the tool's own answer: {first} / {second}"
+        );
+        assert_eq!(
+            starts(&log),
+            2,
+            "the host was asked {} times about a failure it was meant to re-answer",
+            starts(&log)
+        );
     }
 
     /// Finding N2, at the product's door: a program the run could not exec **inside its own fence** —
