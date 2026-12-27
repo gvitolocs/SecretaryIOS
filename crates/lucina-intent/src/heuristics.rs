@@ -1904,9 +1904,16 @@ mod tests {
                 "review 5 finding 1: {t} must not arm"
             );
             assert_ne!(
-                crate::tier0::classify_tier0(t, "", &Settings { fast_chat: true, ..Settings::default() })
-                    .map(|c| c.intent)
-                    .as_deref(),
+                crate::tier0::classify_tier0(
+                    t,
+                    "",
+                    &Settings {
+                        fast_chat: true,
+                        ..Settings::default()
+                    }
+                )
+                .map(|c| c.intent)
+                .as_deref(),
                 Some("schedule_reminder"),
                 "review 5 finding 1: {t} must not be armed by the pattern path"
             );
@@ -1974,11 +1981,15 @@ mod tests {
             );
         }
         // Which guard answers each: the quote, the past, and the stem underneath the report.
-        assert!(a_turn_that_quotes_or_reports("she said \"remind me at 09:00 to stretch\""));
+        assert!(a_turn_that_quotes_or_reports(
+            "she said \"remind me at 09:00 to stretch\""
+        ));
         assert!(a_turn_that_quotes_or_reports(
             "the note says: remind me at 09:00 to stretch"
         ));
-        assert!(sets_the_entry_in_the_past("I already set a reminder at 09:00"));
+        assert!(sets_the_entry_in_the_past(
+            "I already set a reminder at 09:00"
+        ));
         assert!(looks_like_a_report("mi ha ricordato alle 09:00"));
         // What the same guards must not reach: an hour that has not gone by, a question the owner asks
         // about his own doing, and the ask that keeps its wording.
@@ -1988,7 +1999,10 @@ mod tests {
             "promemoria alle 18:30 per la bolletta",
             "aggiungi in calendario dentista domani alle 9:30 e cosa c è in lista?",
         ] {
-            assert!(looks_like_reminder_request(t), "review 5 finding 4: {t} must arm");
+            assert!(
+                looks_like_reminder_request(t),
+                "review 5 finding 4: {t} must arm"
+            );
         }
     }
 
@@ -2109,7 +2123,10 @@ mod tests {
                 "the noun beside the hour",
                 "add a reminder at 09:00 to log the weight?",
             ),
-            ("the note that opens with its hour", "at 09:00 call the bank"),
+            (
+                "the note that opens with its hour",
+                "at 09:00 call the bank",
+            ),
             ("the hour inside the sentence", "call the bank at 09:00"),
             ("the dated note", "2026-08-28 — call mum"),
         ];
@@ -2118,7 +2135,10 @@ mod tests {
         const GUARDS: &[(&str, &str)] = &[
             ("refuses the ask", ", no, non voglio un promemoria"),
             ("reports something done", ", and the fix deployed"),
-            ("asks about the entries he has", ", cosa c'è tra i promemoria?"),
+            (
+                "asks about the entries he has",
+                ", cosa c'è tra i promemoria?",
+            ),
             ("changes one he has", ", e sposta il promemoria"),
             (
                 "quotes or reports someone else",
