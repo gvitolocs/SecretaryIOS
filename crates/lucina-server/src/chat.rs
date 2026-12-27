@@ -4989,8 +4989,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_file_turn_of_a_chat_sender_on_telegram_is_not_the_owners_share() {
+        // Round 10, finding 5: not only is no list written for him — his rules promise none, so nothing in
+        // what he is told points at a list the server wrote.
         let sender = a_file_turn_on_telegram_from(false).await;
-        assert_no_block_written(&sender, "a Telegram file turn of a chat sender");
+        assert_not_a_word_of_the_list(&sender, "a Telegram file turn of a chat sender");
         for s in &sender {
             assert!(
                 !s.contains("the owner sent you files"),
@@ -5192,12 +5194,8 @@ mod tests {
     /// sender's instructions are left out — they say who is writing, not whose a file is. And the two
     /// questions Telegram asks separately are one question here: WhatsApp answers no group at all, so the
     /// role that matched the sender is also what the thread is (round 10, decision 2).
-    fn a_whatsapp_file_turn_origin(
-        st: &crate::AppState,
-        sender_is_owner: bool,
-        message: &str,
-    ) -> ChannelOrigin {
-        let (share, note) = crate::whatsapp::file_turn_share(sender_is_owner, message);
+    fn a_whatsapp_file_turn_origin(st: &crate::AppState, sender_is_owner: bool) -> ChannelOrigin {
+        let (share, note) = crate::whatsapp::file_turn_share(sender_is_owner);
         ChannelOrigin {
             planner_platform: "whatsapp",
             platform_label: "WhatsApp",
@@ -5229,9 +5227,9 @@ mod tests {
     async fn a_whatsapp_file_turn_of_route_words(
         sender_is_owner: bool,
     ) -> (Vec<lucina_llm::ChatRequest>, Value) {
-        a_container_turn(|st, message| {
+        a_container_turn(|st, _| {
             (
-                a_whatsapp_file_turn_origin(st, sender_is_owner, message),
+                a_whatsapp_file_turn_origin(st, sender_is_owner),
                 "whatsapp".into(),
                 "whatsapp_route".into(),
             )
@@ -5261,7 +5259,8 @@ mod tests {
     }
 
     /// A chat sender's file on WhatsApp: a container, so his words reached no route either, and he is not
-    /// the owner, so no sentence says the owner sent it and the rules name him as the one who wrote it.
+    /// the owner, so no sentence says the owner sent it, the rules name him as the one who wrote it, and no
+    /// word of the server's list is in what he is told (round 10, finding 5).
     #[tokio::test]
     async fn a_chat_senders_file_turn_on_whatsapp_reaches_no_word_route() {
         let (calls, reply) = a_whatsapp_file_turn_of_route_words(false).await;
@@ -5274,6 +5273,7 @@ mod tests {
                 .any(|s| s.contains("someone in the chat sent you files")),
             "a chat sender's file was not told as his: {told:?}"
         );
+        assert_not_a_word_of_the_list(&told, where_);
         for s in &told {
             assert!(
                 !s.contains("the owner sent you files"),

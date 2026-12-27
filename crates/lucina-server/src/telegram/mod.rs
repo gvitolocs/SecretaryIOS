@@ -1064,8 +1064,9 @@ impl Bot {
 /// to whoever sent it (round 9, finding 1). The owner's file is his share — the turn's record says so,
 /// which is what `chat::run_turn_scoped` draws the list of named sources from — and it is told the share
 /// rules under the channel's own name, as it has always been. A chat sender's file is a share of its own
-/// kind: the turn is recorded as a container that is not the owner's, so the server writes him no list of
-/// it and the rules say who sent it, the way `whatsapp::container_media_turn` says it for the other bridge.
+/// kind: he is told the share rules with no list in them, because the server writes no list for a file that
+/// is not the owner's share (round 10, finding 5), and the rules say who sent it, the way
+/// `whatsapp::container_media_turn` says it for the other bridge.
 ///
 /// A function of the sender rather than two lines at the call site, because the turn it decides is driven
 /// from the chat tests: what Telegram records is what that turn is told.
@@ -1081,8 +1082,7 @@ pub(crate) fn file_turn_share(sender_is_owner: bool) -> (crate::chat::ShareKind,
     }
     (
         crate::chat::ShareKind::SenderShare,
-        crate::share::SHARE_SYSTEM.replace(
-            "an authenticated owner share from the Secretary app: the owner sent you files",
+        crate::share::guidance::sender_share_rules(
             "a Telegram share from a chat sender: someone in the chat sent you files",
         ),
     )
