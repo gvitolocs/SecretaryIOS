@@ -6,6 +6,11 @@
 //! - `ANY  /api/secretary/plugins/{id}`          the service root
 //! - `ANY  /api/secretary/plugins/{id}/{*rest}`  anything under it
 //!
+//! The list entry carries, beside `name`/`version`/`description`/`icon`, the
+//! manifest's `capabilities` and `plays` (TC-C048) — a bounded list of short
+//! lower-case words — so the gateway can see which plugin is a screen without
+//! fetching each manifest itself.
+//!
 //! A plugin is a plain HTTP service on this machine. Only loopback is ever
 //! talked to: `http://127.0.0.1:PORT`, `http://localhost:PORT` or
 //! `http://[::1]:PORT`, from the built-in `lucina-trading` entry plus the
@@ -62,6 +67,9 @@ const CONFIG_FILE: &str = ".config/lucina-rs/plugins.toml";
 pub const MAX_BODY: usize = 2 * 1024 * 1024;
 /// `GET {plugin}/plugin.json` of the list route.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// The `capabilities` / `plays` a manifest may name: a short list of short words.
+const MAX_WORDS: usize = 16;
+const MAX_WORD: usize = 32;
 /// A forwarded plugin call.
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(30);
 /// `LUCINA_PLUGIN_TOKENS_DIR` else `~/.config/lucina-rs/plugin-tokens`.
@@ -332,6 +340,37 @@ fn unavailable(e: &reqwest::Error) -> ApiError {
     )
 }
 
+/// A capability or play word: lower-case letters, digits and a dash, at most
+/// [`MAX_WORD`] of them. Anything else is not a word.
+fn is_word(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_WORD
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// A manifest's `capabilities` or `plays`, read to a bounded, deduped list of words:
+/// a non-array is no list, an element that is not a word is dropped, and any word
+/// past [`MAX_WORDS`] is dropped. Lucina hands these through to the gateway unchanged
+/// in shape from what the plugin declared, only bounded.
+fn word_list(v: Option<&Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(arr) = v.and_then(Value::as_array) {
+        for item in arr {
+            if out.len() >= MAX_WORDS {
+                break;
+            }
+            if let Some(s) = item.as_str() {
+                let s = s.trim();
+                if is_word(s) && !out.iter().any(|w| w == s) {
+                    out.push(s.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
 /// `GET /api/secretary/plugins`: every configured plugin and whether it answers
 /// `GET /plugin.json`. The probe carries the plugin's token when it has one.
 async fn list(reg: &[LocalPlugin], dir: Option<&Path>) -> Response {
@@ -356,6 +395,13 @@ async fn list(reg: &[LocalPlugin], dir: Option<&Path>) -> Response {
             for key in ["name", "version", "description", "icon"] {
                 if let Some(v) = m.get(key) {
                     entry[key] = v.clone();
+                }
+            }
+            // TC-C048: a plugin that can play media declares it here, and the gateway
+            // reads it from this entry — bounded, and only when the manifest names it.
+            for key in ["capabilities", "plays"] {
+                if m.get(key).is_some() {
+                    entry[key] = json!(word_list(m.get(key)));
                 }
             }
         }
@@ -757,6 +803,82 @@ mod tests {
         assert_eq!(
             svc.last().lines().next().unwrap(),
             "GET /plugin.json HTTP/1.1"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_list_passes_capabilities_and_plays_through() {
+        // TC-C048: a screen's manifest declares what it can do; the catalogue hands
+        // it through bounded to the words only, so a bogus entry cannot ride along.
+        let manifest = json!({
+            "id": "p1", "name": "P", "version": "1",
+            "capabilities": ["play-media", "Bad Cap", "UPPER", "ok_x", "play-media", "c", "c"],
+            "plays": ["video", "photo", true, "VIDEO", "video"],
+        })
+        .to_string();
+        let svc = Mock::spawn(&[("/plugin.json", manifest.as_str())]).await;
+        let reg = vec![svc.plugin("p1")];
+        let (status, body) =
+            read(call(&reg, Method::GET, "/api/secretary/plugins", Body::empty()).await).await;
+        assert_eq!(status, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["plugins"][0]["capabilities"], json!(["play-media", "c"]));
+        assert_eq!(v["plugins"][0]["plays"], json!(["video", "photo"]));
+        assert_eq!(v["plugins"][0]["online"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn a_manifest_without_capabilities_names_none() {
+        // A plain plugin's entry simply carries no capability fields.
+        let svc = Mock::spawn(&[("/plugin.json", r#"{"id":"p1","name":"P","version":"1"}"#)]).await;
+        let reg = vec![svc.plugin("p1")];
+        let (_, body) =
+            read(call(&reg, Method::GET, "/api/secretary/plugins", Body::empty()).await).await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert!(v["plugins"][0].get("capabilities").is_none());
+        assert!(v["plugins"][0].get("plays").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_manifest_that_overstates_itself_is_bounded_not_refused() {
+        // TC-C048 review F5: the bounds themselves. More words than a list may hold, a word
+        // longer than a word may be, and a `capabilities` that is not an array at all. The
+        // entry the gateway reads is shorter, and the probe is never an error.
+        let mut caps: Vec<Value> = (0..MAX_WORDS + 8).map(|i| json!(format!("c{i}"))).collect();
+        caps.push(json!("x".repeat(MAX_WORD + 1)));
+        caps.push(json!("c0"));
+        let manifest = json!({
+            "id": "p1", "name": "P", "version": "1",
+            "capabilities": caps,
+            "plays": "video",
+        })
+        .to_string();
+        let svc = Mock::spawn(&[("/plugin.json", manifest.as_str())]).await;
+        let reg = vec![svc.plugin("p1")];
+        let (status, body) =
+            read(call(&reg, Method::GET, "/api/secretary/plugins", Body::empty()).await).await;
+        assert_eq!(status, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v["plugins"][0]["online"],
+            json!(true),
+            "the manifest was read"
+        );
+        let words = v["plugins"][0]["capabilities"].as_array().unwrap();
+        assert_eq!(words.len(), MAX_WORDS, "truncated to the bound: {words:?}");
+        assert_eq!(
+            words[0],
+            json!("c0"),
+            "in the manifest's order, dups dropped"
+        );
+        assert!(
+            words.iter().all(|w| w.as_str().unwrap().len() <= MAX_WORD),
+            "{words:?}"
+        );
+        assert_eq!(
+            v["plugins"][0]["plays"],
+            json!([]),
+            "a non-array is no list at all"
         );
     }
 
