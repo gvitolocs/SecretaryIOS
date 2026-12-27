@@ -987,15 +987,20 @@ fn looks_like_a_report(text: &str) -> bool {
 /// all, which is the third reading below — a reporting verb within ten characters of an ask the message is
 /// not making (2026-12-27, TC-C044 review 6 finding 7). A named speaker in front of a bare colon is
 /// deliberately not the signal: `luca: remind me at 09:00 to stretch` is the ask's own shape.
+///
+/// Both readings stop at a comma and at a colon, and neither reads a telling whose listener is the owner:
+/// `as said, remind me at 09:00 to stretch` and `you already told me: remind me at 09:00 to stretch` are the
+/// owner restating his own ask, which no one else reported (2026-12-27, TC-C044 review 7 finding 5). The
+/// colon list gains `wrote`, which the `writ` stem cannot reach: the vowel of the past is not in it.
 fn a_turn_that_quotes_or_reports(text: &str) -> bool {
     a_turn_that_quotes_a_request(text)
         || re!(
-            r"(?<![\p{L}\p{N}_])(?:dice[\p{L}\p{N}_]*|dicono|disse|dett[\p{L}\p{N}_]*|(?:ha|aveva)\s+(?:detto|scritto)|said|says|told|writ[\p{L}\p{N}_]*|skrev|skriv[\p{L}\p{N}_]*|scriv[\p{L}\p{N}_]*)(?![\p{L}\p{N}_])[^.!?\n]{0,8}:",
+            r"(?<![\p{L}\p{N}_])(?:dice[\p{L}\p{N}_]*|dicono|disse|dett[\p{L}\p{N}_]*|(?:ha|aveva)\s+(?:detto|scritto)|said|says|told|wrote|writ[\p{L}\p{N}_]*|skrev|skriv[\p{L}\p{N}_]*|scriv[\p{L}\p{N}_]*)(?![\p{L}\p{N}_])(?!\s+me\b)[^.!?\n,]{0,8}:",
             "i"
         )
         .test(text)
         || re!(
-            r"(?<![\p{L}\p{N}_])(?:said|says|told|wrote|skrev|scriv[\p{L}\p{N}_]*|dice|disse|(?:ha|aveva)\s+(?:detto|scritto))[^.!?\n]{0,10}?(?:remind me|ricordami|husk at|påmind|promemoria)(?![\p{L}\p{N}_])",
+            r"(?<![\p{L}\p{N}_])(?:said|says|told|wrote|skrev|scriv[\p{L}\p{N}_]*|dice|disse|(?:ha|aveva)\s+(?:detto|scritto))(?!\s+me\b)[^.!?\n,:]{0,10}?(?:remind me|ricordami|husk at|påmind|promemoria)(?![\p{L}\p{N}_])",
             "i"
         )
         .test(text)
@@ -1024,17 +1029,21 @@ fn a_turn_that_quotes_a_request(text: &str) -> bool {
 /// `the build failed at 04:00 last night` (2026-12-27, TC-C044 review 5 finding 4, whose row 9 the report
 /// guard could not reach because `set a reminder` is the ask's own wording and the ask exempts the report).
 ///
+/// The marker is read inside the hour's own clause: the gap stops at a comma and a colon, because
+/// `you already told me: remind me at 09:00 to stretch` puts the hour in the clause that follows the telling
+/// (2026-12-27, TC-C044 review 7 finding 5).
+///
 /// A wording test only. Whether a bare `alle 09:00` is behind the wall clock is not this predicate's and
 /// not the pattern path's: `parse_at_time` (`lucina-store/src/parser.rs:122-126`) moves a due time that
 /// has passed on by a day, which is where the Lead's "the time is not in the past" is enforced.
 fn sets_the_entry_in_the_past(text: &str) -> bool {
     re!(
-        r"(?<![\p{L}\p{N}_])(?:gia|già|already|ieri|l'altro giorno|yesterday|last\s+(?:night|morning|evening|week|month|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|(?:settimana|settimane|giorno|giorni|mese|mesi|ora|ore|week|weeks|day|days|hour|hours)\s+(?:scors[oa]|fa|ago)|passat[oa])(?![\p{L}\p{N}_])[^.!?\n]{0,24}?\b(?:alle|at)\s+\d{1,2}[:.]\d{2}\b",
+        r"(?<![\p{L}\p{N}_])(?:gia|già|already|ieri|l'altro giorno|yesterday|last\s+(?:night|morning|evening|week|month|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|(?:settimana|settimane|giorno|giorni|mese|mesi|ora|ore|week|weeks|day|days|hour|hours)\s+(?:scors[oa]|fa|ago)|passat[oa])(?![\p{L}\p{N}_])[^.!?\n,:]{0,24}?\b(?:alle|at)\s+\d{1,2}[:.]\d{2}\b",
         "i"
     )
     .test(text)
         || re!(
-            r"\b(?:alle|at)\s+\d{1,2}[:.]\d{2}\b[^.!?\n]{0,24}?(?<![\p{L}\p{N}_])(?:gia|già|already|ieri|l'altro giorno|yesterday|last\s+(?:night|morning|evening|week|month|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|(?:settimana|settimane|giorno|giorni|mese|mesi|ora|ore|week|weeks|day|days|hour|hours)\s+(?:scors[oa]|fa|ago)|passat[oa])(?![\p{L}\p{N}_])",
+            r"\b(?:alle|at)\s+\d{1,2}[:.]\d{2}\b[^.!?\n,:]{0,24}?(?<![\p{L}\p{N}_])(?:gia|già|already|ieri|l'altro giorno|yesterday|last\s+(?:night|morning|evening|week|month|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|(?:settimana|settimane|giorno|giorni|mese|mesi|ora|ore|week|weeks|day|days|hour|hours)\s+(?:scors[oa]|fa|ago)|passat[oa])(?![\p{L}\p{N}_])",
             "i"
         )
         .test(text)
@@ -2842,6 +2851,51 @@ mod tests {
         }
     }
 
+    /// TC-C044 review 7 finding 5: the reported-speech reading round 7 added asks a reporting verb and an ask
+    /// ten characters apart, and never asks *who* reported. So the owner restating his own ask — `as said,
+    /// remind me at 09:00 to stretch`, `like I said, …` — and a telling whose listener is himself — `you
+    /// already told me: remind me at 09:00 to stretch` — read as somebody else's instruction, and the past
+    /// marker three clauses from the hour joined it. Both readings stop at a comma now, the tell-to-me is
+    /// let through, and the past is bounded to the hour's clause the same way. The reports that name their
+    /// reporter keep their refusal, and `luca: remind me at 09:00 to stretch` keeps its residual arm.
+    #[test]
+    fn the_owner_repeating_his_own_ask_is_not_reported_speech() {
+        for t in [
+            "as said, remind me at 09:00 to stretch",
+            "like I said, remind me at 09:00 to stretch",
+            "you already told me: remind me at 09:00 to stretch",
+        ] {
+            assert!(
+                !a_turn_that_quotes_or_reports(t),
+                "review 7 finding 5: {t}: it is his own ask, not a report"
+            );
+            assert!(!sets_the_entry_in_the_past(t), "{t}: the hour is not behind him");
+            assert!(
+                looks_like_reminder_request(t),
+                "review 7 finding 5: {t} must arm"
+            );
+        }
+        // The instruction of another, with its colon, without it, in a quote, in the three languages.
+        for t in [
+            "she said \"remind me at 09:00 to stretch\"",
+            "she said remind me at 09:00 to stretch",
+            "he said remind me at 09:00 to stretch tomorrow",
+            "the note says: remind me at 09:00 to stretch",
+            "luca wrote: remind me at 09:00 to stretch",
+            "luca ha scritto: promemoria alle 09:00",
+            "mia madre ha detto: ricordami alle 09:00",
+            "han skrev: husk at ringe tandlægen kl 09:00",
+            r#"la nota dice: "ricordami alle 09:00""#,
+        ] {
+            assert!(a_turn_that_quotes_or_reports(t), "{t}");
+            assert!(!looks_like_reminder_request(t), "{t}");
+        }
+        // A name in front of a bare colon is the ask's own shape, by the lead's decision on review 6's
+        // finding 7: it is not read as reported speech and stays an arm the review calls residual.
+        assert!(!a_turn_that_quotes_or_reports(
+            "luca: remind me at 09:00 to stretch"
+        ));
+    }
     /// TC-C044 review 2 N4: the review's two tables — its 53 messages and its 77 more — as one table
     /// of 130 rows carrying the decision each row must get: `looks_like_reminder_request`, the switch
     /// every finding of this round moves. The expected value is the review's tip column — the tree's own
