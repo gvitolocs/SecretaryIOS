@@ -1080,7 +1080,9 @@ fn dated_note_to_self(text: &str) -> bool {
 /// `ho spostato …` report the one he has and are left to it (2026-12-26, TC-C044 review 4 finding 2). Only
 /// the trunk-pinned wordings — round 4 exempted every `names_one_without_a_verb` hit, which armed a short
 /// first-person report as well as the ask. Denied in the clause it stands in it is no ask either, which is
-/// what review 5's finding 3 was about (2026-12-27).
+/// what review 5's finding 3 was about (2026-12-27). And the entry has to be named, which is what review 7's
+/// finding 1 was about: `abbiamo finito alle 09:00` is a report of a finished thing, and an exemption that
+/// asked for nothing but the *ho* took the guard off and let the bare-hour arm schedule it.
 fn is_an_owned_reminder_ask(text: &str) -> bool {
     let Some((at, _, _)) = re!(
         r"(?<![\p{L}\p{N}_])(?:ho|abbiamo)\s+(?:finito|bisogno)(?![\p{L}\p{N}_])",
@@ -1093,7 +1095,10 @@ fn is_an_owned_reminder_ask(text: &str) -> bool {
     // `non ho bisogno di un promemoria alle 09:00` loses the exemption, so the `ho` beneath it reports and
     // the entry is refused; `ho finito; promemoria per domani alle 17` and
     // `ho bisogno di un promemoria per le 08:30` keep theirs.
-    !a_denial_in_the_clause(&text[..at])
+    if a_denial_in_the_clause(&text[..at]) {
+        return false;
+    }
+    names_an_entry_noun(text) || speaks_of_one_at_an_hour(text)
 }
 
 /// A negation standing in the clause that ends where `clause` does: the text is cut at the last full
@@ -2563,6 +2568,49 @@ mod tests {
             "aggiungi in calendario dentista domani alle 9:30 e cosa c è in lista?",
         ] {
             assert!(!looks_like_reminder_list(t), "{t}");
+            assert!(looks_like_reminder_request(t), "{t}");
+        }
+    }
+
+    /// TC-C044 review 7 finding 1: the report filter steps aside for a first-person *need* or *done* in
+    /// front of the entry noun, and the exemption never asked whether the entry was named — so
+    /// `abbiamo finito alle 09:00` took the guard off, the bare-hour arm saw `alle 09:00`, and the report of
+    /// a finished thing was scheduled as an entry. Trunk reads the same words as a report: its list carries
+    /// both `abbiamo` and `finito` and exempts nothing. The exemption is now the doc at
+    /// [`is_an_owned_reminder_ask`] always said it was — a want or a done thing *naming the entry* — and the
+    /// two rows it was pinned for (`tests/agent_text.rs:197`, 130-table B40) keep it.
+    #[test]
+    fn a_report_of_a_finished_thing_is_an_ask_only_when_it_names_the_entry() {
+        let s = Settings {
+            fast_chat: true,
+            ..Settings::default()
+        };
+        for t in [
+            "abbiamo finito alle 09:00",
+            "ho finito alle 09:00",
+            "abbiamo finito il lavoro alle 09:00",
+            "ho finito di pranzare alle 09:00",
+        ] {
+            assert!(
+                !is_an_owned_reminder_ask(t),
+                "review 7 finding 1: {t} names no entry, so it is no ask"
+            );
+            assert!(looks_like_a_report(t), "{t}: it reports a done thing");
+            assert!(!looks_like_reminder_request(t), "{t}");
+            assert_ne!(
+                crate::tier0::classify_tier0(t, "", &s)
+                    .map(|c| c.intent)
+                    .as_deref(),
+                Some("schedule_reminder"),
+                "review 7 finding 1: {t} must not be armed by the pattern path"
+            );
+        }
+        // The wordings the exemption exists for name the entry and keep it.
+        for t in [
+            "ho finito; promemoria per domani alle 17",
+            "ho bisogno di un promemoria per le 08:30",
+        ] {
+            assert!(is_an_owned_reminder_ask(t), "{t}");
             assert!(looks_like_reminder_request(t), "{t}");
         }
     }
