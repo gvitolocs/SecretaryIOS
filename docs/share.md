@@ -224,7 +224,7 @@ on p1; the gateway key grants the same owner memory surface as the authenticated
 | `LUCINA_VISION_MODEL` | `$HOME/models/gemma-4-12b-it-qat/gemma-4-12b-it-qat-q4_0.gguf` |
 | `LUCINA_VISION_MMPROJ` | `$HOME/models/gemma-4-12b-it-qat/mmproj-gemma-4-12b-it-qat-q4_0.gguf` |
 | `LUCINA_VISION_URL` | Unset: manage a local server under `gpu-lease`. Optional already managed OpenAI-compatible endpoint (used by integration tests). |
-| `LUCINA_VISION_QODER` | Unset or anything but `1`/`true`/`on`/`yes`: the local vision model reads every picture, as before. Set to one of those words: a picture the owner handed over in the turn being answered, that nothing marks private, is read by Qoder (`qodercli`, the free model) in one prompt-only call, before the local reader is considered. Opt-in — nothing turns it on by itself: the line is commented out in [the environment template](../deploy/lucina-rs/share.env.example), the install copies no part of that file, and the switch is writing `LUCINA_VISION_QODER=1` into the server's own settings file (`~/.config/lucina-rs/mode.env`). |
+| `LUCINA_VISION_QODER` | Unset or anything but `1`/`true`/`on`/`yes`: the local vision model reads every picture, as before. Set to one of those words: a picture the owner handed over in the turn being answered, that nothing marks private, is read by Qoder (`qodercli`, the free model) in one prompt-only call, before the local reader is considered. Opt-in — nothing turns it on by itself: the line is commented out in [the environment template](../deploy/lucina-rs/share.env.example), the install copies no part of that file, and the switch is writing `LUCINA_VISION_QODER=1` into the server's own settings file (`~/.config/lucina-rs/mode.env`). The picture call is given the owner's Qoder sign-in through one symbolic link, `<data-dir>/vision-qoder-config/.auth` to `<HOME>/.qoder/.auth`, and none of his other Qoder configuration — no settings, hooks, MCP servers, plugins, skills, memories or projects; the server never opens, lists or logs anything inside the sign-in directory. With no sign-in to hand over, or one it will not trust, the picture is read on this machine instead, and that is said once for the process. |
 | `LUCINA_VISION_QODER_TIMEOUT_SECS` | `20`, clamped to 1–120: how long one Qoder picture call may take. Past it the picture goes to the local reader. |
 | `LUCINA_WHISPER_BIN` | `$HOME/Projects/whisper.cpp/build/bin/whisper-cli` (gpu-lease shim). |
 | `LUCINA_WHISPER_MODEL` | `$HOME/models/whisper/ggml-large-v3.bin` |
@@ -362,13 +362,28 @@ cleanup — is swept when the server starts, rather than waiting for the next pi
 path into the owner's library. That home is `<data-dir>/vision-qoder-config`: the
 process is pointed at it and started inside it, after the directory was made owner-only and checked to
 belong to this user, so what it reads as configuration is nothing another account — or the picture itself
-— could have prepared. It is never a name in a shared temporary directory. The process also starts from an
-emptied environment holding only what the tool needs to run and sign in (`PATH`, `HOME`, `USER`, `LOGNAME`,
+— could have prepared. It is never a name in a shared temporary directory. Empty, though, that home is a
+tool with nothing to sign in with, and it would answer every picture with "Not logged in"; so the home is
+given the owner's sign-in the one way that keeps the rest of his configuration out of it — a symbolic link
+from `<data-dir>/vision-qoder-config/.auth` to `<HOME>/.qoder/.auth`, the directory `qodercli` keeps its own
+credentials in. That single link is all of his Qoder home the picture call is ever offered: none of his
+`settings.json`, hooks, MCP servers, plugins, skills, memories or projects is linked, copied, read or listed,
+and the server asks only for the metadata of the sign-in directory itself, never opening or listing anything
+inside it. What already stands at the name is dealt with rather than trusted: nothing there, the link is
+made; the link at exactly that directory, it is kept; a link anywhere else, it is replaced and what it pointed
+at is left alone; an empty directory the tool once made, the link takes its place; a file, or a directory
+holding entries, the home is closed and the name is left exactly as it was. A sign-in that is not a real
+directory, that is itself a link, that another account owns, or that carries a single permission bit for
+group or others, is never handed over. `HOME` is read at this one point and nowhere else in the picture
+lane. The process also starts from an emptied environment holding only what the tool needs to run and sign in
+(`PATH`, `HOME`, `USER`, `LOGNAME`,
 `SHELL`, `TMPDIR`, `LANG`, `LC_ALL`, `TZ`, the TLS roots `SSL_CERT_FILE`, `SSL_CERT_DIR`,
 `NODE_EXTRA_CA_CERTS`, and `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`). No provider key, no
 gateway key, no model setting: the allowlist is by exact name, so nothing else can slip through on a
-suffix. A picture whose home cannot be trusted is read here instead. A Qoder that cannot take a picture,
-fails, runs past `LUCINA_VISION_QODER_TIMEOUT_SECS`, or reports credits spent leaves that picture to the
+suffix. A picture whose home cannot be trusted is read here instead, and so is one whose sign-in cannot be
+handed over: the failure is closed, and the missing sign-in is said of once for the whole process in one line
+that names no path inside it — not once per picture. A Qoder that cannot take a picture, fails, runs past
+`LUCINA_VISION_QODER_TIMEOUT_SECS`, or reports credits spent leaves that picture to the
 local reader. Two failures in a row — of any kind, since one timeout, one 429 and one refusal all say the
 same thing about the lane — take the cloud reader out of the way for fifteen minutes rather than for the
 rest of the run: the outage is a window, paid for twice instead of once per picture, and a lane that comes
