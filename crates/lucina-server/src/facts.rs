@@ -600,10 +600,17 @@ fn value_end(b: &[u8], i: usize) -> Option<usize> {
     }
 }
 
+/// A byte span of the file's own text: the index of its first byte, and the index just
+/// past its last.
+type Span = (usize, usize);
+
+/// One member of an object: its key as its raw bytes, and the [`Span`] of its value.
+type Member = (Vec<u8>, Span);
+
 /// The members of the object whose `{` is at `open`, and the index just past its
 /// `}`. A key comes back as its raw bytes, which is enough for the names a refresh
 /// owns; an escaped key simply does not match.
-fn members(b: &[u8], open: usize) -> Option<(Vec<(Vec<u8>, (usize, usize))>, usize)> {
+fn members(b: &[u8], open: usize) -> Option<(Vec<Member>, usize)> {
     if b.get(open) != Some(&b'{') {
         return None;
     }
