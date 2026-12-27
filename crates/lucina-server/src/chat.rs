@@ -5262,7 +5262,10 @@ mod composer_clock_tests {
         let at = body
             .find("let plan = match routed {")
             .expect("the arm of a plan the turn did not ask");
-        let cut = &body[at..at + body[at..].find("Some(Ok(").expect("the arm of the asked plan follows")];
+        let cut = &body[at..at
+            + body[at..]
+                .find("Some(Ok(")
+                .expect("the arm of the asked plan follows")];
         assert!(cut.contains("plan_ran_out_text()"), "{cut}");
         assert!(!cut.contains("plan_failed_text()"), "{cut}");
         // What the owner reads is that sentence, and it says only what happened here: her turn ran out.
