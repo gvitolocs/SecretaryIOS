@@ -2395,9 +2395,11 @@ async fn after_the_failure(svc: &Service, user: &str) {
     panic!("the clock never passed the failure at {at}");
 }
 
-/// The backend answers the watch list and refuses one name with a `500`. That refusal is about the
-/// name, so the name's own waits double — five minutes, ten, twenty, forty — until a whole interval,
-/// while the accounts it answers keep the schedule they had (TC-C057, points 1, 2 and 4).
+/// The backend answers the watch list and refuses one name with a `500`. That refusal is about the name,
+/// so the name's own waits double — five minutes, ten, twenty, forty — until the six-hour ceiling, while
+/// the accounts it answers keep the schedule they had (TC-C057, points 1, 2 and 4). The healthy neighbour
+/// read here is the point of this test: its answer moves the well mark *first*, so the warmer never has to
+/// ask `GET /health` about the refused name at all (round 3, F1).
 #[tokio::test]
 async fn a_name_the_backend_refuses_while_it_answers_the_rest_doubles_its_own_waits() {
     let e = env_with(backoff_opts()).await;
@@ -2423,9 +2425,11 @@ async fn a_name_the_backend_refuses_while_it_answers_the_rest_doubles_its_own_wa
     assert_caught_up(&names, &checked, GAP);
     let last_good = svc.watch.get("u9").unwrap().last_check;
     let mut waits = vec![waited_after(svc, "u9")];
+    let health_before = requests_to(&e, "/health").await.len();
 
     // Eleven failures of the one name in all. A healthy account is read before each, in a later second
-    // than the last failure: that is what makes this one about the account rather than the backend's.
+    // than the last failure: that answer is what makes this one about the account, and it arrives before
+    // the pass could think of asking the backend anything.
     for _ in 1..11 {
         after_the_failure(svc, "u9").await;
         check_now(svc, "u0").await;
@@ -2434,8 +2438,13 @@ async fn a_name_the_backend_refuses_while_it_answers_the_rest_doubles_its_own_wa
     }
     assert_eq!(
         waits,
-        vec![300, 600, 1_200, 2_400, 4_800, 9_600, 19_200, 38_400, 76_800, 86_400, 86_400],
-        "the wait doubles from backend_retry and stops at the interval"
+        vec![300, 600, 1_200, 2_400, 4_800, 9_600, 19_200, 21_600, 21_600, 21_600, 21_600],
+        "the wait doubles from backend_retry and stops at the six hours, not at the interval"
+    );
+    assert_eq!(
+        requests_to(&e, "/health").await.len(),
+        health_before,
+        "and the mark answered the question every time: this run asked the backend nothing (round 3, F1)"
     );
 
     let a = svc.watch.get("u9").unwrap();
@@ -2473,8 +2482,8 @@ async fn a_name_the_backend_refuses_while_it_answers_the_rest_doubles_its_own_wa
     }
     assert_eq!(
         reads,
-        9,
-        "nine reads of the day, not the {} the same five minutes made while the retry was flat",
+        10,
+        "ten reads of the first day, not the {} the same five minutes made while the retry was flat",
         day / 300
     );
 
@@ -2660,10 +2669,10 @@ async fn a_restart_in_the_middle_of_the_doubling_keeps_the_count() {
     );
     assert!(a.last_failure.is_some(), "and when it last failed");
 
-    // The new process has to be *told* the backend is well — its mark starts empty, and the count it
-    // read from the file is not evidence — and in a later second than the failure it is excusing.
+    // The new process has heard nothing: its mark is empty, and the count it read from the file is not
+    // evidence. Round 3 is what carries it — a pass whose mark cannot answer asks `GET /health` (F1), so
+    // the doubling goes on here with no healthy account read first to move the mark.
     after_the_failure(&svc2, "u9").await;
-    check_now(&svc2, "u0").await;
     check_now(&svc2, "u9").await;
     assert_eq!(
         waited_after(&svc2, "u9"),
@@ -2671,4 +2680,190 @@ async fn a_restart_in_the_middle_of_the_doubling_keeps_the_count() {
         "the doubling goes on from the stored count instead of starting again at five minutes"
     );
     assert_eq!(svc2.watch.get("u9").unwrap().failed, 4);
+}
+
+/// Round 3, F1, at the shape the live incident had: two names on a list of ten that the backend refuses
+/// with a `500` every single time, and eight it reads once an interval. Once the catch-up is over nothing
+/// answers *for* them — the only thing the backend says is what `GET /health` says when the warmer asks —
+/// and each dead name still doubles away to the six-hour ceiling instead of being retried flat for ever.
+///
+/// Fake answers: `GET /health` says `ok`; `GET /api/v1/users/{u0…u7}/bundle`, `/stories` and `/highlights`
+/// are there; `GET /api/v1/users/u8/bundle` and `GET /api/v1/users/u9/bundle` are `500`.
+#[tokio::test]
+async fn two_dead_names_with_nobody_left_to_answer_are_backed_off_by_the_health_answer() {
+    let e = env_with(backoff_opts()).await;
+    mount_notify(&e).await;
+    let names = ten_overdue(&e, 2 * 86_400).await;
+    mount_ready(&e, names.iter().take(8).map(String::as_str)).await;
+    mount_refused(&e, "u8").await;
+    mount_refused(&e, "u9").await;
+    let svc = &e.st.service;
+
+    // The backlog first, so the ten are on their own schedules and none of them is overdue on its own.
+    let started = Instant::now();
+    let mut checked: Vec<(String, Duration)> = Vec::new();
+    while checked.len() < names.len() && started.elapsed() < Duration::from_secs(25) {
+        let at = started.elapsed();
+        if let TickOutcome::Checked(u) = svc.watch_tick().await {
+            checked.push((u, at));
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(checked.len(), names.len(), "the backlog was not caught up");
+    assert_caught_up(&names, &checked, GAP);
+    let mut w8 = vec![waited_after(svc, "u8")];
+    let mut w9 = vec![waited_after(svc, "u9")];
+    let health_before = requests_to(&e, "/health").await.len();
+
+    // Twenty-two failures between the two of them, twenty of them here, with no healthy read anywhere
+    // among them. Each name waits out its own failure's second first, which is what a deployment does
+    // five minutes later.
+    for _ in 1..11 {
+        after_the_failure(svc, "u8").await;
+        check_now(svc, "u8").await;
+        // Past this harness's health minute (200 ms), so u9's question is one the cap lets through
+        // rather than one somebody else spent a heartbeat ago.
+        tokio::time::sleep(Duration::from_millis(240)).await;
+        after_the_failure(svc, "u9").await;
+        check_now(svc, "u9").await;
+        tokio::time::sleep(Duration::from_millis(240)).await;
+        w8.push(waited_after(svc, "u8"));
+        w9.push(waited_after(svc, "u9"));
+    }
+    let want = vec![
+        300, 600, 1_200, 2_400, 4_800, 9_600, 19_200, 21_600, 21_600, 21_600, 21_600,
+    ];
+    assert_eq!(
+        w8, want,
+        "u8: the doubling runs from backend_retry to six hours with nothing but health to excuse it"
+    );
+    assert_eq!(
+        w9, want,
+        "u9: the second dead name is not the one the health minute runs out on"
+    );
+    for u in ["u8", "u9"] {
+        let a = svc.watch.get(u).unwrap();
+        assert_eq!(a.failed, 11, "{u}: the catch-up's failure and ten here");
+        assert_eq!(
+            a.status.as_deref(),
+            Some("error"),
+            "{u} reads as unreadable"
+        );
+    }
+
+    // What that costs the backend: at most one fresh question per failed check, which is the cap
+    // `asked_whether_ready` keeps, and at least one — these names were excused by `GET /health` alone.
+    let asks = requests_to(&e, "/health").await.len() - health_before;
+    assert!(
+        (1..=w8.len() + w9.len()).contains(&asks),
+        "{asks} health questions for {} failed checks: the cap holds, and something asked",
+        w8.len() + w9.len()
+    );
+
+    // And the eight that answer were read exactly once each: the doubling below has no neighbour to lean
+    // on, and they are nobody's business while it runs.
+    let now = chrono::Utc::now().timestamp();
+    for u in names.iter().take(8) {
+        assert_eq!(
+            requests_to(&e, &format!("/api/v1/users/{u}/bundle"))
+                .await
+                .len(),
+            1,
+            "{u} was read once, in the catch-up, and never again"
+        );
+        let o = svc.watch.get(u).unwrap();
+        assert_eq!(o.failed, 0, "{u} answers: no run of failures to back off");
+        assert!(o.next_due > now + 86_000, "{u} keeps its own interval");
+    }
+
+    // A day of one dead name, counted off the waits the warmer wrote: ten reads, then four a day.
+    let day = 86_400;
+    let (mut at, mut first_day) = (0, 1);
+    for &w in &w8 {
+        if at + w > day {
+            break;
+        }
+        at += w;
+        first_day += 1;
+    }
+    assert_eq!(
+        first_day,
+        10,
+        "ten reads the first day, not the {} a flat five minutes makes",
+        day / 300
+    );
+    let steady = *w8.last().unwrap();
+    assert_eq!(
+        day / steady,
+        4,
+        "and the wait it settles on is six hours, which a day holds four times"
+    );
+}
+
+/// The same measurement on the smallest list there is: one watched name, and the backend answers nothing
+/// about it but `GET /health`. This is the number `docs/instagram.md` gives the operator.
+///
+/// Fake answers: `GET /health` says `ok`, `GET /api/v1/users/unwatched/bundle` (with its stories and
+/// highlights) is there for a name nobody watches, and `GET /api/v1/users/dead/bundle` is a `500`.
+#[tokio::test]
+async fn a_list_of_one_refused_name_is_read_ten_times_a_day_then_four() {
+    let e = env_with(backoff_opts()).await;
+    mount_notify(&e).await;
+    mount_ready(&e, ["unwatched"]).await;
+    mount_refused(&e, "dead").await;
+    let svc = &e.st.service;
+    assert_eq!(
+        watch(&e, "dead", json!({})).await.status,
+        StatusCode::OK,
+        "the one account on the list"
+    );
+    let now = chrono::Utc::now().timestamp();
+    svc.watch.update("dead", |a| {
+        a.last_check = Some(now - 2 * 86_400);
+        a.next_due = now;
+    });
+
+    check_now(svc, "dead").await;
+    let mut waits = vec![waited_after(svc, "dead")];
+    let health_before = requests_to(&e, "/health").await.len();
+    for _ in 1..10 {
+        after_the_failure(svc, "dead").await;
+        check_now(svc, "dead").await;
+        waits.push(waited_after(svc, "dead"));
+    }
+    assert_eq!(
+        waits,
+        vec![300, 600, 1_200, 2_400, 4_800, 9_600, 19_200, 21_600, 21_600, 21_600],
+        "one name, nothing else to answer for it, and the waits still double to six hours"
+    );
+    let asks = requests_to(&e, "/health").await.len() - health_before;
+    assert!(
+        (1..=waits.len() - 1).contains(&asks),
+        "{asks} questions for the {} failures after the first: it asked, and not twice for one",
+        waits.len() - 1
+    );
+    let a = svc.watch.get("dead").unwrap();
+    assert_eq!(a.failed, 10);
+    assert_eq!(a.status.as_deref(), Some("error"));
+
+    let day = 86_400;
+    let (mut at, mut first_day) = (0, 1);
+    for &w in &waits {
+        if at + w > day {
+            break;
+        }
+        at += w;
+        first_day += 1;
+    }
+    assert_eq!(
+        first_day,
+        10,
+        "the operator's number: ten reads the first day, not the {} a flat five minutes makes",
+        day / 300
+    );
+    assert_eq!(
+        day / *waits.last().unwrap(),
+        4,
+        "and four a day every day after it"
+    );
 }
