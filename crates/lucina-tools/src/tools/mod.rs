@@ -33,6 +33,7 @@ pub mod secret_request;
 pub mod secret_tile;
 pub mod secrets;
 pub mod shopping;
+pub mod sources;
 pub mod tasks;
 pub mod telegram;
 pub mod time;
