@@ -5283,6 +5283,51 @@ mod composer_clock_tests {
         assert!(!da.contains("viklet"), "{da}");
     }
 
+    /// Review 6, finding 1, with the reviewer's sequence: the turn runs out after the durable ops
+    /// write but before its acknowledgement. Then the decision is in the store and on the project page
+    /// while the owner reads "ask me again" and the ledger holds nothing of the write — a sentence about
+    /// a message the turn really did act on. The fix is the rule both r5/1 and r5/3 already follow: the
+    /// clock bounds the model call, never the write-then-report. So the ack is asked under
+    /// `t.turn_left()`, and on the miss the arm returns its own deterministic "Recorded the decision"
+    /// line with its `[ops record: decision <id>]` memo; and nothing is written when the turn cannot
+    /// report it. The arm needs the ops service and a live model to run, so this reads its source for
+    /// the shape (as the review's other cut tests do), then the deterministic line the cut returns.
+    #[test]
+    fn a_recorded_ops_decision_is_always_acknowledged_after_the_turn_runs_out() {
+        let body = source_body(include_str!("chat/ops_turn.rs"), "async fn try_turn(");
+        // Every reply call of the arm is asked under the turn's own clock, not left to run past it.
+        for name in [".generate_reply("] {
+            let mut from = 0;
+            while let Some(h) = body[from..].find(name) {
+                let at = from + h;
+                from = at + name.len();
+                let before = window(&body, at.saturating_sub(200), at);
+                assert!(
+                    before.contains("asked_in_time(") && before.contains("t.turn_left()"),
+                    "the ops reply call at byte {at} is not asked through the turn's clock: {before}"
+                );
+            }
+        }
+        // A decision writes at ops.record and is acknowledged after it; before the write the arm checks
+        // it can still report it, and after it the arm keeps a deterministic line so the miss says the
+        // truth rather than falling through to "ask again".
+        let decide = body.find("parse_decision(").expect("the decision match");
+        let record = body.find("ops.record(").expect("the durable write");
+        assert!(
+            body[decide..record].contains("t.turn_left()")
+                && body[decide..record].contains("return None"),
+            "the decision arm writes before it checks it can report the write"
+        );
+        assert!(
+            body[record..].contains("Recorded the decision for"),
+            "a recorded decision has no deterministic acknowledgement"
+        );
+        assert!(
+            body[record..].contains("[ops record: decision"),
+            "a recorded decision has no ledger memo after the write"
+        );
+    }
+
     /// The wiring of the same finding: every answer and plan call the turn makes is asked *through*
     /// the turn's clock, and the bound it is asked under is the turn's own number — not a constant
     /// that would keep the spelling and drop the rule.
