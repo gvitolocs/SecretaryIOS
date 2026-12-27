@@ -303,11 +303,13 @@ fn start_ticks(pid: i32) -> Option<String> {
 /// newest line comes first and at most four are kept — the sweep runs before anything of this process's own is
 /// started, and an orphan older than that holds the card against the lease's own accounting anyway.
 fn note_lease(dir: &Path, pid: u32) {
-    let record = format!("{pid} {pid} {}\n", start_ticks(pid as i32).unwrap_or_default());
+    let record = format!(
+        "{pid} {pid} {}\n",
+        start_ticks(pid as i32).unwrap_or_default()
+    );
     let kept = earlier_leases(dir);
     let text: String = std::iter::once(record).chain(kept).collect();
-    let written = std::fs::create_dir_all(dir)
-        .and_then(|()| std::fs::write(lease_file(dir), text));
+    let written = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(lease_file(dir), text));
     if let Err(e) = written {
         // Nothing is signalled without a line here, so a write that fails leaves an orphan standing until
         // the idle stop or the next machine takes it. The read itself does not depend on it.
@@ -342,9 +344,7 @@ fn our_lease_groups(dir: &Path) -> Vec<i32> {
             if group <= 1 {
                 return None;
             }
-            if !ticks.is_empty()
-                && start_ticks(pid).is_some_and(|now| now.as_str() != ticks)
-            {
+            if !ticks.is_empty() && start_ticks(pid).is_some_and(|now| now.as_str() != ticks) {
                 return None;
             }
             Some(group)
@@ -1681,10 +1681,7 @@ mod tests {
             !alive(pid2),
             "a leased server was left holding the card behind a configured vision URL"
         );
-        assert!(
-            running(&st2).await.is_none(),
-            "and it stayed in the slot"
-        );
+        assert!(running(&st2).await.is_none(), "and it stayed in the slot");
     }
 
     // The text model of the incident: 503 while the vision process is alive, an answer once it is gone.

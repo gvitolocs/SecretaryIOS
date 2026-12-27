@@ -1633,7 +1633,10 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
             &format!("http://{dead}"),
         )
         .await;
-        assert!(test_support::alive(pid), "the leased server is up to begin with");
+        assert!(
+            test_support::alive(pid),
+            "the leased server is up to begin with"
+        );
         assert!(
             crate::share::vision::picture_holds_card(&st),
             "this machine holds the card before the read"
@@ -1685,7 +1688,11 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
         let local = server("the local gateway answered").await;
         let mistral = server("mistral answered").await;
         let paid = server("the paid host answered").await;
-        let slow = slow_server("CATEGORY: photo\nA white square from a model that never got to the line.", 4000).await;
+        let slow = slow_server(
+            "CATEGORY: photo\nA white square from a model that never got to the line.",
+            4000,
+        )
+        .await;
         let log = dir.path().join("qoder-was-run");
         // The reviewer's input is a picture model slower than the budget, not one that takes minutes: the
         // budget goes to the millisecond scale of a test.
@@ -1727,17 +1734,26 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
             "the read failed for another reason: {source}"
         );
         assert!(
-            local.requests().is_empty() && mistral.requests().is_empty() && paid.requests().is_empty(),
+            local.requests().is_empty()
+                && mistral.requests().is_empty()
+                && paid.requests().is_empty(),
             "the words of a source that was never read were asked of a model"
         );
-        assert!(!log.exists(), "a notebook ran the free CLI for want of its picture model");
+        assert!(
+            !log.exists(),
+            "a notebook ran the free CLI for want of its picture model"
+        );
 
         // The model comes back answering in time: the retry runs the same read again and it completes.
         let quick = server("CATEGORY: photo\nA white square on this machine.").await;
         let (child2, pid2) = test_support::server_child();
         test_support::hold_server_at(&st, child2, Some(pid2 as i32), false, &at_root(&quick)).await;
         let (s, _) = call(&nb, "POST", &format!("/sources/{sid}/retry"), None).await;
-        assert_eq!(s, StatusCode::ACCEPTED, "a failed source could not be retried");
+        assert_eq!(
+            s,
+            StatusCode::ACCEPTED,
+            "a failed source could not be retried"
+        );
         nb.drain().await;
 
         let (_, done) = call(&nb, "GET", &format!("/sources/{sid}?text=1"), None).await;
@@ -1771,7 +1787,11 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
         let local = server("the local gateway answered").await;
         let mistral = server("mistral answered").await;
         let paid = server("the paid host answered").await;
-        let slow = slow_server("CATEGORY: photo\nA page from a model that never got to the line.", 4000).await;
+        let slow = slow_server(
+            "CATEGORY: photo\nA page from a model that never got to the line.",
+            4000,
+        )
+        .await;
         let log = dir.path().join("qoder-was-run");
         let mut cfg = config_of(
             dir.path(),
@@ -1817,7 +1837,10 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
             !crate::share::vision::picture_holds_card(&st),
             "the card was still called busy after the read timed out"
         );
-        assert!(!log.exists(), "a notebook ran the free CLI for want of its picture model");
+        assert!(
+            !log.exists(),
+            "a notebook ran the free CLI for want of its picture model"
+        );
     }
 
     /// A read that *worked* is the path nothing released: a scanned passport is neither a receipt nor an invoice,
@@ -1854,7 +1877,8 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
             },
         );
         let (child, pid) = test_support::server_child();
-        test_support::hold_server_at(&st, child, Some(pid as i32), true, &at_root(&own_picture)).await;
+        test_support::hold_server_at(&st, child, Some(pid as i32), true, &at_root(&own_picture))
+            .await;
         assert!(
             crate::share::vision::picture_holds_card(&st),
             "the read did not begin with this machine holding the card"
@@ -1942,7 +1966,10 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(looking, "the read never asked this machine's picture server");
+        assert!(
+            looking,
+            "the read never asked this machine's picture server"
+        );
         read.abort();
         let gone = tokio::time::timeout(Duration::from_secs(5), read).await;
         assert!(
