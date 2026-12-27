@@ -320,8 +320,9 @@ pub struct WatchConfig {
     /// comes back, a restart or a changed interval never checks its accounts back to back (default 5
     /// minutes, bounded to 1-30 minutes where it is read). The gap spaces a *catch-up* only: a single
     /// overdue account is a check on its own schedule and is offered even right after a burst armed the
-    /// gate, and a never-checked account (a fresh watch, promised its first check within seconds) goes
-    /// ahead of the gate too (TC-C052, fix 5, findings 3 and 4).
+    /// gate, and it arms no gap. A never-checked account (a fresh watch, promised its first check within
+    /// seconds) goes ahead of the gate too, one at a time on `watch::NEW_CHECK_GAP_MS` of its own
+    /// (TC-C052, fix 5, findings 2, 3 and 4).
     pub catch_up_gap: Duration,
     /// Auto-saved bytes per account per UTC day.
     pub daily_cap_bytes: u64,
@@ -420,6 +421,11 @@ pub struct Service {
     /// is handed the millis elapsed since it): with more than one overdue, at most one is checked per
     /// `catch_up_gap`, so a burst never happens (TC-C052, fix 5, finding 3).
     catch_up_not_before: std::sync::Mutex<Option<tokio::time::Instant>>,
+    /// When the first check of a newly watched account last went out, on the same monotonic clock:
+    /// accounts watched in one sitting are all due at once, and they go one per
+    /// [`crate::watch::NEW_CHECK_GAP_MS`] — the promise is a first check within seconds, not a way around
+    /// the catch-up gap (TC-C052, finding 2).
+    new_check_not_before: std::sync::Mutex<Option<tokio::time::Instant>>,
     /// Wakes the warmer (a newly watched account).
     pub wake: Notify,
     /// Accounts and highlights being refreshed, and when each was last tried. Shared with the
@@ -631,6 +637,7 @@ impl Service {
             json_slots: Slots::default(),
             warmer_paused_until: std::sync::Mutex::new(None),
             catch_up_not_before: std::sync::Mutex::new(None),
+            new_check_not_before: std::sync::Mutex::new(None),
             wake: Notify::new(),
             refreshes: Default::default(),
             mirror: Default::default(),
@@ -2690,13 +2697,26 @@ impl Service {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let since_catch_up = armed.map(|at| at.elapsed().as_millis() as i64);
+        let new_armed = *self
+            .new_check_not_before
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let since_new_check = new_armed.map(|at| at.elapsed().as_millis() as i64);
         let Some((user, catch_up)) = self.watch.catch_up(
             now_secs,
             since_catch_up,
             self.cfg.watch.catch_up_gap.as_millis() as i64,
+            since_new_check,
         ) else {
             return TickOutcome::Idle;
         };
+        // Whether this pick is a new watch's baseline, read while the account is still unchecked: its
+        // spacing is its own short one, not the backlog's gap, and it is what stops a list of accounts
+        // added in one sitting from being checked back to back (TC-C052, finding 2).
+        let new_check = self
+            .watch
+            .get(&user)
+            .is_some_and(|a| a.last_check.is_none());
         let result = self.check_account(&user).await;
         let now = chrono::Utc::now().timestamp();
         let wait = match &result {
@@ -2723,6 +2743,14 @@ impl Service {
         if catch_up {
             *self
                 .catch_up_not_before
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(tokio::time::Instant::now());
+        }
+        // A new watch's first check arms the spacing of its own instead: several accounts watched in one
+        // sitting go one at a time, and they leave the backlog's gap as they found it (TC-C052, finding 2).
+        if new_check {
+            *self
+                .new_check_not_before
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(tokio::time::Instant::now());
         }

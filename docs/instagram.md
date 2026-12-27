@@ -138,9 +138,10 @@ caption:"@username <caption>", taken_at, move:true}`. Failures: `bad_url`, `forb
 watched account about once a day: every 23 h ± 30 min per account by default (a random offset per
 refresh, so accounts drift apart; stories last 24 h, hence the cap below 24 h), `INSTAGRAM_WATCH_INTERVAL_H`
 (1-23), or the owner's choice in the app (6, 12 or 23 h) via `watch-settings`, which applies to all watched
-accounts. A new account is first checked within seconds. Each account's next check is persisted
-(`nextDue` in `watch.json`), so restarts don't add checks: when the service starts, and when the setting
-changes, an account whose next check is outside `last check + interval ± jitter` is moved to
+accounts. A new account is first checked within seconds; several watched in one sitting go one at a time,
+on a 20 s spacing of their own (below). Each account's next check is persisted (`nextDue` in `watch.json`),
+so restarts don't add checks: when the service starts, and when the setting changes, an account whose next
+check is outside `last check + interval ± jitter` is moved to
 `last check + interval + a random offset` (one never checked keeps its first check; one pushed out by a 429
 keeps its later time). The refreshes go through the same single queue, spacing, backoff and 429 block as the
 owner's requests. Owner requests go first: the warmer waits while one is pending. When the backend says
@@ -184,12 +185,14 @@ back; the pattern that gets accounts restricted is requests without the hours be
 spaces a *catch-up*, nothing else: a single overdue account is a check on its own schedule, so it goes on
 the pass that finds it **even right after a burst check armed the gap**, and it arms no gap. A never-checked
 account is a fresh watch, whose first check is promised within seconds — that promise holds while a backlog
-is draining too, so the armed gap does not push a new baseline up to `catch_up_gap` late. (The gap is
-measured in milliseconds on the warmer's **monotonic clock**, and the warmer's sleep is capped at the usual
-30 s however large the setting is: a seconds-wide gap could let two checks out 0.0 s apart on either side of
-a boundary, and a wall-clock gap would freeze the warmer for a step of the clock backward.) Twenty-six
-watched accounts a week stale are therefore caught up over about 125 minutes, not in the first minute after
-the start.
+is draining too, so the armed gap does not push a new baseline up to `catch_up_gap` late. It is bounded:
+**one at a time**, on a fixed 20 s spacing of its own, so watching ten accounts in one sitting cannot turn
+the catch-up into a burst of first checks nor step around the gap without limit, and a fresh check arms no
+gap of the backlog's. (The gap is measured in milliseconds on the warmer's **monotonic clock**, and the
+warmer's sleep is capped at the usual 30 s however large the setting is: a seconds-wide gap could let two
+checks out 0.0 s apart on either side of a boundary, and a wall-clock gap would freeze the warmer for a step
+of the clock backward.) Twenty-six watched accounts a week stale are therefore caught up over about 125
+minutes, not in the first minute after the start.
 
 **Auto-save.** Each refresh saves the stories that are up and not saved yet (images and videos, the
 original file through our CDN fetcher) into the Gallery through lucina-media's `POST /internal/v1/ingest`:

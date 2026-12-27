@@ -245,6 +245,15 @@ fn overdue_sorted(accounts: &[Account], now: i64) -> Vec<&Account> {
     v
 }
 
+/// How long one newly watched account's first check stands from the next one's, in milliseconds. A fresh
+/// watch is promised its first check *within seconds*, and the promise holds while a backlog drains
+/// ([`next_catch_up`]) — but accounts watched in one sitting are all due at once, and the gap that stops a
+/// backlog being checked back to back must not be something a client can step over by adding more of them.
+/// So the exemption is one account at a time, on this fixed interval of its own: the first of a new list
+/// still goes in seconds, and the rest follow a spacing that no setting can turn off
+/// (TC-C052, finding 2).
+pub const NEW_CHECK_GAP_MS: i64 = 20_000;
+
 /// Which overdue account, if any, the warmer may check this pass, and whether it is one of a burst.
 ///
 /// The account is `(username, was_catch_up)`, where `was_catch_up` is `true` when two or more are
@@ -258,10 +267,12 @@ fn overdue_sorted(accounts: &[Account], now: i64) -> Vec<&Account> {
 /// inside the gap (a burst check a moment ago does not hold a lone due account back) (TC-C052, finding 3).
 /// A never-checked account (`last_check` is `None`) is a fresh watch, whose first check is promised
 /// "within seconds"; a backlog's armed gap does not push that baseline late, so it too goes ahead of the
-/// gate (TC-C052, finding 4).
+/// gate (TC-C052, finding 4) — one at a time, on [`NEW_CHECK_GAP_MS`] of its own, and it is not a catch-up
+/// so it arms no gap behind it (TC-C052, finding 2).
 ///
-/// `since_last_catch_up_ms` is how long ago the gate was last armed, and `gap_ms` how long it holds: both
-/// milliseconds, and the elapsed figure comes from the warmer's monotonic clock, not the wall clock — a
+/// `since_last_catch_up_ms` is how long ago the gate was last armed and `gap_ms` how long it holds;
+/// `since_last_new_check_ms` is how long ago the last first check of a fresh watch went out. All three are
+/// milliseconds, and the elapsed figures come from the warmer's monotonic clock, not the wall clock — a
 /// backward step in the wall clock must not read as "the gap has not opened" for its whole width, which
 /// would freeze the warmer (TC-C052, finding 3). `now_secs` is the second clock `next_due` lives on.
 pub fn next_catch_up(
@@ -269,18 +280,24 @@ pub fn next_catch_up(
     now_secs: i64,
     since_last_catch_up_ms: Option<i64>,
     gap_ms: i64,
+    since_last_new_check_ms: Option<i64>,
 ) -> Option<(String, bool)> {
     let overdue = overdue_sorted(accounts, now_secs);
-    let Some(first) = overdue.first() else {
-        return None;
-    };
     if let Some(fresh) = overdue.iter().find(|a| a.last_check.is_none()) {
-        return Some((fresh.username.clone(), overdue.len() >= 2));
+        let held = since_last_new_check_ms.is_some_and(|ago| ago < NEW_CHECK_GAP_MS);
+        if !held {
+            return Some((fresh.username.clone(), false));
+        }
     }
     if overdue.len() >= 2 && since_last_catch_up_ms.is_some_and(|ago| ago < gap_ms) {
         return None;
     }
-    Some((first.username.clone(), overdue.len() >= 2))
+    // The head of the backlog — never one of the fresh accounts the spacing above is holding: their own
+    // spacing decides when they go, so a list of them cannot step around the gap (TC-C052, finding 2).
+    let Some(head) = overdue.iter().find(|a| a.last_check.is_some()) else {
+        return None;
+    };
+    Some((head.username.clone(), overdue.len() >= 2))
 }
 
 /// The username answered 404. `Some(Gone)` the first time after it had answered before.
@@ -544,18 +561,26 @@ impl WatchStore {
 
     /// [`next_catch_up`] over the whole list under one lock: the overdue account the warmer may check
     /// now, and whether it is one of a burst that arms the next gap. `since_last_catch_up_ms` is how long
-    /// ago the gate was armed on the warmer's monotonic clock, and `gap_ms` how long it holds; `now_secs`
+    /// ago the gate was armed on the warmer's monotonic clock and `gap_ms` how long it holds;
+    /// `since_last_new_check_ms` how long ago the last first check of a fresh watch went out. `now_secs`
     /// is the second clock `next_due` is compared on.
     pub fn catch_up(
         &self,
         now_secs: i64,
         since_last_catch_up_ms: Option<i64>,
         gap_ms: i64,
+        since_last_new_check_ms: Option<i64>,
     ) -> Option<(String, bool)> {
         let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let accounts: Vec<Account> = g.accounts.values().cloned().collect();
         drop(g);
-        next_catch_up(&accounts, now_secs, since_last_catch_up_ms, gap_ms)
+        next_catch_up(
+            &accounts,
+            now_secs,
+            since_last_catch_up_ms,
+            gap_ms,
+            since_last_new_check_ms,
+        )
     }
 
     /// How many watched accounts are overdue (waiting to be caught up), for `GET /backend`.
@@ -840,13 +865,13 @@ mod tests {
         let accs = [overdue("only", None, now - 5)];
         // Nothing caught up yet: it goes now, and it is not one of a burst, so no gap is armed.
         assert_eq!(
-            next_catch_up(&accs, now, None, ms(GAP)),
+            next_catch_up(&accs, now, None, ms(GAP), None),
             Some(("only".into(), false))
         );
         // A gap armed a moment ago does not hold a lone due account back: it is that account on its own
         // schedule, not a catch-up between two or more (TC-C052, finding 3).
         assert_eq!(
-            next_catch_up(&accs, now, Some(1), ms(GAP)),
+            next_catch_up(&accs, now, Some(1), ms(GAP), None),
             Some(("only".into(), false))
         );
     }
@@ -855,13 +880,13 @@ mod tests {
     fn a_lone_due_account_is_checked_at_once_while_a_catch_up_gap_is_armed() {
         let now = 1_000_000;
         // Two overdue: catching one up is a burst and arms the gap.
-        let mut accs = vec![
-            overdue("x", None, now - 500),
-            overdue("y", None, now - 100),
-        ];
-        assert_eq!(next_catch_up(&accs, now, None, ms(GAP)), Some(("x".into(), true)));
+        let mut accs = vec![overdue("x", None, now - 500), overdue("y", None, now - 100)];
+        assert_eq!(
+            next_catch_up(&accs, now, None, ms(GAP), None),
+            Some(("x".into(), true))
+        );
         // With two still overdue inside the armed gap, the next one is held back (fix 5).
-        assert_eq!(next_catch_up(&accs, now, Some(1), ms(GAP)), None);
+        assert_eq!(next_catch_up(&accs, now, Some(1), ms(GAP), None), None);
         // x is caught up and rescheduled a whole interval ahead. y alone remains overdue, and it goes on
         // the very next pass — the gap spaces a catch-up, not an account's own schedule (finding 3).
         accs.iter_mut()
@@ -869,7 +894,7 @@ mod tests {
             .unwrap()
             .next_due = now + DAY;
         assert_eq!(
-            next_catch_up(&accs, now, Some(1), ms(GAP)),
+            next_catch_up(&accs, now, Some(1), ms(GAP), None),
             Some(("y".into(), false))
         );
     }
@@ -886,7 +911,7 @@ mod tests {
         ];
         // Mid-gap: with only the backlog nothing would be offered, so the fresh account goes ahead of it.
         assert_eq!(
-            next_catch_up(&accs, now, Some(1), ms(GAP)).map(|(u, _)| u),
+            next_catch_up(&accs, now, Some(1), ms(GAP), None).map(|(u, _)| u),
             Some("new".into()),
             "a backlog's armed gap does not push a new watch's baseline late"
         );
@@ -896,10 +921,59 @@ mod tests {
             .unwrap()
             .last_check = Some(now);
         assert_eq!(
-            next_catch_up(&accs, now, Some(1), ms(GAP)),
+            next_catch_up(&accs, now, Some(1), ms(GAP), None),
             None,
             "the gap holds the backlog again"
         );
+    }
+
+    #[test]
+    fn accounts_added_at_once_are_first_checked_one_per_new_check_spacing() {
+        let now = 1_000_000;
+        // A backlog the gap is holding between, plus five accounts watched in one sitting: none of them
+        // checked and every one due. The first of them goes ahead of the armed gap (finding 4); the other
+        // four wait for a spacing of their own, so adding accounts cannot bypass the catch-up gap without
+        // limit and cannot make a burst of first checks (finding 2).
+        let mut accs = vec![
+            overdue("b1", None, now - 500),
+            overdue("b2", None, now - 100),
+        ];
+        for i in 1..=5 {
+            accs.push(Account::new(&format!("n{i}"), now));
+        }
+        // Nothing has been checked yet: the first one goes on this pass, and it is not a catch-up, so it
+        // arms no gap of the backlog's behind it.
+        assert_eq!(
+            next_catch_up(&accs, now, Some(1), ms(GAP), None),
+            Some(("n1".into(), false)),
+            "the promise is the first check within seconds, and one of them goes"
+        );
+        // Its spacing armed a moment ago: none of the others goes, and the backlog is held by its own gap.
+        accs.iter_mut()
+            .find(|a| a.username == "n1")
+            .unwrap()
+            .last_check = Some(now);
+        assert_eq!(next_catch_up(&accs, now, Some(1), ms(GAP), Some(1)), None);
+        // The spacing has passed: the next one goes while the backlog's gap is still armed — the fresh
+        // accounts are spaced by their own interval, not by `catch_up_gap`.
+        assert_eq!(
+            next_catch_up(&accs, now, Some(1), ms(GAP), Some(NEW_CHECK_GAP_MS)),
+            Some(("n2".into(), false))
+        );
+        // n1 and n2 have their baseline by now: what is left is the backlog, under its own spacing.
+        accs.iter_mut()
+            .find(|a| a.username == "n2")
+            .unwrap()
+            .last_check = Some(now);
+        assert_eq!(
+            next_catch_up(&accs, now, Some(1), ms(GAP), Some(1)),
+            None,
+            "five accounts added at once never turn the catch-up into a burst"
+        );
+        // A lone fresh account held by its spacing is offered nobody else: a new watch's baseline goes on
+        // its spacing or not at all.
+        let only = [Account::new("n9", now)];
+        assert_eq!(next_catch_up(&only, now, None, ms(GAP), Some(1)), None);
     }
 
     #[test]
@@ -914,11 +988,14 @@ mod tests {
             overdue("old", None, now - 900),
         ];
         // One gap between the first (a burst) and the next offer.
-        let (first, burst) = next_catch_up(&accs, now, None, ms(GAP)).unwrap();
-        assert_eq!(first, "opened", "the account the owner opened most recently");
+        let (first, burst) = next_catch_up(&accs, now, None, ms(GAP), None).unwrap();
+        assert_eq!(
+            first, "opened",
+            "the account the owner opened most recently"
+        );
         assert!(burst, "four are overdue: this is a catch-up");
         assert_eq!(
-            next_catch_up(&accs, now, Some(1), ms(GAP)),
+            next_catch_up(&accs, now, Some(1), ms(GAP), None),
             None,
             "one per gap, and a millisecond inside it is still inside it"
         );
@@ -928,7 +1005,9 @@ mod tests {
             .unwrap()
             .next_due = now + DAY;
         assert_eq!(
-            next_catch_up(&accs, now, Some(ms(GAP)), ms(GAP)).unwrap().0,
+            next_catch_up(&accs, now, Some(ms(GAP)), ms(GAP), None)
+                .unwrap()
+                .0,
             "old",
             "then the longest overdue"
         );
@@ -952,12 +1031,9 @@ mod tests {
         let mut order: Vec<String> = Vec::new();
         let mut t = now;
         let mut in_first_20_min = 0;
-        while let Some((name, burst)) = next_catch_up(
-            &accs,
-            t,
-            armed.map(|at| ms(t - at)),
-            ms(GAP),
-        ) {
+        while let Some((name, burst)) =
+            next_catch_up(&accs, t, armed.map(|at| ms(t - at)), ms(GAP), None)
+        {
             order.push(name.clone());
             if t - now <= 20 * 60 {
                 in_first_20_min += 1;
@@ -999,18 +1075,20 @@ mod tests {
         }
         assert_eq!(s.overdue_count(now), 2);
         // Two overdue: a burst, and the longest-overdue one (due2) goes first.
-        let (who, burst) = s.catch_up(now, None, ms(GAP)).unwrap();
+        let (who, burst) = s.catch_up(now, None, ms(GAP), None).unwrap();
         assert_eq!(who, "due2");
         assert!(burst);
         assert_eq!(
-            s.catch_up(now + 10, Some(10), ms(GAP)),
+            s.catch_up(now + 10, Some(10), ms(GAP), None),
             None,
             "spaced by the gap"
         );
         // due2 was checked and rescheduled; the next gap opens on the one still overdue.
         s.update("due2", |a| a.next_due = now + DAY);
         assert_eq!(
-            s.catch_up(now + GAP, Some(ms(GAP)), ms(GAP)).unwrap().0,
+            s.catch_up(now + GAP, Some(ms(GAP)), ms(GAP), None)
+                .unwrap()
+                .0,
             "due1"
         );
         assert_eq!(s.overdue_count(now), 1, "due1 still waits");

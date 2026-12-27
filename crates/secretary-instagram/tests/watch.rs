@@ -1658,6 +1658,67 @@ async fn a_new_account_is_checked_at_once_while_a_backlog_drains() {
     );
 }
 
+/// The promise behind that is *one* first check within seconds, not every account added at once. Five
+/// watched in one sitting while a backlog drains are spaced by an interval of their own (20 s), so adding
+/// accounts cannot bypass the catch-up gap without limit and cannot make the back-to-back burst the gap
+/// exists to stop (TC-C052, finding 2).
+#[tokio::test]
+async fn five_accounts_added_at_once_are_first_checked_one_at_a_time() {
+    let e = env_with(catch_up_opts()).await;
+    mount_notify(&e).await;
+    mount_ready(
+        &e,
+        ["b1", "b2", "n1", "n2", "n3", "n4", "n5"].iter().copied(),
+    )
+    .await;
+    let svc = &e.st.service;
+    let now = chrono::Utc::now().timestamp();
+    // A backlog of two accounts already checked once and long overdue: catching one up arms the gap.
+    for u in ["b1", "b2"] {
+        assert_eq!(watch(&e, u, json!({})).await.status, StatusCode::OK);
+        svc.watch.update(u, |a| {
+            a.last_check = Some(now - 2 * 86_400);
+            a.next_due = now - 2 * 86_400;
+        });
+    }
+    assert!(matches!(svc.watch_tick().await, TickOutcome::Checked(_)));
+    // Five more accounts are watched in one sitting, every one of them due and never checked.
+    let fresh = ["n1", "n2", "n3", "n4", "n5"];
+    for u in fresh {
+        assert_eq!(watch(&e, u, json!({})).await.status, StatusCode::OK);
+        svc.watch
+            .update(u, |a| a.next_due = chrono::Utc::now().timestamp());
+    }
+
+    // Seconds of passes — dozens of them, and many times the 3 s a `Checked` pass rests for: one of the
+    // five has its baseline, the others are still waiting.
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(3) {
+        svc.watch_tick().await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let baselined: Vec<&str> = fresh
+        .iter()
+        .copied()
+        .filter(|u| svc.watch.get(u).unwrap().last_check.is_some())
+        .collect();
+    assert_eq!(
+        baselined.len(),
+        1,
+        "one new account is checked within seconds; the rest of a burst wait for their own spacing: {baselined:?}"
+    );
+    for u in fresh {
+        if baselined.contains(&u) {
+            continue;
+        }
+        assert_eq!(
+            requests_to(&e, &format!("/api/v1/users/{u}/")).await.len(),
+            0,
+            "{u} was never asked, and so was not written off either"
+        );
+    }
+}
+
 /// A check that failed because the account is not there is about the account: it keeps the whole
 /// interval, and is not one of the short retries (TC-C052, fix 5, point 1, the half that stays).
 #[tokio::test]
