@@ -1819,4 +1819,154 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
         );
         assert!(!log.exists(), "a notebook ran the free CLI for want of its picture model");
     }
+
+    /// A read that *worked* is the path nothing released: a scanned passport is neither a receipt nor an invoice,
+    /// so the server this machine leased stayed in the slot until the idle timer took it — and the notebook's next
+    /// ask is this same card. The source is ready, the card is free, counted before the read and after
+    /// (TC-C038, round 7, finding 2).
+    #[tokio::test]
+    async fn a_notebook_picture_read_that_answered_gives_the_gpu_lease_back() {
+        use crate::share::vision::test_support;
+        let dir = tempfile::tempdir().unwrap();
+        let local = server("the local gateway answered").await;
+        let mistral = server("mistral answered").await;
+        let paid = server("the paid host answered").await;
+        let share_picture = server("CATEGORY: photo\nThe share endpoint read it.").await;
+        let own_picture = server("CATEGORY: photo\nA white square on this machine.").await;
+        let log = dir.path().join("qoder-was-run");
+        // The owner's share address set, and no turn model of his own: both halves of the lead's decision.
+        let st = state_on(
+            dir.path(),
+            &watched_cli(dir.path(), &log),
+            &mistral.base_url,
+            &paid.base_url,
+            Some(&at_root(&share_picture)),
+        );
+        let gateway = local_client_on(
+            &|k| (k == "LUCINA_NOTEBOOKS_QWEN_URL").then(|| local.base_url.clone()),
+            None,
+        );
+        let nb = pipeline(
+            &st,
+            Clients {
+                primary: primary_client(&st, None, gateway.clone()),
+                qwen: gateway,
+            },
+        );
+        let (child, pid) = test_support::server_child();
+        test_support::hold_server_at(&st, child, Some(pid as i32), true, &at_root(&own_picture)).await;
+        assert!(
+            crate::share::vision::picture_holds_card(&st),
+            "the read did not begin with this machine holding the card"
+        );
+        let sid = upload_scan(&nb, dir.path()).await;
+        nb.drain().await;
+
+        let (_, done) = call(&nb, "GET", &format!("/sources/{sid}?text=1"), None).await;
+        assert_eq!(
+            done["status"], "ready",
+            "a page this machine read was not called ready: {done}"
+        );
+        assert!(
+            done["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("A white square on this machine"),
+            "the page was not read by this machine's picture model"
+        );
+        assert!(
+            !test_support::alive(pid),
+            "a picture read that worked left the server it leased holding the card"
+        );
+        assert!(
+            !crate::share::vision::picture_holds_card(&st),
+            "the card was still called busy after a read that worked"
+        );
+        assert!(
+            share_picture.requests().is_empty(),
+            "a notebook's page went to the endpoint the owner wrote for shares"
+        );
+    }
+
+    /// The fourth path: the read is given up on while its look is in flight, so it reaches no exit of `pdf` at
+    /// all. The lease it took is this machine's to return, and the read's own end — however it comes — returns
+    /// it. Counted before the read and after it went away (TC-C038, round 7, findings 2 and 3).
+    #[tokio::test]
+    async fn a_notebook_picture_read_that_was_given_up_on_gives_the_gpu_lease_back() {
+        use crate::share::vision::test_support;
+        let dir = tempfile::tempdir().unwrap();
+        let local = server("the local gateway answered").await;
+        let mistral = server("mistral answered").await;
+        let paid = server("the paid host answered").await;
+        let slow = slow_server("CATEGORY: photo\nA page that never came back.", 8000).await;
+        let log = dir.path().join("qoder-was-run");
+        let st = state_on(
+            dir.path(),
+            &watched_cli(dir.path(), &log),
+            &mistral.base_url,
+            &paid.base_url,
+            None,
+        );
+        let model = local_client_on(
+            &|k| (k == "LUCINA_NOTEBOOKS_QWEN_URL").then(|| local.base_url.clone()),
+            None,
+        )
+        .unwrap();
+        let path = dir.path().join("passport.pdf");
+        scanned_pdf(&path, dir.path());
+        let (child, pid) = test_support::server_child();
+        test_support::hold_server_at(&st, child, Some(pid as i32), true, &at_root(&slow)).await;
+        assert!(
+            crate::share::vision::picture_holds_card(&st),
+            "the read did not begin with this machine holding the card"
+        );
+
+        let read = tokio::spawn({
+            let st = st.clone();
+            async move {
+                crate::share::extract::pdf(
+                    &st,
+                    &path,
+                    model.as_ref(),
+                    crate::share::vision::Route::ThisMachine,
+                )
+                .await
+            }
+        });
+        // In flight for real: the look reached this machine's server, which is holding the answer back.
+        let mut looking = false;
+        for _ in 0..250 {
+            if !slow.requests().is_empty() {
+                looking = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(looking, "the read never asked this machine's picture server");
+        read.abort();
+        let gone = tokio::time::timeout(Duration::from_secs(5), read).await;
+        assert!(
+            matches!(&gone, Ok(Err(e)) if e.is_cancelled()),
+            "the read was not given up on: {gone:?}"
+        );
+
+        // The read's own end hands the release to the runtime, so it is waited for rather than assumed: stopping
+        // a leased server is a signal and a reap, well inside this bound.
+        let mut free = false;
+        for _ in 0..250 {
+            if !crate::share::vision::picture_holds_card(&st) {
+                free = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            free,
+            "a read that was given up on left the card held by the server it leased"
+        );
+        assert!(
+            !test_support::alive(pid),
+            "a read that was given up on left the server it leased standing"
+        );
+    }
 }

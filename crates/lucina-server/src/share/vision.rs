@@ -961,6 +961,56 @@ async fn release_lease(st: &AppState) -> anyhow::Result<()> {
     }
 }
 
+/// The lease a picture read of this machine took, claimed back on the way out of the read however that way
+/// out happens — including a read whose request went away and never reached one of the caller's exits
+/// (TC-C038, round 7, findings 2 and 3).
+///
+/// Arming it releases nothing. Each exit of the read calls [`ReadLease::release`], which awaits
+/// [`release_for_reader`] once and never twice; a `Drop` cannot await, so a read that reached no exit at all
+/// hands the same release to the runtime instead.
+pub(crate) struct ReadLease {
+    st: Option<AppState>,
+}
+
+impl ReadLease {
+    /// Only a notebook's read carries its own lease back. A share's release stays timed to the text ask that
+    /// follows it, which is what keeps one share's next page off a cold start.
+    pub(crate) fn arm(st: &AppState, route: Route) -> Self {
+        ReadLease {
+            st: route.fails_without_it().then(|| st.clone()),
+        }
+    }
+
+    /// Give the lease back now, on the read's way out. Idle for a share's route, and for a read whose lease an
+    /// earlier exit of the same read already returned.
+    pub(crate) async fn release(&mut self) {
+        let Some(st) = self.st.take() else { return };
+        if let Err(e) = release_for_reader(&st).await {
+            tracing::warn!(error = %e, "vision: the read could not give its lease back");
+        }
+    }
+}
+
+impl Drop for ReadLease {
+    fn drop(&mut self) {
+        let Some(st) = self.st.take() else { return };
+        // A `Drop` runs before the rest of the dropped read's state, so a release attempted here would be
+        // waiting behind a vision use this very read still holds. The runtime runs it a moment later, once the
+        // whole read is gone; nothing is signalled that the read did not lease for itself.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        handle.spawn(async move {
+            if let Err(e) = release_for_reader(&st).await {
+                tracing::warn!(
+                    error = %e,
+                    "vision: a picture read that never finished did not give the lease back"
+                );
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 impl Server {
     /// A stand-in server for a test that owns `child`: it exercises the release, not a real start.

@@ -595,6 +595,9 @@ pub(crate) async fn pdf(
     text_model: &dyn lucina_llm::ChatModel,
     route: super::vision::Route,
 ) -> anyhow::Result<Extracted> {
+    // A read of this machine's that ends by being given up on, rather than by an exit below, still holds the
+    // lease it took: the guard claims it back when the future goes away (TC-C038, round 7, finding 2).
+    let mut lease = super::vision::ReadLease::arm(st, route);
     let path_owned = path.to_owned();
     let (text, pages, images) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let doc = lopdf::Document::load(&path_owned)?;
@@ -675,7 +678,7 @@ pub(crate) async fn pdf(
                 // returned before it ever got there (round 6, finding 2).
                 Err(e) => {
                     if route.fails_without_it() {
-                        lease_back_for_route(st, route).await;
+                        lease.release().await;
                         return Err(e);
                     }
                     Err(e)
@@ -692,8 +695,12 @@ pub(crate) async fn pdf(
     }
     if super::structured::looks_like_invoice(&x.text) {
         // The page reads above release on their own way out, but a failed one returns before it does, so
-        // the lease is given back here too: the fields come from the local text model.
-        lease_back(st).await;
+        // the lease is given back here too: the fields come from the text model of the read's own route.
+        if route.fails_without_it() {
+            lease.release().await;
+        } else {
+            lease_back(st).await;
+        }
         let fields = super::structured::invoice(text_model, &x.text)
             .await
             .unwrap_or(Value::Null);
@@ -702,6 +709,12 @@ pub(crate) async fn pdf(
             x.structured = fields;
         }
     }
+    // A read that worked is the way out nothing released: a scanned passport is neither a receipt nor an
+    // invoice, so the server this machine leased stayed in the slot until the idle timer took it — its idle
+    // clock reset by the look's own last call — and the notebook's next ask went to this same card, which the
+    // holder had just taken the room out of (TC-C038, round 7, finding 2). Idle for a share, whose release is
+    // timed to the text ask above.
+    lease.release().await;
     Ok(x)
 }
 /// The recording of a voice note is silent: its peak is under -60 dBFS, or no 20 ms frame is above the noise gate
