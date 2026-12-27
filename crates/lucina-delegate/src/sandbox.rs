@@ -993,6 +993,13 @@ pub fn pilot_rlimit_args(prlimit: &Path, caps: &PilotCaps) -> Vec<String> {
 /// "Running as unit: run-p….scope; invocation ID: …", and the same command with `--quiet` prints
 /// nothing. The locked run's start-up check takes an empty error stream as part of what a clean start
 /// is, so without this option a fence that works is refused for the launcher's own sentence.
+///
+/// `TimeoutStopSec` is the difference between "stopped" and "gone". The clock above (or the delegate's
+/// own stop of the unit) reaches the scope with `SIGTERM`; a descendant the run `setsid`ed away from its
+/// group can ignore that signal, and the manager then waits its own default — 90 s — before `SIGKILL`,
+/// while the delegate has already returned its verdict and deleted the job directory. So the scope
+/// carries a short stop bound of its own and the resource tail is [`SCOPE_STOP_TIMEOUT`], not a manager
+/// default no configuration controls (round 5's finding 3).
 pub fn pilot_scope_args(
     systemd_run: &Path,
     unit: &str,
@@ -1013,6 +1020,8 @@ pub fn pilot_scope_args(
         format!("CPUQuota={}", caps.cpu_quota()),
         "-p".into(),
         format!("RuntimeMaxSec={}", run_time.as_secs().max(1)),
+        "-p".into(),
+        format!("TimeoutStopSec={}", SCOPE_STOP_TIMEOUT.as_secs().max(1)),
         "--".into(),
     ]
 }
@@ -1114,6 +1123,15 @@ pub const SCOPE_TIME_MARGIN: Duration = Duration::from_secs(30);
 pub fn scope_run_time(deadline: Duration) -> Duration {
     deadline.saturating_add(SCOPE_TIME_MARGIN)
 }
+
+/// How long a locked run's scope may take to die once its clock (or the delegate) has stopped it
+/// (`TimeoutStopSec`, 90 s in the manager by default). A run that hid a `setsid` descendant from the
+/// stop signal would otherwise keep its memory and its pinned core for a minute and a half after the
+/// delegate reported it stopped, deleted its directory and returned — long enough for a second pilot
+/// of the same job to start alongside it. Ten seconds is the same order as [`SCOPE_TIME_MARGIN`] and
+/// always inside the shortest clock a real run gets (`scope_run_time` is never below that margin), so
+/// the bound can only ever shorten a stop, never pre-empt the clock that triggers it.
+pub const SCOPE_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Whether `name` is an executable file in some directory of `path` (a `PATH`-shaped string), and
 /// **which** file that is: the first directory that holds it, in order. Checked as a file with an
@@ -2673,9 +2691,10 @@ mod tests {
     }
 
     /// Findings 5/6: the memory, process and CPU bounds are group limits on the run's own
-    /// transient scope, the scope carries its own maximum run time, and it is named so two
-    /// pilots never share one (finding 3). The values applied are the configured ones, and the
-    /// launcher is silenced with `--quiet` so what it prints is nothing (round 5's host run).
+    /// transient scope, the scope carries its own maximum run time and its own bound on dying
+    /// (finding 3, round 5's finding 3), and it is named so two pilots never share one (finding 3).
+    /// The values applied are the configured ones, and the launcher is silenced with `--quiet` so
+    /// what it prints is nothing (round 5's host run).
     #[test]
     fn pilot_scope_args_apply_the_configured_group_caps() {
         let caps = PilotCaps {
@@ -2707,6 +2726,8 @@ mod tests {
                 "CPUQuota=150%".into(),
                 "-p".into(),
                 "RuntimeMaxSec=120".into(),
+                "-p".into(),
+                "TimeoutStopSec=10".into(),
                 "--".into(),
             ]
         );
@@ -4566,8 +4587,9 @@ mod tests {
     /// Two things in the test made its own wall unreachable: it handed `pilot_scope_args` (which ends
     /// in `--`) a second `--` of its own, and it asked a scope whose payload contains a child that
     /// ignores `SIGTERM` to be done 2 s after the clock, when a stopped-but-not-yet-killed unit is
-    /// retired only at the manager's `TimeoutStopSec`, 90 s by default. The argv is now the product's
-    /// (asserted below) and the stop is bounded here, where the question is the clock.
+    /// retired only at the manager's `TimeoutStopSec`, 90 s by default. The argv is now the product's,
+    /// and so is that stop bound: `pilot_scope_args` ships one, and the test reads it out of the argv
+    /// below instead of adding it, so the wait can never be shorter than what a real run gets.
     #[tokio::test]
     async fn the_scope_carries_its_own_wall_clock() {
         if !pilot_scope_available() {
@@ -4614,22 +4636,27 @@ mod tests {
             !scope.iter().skip(1).any(|t| t == "systemd-run"),
             "the launcher is handed to itself as an argument: {scope:?}"
         );
-        // Host failure 2, the other half of the arithmetic. The clock fires at 2 s and the manager
-        // stops the unit: the payload shell and its `sleep` die on `SIGTERM`, but the `setsid` child
-        // that ignores it keeps the unit **stopping** until the manager's default `TimeoutStopSec`
-        // — 90 s — sends `SIGKILL`, and the launcher is only done when the unit is. So this test's
-        // 20 s wall was never reachable, on a fence that works perfectly, and running out of it is
-        // what the lead read as "the scope's own clock did not end the run". The stop is bounded
-        // here, in the argv *this test* builds, because the question is the clock, not the manager's
-        // patience: the product never waits for its scope (`stop_scope` is `--no-block`, and the
-        // delegate's own deadline ends the run it is watching), so it needs no such property and the
-        // shipped argv in `tests/pilot_argv.rs` is unchanged by this line.
-        let at = scope
+        // Host failure 2, the other half of the arithmetic, and review 5's finding 3. The clock fires
+        // at 2 s and the manager stops the unit: the payload shell and its `sleep` die on `SIGTERM`,
+        // but the `setsid` child that ignores it keeps the unit **stopping** until `TimeoutStopSec`
+        // sends `SIGKILL` — the manager's default is 90 s — and the launcher is only done when the
+        // unit is. So this test's 20 s wall was never reachable, on a fence that works perfectly, and
+        // running out of it is what the lead read as "the scope's own clock did not end the run".
+        // Round 5 bounded that here, in the argv *this test* inserted, and shipped a scope with no
+        // bound on its own stop: a run that ignores `SIGTERM` lived ~90 s after the delegate had
+        // reported it stopped, deleted its directory and returned. The property belongs to the
+        // builder, so nothing is inserted any more and the argv below is the product's.
+        let stop_secs = scope
             .iter()
-            .position(|t| t == "--")
-            .expect("the scope names its separator");
-        scope.insert(at, "-p".to_owned());
-        scope.insert(at + 1, "TimeoutStopSec=2".to_owned());
+            .find_map(|t| t.strip_prefix("TimeoutStopSec="))
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or_else(|| {
+                panic!("the scope the product builds carries no TimeoutStopSec: {scope:?}")
+            });
+        assert!(
+            stop_secs >= 1,
+            "the bound on the scope's stop is not a positive number of seconds: {scope:?}"
+        );
         scope.extend(["/bin/sh".to_owned(), "-c".to_owned(), payload.clone()]);
         // Where the properties end and the payload begins is the whole difference between a scope
         // that is clocked and one whose payload starts with a stray option: after the separator the
@@ -4639,17 +4666,18 @@ mod tests {
             .position(|t| t == "--")
             .expect("the scope names its separator");
         assert!(
-            scope[..sep].iter().any(|t| t.starts_with("RuntimeMaxSec="))
-                && scope[..sep]
-                    .iter()
-                    .any(|t| t.starts_with("TimeoutStopSec=")),
-            "the clock, or the bound on the stop it triggers, is not a property of the scope: {scope:?}"
+            scope[..sep].iter().any(|t| t.starts_with("RuntimeMaxSec=")),
+            "the clock is not a property of the scope: {scope:?}"
         );
         assert_eq!(
             &scope[sep + 1..],
             &["/bin/sh".to_owned(), "-c".to_owned(), payload.clone()][..],
             "the payload does not begin where the scope's options end: {scope:?}"
         );
+        // The live half of finding 3: the wall this test may need is the scope's **own** two numbers —
+        // the clock plus the stop it triggers — plus slack for a loaded host. Reaching it says the
+        // manager ran the property the argv set; a default of 90 s would blow straight through it.
+        let wall = Duration::from_secs(2 + stop_secs + 8);
         // The launcher's own words go with every answer below, so a host that refuses a property is
         // told apart from a host that ignored it (finding N3's rule, applied to the test).
         let child = tokio::process::Command::new(&scope[0])
@@ -4660,7 +4688,7 @@ mod tests {
             .kill_on_drop(true)
             .spawn()
             .expect("systemd-run runs wherever a user manager does");
-        let waited = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output()).await;
+        let waited = tokio::time::timeout(wall, child.wait_with_output()).await;
         let out = match waited {
             Ok(Ok(o)) => o,
             Ok(Err(e)) => {
@@ -4670,9 +4698,9 @@ mod tests {
             Err(_) => {
                 stop_scope(&tools.systemctl, &unit);
                 panic!(
-                    "the scope's own clock did not end the run within 20 s: RuntimeMaxSec=2 with \
-                     TimeoutStopSec=2, so the launcher owed its answer to the manager's stop and \
-                     not to a 90 s default"
+                    "the scope's own clock did not end the run within {wall:?}: RuntimeMaxSec=2 \
+                     with the product's TimeoutStopSec={stop_secs}, so the launcher owed its answer \
+                     to the stop bound of its own scope and not to a 90 s default"
                 );
             }
         };
@@ -4691,8 +4719,9 @@ mod tests {
              refused a property of the clock or of the stop"
         );
         assert!(
-            took < Duration::from_secs(20),
-            "nothing bounded the run: it was still alive after {took:?} ({said:?})"
+            took < wall,
+            "nothing bounded the run: it was still alive after {took:?}, and the scope owed its \
+             answer to RuntimeMaxSec=2 plus its own TimeoutStopSec={stop_secs} ({said:?})"
         );
         assert!(
             !status.success(),

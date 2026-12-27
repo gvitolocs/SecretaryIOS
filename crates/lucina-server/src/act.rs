@@ -251,12 +251,15 @@ pub fn brief(message: &str, device_channel: &str) -> String {
 /// system-information tree or
 /// server environment), no network, no GPU device, an empty start environment but
 /// PATH/LANG/HOME, memory/PIDs/CPU **and a wall clock** capped for the run as a *group* on
-/// its systemd scope (`MemoryMax`/`TasksMax`/`CPUQuota`/`RuntimeMaxSec`), a per-file size
-/// limit, and a total-bytes supervisor that stops the run and deletes its directory. Nothing
+/// its systemd scope (`MemoryMax`/`TasksMax`/`CPUQuota`/`RuntimeMaxSec`/`TimeoutStopSec`), a
+/// per-file size limit, and a total-bytes supervisor that stops the run and deletes its
+/// directory. Nothing
 /// is claimed that is not enforced (findings 4, 6, 11) — in particular `report.md` is the
 /// run's only artifact, and the run's lifetime belongs to its scope: it is ended by
-/// `RuntimeMaxSec` even if it `setsid`s out of its process group, and the fence is proven by
-/// a run of the real sandbox under `LUCINA_REQUIRE_FENCE=1`, not by skipping (findings 2, 3).
+/// `RuntimeMaxSec` even if it `setsid`s out of its process group, and the time that stop may
+/// take is its scope's own `TimeoutStopSec` rather than the manager's default. The fence is
+/// proven by a run of the real sandbox under `LUCINA_REQUIRE_FENCE=1`, not by skipping
+/// (findings 2, 3).
 ///
 /// The stop-and-report rule mirrors §3-f's brief ("do not install anything; if you need
 /// money, credentials or a network egress that is not a package fetch, stop and report") —

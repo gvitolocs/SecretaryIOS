@@ -468,6 +468,12 @@ fn the_argv_of_every_isolation_kind_is_exact() {
         "CPUQuota=150%".into(),
         "-p".into(),
         "RuntimeMaxSec=150".into(),
+        // Round 5's finding 3: the clock triggers a stop, and a run that hid a child from `SIGTERM`
+        // with `setsid` would be retired only at the manager's default 90 s — after the delegate has
+        // reported the run stopped and deleted its directory. The scope carries its own stop bound, so
+        // the rule below can read it out of the argv instead of trusting this transcription.
+        "-p".into(),
+        "TimeoutStopSec=10".into(),
         "--".into(),
         "/usr/bin/bwrap".into(),
     ];
@@ -540,6 +546,61 @@ fn the_argv_of_every_isolation_kind_is_exact() {
             !list[sep..].iter().any(|t| t == "--quiet"),
             "`--quiet` sits past the scope's separator in {where_}, where it is the run's argument \
              and not the launcher's: {list:?}"
+        );
+    }
+    // Round 5's finding 3: the scope bounds **its own stop**. `RuntimeMaxSec` (or the delegate's stop of
+    // the unit) reaches the run with `SIGTERM`, and a descendant the run `setsid`ed away from its group
+    // can ignore that signal: the manager then waits its default 90 s before `SIGKILL`, so the run kept
+    // memory and a pinned core after the delegate had reported it stopped, deleted its job directory and
+    // returned. The property has to be pinned as a rule read out of both lists — the literal and the
+    // built argv move together (both are transcriptions of `pilot_scope_args`), and the live clock test
+    // waits on exactly these two numbers, so what it proves is the product's promise only if the product
+    // carries them.
+    for (where_, list) in [
+        ("the pinned literal", full.as_slice()),
+        ("the argv the product builds", argv.as_slice()),
+    ] {
+        let sep = list
+            .iter()
+            .position(|t| t == "--")
+            .expect("the scope names its separator");
+        let property = |name: &str| -> u64 {
+            let held: Vec<usize> = list[..sep]
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.starts_with(name))
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(
+                held.len(),
+                1,
+                "the scope's properties hold {} copies of {name} in {where_}: exactly one is the \
+                 bound, and no run is bounded twice: {list:?}",
+                held.len()
+            );
+            let at = held[0];
+            assert!(
+                at > 0 && list[at - 1] == "-p",
+                "{name} is not handed to the launcher as a property in {where_}, where the manager \
+                 reads it as an argument and the run is unclocked: {list:?}"
+            );
+            let value = list[at].strip_prefix(name).unwrap_or_default();
+            value.parse::<u64>().unwrap_or_else(|e| {
+                panic!(
+                    "{name} is not a whole number of seconds in {where_}: {} ({e})",
+                    list[at]
+                )
+            })
+        };
+        let stop = property("TimeoutStopSec=");
+        assert!(
+            stop >= 1,
+            "the bound on the scope's stop is not a positive number of seconds in {where_}: {list:?}"
+        );
+        assert!(
+            stop < property("RuntimeMaxSec="),
+            "the scope is allowed longer to die than to live in {where_}: a stop bound above the \
+             clock stops bounding the run that triggers it: {list:?}"
         );
     }
     // Finding 1 (round 7): the multiplexer a run opens must be the one `--dev` wired to **its own**
