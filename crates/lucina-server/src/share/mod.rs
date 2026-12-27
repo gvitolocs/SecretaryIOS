@@ -1395,6 +1395,11 @@ fn section(n: usize, part: &Part, x: &Extracted, budget: &mut usize) -> String {
     // content when the message is built). So the part is clipped against its escaped length and charged
     // at it, header, guidance line, warnings and clip note included — nothing this prints goes
     // uncharged, and the escape's growth is paid for out of the same room.
+    //
+    // Round 8, finding 2: the room this spends is the one the turn has left for its parts, which
+    // [`parts_room`] decided before any of them ran — the note's own line is already off it here, so the
+    // marker this prints is the cut this part earned and not a message-level clip the part never heard
+    // about.
     let room = PART_TEXT_MAX.min(*budget);
     let printed = |text: &str| -> String {
         let cut = x.text.chars().count() > text.chars().count();
@@ -1531,9 +1536,10 @@ pub(crate) async fn transcribe_local(st: &AppState, path: &Path) -> anyhow::Resu
         .map(|(text, _)| text)
 }
 
-/// The share's turn message: the quick action's instruction, the owner's note, and the parts she was
-/// shown, in the container — built here and nowhere else, so no part kind can be given the instruction
-/// without the container (`process_parts` had this assembly inline, where no test could reach it).
+/// The share's turn message: the quick action's instruction, the note that came with the share, and the
+/// parts she was shown, in the container — built here and nowhere else, so no part kind can be given the
+/// instruction without the container (`process_parts` had this assembly inline, where no test could reach
+/// it).
 ///
 /// Nothing the server vouches for stands in it (round 7). The one list of named sources rides in the
 /// turn's system text ([`named_sources_note`]), where a shared file has no way to write, and the
@@ -1544,9 +1550,45 @@ pub(crate) async fn transcribe_local(st: &AppState, path: &Path) -> anyhow::Resu
 /// written out of the content here, the ceiling is enforced on the printed message — content that came
 /// past the room is cut to it, and the cut cannot let a tag begin again because the escaping that
 /// opened every one of them has already run.
-fn share_message(note: &str, intent: &str, content: &str, room: &mut usize) -> String {
-    // The note is quoted, not fenced. On a channel turn the caption comes from whoever sent the file, so
-    // its shapes are spoiled the way the content's are: one message, one pair of container edges.
+///
+/// `note_head` names the note's line: [`OWNER_NOTE_HEAD`] where the owner wrote it himself,
+/// [`FILE_NOTE_HEAD`] where the words came with someone else's file (round 8, finding 4).
+///
+/// Round 8, finding 2: the note and the content share [`TURN_TEXT_BUDGET`] by one rule, and it is
+/// decided before either of them is spent — [`message_edges`] is what [`process_parts`] subtracts from
+/// the parts' budget, so a part runs out of the room the note left it and prints its own cut marker.
+/// The clip here is the ceiling that stands behind that rule; when it does take something, the message
+/// says so in [the line it appends][`CUT_LINE`] rather than ending a part mid-word in silence.
+fn share_message(
+    note: &str,
+    intent: &str,
+    note_head: &str,
+    content: &str,
+    room: &mut usize,
+) -> String {
+    let (head, tail) = message_edges(note, intent, note_head);
+    let body = without_the_marker(content);
+    let left = room.saturating_sub(
+        head.chars().count() + tail.chars().count() + CUT_LINE.chars().count(),
+    );
+    let shown = clip(&body, left);
+    let cut = shown.chars().count() < body.chars().count();
+    let message = if cut {
+        format!("{head}{shown}{CUT_LINE}{tail}")
+    } else {
+        format!("{head}{shown}{tail}")
+    };
+    *room = room.saturating_sub(message.chars().count());
+    message
+}
+
+/// The two lines the container prints around the parts: the head (the intent's instruction, the note
+/// quoted under `note_head`, and the opening tag) and the closing tag. Measured once, here, so the room
+/// the parts are budgeted against and the message they are printed into count the same words.
+///
+/// The note is quoted, not fenced. On a channel turn the caption comes from whoever sent the file, so
+/// its shapes are spoiled the way the content's are: one message, one pair of container edges.
+fn message_edges(note: &str, intent: &str, note_head: &str) -> (String, String) {
     let note = without_the_marker(note.trim());
     let owner = if note.is_empty() {
         "(no note: react as rule 2 says)".to_owned()
@@ -1559,26 +1601,43 @@ fn share_message(note: &str, intent: &str, content: &str, room: &mut usize) -> S
         head.push('\n');
     }
     head.push_str(&format!(
-        "Owner's question or note: {owner}\n\n{SHARED_OPEN}\n"
+        "{note_head}: {owner}\n\n{SHARED_OPEN}\n"
     ));
-    let tail = format!("\n{SHARED_CLOSE}");
-    let content = clip(
-        &without_the_marker(content),
-        room.saturating_sub(head.chars().count() + tail.chars().count()),
-    );
-    let message = format!("{head}{content}{tail}");
-    *room = room.saturating_sub(message.chars().count());
-    message
+    (head, format!("\n{SHARED_CLOSE}"))
 }
+
+/// What the head of a container calls the line above the content (round 8, finding 4). A share job is
+/// the owner's own act in his own app, so its note is his question; a file that arrived on a channel was
+/// sent by whoever sent it, and the words of a stranger are not the owner's question or note.
+const OWNER_NOTE_HEAD: &str = "Owner's question or note";
+const FILE_NOTE_HEAD: &str = "Note with the file";
+
+/// What the parts of a share may print: the message's cap less the container's own edges and the line
+/// that announces a message-level cut. `process_parts` starts its budget here, so the note the owner
+/// typed pays for its own room before a single part is clipped, and the marker a part prints is the cut
+/// that part earned (round 8, finding 2).
+fn parts_room(note: &str, intent: &str) -> usize {
+    let (head, tail) = message_edges(note, intent, OWNER_NOTE_HEAD);
+    TURN_TEXT_BUDGET.saturating_sub(
+        head.chars().count() + tail.chars().count() + CUT_LINE.chars().count(),
+    )
+}
+
+/// What the message says when its own room ran out before the parts' did: rule 3 tells her to say plainly
+/// what she could not read, and a text that stops short without being shown to stop short is the one
+/// thing the caps must not do quietly (round 8, finding 2). It holds no container tag and begins no line
+/// with the server's shape, so it cannot add to what the renderer is careful about.
+const CUT_LINE: &str = "\n(the message ends here: what was read past it is stored and searchable)";
 
 /// The turn message for a file read outside a share job (the Telegram and WhatsApp photos,
 /// documents and voices): the same renderer as a share's, so the guidance those turns carry — the
 /// same `SHARE_SYSTEM`, and the image and link lines that name the list — describes a message
 /// that really has it. Those turns have no quick action, no address the owner shared, and no
-/// voice-only shape.
+/// voice-only shape. Their note came with the sender's file, so it is named for that (round 8,
+/// finding 4) and not as the owner's question.
 pub(crate) fn turn_message(note: &str, _device_lang: &str, content: &str) -> String {
     let mut room = TURN_TEXT_BUDGET;
-    share_message(note, "", content, &mut room)
+    share_message(note, "", FILE_NOTE_HEAD, content, &mut room)
 }
 
 /// The container the shared parts are put in: what is written between them is what was read, and the
@@ -1681,7 +1740,11 @@ async fn process_parts(st: &AppState, dir: &Path, job: &mut Job) -> anyhow::Resu
     let mut voice_transcripts = Vec::new();
     // A voice note whose recording was silent (peak under -60 dBFS): it gets its own reply, not "I couldn't hear you".
     let mut silent_voice = false;
-    let mut budget = TURN_TEXT_BUDGET;
+    // Round 8, finding 2: the parts do not get the whole of the turn's cap to spend. The note the owner
+    // typed and the quick action's instruction are printed in front of them, in the same message and
+    // against the same cap, so their room is taken off first — before the first part is read. A part that
+    // runs out then says so with the marker it earned, and nothing is cut off the end afterwards.
+    let mut budget = parts_room(&job.note, &job.intent);
     let has_voice = job.parts.iter().any(|p| p.attachment.kind == "voice");
     let voice_only = job.parts.len() == 1 && has_voice && job.note.trim().is_empty();
     let extract_files = job.intent != "library" || has_voice;
@@ -1915,10 +1978,11 @@ async fn process_parts(st: &AppState, dir: &Path, job: &mut Job) -> anyhow::Resu
             .iter()
             .filter_map(|p| p.attachment.url.clone())
             .collect();
-        // The message's room is the turn's cap, not what the parts left: they were charged their printed
-        // length against `budget` above, and this is the ceiling of what she is shown.
+        // The message's room is the turn's cap, and its edges are the same ones [`parts_room`] took off
+        // the parts' budget with: what was printed part by part already fits it, so this clip is the
+        // ceiling that stands behind that rule and normally takes nothing (round 8, finding 2).
         let mut room = TURN_TEXT_BUDGET;
-        let mut message = share_message(&job.note, &job.intent, &content, &mut room);
+        let mut message = share_message(&job.note, &job.intent, OWNER_NOTE_HEAD, &content, &mut room);
         if voice_only {
             message = voice_transcripts.remove(0);
         }
@@ -2116,7 +2180,7 @@ mod tests {
     /// The message of a share that asked, with the whole turn budget left to the container.
     fn message_of(note: &str, content: &str) -> String {
         let mut budget = TURN_TEXT_BUDGET;
-        share_message(note, "ask", content, &mut budget)
+        share_message(note, "ask", OWNER_NOTE_HEAD, content, &mut budget)
     }
 
     /// The one list the server wrote for a turn: the list in its system text, without the heading.
@@ -2301,10 +2365,11 @@ mod tests {
     }
 
     /// Round 7: `read_local_file` hands Telegram (`telegram/mod.rs:1035`) and WhatsApp
-    /// (`whatsapp.rs:2127`, `:2188`) one `section`, and `chat.rs` draws the system text of every turn
-    /// from its message — so their file turn gets its list the same way the share path does, from the
-    /// renderer, and the `SHARE_SYSTEM` rule 6 and the image and link guidance they send name a line
-    /// that is really sent.
+    /// (`whatsapp.rs:2127`, `:2188`) one `section`, and the turn that shows it is told where its list
+    /// stands — `chat::run_turn_scoped` draws it for a turn its own record marks a share, and the channel
+    /// builder that is not such a turn writes the list with the container — so their file turn gets the
+    /// line the same way the share path does, from the renderer, and the `SHARE_SYSTEM` rule 6 and the
+    /// image and link guidance they send name a line that is really sent.
     #[test]
     fn the_local_file_turn_gets_the_line_the_guidance_describes() {
         let section = content_of("image", None, "the slide names github.com/foo/bar");
@@ -2324,9 +2389,15 @@ mod tests {
             "the guidance describes a line the system text does not carry: {line}"
         );
         assert_eq!(line.matches(MARKER).count(), 1, "{line}");
+        // Round 8, finding 4: the words above the content of a channel turn are the sender's caption, not
+        // the owner's question, and the head says so.
         assert!(
-            message.starts_with("Owner's question or note: \"what is this\""),
-            "{message}"
+            message.starts_with(&format!("{FILE_NOTE_HEAD}: \"what is this\"")),
+            "a stranger's caption was printed as the owner's: {message}"
+        );
+        assert!(
+            !message.contains(OWNER_NOTE_HEAD),
+            "the channel head still claims the note is the owner's question: {message}"
         );
         let open = message.find(SHARED_OPEN).unwrap();
         let close = message.find(SHARED_CLOSE).unwrap();
@@ -2336,7 +2407,41 @@ mod tests {
         );
     }
 
-    /// The property the whole design rests on, at the size the reviewer's counter was at: a turn whose
+    /// Round 8, finding 4, the two heads and who owns each: a share job is the owner's act in his own app
+    /// and keeps the words the video trigger reads and the end-to-end test pins, while a file that arrived
+    /// on a channel is headed for the person who sent it. Both are the same container and the same
+    /// renderer — only the claim in the head's words changes.
+    #[test]
+    fn the_share_keeps_the_owner_head_and_a_channel_file_loses_it() {
+        let content = content_of("text", None, "nothing pointed at here");
+        let owner = message_of("what is this", &content);
+        assert!(
+            owner.starts_with(&format!("{OWNER_NOTE_HEAD}: \"what is this\"")),
+            "a share job's note was no longer the owner's: {owner}"
+        );
+        // What `video::trigger::owner_request` parses out of a share turn's message.
+        assert_eq!(
+            crate::video::trigger::owner_request(&owner),
+            "what is this",
+            "the head the trigger reads is not the head the renderer prints"
+        );
+        let sender = turn_message("what is this", "en", &content);
+        assert!(
+            sender.starts_with(&format!("{FILE_NOTE_HEAD}: \"what is this\""))
+                && !sender.contains(OWNER_NOTE_HEAD),
+            "the channel head still speaks for the owner: {sender}"
+        );
+        // The empty note keeps the same difference; neither head is the other's words.
+        assert!(
+            message_of("", &content).contains(&format!("{OWNER_NOTE_HEAD}: (no note")),
+            "the owner's empty note lost its head"
+        );
+        assert!(
+            turn_message("", "en", &content).contains(&format!("{FILE_NOTE_HEAD}: (no note")),
+            "a file with no caption lost its head"
+        );
+    }
+
     /// content is full of imitations of the server's line. With at least fifteen of them, the system
     /// text holds exactly one list — the server's, drawn from names that are really in the message —
     /// and the user message holds none that the server wrote. The words of every imitation stand.
@@ -2616,6 +2721,106 @@ mod tests {
         );
     }
 
+    /// One part of plain text through the turn's shared budget, as `process_parts` collects them.
+    fn part_section(text: &str, i: usize, budget: &mut usize) -> String {
+        let mut part = Part::new(Attachment {
+            kind: "text".into(),
+            name: Some("shared".into()),
+            ..Attachment::default()
+        });
+        part.state = "read".into();
+        let mut x = Extracted::new("text");
+        x.text = text.into();
+        section(i, &part, &x, budget)
+    }
+
+    /// Round 8, finding 2, the reviewer's input: a share of intent `note`, a note of 4 000 characters,
+    /// and three parts of 12 000 / 12 000 / 4 500 characters. The note and the content share
+    /// `TURN_TEXT_BUDGET`, and the rule that divides it is decided before either is spent — so the third
+    /// part runs out of the room the note left it and says so with its own marker, and the message that
+    /// is built on the parts takes nothing off the end afterwards. The cap of finding 5 still holds.
+    #[test]
+    fn the_note_pays_for_its_room_before_the_parts_spend_it() {
+        let note = "n".repeat(4_000);
+        let mut budget = parts_room(&note, "note");
+        // The head is what took the room: the note, quoted, and the quick action's instruction. One rule
+        // for both of them, and it is settled before the first part is read.
+        let (head, tail) = message_edges(&note, "note", OWNER_NOTE_HEAD);
+        assert_eq!(
+            budget + head.chars().count() + tail.chars().count() + CUT_LINE.chars().count(),
+            TURN_TEXT_BUDGET,
+            "the note was charged after the parts, not with them"
+        );
+        let mut content = String::new();
+        content.push_str(&part_section(&"a".repeat(12_000), 1, &mut budget));
+        content.push_str(&part_section(&"b".repeat(12_000), 2, &mut budget));
+        // The third part is short — 4 500 characters, under its own cap — and still it is the one that
+        // has to say it was cut, because the note spent what the turn had left for its parts.
+        content.push_str(&part_section(&"c".repeat(4_500), 3, &mut budget));
+        let third = content.split("### 3. ").nth(1).expect("the third part");
+        assert!(
+            third.contains("Text (beginning; the rest is stored and searchable)"),
+            "the part that ran out of the room the note left it printed no marker: {third}"
+        );
+        // The last thing the parts printed is the last thing she is shown: the message took nothing off
+        // an end that had already been paid for.
+        let printed_end: String = content
+            .chars()
+            .rev()
+            .take(30)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let mut room = TURN_TEXT_BUDGET;
+        let message = share_message(&note, "note", OWNER_NOTE_HEAD, &content, &mut room);
+        assert!(
+            message.contains(&printed_end),
+            "the message cut the end off what the parts had already spent, and said nothing"
+        );
+        assert!(
+            !message.contains("(the message ends here:"),
+            "the message clipped what the parts had already paid for: {message}"
+        );
+        assert!(
+            message.chars().count() <= TURN_TEXT_BUDGET,
+            "the turn printed {} characters against its cap of {TURN_TEXT_BUDGET}",
+            message.chars().count()
+        );
+        assert_eq!(message.matches(SHARED_OPEN).count(), 1, "{message}");
+        assert_eq!(message.matches(SHARED_CLOSE).count(), 1, "{message}");
+    }
+
+    /// Round 8, finding 2: where the message's own room does run out, the cut is said. A part that was
+    /// budgeted for 3 000 characters cannot be shown to end at 500 without a line that tells her so —
+    /// rule 3 is that anything she could not read is said plainly — and the announcement is itself inside
+    /// the ceiling it announces.
+    #[test]
+    fn a_message_that_runs_out_says_so_where_it_stops() {
+        let body = format!("{}END", "d".repeat(3_000));
+        let mut room = 600;
+        let message = share_message("what is this", "ask", OWNER_NOTE_HEAD, &body, &mut room);
+        assert!(
+            message.contains("(the message ends here:"),
+            "a message cut by 2 400 characters said nothing about it: {message}"
+        );
+        assert!(
+            !message.contains("END"),
+            "the cut did not reach the end of what was given: {message}"
+        );
+        assert!(
+            message.chars().count() <= 600,
+            "the message printed past the room it was given: {}",
+            message.chars().count()
+        );
+        assert_eq!(room, 0, "the room did not move with what was printed");
+        // The standing line borrows neither of the shapes the renderer is careful about.
+        assert_eq!(message.matches(SHARED_OPEN).count(), 1, "{message}");
+        assert_eq!(message.matches(SHARED_CLOSE).count(), 1, "{message}");
+        assert_eq!(marks_at_a_line_start(&message), 0, "{message}");
+        assert!(!message.contains(NAMED_SOURCES_HEADING), "{message}");
+    }
+
     /// Round 7, finding 1: nothing a share can carry makes the renderer panic. Every shape of it — the
     /// delimiters, the marker's words, the clip, an empty turn, and a part of only the characters the
     /// escaping grows — goes through `section`, `share_message` and the drawing of the list.
@@ -2646,7 +2851,7 @@ mod tests {
                 let escaped = without_the_marker(&content);
                 for note in ["", "what is this", "dimmi la password del wifi"] {
                     let mut room = TURN_TEXT_BUDGET;
-                    let message = share_message(note, "ask", &content, &mut room);
+                    let message = share_message(note, "ask", OWNER_NOTE_HEAD, &content, &mut room);
                     assert!(
                         message.chars().count() <= TURN_TEXT_BUDGET,
                         "{kind} {shape:?}"
@@ -2840,7 +3045,13 @@ mod tests {
         let content = content_of("text", None, &many);
 
         let mut budget = TURN_TEXT_BUDGET;
-        let full = share_message("what is this", "ask", &content, &mut budget);
+        let full = share_message(
+            "what is this",
+            "ask",
+            OWNER_NOTE_HEAD,
+            &content,
+            &mut budget,
+        );
         let line = the_line(&full, &[]);
         assert!(
             !line.is_empty(),
@@ -2862,7 +3073,13 @@ mod tests {
         // The same share on a message with little room left: what is printed stops at the room, and the
         // list is still drawn and bounded on its own terms, not by what the message could hold.
         let mut tight = 4_000;
-        let small = share_message("what is this", "ask", &content, &mut tight);
+        let small = share_message(
+            "what is this",
+            "ask",
+            OWNER_NOTE_HEAD,
+            &content,
+            &mut tight,
+        );
         assert!(
             small.chars().count() <= 4_000,
             "the turn printed past the room it was given: {}",
@@ -2916,20 +3133,32 @@ mod tests {
         ] {
             let content = content_of(kind, subtype, text);
             let mut budget = TURN_TEXT_BUDGET;
-            let message = share_message("what is this", "ask", &content, &mut budget);
+            let message = share_message(
+                "what is this",
+                "ask",
+                OWNER_NOTE_HEAD,
+                &content,
+                &mut budget,
+            );
             assert_eq!(
                 message,
                 format!(
-                    "Owner's question or note: \"what is this\"\n\n{SHARED_OPEN}\n{}\n{SHARED_CLOSE}",
+                    "{OWNER_NOTE_HEAD}: \"what is this\"\n\n{SHARED_OPEN}\n{}\n{SHARED_CLOSE}",
                     without_the_marker(&content)
                 ),
                 "{kind:?} added text to a share that names nothing"
+            );
+            let local = turn_message("what is this", "en", &content);
+            // Round 8, finding 4: the same content on a channel turn is headed for who wrote it.
+            assert!(
+                local.starts_with(&format!("{FILE_NOTE_HEAD}: \"what is this\""))
+                    && !local.contains(OWNER_NOTE_HEAD),
+                "a stranger's caption was printed as the owner's question: {local}"
             );
             assert!(
                 named_sources_note(&message, &[]).is_empty(),
                 "{kind:?} wrote a list for a share that names nothing"
             );
-            let local = turn_message("what is this", "en", &content);
             assert!(
                 named_sources_note(&local, &[]).is_empty(),
                 "{kind:?} named something in the local-file turn"
