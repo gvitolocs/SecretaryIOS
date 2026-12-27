@@ -1599,10 +1599,7 @@ mod tests {
         );
         // Finding 4: a bare statement that carries an hour but asks for nothing. The clock branch it armed
         // through stays (a corpus row pins it); only these two statements are refused.
-        for t in [
-            "the server restarts at 09:00",
-            "I'll remind you at 09:00",
-        ] {
+        for t in ["the server restarts at 09:00", "I'll remind you at 09:00"] {
             assert!(!looks_like_reminder_request(t), "{t}");
         }
         assert!(
@@ -1626,7 +1623,10 @@ mod tests {
             "han gik kl 09:00",
             "quando passa il corriere alle 11:00",
         ] {
-            assert!(!looks_like_reminder_request(t), "review 4 §4(c): {t} must not arm");
+            assert!(
+                !looks_like_reminder_request(t),
+                "review 4 §4(c): {t} must not arm"
+            );
         }
         assert!(
             looks_like_reminder_request("il corriere passa alle 11:00"),
