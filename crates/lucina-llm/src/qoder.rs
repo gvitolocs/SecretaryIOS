@@ -974,7 +974,7 @@ impl ChatModel for QoderFree {
             (Some(result_text.clone()), None, "stop")
         };
 
-        let mut message = Message {
+        let message = Message {
             role: Role::Assistant,
             content,
             tool_calls,

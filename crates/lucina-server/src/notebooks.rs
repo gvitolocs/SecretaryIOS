@@ -534,7 +534,7 @@ fn quoted(s: &str) -> String {
 
 impl Computer {
     fn from_env() -> anyhow::Result<Self> {
-        Self::from_lookup(|k| env(k))
+        Self::from_lookup(env)
     }
 
     fn from_lookup(look: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
