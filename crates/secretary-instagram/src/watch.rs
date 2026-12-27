@@ -294,9 +294,7 @@ pub fn next_catch_up(
     }
     // The head of the backlog — never one of the fresh accounts the spacing above is holding: their own
     // spacing decides when they go, so a list of them cannot step around the gap (TC-C052, finding 2).
-    let Some(head) = overdue.iter().find(|a| a.last_check.is_some()) else {
-        return None;
-    };
+    let head = overdue.iter().find(|a| a.last_check.is_some())?;
     Some((head.username.clone(), overdue.len() >= 2))
 }
 
@@ -1192,10 +1190,7 @@ mod tests {
             note_backend_state(&mut ep, "needs_account_check", 1_000, 1_600),
             Some(BackendAlert::NeedsOwner)
         );
-        assert_eq!(
-            ep.told, true,
-            "the minute it turns ten is the minute he is told"
-        );
+        assert!(ep.told, "the minute it turns ten is the minute he is told");
     }
 
     #[test]
