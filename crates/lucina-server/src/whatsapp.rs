@@ -2273,13 +2273,22 @@ fn is_archive_or_large_file(media: &FetchedMedia) -> bool {
     ARCHIVE_EXTS.iter().any(|e| name.ends_with(e))
 }
 
-/// The share rules of a file that arrived on WhatsApp: [`crate::share::SHARE_SYSTEM`] adapted to a chat
-/// sender, with the one-to-three-sentence rule of a phone screen kept on top of it.
-fn whatsapp_share_note() -> String {
-    let base = crate::share::SHARE_SYSTEM.replace(
-        "owner share from the Secretary app",
-        "WhatsApp share from a chat sender",
-    );
+/// The share rules of a file that arrived on WhatsApp: [`crate::share::SHARE_SYSTEM`] said under this
+/// channel's name, with the one-to-three-sentence rule of a phone screen kept on top of it. Whose the file
+/// is belongs to whoever sent it (round 10, finding 3), which is what the first sentence of the rules says:
+/// the owner's own file is his share, and a chat sender's is a share from the person who wrote it.
+fn whatsapp_share_note(owner: bool) -> String {
+    let base = if owner {
+        crate::share::SHARE_SYSTEM.replace(
+            "owner share from the Secretary app",
+            "owner share on WhatsApp",
+        )
+    } else {
+        crate::share::SHARE_SYSTEM.replace(
+            "an authenticated owner share from the Secretary app: the owner sent you files",
+            "a WhatsApp share from a chat sender: someone in the chat sent you files",
+        )
+    };
     format!("\n\n{base}\n\nOn WhatsApp the answer is a phone message: 1 to 3 short plain-text sentences, and nothing of Lucina's own infrastructure.")
 }
 
@@ -2287,20 +2296,36 @@ fn whatsapp_share_note() -> String {
 /// what the container is go with it. Set together here, because a container handed to a turn that was
 /// never told of containers is a container she has no rule for — the archive branch of `read_media` wrote
 /// one for four rounds (round 6, N3). The list of named sources goes with the container too (round 8,
-/// finding 1): `chat::run_turn_scoped` draws it for the turns it records as shares, which is what `share`
-/// says of an owner's file turn, and a chat sender's turn is written here because it is not one.
-fn container_media_turn(turn: &mut MediaTurn, caption: &str, section: &str, owner: bool) {
+/// finding 1): `chat::run_turn_scoped` draws it for the turns it records as the owner's share, which is
+/// what `share` says of an owner's file turn.
+pub(crate) fn container_media_turn(
+    turn: &mut MediaTurn,
+    caption: &str,
+    section: &str,
+    owner: bool,
+) {
     turn.user_text = crate::share::turn_message(caption, "en", section);
-    turn.share_note = whatsapp_share_note();
-    turn.share = if owner {
+    let (share, note) = file_turn_share(owner, &turn.user_text);
+    turn.share = share;
+    turn.share_note = note;
+}
+
+/// What a file that arrived on WhatsApp is recorded as, and told: the record of whose container this is
+/// with the rules that say so, which is the pair `container_media_turn` writes into the turn. Named so the
+/// chat tests drive the turn this bridge builds, the way they drive Telegram's (round 10, decision 4) —
+/// what WhatsApp records is what that turn is told, and not a copy of it.
+pub(crate) fn file_turn_share(owner: bool, message: &str) -> (crate::chat::ShareKind, String) {
+    let kind = if owner {
         crate::chat::ShareKind::OwnerShare
     } else {
         crate::chat::ShareKind::SenderShare
     };
+    let mut note = whatsapp_share_note(owner);
+    // A chat sender's turn is not one `chat` records as the owner's share, so nothing else writes its list.
     if !owner {
-        turn.share_note
-            .push_str(&crate::share::named_sources_note(&turn.user_text, &[]));
+        note.push_str(&crate::share::named_sources_note(message, &[]));
     }
+    (kind, note)
 }
 
 #[async_trait::async_trait]
@@ -5816,6 +5841,39 @@ mod tests {
             !quiet.share_note.contains(&shape),
             "an empty list was written into the system text: {}",
             quiet.share_note
+        );
+    }
+
+    /// Round 10, finding 3: the rules a file turn is told say who sent it, on this channel as on Telegram.
+    /// The owner's own document keeps the sentence that says he sent the files, under this channel's name;
+    /// another sender's says someone in the chat wrote it, and nothing of it claims to be the owner's.
+    #[test]
+    fn the_share_rules_of_a_file_say_who_sent_it() {
+        let named = "Text from the document:\nsee https://github.com/acme/widgets";
+
+        let mut owner = MediaTurn::default();
+        container_media_turn(&mut owner, "che roba è?", named, true);
+        assert!(
+            owner.share_note.contains("owner share on WhatsApp")
+                && owner.share_note.contains("the owner sent you files"),
+            "the owner's own file was not told as his share on WhatsApp: {}",
+            owner.share_note
+        );
+
+        let mut sender = MediaTurn::default();
+        container_media_turn(&mut sender, "che roba è?", named, false);
+        assert!(
+            sender
+                .share_note
+                .contains("someone in the chat sent you files"),
+            "a chat sender's file was not told as his: {}",
+            sender.share_note
+        );
+        assert!(
+            !sender.share_note.contains("the owner sent you files")
+                && !sender.share_note.contains("owner share on WhatsApp"),
+            "a stranger's file was told to her as the owner's share: {}",
+            sender.share_note
         );
     }
 

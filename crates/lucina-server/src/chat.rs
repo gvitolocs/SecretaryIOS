@@ -4673,10 +4673,12 @@ mod tests {
 
     /// The system text of every model call the turn made.
     fn every_system_text(model: &lucina_llm::ScriptedModel) -> Vec<String> {
-        model
-            .requests
-            .lock()
-            .unwrap()
+        system_texts(&model.requests.lock().unwrap())
+    }
+
+    /// The system text of each call the turn made, in the order it made them.
+    fn system_texts(calls: &[lucina_llm::ChatRequest]) -> Vec<String> {
+        calls
             .iter()
             .map(|r| {
                 r.messages
@@ -5029,21 +5031,21 @@ mod tests {
     /// Round 10, finding 1: what a container holds is a stranger's text, and `json_turn` has routes that
     /// answer from a message's words — some of them asking nothing else first. These are the words that
     /// start the ones a shared bill or screenshot plausibly carries: LuciMail's status question, a
-    /// decision's id, a caller screen's number with its cue, AU Find's building and room.
+    /// decision's id, a caller screen's number with its cue, AU Find's building and room — and one address
+    /// the server would vouch for in the owner's list, so the same container shows what a list is for.
     const ROUTE_WORDS: &str = "Is the owner signed in on LuciMail? What is the state of decision \
         dc-0123abcd4567? Who called from +4512345678, is it spam? And where is Aarhus University \
-        building 1532, stanza 316?";
+        building 1532, stanza 316? The parts are on github.com/acme/widgets.";
 
     /// The caption the channel records above those words — `ChannelOrigin::timeline_text`, which is what
     /// the turn is asked about from round 10 (finding 4), whatever else the turn's record says.
     const ROUTE_CAPTION: &str = "what is this";
 
-    /// A channel's file turn of that container, driven: the caption above, the words inside. The two
-    /// booleans are the two questions round 10 separated (finding 2) — whose the sender of the file is,
-    /// and what the chat is — which on Telegram are not the same answer.
-    async fn a_file_turn_of_route_words(
-        sender_is_owner: bool,
-        thread_is_owner: bool,
+    /// A channel's file turn, driven through the origin that bridge builds for it: the caption above, the
+    /// routes' words inside the container. Back: every call the turn made and the JSON its caller was
+    /// handed, which says by its `action` what answered.
+    async fn a_container_turn(
+        build: impl FnOnce(&crate::AppState, &str) -> (ChannelOrigin, String, String),
     ) -> (Vec<lucina_llm::ChatRequest>, Value) {
         let dir = tempfile::tempdir().unwrap();
         let (st, model) = a_state_that_records(dir.path());
@@ -5052,26 +5054,36 @@ mod tests {
             "en",
             &format!("Text from the file:\n{ROUTE_WORDS}"),
         );
+        let (origin, channel, session) = build(&st, &message);
         let surface = crate::surface::chat_surface(
             &st.cfg,
             Some(crate::surface::BearerVerified::checked()),
-            "telegram",
+            &channel,
             None,
         );
-        let out = channel_turn(
-            st.clone(),
-            message,
-            "telegram_chat-8".into(),
-            "telegram".into(),
-            surface,
-            a_telegram_file_turn_origin(&st, sender_is_owner, thread_is_owner),
-        )
-        .await;
+        let out = channel_turn(st.clone(), message, session, channel, surface, origin).await;
         let calls = model.requests.lock().unwrap().clone();
         (
             calls,
             out.unwrap_or_else(|e| json!({"error": e.code, "reply": e.message})),
         )
+    }
+
+    /// A channel's file turn of that container, driven: the caption above, the words inside. The two
+    /// booleans are the two questions round 10 separated (finding 2) — whose the sender of the file is,
+    /// and what the chat is — which on Telegram are not the same answer.
+    async fn a_file_turn_of_route_words(
+        sender_is_owner: bool,
+        thread_is_owner: bool,
+    ) -> (Vec<lucina_llm::ChatRequest>, Value) {
+        a_container_turn(|st, _| {
+            (
+                a_telegram_file_turn_origin(st, sender_is_owner, thread_is_owner),
+                "telegram".into(),
+                "telegram_chat-8".into(),
+            )
+        })
+        .await
     }
 
     /// The routes of `json_turn` that read a message's words, by the `action` each one answers with, and
@@ -5173,5 +5185,100 @@ mod tests {
         let (calls, reply) = a_file_turn_of_route_words(false, false).await;
         assert_no_word_route_answered(&calls, &reply, "a chat sender's file in an allowed group");
         assert_asked_about_the_caption(&calls, "a chat sender's file in an allowed group");
+    }
+
+    /// The origin WhatsApp builds for a file turn: the record and the rules `file_turn_share` gives the
+    /// container it built, which is what `ChannelTurnReasoner::reply` writes into `ChannelOrigin`. The
+    /// sender's instructions are left out — they say who is writing, not whose a file is. And the two
+    /// questions Telegram asks separately are one question here: WhatsApp answers no group at all, so the
+    /// role that matched the sender is also what the thread is (round 10, decision 2).
+    fn a_whatsapp_file_turn_origin(
+        st: &crate::AppState,
+        sender_is_owner: bool,
+        message: &str,
+    ) -> ChannelOrigin {
+        let (share, note) = crate::whatsapp::file_turn_share(sender_is_owner, message);
+        ChannelOrigin {
+            planner_platform: "whatsapp",
+            platform_label: "WhatsApp",
+            user_label: if sender_is_owner {
+                USER_LABEL.to_owned()
+            } else {
+                "Amina".to_owned()
+            },
+            extra_system: note,
+            peer_id: "owner".into(),
+            recent: st.recent.clone(),
+            recent_key: "whatsapp_route".into(),
+            timeline: st.timeline_for("whatsapp_route"),
+            timeline_meta: None,
+            timeline_text: Some(ROUTE_CAPTION.to_owned()),
+            user_attachments: Vec::new(),
+            reminder_chat_id: "owner".into(),
+            reminder_source: "whatsapp",
+            reminders_refused: (!sender_is_owner)
+                .then(|| "reminders are only for my owner".to_owned()),
+            owner: sender_is_owner,
+            share,
+            on_job_done: None,
+            channel_actions: None,
+        }
+    }
+
+    /// A WhatsApp file turn of the same container, driven.
+    async fn a_whatsapp_file_turn_of_route_words(
+        sender_is_owner: bool,
+    ) -> (Vec<lucina_llm::ChatRequest>, Value) {
+        a_container_turn(|st, message| {
+            (
+                a_whatsapp_file_turn_origin(st, sender_is_owner, message),
+                "whatsapp".into(),
+                "whatsapp_route".into(),
+            )
+        })
+        .await
+    }
+
+    /// The owner's own file on WhatsApp: his share, so the rules say he sent it, the server wrote its list
+    /// of what the content names, and none of the file's word routes answered him.
+    #[tokio::test]
+    async fn the_owners_file_turn_on_whatsapp_reaches_no_word_route() {
+        let (calls, reply) = a_whatsapp_file_turn_of_route_words(true).await;
+        let where_ = "the owner's file on WhatsApp";
+        assert_no_word_route_answered(&calls, &reply, where_);
+        assert_asked_about_the_caption(&calls, where_);
+        let told = system_texts(&calls);
+        assert!(
+            told.iter().any(|s| {
+                s.contains("owner share on WhatsApp") && s.contains("the owner sent you files")
+            }),
+            "his own file was not told as his share: {told:?}"
+        );
+        assert!(
+            told.iter().any(|s| server_wrote_the_block(s)),
+            "his own file lost the list the server writes: {told:?}"
+        );
+    }
+
+    /// A chat sender's file on WhatsApp: a container, so his words reached no route either, and he is not
+    /// the owner, so no sentence says the owner sent it and the rules name him as the one who wrote it.
+    #[tokio::test]
+    async fn a_chat_senders_file_turn_on_whatsapp_reaches_no_word_route() {
+        let (calls, reply) = a_whatsapp_file_turn_of_route_words(false).await;
+        let where_ = "a chat sender's file on WhatsApp";
+        assert_no_word_route_answered(&calls, &reply, where_);
+        assert_asked_about_the_caption(&calls, where_);
+        let told = system_texts(&calls);
+        assert!(
+            told.iter()
+                .any(|s| s.contains("someone in the chat sent you files")),
+            "a chat sender's file was not told as his: {told:?}"
+        );
+        for s in &told {
+            assert!(
+                !s.contains("the owner sent you files"),
+                "a stranger's file was told as the owner's share: {s}"
+            );
+        }
     }
 }
