@@ -849,10 +849,7 @@ fn example_values_carried(house: &House) -> Vec<String> {
     if ids.is_empty() || (card.is_none() && gateway.is_none()) {
         return Vec::new();
     }
-    let mut out: Vec<String> = ids
-        .iter()
-        .map(|id| format!("its machine `{id}`"))
-        .collect();
+    let mut out: Vec<String> = ids.iter().map(|id| format!("its machine `{id}`")).collect();
     if let Some(model) = card {
         out.push(format!("its card `{model}`"));
     }
@@ -1318,7 +1315,10 @@ mod tests {
         assert_eq!(house.state, LoadState::Loaded, "{:?}", house.state);
         assert!(house.problems.is_empty(), "{:?}", house.problems);
         let md = house.render_markdown();
-        assert!(!md.contains("the example"), "his own machine was called the example's:\n{md}");
+        assert!(
+            !md.contains("the example"),
+            "his own machine was called the example's:\n{md}"
+        );
         assert!(
             !md.contains("no feasibility answer stands on them"),
             "a sheet of his own disclaimed itself:\n{md}"
@@ -1363,7 +1363,10 @@ mod tests {
             .iter()
             .find(|p| p.contains("still carries the example's values"))
             .unwrap_or_else(|| panic!("the unfinished copy went unremarked: {:?}", house.problems));
-        assert!(fired.contains("no feasibility answer stands on them"), "{fired}");
+        assert!(
+            fired.contains("no feasibility answer stands on them"),
+            "{fired}"
+        );
         for named in ["`desktop-b`", "Widget GPU 24", "example-gateway"] {
             assert!(fired.contains(named), "{named} was not named: {fired}");
         }

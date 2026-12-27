@@ -1167,7 +1167,11 @@ mod tests {
         let _setting = with_the_setting(&named);
 
         // The one decision, read every way the boundary offers it.
-        assert_eq!(facts_dir(&data), named, "facts_dir did not ask the environment");
+        assert_eq!(
+            facts_dir(&data),
+            named,
+            "facts_dir did not ask the environment"
+        );
         assert_eq!(
             facts_file(&data),
             named.join(FACTS_FILE),
@@ -1202,7 +1206,8 @@ mod tests {
             house.gateways[0]
                 .models
                 .iter()
-                .any(|m| m.get("id").and_then(Value::as_str) == Some("the-live-list-of-the-override")),
+                .any(|m| m.get("id").and_then(Value::as_str)
+                    == Some("the-live-list-of-the-override")),
             "the agent reads another file than the one the refresh wrote: {:?}",
             house.gateways
         );
@@ -1574,13 +1579,22 @@ mod tests {
         assert!(report.updated.is_empty(), "{:?}", report.updated);
         assert_eq!(report.failed.len(), 2, "{:?}", report.failed);
         for why in &report.failed {
-            assert!(why.contains(head), "the name was cut short of forty-eight: {why}");
-            assert!(!why.contains(tail), "the rest of the name reached the report: {why}");
+            assert!(
+                why.contains(head),
+                "the name was cut short of forty-eight: {why}"
+            );
+            assert!(
+                !why.contains(tail),
+                "the rest of the name reached the report: {why}"
+            );
         }
         // And the whole report, which P5 logs or renders, holds no run of the padding either: the
         // bound is on the channel out of the file, not on one message.
         let printed = format!("{report:?}");
-        assert!(!printed.contains(&"x".repeat(64)), "an unbounded id reached the report");
+        assert!(
+            !printed.contains(&"x".repeat(64)),
+            "an unbounded id reached the report"
+        );
         assert!(
             printed.chars().count() < 1024,
             "the report grew with the name it was given: {} chars",
@@ -2089,8 +2103,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join(FACTS_FILE),
-            serde_json::to_vec(&json!({ "machines": [{ "id": "the-data-dir-of-this-server", "owner": true }] }))
-                .unwrap(),
+            serde_json::to_vec(
+                &json!({ "machines": [{ "id": "the-data-dir-of-this-server", "owner": true }] }),
+            )
+            .unwrap(),
         )
         .unwrap();
         let mut cfg = crate::config::Config::for_data_dir(dir.path());
