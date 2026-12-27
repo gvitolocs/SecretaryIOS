@@ -32,7 +32,9 @@ pub struct Account {
     pub is_private: Option<bool>,
     /// The username answered 404 after it had answered before.
     pub gone: bool,
-    /// The last check's problem, if any (`not_found`, `rate_limited`, `error`).
+    /// The last check's problem, if any. `not_found`/`private` are about the account and keep the
+    /// ordinary interval; a check that could not be made because the backend was not ready is kept
+    /// short and reads `backend_unavailable`; a 429 reads `rate_limited` (TC-C052, fix 5).
     pub status: Option<String>,
     /// The first check only records what is there; later ones report what is new.
     pub baselined: bool,
@@ -228,6 +230,74 @@ pub fn rescheduled_due(acc: &Account, interval: i64, jitter: i64, offset: i64) -
     last + interval + offset.clamp(-jitter, jitter)
 }
 
+/// The accounts to check now, in catch-up order: the one the owner opened most recently first, then
+/// the longest overdue (smallest `next_due`). Only overdue accounts (`next_due <= now`) are offered;
+/// a never-opened account sorts last on the opening key.
+fn overdue_sorted(accounts: &[Account], now: i64) -> Vec<&Account> {
+    let mut v: Vec<&Account> = accounts.iter().filter(|a| a.next_due <= now).collect();
+    v.sort_by(|a, b| {
+        b.last_opened
+            .unwrap_or(i64::MIN)
+            .cmp(&a.last_opened.unwrap_or(i64::MIN))
+            .then(a.next_due.cmp(&b.next_due))
+            .then(a.username.cmp(&b.username))
+    });
+    v
+}
+
+/// How long one newly watched account's first check stands from the next one's, in milliseconds. A fresh
+/// watch is promised its first check *within seconds*, and the promise holds while a backlog drains
+/// ([`next_catch_up`]) — but accounts watched in one sitting are all due at once, and the gap that stops a
+/// backlog being checked back to back must not be something a client can step over by adding more of them.
+/// So the exemption is one account at a time, on this fixed interval of its own: the first of a new list
+/// still goes in seconds, and the rest follow a spacing that no setting can turn off
+/// (TC-C052, finding 2).
+pub const NEW_CHECK_GAP_MS: i64 = 20_000;
+
+/// Which overdue account, if any, the warmer may check this pass, and whether it is one of a burst.
+///
+/// The account is `(username, was_catch_up)`, where `was_catch_up` is `true` when two or more are
+/// overdue — the check that just ran was part of a catch-up, so the caller arms the next gap. When only
+/// one is overdue it is a check on that account's own schedule and arms nothing: a service catching up
+/// on nothing never waits for this gate.
+///
+/// Spacing, and where it applies: the gap spaces a *catch-up* — two or more accounts overdue at once —
+/// and nothing else. It is honoured while `overdue.len() >= 2`; a single overdue account is that account
+/// on its own schedule, so it is offered on the pass that finds it even when the last catch-up was made
+/// inside the gap (a burst check a moment ago does not hold a lone due account back) (TC-C052, finding 3).
+/// A never-checked account (`last_check` is `None`) is a fresh watch, whose first check is promised
+/// "within seconds"; a backlog's armed gap does not push that baseline late, so it too goes ahead of the
+/// gate (TC-C052, finding 4) — one at a time, on [`NEW_CHECK_GAP_MS`] of its own, and it is not a catch-up
+/// so it arms no gap behind it (TC-C052, finding 2).
+///
+/// `since_last_catch_up_ms` is how long ago the gate was last armed and `gap_ms` how long it holds;
+/// `since_last_new_check_ms` is how long ago the last first check of a fresh watch went out. All three are
+/// milliseconds, and the elapsed figures come from the warmer's monotonic clock, not the wall clock — a
+/// backward step in the wall clock must not read as "the gap has not opened" for its whole width, which
+/// would freeze the warmer (TC-C052, finding 3). `now_secs` is the second clock `next_due` lives on.
+pub fn next_catch_up(
+    accounts: &[Account],
+    now_secs: i64,
+    since_last_catch_up_ms: Option<i64>,
+    gap_ms: i64,
+    since_last_new_check_ms: Option<i64>,
+) -> Option<(String, bool)> {
+    let overdue = overdue_sorted(accounts, now_secs);
+    if let Some(fresh) = overdue.iter().find(|a| a.last_check.is_none()) {
+        let held = since_last_new_check_ms.is_some_and(|ago| ago < NEW_CHECK_GAP_MS);
+        if !held {
+            return Some((fresh.username.clone(), false));
+        }
+    }
+    if overdue.len() >= 2 && since_last_catch_up_ms.is_some_and(|ago| ago < gap_ms) {
+        return None;
+    }
+    // The head of the backlog — never one of the fresh accounts the spacing above is holding: their own
+    // spacing decides when they go, so a list of them cannot step around the gap (TC-C052, finding 2).
+    let head = overdue.iter().find(|a| a.last_check.is_some())?;
+    Some((head.username.clone(), overdue.len() >= 2))
+}
+
 /// The username answered 404. `Some(Gone)` the first time after it had answered before.
 pub fn apply_not_found(acc: &mut Account, now: i64) -> Option<Change> {
     acc.last_check = Some(now);
@@ -248,6 +318,91 @@ pub struct Notice {
     pub at: i64,
 }
 
+/// How long the backend has to be waiting on its owner before he is told (TC-C052). A refusal that
+/// clears in a minute is not his business; one that has stood for ten is.
+pub const OWNER_NOTICE_SECS: i64 = 600;
+
+/// What the backend's state means for the owner: it needs him, or it is refreshing again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendAlert {
+    NeedsOwner,
+    Recovered,
+}
+
+impl BackendAlert {
+    pub fn text(&self, state: &str) -> String {
+        match self {
+            BackendAlert::NeedsOwner => match state {
+                "session_expired" => "The Instagram sign-in expired".to_string(),
+                _ => "Instagram asks you to confirm the account in the Instagram app".to_string(),
+            },
+            BackendAlert::Recovered => "Instagram is refreshing again".to_string(),
+        }
+    }
+}
+
+/// The stretch the backend has been waiting on its owner, and whether he was told about it. Kept in
+/// `watch.json`, so a restart does not tell him twice about the same thing (TC-C052).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BackendEpisode {
+    /// The state it waits on; `""` when nothing is pending.
+    pub state: String,
+    /// When that state began (UTC seconds), as the backend said or as we first heard it.
+    pub since: i64,
+    /// The owner was told about this stretch.
+    pub told: bool,
+}
+
+/// Fold what the backend says into the episode: `Some` when that means a notice now. At most one of
+/// each per stretch: the ten minutes are counted from `since`, and a state that only changes its
+/// name for the same problem does not tell again (TC-C052).
+pub fn note_backend_state(
+    ep: &mut BackendEpisode,
+    state: &str,
+    since: i64,
+    now: i64,
+) -> Option<BackendAlert> {
+    if state == "ok" {
+        let owed = ep.told;
+        *ep = BackendEpisode::default();
+        return owed.then_some(BackendAlert::Recovered);
+    }
+    if !backend_needs_owner(state) {
+        // throttled, no_session, unknown: the apps say it; it is not something the owner is asked
+        // to do, and it does not end a stretch that is waiting on him.
+        return None;
+    }
+    if ep.state != state || ep.since != since {
+        // The same problem under another name, or a backend that stamps every refusal with the
+        // clock: the stretch began when we first heard of it, not now.
+        let since = if backend_needs_owner(&ep.state) {
+            ep.since.min(since)
+        } else {
+            since
+        };
+        let told = ep.told;
+        *ep = BackendEpisode {
+            state: state.to_string(),
+            since,
+            told,
+        };
+    }
+    // Count the ten minutes from the episode's own (clamped) start, not from the stamp this call
+    // carried: an episode that changes its name must not restart its clock on the newest stamp
+    // (TC-C052, finding 2).
+    if ep.told || now - ep.since < OWNER_NOTICE_SECS {
+        return None;
+    }
+    ep.told = true;
+    Some(BackendAlert::NeedsOwner)
+}
+
+/// The two states the owner can do something about.
+fn backend_needs_owner(state: &str) -> bool {
+    state == "needs_account_check" || state == "session_expired"
+}
+
 /// The owner's choices from the app (`/v1/instagram/watch-settings`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -264,6 +419,9 @@ struct State {
     notices: Vec<Notice>,
     #[serde(default)]
     settings: Settings,
+    /// The backend's stretch of waiting on its owner (TC-C052).
+    #[serde(default)]
+    backend: BackendEpisode,
 }
 
 #[derive(Debug)]
@@ -298,6 +456,23 @@ impl WatchStore {
     fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let r = f(&mut g);
+        let bytes = serde_json::to_vec(&*g);
+        let _d = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+        drop(g);
+        self.save(&bytes);
+        r
+    }
+
+    /// [`with`](Self::with), but the file is written only when `f` reports that the state moved. A
+    /// warmer pass folds the backend's state in at its head every ≤30 s; when that state is exactly
+    /// what was already remembered nothing moved, and `watch.json` — a value that almost never
+    /// changes — must not be rewritten for it (TC-C052, finding 9).
+    fn with_if_changed<R>(&self, f: impl FnOnce(&mut State) -> (R, bool)) -> R {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (r, changed) = f(&mut g);
+        if !changed {
+            return r;
+        }
         let bytes = serde_json::to_vec(&*g);
         let _d = self.disk.lock().unwrap_or_else(|e| e.into_inner());
         drop(g);
@@ -382,6 +557,36 @@ impl WatchStore {
         g.accounts.values().map(|a| a.next_due).min()
     }
 
+    /// [`next_catch_up`] over the whole list under one lock: the overdue account the warmer may check
+    /// now, and whether it is one of a burst that arms the next gap. `since_last_catch_up_ms` is how long
+    /// ago the gate was armed on the warmer's monotonic clock and `gap_ms` how long it holds;
+    /// `since_last_new_check_ms` how long ago the last first check of a fresh watch went out. `now_secs`
+    /// is the second clock `next_due` is compared on.
+    pub fn catch_up(
+        &self,
+        now_secs: i64,
+        since_last_catch_up_ms: Option<i64>,
+        gap_ms: i64,
+        since_last_new_check_ms: Option<i64>,
+    ) -> Option<(String, bool)> {
+        let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let accounts: Vec<Account> = g.accounts.values().cloned().collect();
+        drop(g);
+        next_catch_up(
+            &accounts,
+            now_secs,
+            since_last_catch_up_ms,
+            gap_ms,
+            since_last_new_check_ms,
+        )
+    }
+
+    /// How many watched accounts are overdue (waiting to be caught up), for `GET /backend`.
+    pub fn overdue_count(&self, now: i64) -> usize {
+        let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.accounts.values().filter(|a| a.next_due <= now).count()
+    }
+
     pub fn queue_notice(&self, user: &str, change: &Change, now: i64) {
         self.with(|s| {
             s.notices.push(Notice {
@@ -393,21 +598,58 @@ impl WatchStore {
         });
     }
 
+    /// Fold the backend's state in and queue what it means for the owner: one notice when it has
+    /// been waiting on him for ten minutes, one when it is refreshing again, never a second of
+    /// either for the same stretch (TC-C052). Answers the alert queued, if any.
+    pub fn note_backend(&self, state: &str, since: i64, now: i64) -> Option<BackendAlert> {
+        self.with_if_changed(|s| {
+            let before = s.backend.clone();
+            let alert = note_backend_state(&mut s.backend, state, since, now);
+            match alert {
+                Some(alert) => {
+                    // It is about the service, not one account: the notice routes to the plugin's screen.
+                    let (kind, stamp) = match alert {
+                        BackendAlert::NeedsOwner => (state, s.backend.since),
+                        BackendAlert::Recovered => ("ok", now),
+                    };
+                    s.notices.push(Notice {
+                        key: format!("instagram:backend:{kind}:{stamp}"),
+                        text: alert.text(state),
+                        route: "/instagram".into(),
+                        at: now,
+                    });
+                    (Some(alert), true)
+                }
+                // No notice this pass: rewrite the file only if the episode itself moved.
+                None => (None, s.backend != before),
+            }
+        })
+    }
+
     pub fn notices(&self) -> Vec<Notice> {
         let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         g.notices.clone()
     }
 
-    /// Drop a notice that was delivered, and any that are too old to matter.
+    /// Drop a notice that was delivered, and any that are too old to matter. The file moves only when
+    /// one actually left the queue: `flush_notices` calls this for every notice it looks at, once per
+    /// warmer pass, and `watch.json` is the owner's list (TC-C052, N4).
     pub fn settle_notice(&self, key: &str, now: i64) {
-        self.with(|s| {
+        self.with_if_changed(|s| {
+            let before = s.notices.len();
             s.notices
-                .retain(|n| n.key != key && now - n.at < NOTICE_MAX_AGE_SECS)
+                .retain(|n| n.key != key && now - n.at < NOTICE_MAX_AGE_SECS);
+            ((), s.notices.len() != before)
         });
     }
 
+    /// The same for the notices that aged out on their own (TC-C052, N4).
     pub fn drop_old_notices(&self, now: i64) {
-        self.with(|s| s.notices.retain(|n| now - n.at < NOTICE_MAX_AGE_SECS));
+        self.with_if_changed(|s| {
+            let before = s.notices.len();
+            s.notices.retain(|n| now - n.at < NOTICE_MAX_AGE_SECS);
+            ((), s.notices.len() != before)
+        });
     }
 
     pub fn badges(&self) -> (usize, BTreeMap<String, usize>) {
@@ -597,6 +839,259 @@ mod tests {
         assert_eq!(rescheduled_due(&a, DAY, J, 0), t + DAY);
     }
 
+    // ---- catching overdue accounts up after the backend comes back (TC-C052, fix 5) --------------
+
+    /// The default catch-up gap, in seconds; the gate is measured in milliseconds, so this converts.
+    const GAP: i64 = 300;
+    fn ms(secs: i64) -> i64 {
+        secs * 1000
+    }
+
+    fn overdue(name: &str, opened: Option<i64>, due: i64) -> Account {
+        Account {
+            username: name.into(),
+            last_opened: opened,
+            next_due: due,
+            last_check: Some(due - DAY),
+            ..Account::new(name, 0)
+        }
+    }
+
+    #[test]
+    fn a_single_overdue_account_is_caught_up_at_once_and_is_not_a_burst() {
+        let now = 1_000_000;
+        let accs = [overdue("only", None, now - 5)];
+        // Nothing caught up yet: it goes now, and it is not one of a burst, so no gap is armed.
+        assert_eq!(
+            next_catch_up(&accs, now, None, ms(GAP), None),
+            Some(("only".into(), false))
+        );
+        // A gap armed a moment ago does not hold a lone due account back: it is that account on its own
+        // schedule, not a catch-up between two or more (TC-C052, finding 3).
+        assert_eq!(
+            next_catch_up(&accs, now, Some(1), ms(GAP), None),
+            Some(("only".into(), false))
+        );
+    }
+
+    #[test]
+    fn a_lone_due_account_is_checked_at_once_while_a_catch_up_gap_is_armed() {
+        let now = 1_000_000;
+        // Two overdue: catching one up is a burst and arms the gap.
+        let mut accs = vec![overdue("x", None, now - 500), overdue("y", None, now - 100)];
+        assert_eq!(
+            next_catch_up(&accs, now, None, ms(GAP), None),
+            Some(("x".into(), true))
+        );
+        // With two still overdue inside the armed gap, the next one is held back (fix 5).
+        assert_eq!(next_catch_up(&accs, now, Some(1), ms(GAP), None), None);
+        // x is caught up and rescheduled a whole interval ahead. y alone remains overdue, and it goes on
+        // the very next pass — the gap spaces a catch-up, not an account's own schedule (finding 3).
+        accs.iter_mut()
+            .find(|a| a.username == "x")
+            .unwrap()
+            .next_due = now + DAY;
+        assert_eq!(
+            next_catch_up(&accs, now, Some(1), ms(GAP), None),
+            Some(("y".into(), false))
+        );
+    }
+
+    #[test]
+    fn a_never_checked_account_goes_ahead_of_an_armed_catch_up_gap() {
+        let now = 1_000_000;
+        // A backlog the gap is holding between, plus an account added while it drained — never checked,
+        // so its first check is promised within seconds (service.rs, docs/instagram.md) (finding 4).
+        let mut accs = vec![
+            overdue("b1", None, now - 500),
+            overdue("b2", None, now - 100),
+            Account::new("new", now),
+        ];
+        // Mid-gap: with only the backlog nothing would be offered, so the fresh account goes ahead of it.
+        assert_eq!(
+            next_catch_up(&accs, now, Some(1), ms(GAP), None).map(|(u, _)| u),
+            Some("new".into()),
+            "a backlog's armed gap does not push a new watch's baseline late"
+        );
+        // Once it has been checked, the backlog is back under its own spacing.
+        accs.iter_mut()
+            .find(|a| a.username == "new")
+            .unwrap()
+            .last_check = Some(now);
+        assert_eq!(
+            next_catch_up(&accs, now, Some(1), ms(GAP), None),
+            None,
+            "the gap holds the backlog again"
+        );
+    }
+
+    #[test]
+    fn accounts_added_at_once_are_first_checked_one_per_new_check_spacing() {
+        let now = 1_000_000;
+        // A backlog the gap is holding between, plus five accounts watched in one sitting: none of them
+        // checked and every one due. The first of them goes ahead of the armed gap (finding 4); the other
+        // four wait for a spacing of their own, so adding accounts cannot bypass the catch-up gap without
+        // limit and cannot make a burst of first checks (finding 2).
+        let mut accs = vec![
+            overdue("b1", None, now - 500),
+            overdue("b2", None, now - 100),
+        ];
+        for i in 1..=5 {
+            accs.push(Account::new(&format!("n{i}"), now));
+        }
+        // Nothing has been checked yet: the first one goes on this pass, and it is not a catch-up, so it
+        // arms no gap of the backlog's behind it.
+        assert_eq!(
+            next_catch_up(&accs, now, Some(1), ms(GAP), None),
+            Some(("n1".into(), false)),
+            "the promise is the first check within seconds, and one of them goes"
+        );
+        // Its spacing armed a moment ago: none of the others goes, and the backlog is held by its own gap.
+        accs.iter_mut()
+            .find(|a| a.username == "n1")
+            .unwrap()
+            .last_check = Some(now);
+        assert_eq!(next_catch_up(&accs, now, Some(1), ms(GAP), Some(1)), None);
+        // The spacing has passed: the next one goes while the backlog's gap is still armed — the fresh
+        // accounts are spaced by their own interval, not by `catch_up_gap`.
+        assert_eq!(
+            next_catch_up(&accs, now, Some(1), ms(GAP), Some(NEW_CHECK_GAP_MS)),
+            Some(("n2".into(), false))
+        );
+        // n1 and n2 have their baseline by now: what is left is the backlog, under its own spacing.
+        accs.iter_mut()
+            .find(|a| a.username == "n2")
+            .unwrap()
+            .last_check = Some(now);
+        assert_eq!(
+            next_catch_up(&accs, now, Some(1), ms(GAP), Some(1)),
+            None,
+            "five accounts added at once never turn the catch-up into a burst"
+        );
+        // A lone fresh account held by its spacing is offered nobody else: a new watch's baseline goes on
+        // its spacing or not at all.
+        let only = [Account::new("n9", now)];
+        assert_eq!(next_catch_up(&only, now, None, ms(GAP), Some(1)), None);
+    }
+
+    #[test]
+    fn the_most_recently_opened_account_is_caught_up_first_then_the_longest_overdue() {
+        let now = 1_000_000;
+        // "opened" is the most recently opened but the *least* overdue; it still goes first. Then the
+        // never-opened accounts by how long they have been overdue. An unopened account sorts last.
+        let mut accs = vec![
+            overdue("z", None, now - 5),
+            overdue("mid", None, now - 500),
+            overdue("opened", Some(now - 10), now - 1),
+            overdue("old", None, now - 900),
+        ];
+        // One gap between the first (a burst) and the next offer.
+        let (first, burst) = next_catch_up(&accs, now, None, ms(GAP), None).unwrap();
+        assert_eq!(
+            first, "opened",
+            "the account the owner opened most recently"
+        );
+        assert!(burst, "four are overdue: this is a catch-up");
+        assert_eq!(
+            next_catch_up(&accs, now, Some(1), ms(GAP), None),
+            None,
+            "one per gap, and a millisecond inside it is still inside it"
+        );
+        // It was checked and rescheduled a whole interval ahead; the next gap opens on the stalest.
+        accs.iter_mut()
+            .find(|a| a.username == "opened")
+            .unwrap()
+            .next_due = now + DAY;
+        assert_eq!(
+            next_catch_up(&accs, now, Some(ms(GAP)), ms(GAP), None)
+                .unwrap()
+                .0,
+            "old",
+            "then the longest overdue"
+        );
+    }
+
+    #[test]
+    fn ten_overdue_accounts_are_worked_off_one_per_gap_in_ten_gaps() {
+        let now = 1_000_000;
+        let mut accs: Vec<Account> = (0..10)
+            .map(|i| {
+                // "a" was opened most recently and is the *least* overdue, so the order below can only
+                // come from the rule: a first, then b, c, … by how long each has been overdue.
+                let opened = (i == 0).then_some(now - 5);
+                let stale = if i == 0 { 0 } else { (11 - i) * 100 };
+                // `char::from`, not the `u8`: printed as a number the names would be "97"…"106", which
+                // is the same order but not the one this assertion is written to read.
+                overdue(&char::from(b'a' + i as u8).to_string(), opened, now - stale)
+            })
+            .collect();
+        let mut armed: Option<i64> = None;
+        let mut order: Vec<String> = Vec::new();
+        let mut t = now;
+        let mut in_first_20_min = 0;
+        while let Some((name, burst)) =
+            next_catch_up(&accs, t, armed.map(|at| ms(t - at)), ms(GAP), None)
+        {
+            order.push(name.clone());
+            if t - now <= 20 * 60 {
+                in_first_20_min += 1;
+            }
+            if burst {
+                armed = Some(t);
+            }
+            // A successful catch-up reschedules that account a whole interval ahead.
+            if let Some(a) = accs.iter_mut().find(|a| a.username == name) {
+                a.next_due = t + DAY;
+            }
+            t += GAP;
+        }
+        assert_eq!(order.len(), 10, "all ten are caught up");
+        assert_eq!(
+            order.join(","),
+            "a,b,c,d,e,f,g,h,i,j",
+            "the one opened first, then the longest overdue"
+        );
+        assert!(
+            in_first_20_min <= 5,
+            "at most one per gap: {in_first_20_min} in 20 minutes"
+        );
+        // All ten land within ten gaps of the start.
+        assert!(t - now <= 11 * GAP, "spread {}", t - now);
+    }
+
+    #[test]
+    fn the_store_offers_the_catch_up_account_and_counts_the_backlog() {
+        let s = WatchStore::open(None).unwrap();
+        let now = 1_000_000;
+        s.put("fresh", None, now, now + DAY);
+        s.put("due1", None, now, now - 100);
+        s.put("due2", None, now, now - 500);
+        // The backlog is accounts already checked once whose schedule lapsed; none is fresh (a never-
+        // checked account would go ahead of the gap, which the next assertion is not about).
+        for u in ["due1", "due2"] {
+            s.update(u, |a| a.last_check = Some(now - DAY));
+        }
+        assert_eq!(s.overdue_count(now), 2);
+        // Two overdue: a burst, and the longest-overdue one (due2) goes first.
+        let (who, burst) = s.catch_up(now, None, ms(GAP), None).unwrap();
+        assert_eq!(who, "due2");
+        assert!(burst);
+        assert_eq!(
+            s.catch_up(now + 10, Some(10), ms(GAP), None),
+            None,
+            "spaced by the gap"
+        );
+        // due2 was checked and rescheduled; the next gap opens on the one still overdue.
+        s.update("due2", |a| a.next_due = now + DAY);
+        assert_eq!(
+            s.catch_up(now + GAP, Some(ms(GAP)), ms(GAP), None)
+                .unwrap()
+                .0,
+            "due1"
+        );
+        assert_eq!(s.overdue_count(now), 1, "due1 still waits");
+    }
+
     #[test]
     fn the_settings_persist_and_an_old_file_still_loads() {
         let dir = tempfile::tempdir().unwrap();
@@ -676,5 +1171,205 @@ mod tests {
         assert!(fresh.list().is_empty());
         // Nothing is written while the state is unknown: the empty list stays in memory.
         assert!(!dir.path().join("other.json").exists());
+    }
+
+    // ---- the backend waiting on its owner (TC-C052) ---------------------------------------------------------
+
+    #[test]
+    fn the_owner_hears_of_a_refusal_only_once_it_has_stood_ten_minutes() {
+        let mut ep = BackendEpisode::default();
+        assert_eq!(
+            note_backend_state(&mut ep, "needs_account_check", 1_000, 1_000),
+            None
+        );
+        assert_eq!(
+            note_backend_state(&mut ep, "needs_account_check", 1_000, 1_599),
+            None
+        );
+        assert_eq!(
+            note_backend_state(&mut ep, "needs_account_check", 1_000, 1_600),
+            Some(BackendAlert::NeedsOwner)
+        );
+        assert!(ep.told, "the minute it turns ten is the minute he is told");
+    }
+
+    #[test]
+    fn one_stretch_tells_once_and_the_end_of_it_once_more() {
+        let mut ep = BackendEpisode::default();
+        note_backend_state(&mut ep, "session_expired", 1_000, 1_700).unwrap();
+        // The same stretch, however often it is folded and however the backend stamps it.
+        assert_eq!(
+            note_backend_state(&mut ep, "session_expired", 1_000, 5_000),
+            None
+        );
+        assert_eq!(
+            note_backend_state(&mut ep, "session_expired", 4_000, 9_000),
+            None
+        );
+        // A different name for the same problem is the same stretch: no second notice.
+        assert_eq!(
+            note_backend_state(&mut ep, "needs_account_check", 6_000, 9_000),
+            None
+        );
+        // Back to well: the one recovery notice.
+        assert_eq!(
+            note_backend_state(&mut ep, "ok", 9_500, 9_500),
+            Some(BackendAlert::Recovered)
+        );
+        assert_eq!(
+            note_backend_state(&mut ep, "ok", 9_600, 9_600),
+            None,
+            "and no repeat"
+        );
+        // A new stretch tells again, once.
+        note_backend_state(&mut ep, "session_expired", 10_000, 11_000).unwrap();
+        assert_eq!(
+            note_backend_state(&mut ep, "session_expired", 10_000, 12_000),
+            None
+        );
+    }
+
+    #[test]
+    fn a_stretch_keeps_the_earliest_time_it_was_heard_at() {
+        let mut ep = BackendEpisode::default();
+        // A backend that stamps every refusal with a newer clock must not restart the ten minutes,
+        // nor postpone the notice for ever.
+        note_backend_state(&mut ep, "needs_account_check", 1_000, 1_100);
+        assert_eq!(
+            note_backend_state(&mut ep, "session_expired", 1_200, 1_300),
+            None
+        );
+        assert_eq!(
+            ep.since, 1_000,
+            "the stretch keeps the minute it began, not the newest stamp"
+        );
+        assert_eq!(
+            note_backend_state(&mut ep, "session_expired", 1_400, 1_700),
+            Some(BackendAlert::NeedsOwner),
+            "ten minutes from the first hearing (1_700 - 1_000), not from the last stamp"
+        );
+    }
+
+    #[test]
+    fn a_state_that_is_not_the_owner_s_business_says_nothing() {
+        let mut ep = BackendEpisode::default();
+        for state in ["throttled", "no_session", "unknown"] {
+            assert_eq!(
+                note_backend_state(&mut ep, state, 1_000, 99_000),
+                None,
+                "{state}"
+            );
+            assert_eq!(
+                ep,
+                BackendEpisode::default(),
+                "{state} leaves nothing pending"
+            );
+        }
+        // It does not end a stretch that is waiting on him, and it owes no recovery notice.
+        note_backend_state(&mut ep, "needs_account_check", 1_000, 1_700).unwrap();
+        assert_eq!(note_backend_state(&mut ep, "throttled", 2_000, 2_000), None);
+        assert_eq!(ep.state, "needs_account_check");
+        assert_eq!(
+            note_backend_state(&mut ep, "ok", 3_000, 3_000),
+            Some(BackendAlert::Recovered)
+        );
+    }
+
+    #[test]
+    fn the_words_say_what_to_do() {
+        assert_eq!(
+            BackendAlert::NeedsOwner.text("needs_account_check"),
+            "Instagram asks you to confirm the account in the Instagram app"
+        );
+        assert_eq!(
+            BackendAlert::NeedsOwner.text("session_expired"),
+            "The Instagram sign-in expired"
+        );
+        assert_eq!(
+            BackendAlert::Recovered.text("ok"),
+            "Instagram is refreshing again"
+        );
+    }
+
+    #[test]
+    fn the_store_queues_one_notice_per_stretch_and_a_restart_remembers_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("watch.json");
+        let store = WatchStore::open(Some(p.clone())).unwrap();
+        assert!(store
+            .note_backend("needs_account_check", 1_000, 1_000)
+            .is_none());
+        assert_eq!(store.notices().len(), 0, "ten minutes have not passed");
+        store
+            .note_backend("needs_account_check", 1_000, 1_700)
+            .unwrap();
+        let told = store.notices();
+        assert_eq!(told.len(), 1);
+        assert_eq!(
+            told[0].text,
+            "Instagram asks you to confirm the account in the Instagram app"
+        );
+        assert_eq!(told[0].route, "/instagram");
+        assert_eq!(told[0].key, "instagram:backend:needs_account_check:1000");
+        assert_eq!(
+            store.note_backend("needs_account_check", 1_000, 4_000),
+            None
+        );
+        assert_eq!(store.notices().len(), 1, "one per stretch");
+        // A restart does not tell him twice about the same stretch.
+        let again = WatchStore::open(Some(p.clone())).unwrap();
+        assert_eq!(again.notices().len(), 1, "the queue survives");
+        assert!(again
+            .note_backend("needs_account_check", 1_000, 9_000)
+            .is_none());
+        assert_eq!(again.notices().len(), 1);
+        // And the recovery tells once, then is quiet.
+        again.note_backend("ok", 9_500, 9_500).unwrap();
+        assert_eq!(again.notices().len(), 2);
+        assert_eq!(again.notices()[1].text, "Instagram is refreshing again");
+        assert!(again.note_backend("ok", 9_600, 9_600).is_none());
+        assert_eq!(again.notices().len(), 2);
+    }
+
+    /// A warmer pass folds the backend's state in at its head every ≤30 s. When the fold changes
+    /// nothing, `watch.json` — a value that almost never moves — is left alone rather than rewritten
+    /// (an atomic write renames a fresh inode) (TC-C052, finding 9).
+    #[test]
+    fn a_backend_note_that_changes_nothing_writes_no_file() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("watch.json");
+        let store = WatchStore::open(Some(p.clone())).unwrap();
+        // A real change writes the file, and its inode is now the one a rewrite would replace.
+        store.note_backend("needs_account_check", 1_000, 1_000);
+        let ino = std::fs::metadata(&p).unwrap().ino();
+        // The same state folded again with ten minutes still to run: the episode does not move and
+        // no notice is owed, so nothing is written.
+        assert!(store
+            .note_backend("needs_account_check", 1_000, 1_100)
+            .is_none());
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().ino(),
+            ino,
+            "a note that changes nothing must not rewrite watch.json"
+        );
+    }
+
+    #[test]
+    fn a_watch_file_of_an_older_version_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("watch.json");
+        std::fs::write(
+            &p,
+            b"{\"accounts\":{\"natgeo\":{\"username\":\"natgeo\",\"autoSave\":true}}} ",
+        )
+        .unwrap();
+        let store = WatchStore::open(Some(p)).unwrap();
+        assert_eq!(store.list().len(), 1);
+        assert_eq!(store.note_backend("session_expired", 1_000, 1_000), None);
+        assert_eq!(
+            store.note_backend("session_expired", 1_000, 1_700),
+            Some(BackendAlert::NeedsOwner)
+        );
     }
 }

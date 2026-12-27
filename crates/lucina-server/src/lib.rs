@@ -37,6 +37,7 @@ pub mod desk;
 pub mod device;
 pub mod discord;
 pub mod evaluate;
+pub mod facts;
 pub mod fake;
 pub mod flaws;
 pub mod geocode;
@@ -140,6 +141,9 @@ pub struct Inner {
     pub usage: Option<Arc<UsageTotals>>,
     /// LS-C036: usage totals of the Qoder CLI free-model backup; `None` when unavailable.
     pub qoder_usage: Option<Arc<UsageTotals>>,
+    /// TC-C039: that same backup client, so a picture read by Qoder is counted with the text calls and
+    /// guarded by the one credit latch instead of a second client that keeps its own books.
+    pub qoder: Option<Arc<lucina_llm::QoderFree>>,
     /// LS-C036: the fallback wrapper (present only when qoder is available and no test override was passed).
     pub fallback: Option<Arc<lucina_llm::FallbackModel>>,
     pub deepseek_has_key: KeyProbe,
@@ -642,6 +646,21 @@ impl AppState {
                 ))
                 .expect("resolve_source registers");
         }
+        // The house facts sheet (§3-e): machines, runtimes, gateways, GPU budget,
+        // boundaries — read-only, and the owner's own house (F6: `NO_MCP_TOOLS`).
+        // The file is host config the owner writes himself, and the installer seeds
+        // nothing (N1, N6). The constructor is handed `cfg.data_dir` — the same directory
+        // the refresh and every other state file of this server resolve against — and it
+        // applies `LUCINA_HOUSE_FACTS_DIR` itself, through the one function, so the sheet
+        // the agent reads is the sheet the refresh writes (N8). (P13: that resolution is
+        // inside the constructor, because a caller that could set `dir` directly was the bug.)
+        if cfg.tools.allows("house_facts") {
+            registry
+                .register(Arc::new(
+                    lucina_tools::tools::house::HouseFactsTool::for_data_dir(&cfg.data_dir),
+                ))
+                .expect("house_facts registers");
+        }
         // Lucina's own computers (LUCINA_COMPUTER_USE_ENABLED=true, crate lucina_computer_use).
         // The Jev engine there words its typing and answers with her text model.
         lucina_computer_use::jev_drive::set_text_model(model.clone());
@@ -798,6 +817,9 @@ impl AppState {
         }
         // The owner's shared files: owner turns only, so added after the MCP registries.
         let share = crate::share::ShareRuntime::new(&cfg.share);
+        // A picture copy a killed run left in the data directory goes now, not at the next picture read:
+        // `Drop` never ran for the run that made it, and these are the owner's picture bytes (finding 9).
+        crate::share::vision::sweep_picture_copies(&cfg.data_dir);
         for tool in crate::share::tools::all(share.memory.clone()) {
             registry.register(tool).expect("attachment tools register");
         }
@@ -834,6 +856,7 @@ impl AppState {
             named_models: Arc::new(named_models),
             usage,
             qoder_usage,
+            qoder,
             fallback,
             deepseek_has_key: has_key,
             grocery,
