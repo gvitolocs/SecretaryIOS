@@ -1341,14 +1341,66 @@ impl Drop for PrivatePicture {
 /// picture copies and never inside one of them, so the sweep of a crashed run cannot take it away while
 /// the tool is using it.
 const PICTURE_CONFIG_DIR: &str = "vision-qoder-config";
+/// Where `qodercli` keeps its sign-in inside a configuration home — and the name of the owner's sign-in
+/// directory under his own Qoder home. One symbolic link between the two is all the tool is given.
+const SIGN_IN: &str = ".auth";
 
-/// Take every picture copy that is on disk. Called once when the server is built (finding 9): a run that
-/// was killed — `SIGKILL`, an OOM, the cap — runs no `Drop`, and the bytes of the owner's picture would
-/// otherwise wait in the data directory for the next picture to be read. Nothing of ours can be in flight
-/// at a start, so this is safe to ask with no age at all; the copy-time sweep stays for a run that lives
-/// long enough to need it.
-pub(crate) fn sweep_picture_copies(data_dir: &Path) {
-    prune_copies(&data_dir.join("vision-qoder"), Duration::ZERO);
+/// The line this process writes about a picture call it cannot give a sign-in. A share of twenty pictures
+/// meets the same fact twenty times, and the twentieth says nothing new; the line names no path, since a
+/// path into the owner's home is not a thing to print about his sign-in.
+#[derive(Default)]
+struct SignInSaid {
+    /// Whether the line has gone out: it is written once, and never again.
+    lines: AtomicUsize,
+}
+
+impl SignInSaid {
+    /// The warning, the first time only.
+    fn say(&self) {
+        if self
+            .lines
+            .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        tracing::warn!(
+            "the picture call has no Qoder sign-in to be given; its pictures are read here"
+        );
+    }
+
+    /// How many times the line has gone out: one after the first picture that met the reason, and still
+    /// one after the last. Read by the latch's own test, never by the server.
+    #[cfg(test)]
+    fn lines(&self) -> usize {
+        self.lines.load(Ordering::Relaxed)
+    }
+}
+
+/// The process's own: one line for one fact about this machine.
+static PICTURE_SIGN_IN_SAID: SignInSaid = SignInSaid {
+    lines: AtomicUsize::new(0),
+};
+
+// The tests stand in for the owner's `HOME` with this, so none of them is ever run standing in his real
+// Qoder home. A `thread_local` rather than the environment variable itself: many other parts of the server
+// read `HOME`, and a test that changed it would change them with it.
+#[cfg(test)]
+thread_local! {
+    static TEST_HOME: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The home the owner's Qoder tool keeps its configuration in: `<HOME>/.qoder`. `HOME` is asked for here,
+/// at the one call site that needs it, and nothing of the home is read beyond the sign-in directory's own
+/// metadata — no settings, hooks, MCP servers, plugins, skills, memories, projects.
+fn owner_qoder_home() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(home) = TEST_HOME.with(|h| h.borrow().clone()) {
+        return Some(home.join(".qoder"));
+    }
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
+    Some(PathBuf::from(home).join(".qoder"))
 }
 
 /// The picture call's own configuration home (finding 2): `qodercli` reads whatever directory it is
@@ -1357,7 +1409,17 @@ pub(crate) fn sweep_picture_copies(data_dir: &Path) {
 /// temporary location is never it: another account on the machine could have prepared that name first,
 /// and hooks or MCP servers planted there would run as the server. `None` is a directory that cannot be
 /// trusted, and an untrusted home means the picture is read here instead: the failure is closed.
-fn picture_config_dir(data_dir: &Path) -> Option<PathBuf> {
+///
+/// An empty home is a tool with no sign-in, which answers "Not logged in" and would send every picture to
+/// the local reader, so the home is also given the owner's sign-in the only way that keeps the rest of his
+/// configuration out of it: a symbolic link from `<home>/.auth` to `<qoder home>/.auth`, and nothing else
+/// linked, copied or read. `qoder_home` is the caller's `HOME`-derived Qoder home (`None`: no `HOME`), so
+/// a test can give its own; a sign-in that cannot be handed over is said once, through `sign_in_said`.
+fn picture_config_dir(
+    data_dir: &Path,
+    qoder_home: Option<&Path>,
+    sign_in_said: &SignInSaid,
+) -> Option<PathBuf> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let dir = data_dir.join(PICTURE_CONFIG_DIR);
     std::fs::create_dir_all(&dir).ok()?;
@@ -1368,7 +1430,89 @@ fn picture_config_dir(data_dir: &Path) -> Option<PathBuf> {
         tracing::warn!("the picture call's configuration directory is not this process's own");
         return None;
     }
+    // Made here and checked before anything is written into it, so a home somebody else planted never
+    // even gets the link.
+    if !link_the_sign_in(&dir, qoder_home) {
+        sign_in_said.say();
+        return None;
+    }
     Some(dir)
+}
+
+/// The owner's sign-in directory: `<qoder home>/.auth`, a real directory of this uid that nobody else on
+/// the machine may read. This is a `lstat` of the directory itself and nothing more: what stands inside it
+/// is the tool's own business, and is never opened, listed or written by this server.
+fn trusted_sign_in(qoder_home: Option<&Path>) -> Option<PathBuf> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let home = qoder_home?;
+    let sign_in = home.join(SIGN_IN);
+    // The link is made with this exact target, which the tool then reads from inside the configuration
+    // home: a target relative to anything else points at nothing.
+    if !sign_in.is_absolute() {
+        return None;
+    }
+    // A sign-in that is itself a link is somebody else's choice of where the tool's credentials come from.
+    let Ok(meta) = std::fs::symlink_metadata(&sign_in) else {
+        return None;
+    };
+    // SAFETY: a read of this process's own effective uid.
+    let euid = unsafe { libc::geteuid() };
+    if !meta.is_dir() || meta.uid() != euid || meta.permissions().mode() & 0o077 != 0 {
+        return None;
+    }
+    Some(sign_in)
+}
+
+/// `<configuration home>/.auth` standing at the owner's sign-in directory, and whether the home may be
+/// used. The names the tool is handed are the ones it writes its own logs beside, so what is already there
+/// is dealt with rather than trusted: the right link stays, a link anywhere else is replaced, an empty
+/// directory the tool left behind is replaced by the link, and anything else — a file, a directory holding
+/// entries — is a home this call did not make, which closes it. `false` writes nothing.
+fn link_the_sign_in(dir: &Path, qoder_home: Option<&Path>) -> bool {
+    let Some(sign_in) = trusted_sign_in(qoder_home) else {
+        return false;
+    };
+    let at = dir.join(SIGN_IN);
+    let meta = match std::fs::symlink_metadata(&at) {
+        Ok(meta) => meta,
+        // Nothing has been put here yet, which is what a home this process made looks like.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return make_the_link(&sign_in, &at),
+        // A name this process cannot even look at is not one to write through.
+        Err(_) => return false,
+    };
+    if meta.file_type().is_symlink() {
+        // Only the link at exactly his sign-in directory is his sign-in.
+        if std::fs::read_link(&at).is_ok_and(|target| target == sign_in) {
+            return true;
+        }
+        // `remove_file` takes the link itself away, never what it pointed at.
+        return std::fs::remove_file(&at).is_ok() && make_the_link(&sign_in, &at);
+    }
+    if meta.is_dir() {
+        // The tool made this directory on an earlier run and wrote nothing in it; it may stand where the
+        // link goes. With anything in it the choice is the tool's and not ours to undo.
+        let empty = std::fs::read_dir(&at).map(|mut entries| entries.next().is_none());
+        return match empty {
+            Ok(true) => std::fs::remove_dir(&at).is_ok() && make_the_link(&sign_in, &at),
+            _ => false,
+        };
+    }
+    false
+}
+
+/// The one link, made to the target and nothing else: `qodercli` reads its sign-in through it, and this
+/// server never follows it anywhere.
+fn make_the_link(sign_in: &Path, at: &Path) -> bool {
+    std::os::unix::fs::symlink(sign_in, at).is_ok()
+}
+
+/// Take every picture copy that is on disk. Called once when the server is built (finding 9): a run that
+/// was killed — `SIGKILL`, an OOM, the cap — runs no `Drop`, and the bytes of the owner's picture would
+/// otherwise wait in the data directory for the next picture to be read. Nothing of ours can be in flight
+/// at a start, so this is safe to ask with no age at all; the copy-time sweep stays for a run that lives
+/// long enough to need it.
+pub(crate) fn sweep_picture_copies(data_dir: &Path) {
+    prune_copies(&data_dir.join("vision-qoder"), Duration::ZERO);
 }
 
 /// The line this call alone accepts as the boundary of the careful reading: a nonce the server wrote for
@@ -1422,8 +1566,14 @@ async fn qoder_look(st: &AppState, jpg: &Path, timing: &ShareTiming) -> Option<P
     // read are not behind the same worker slot and would otherwise stack two cloud calls.
     let qoder = st.qoder.clone()?;
     // The subprocess is given a configuration home it owns alone, and none of the server's environment
-    // (finding 2); a home that cannot be trusted keeps the picture on this machine.
-    let config_dir = picture_config_dir(&st.cfg.data_dir)?;
+    // (finding 2); a home that cannot be trusted keeps the picture on this machine. Its sign-in is the
+    // owner's own, reached through the one link `picture_config_dir` makes and checks.
+    let qoder_home = owner_qoder_home();
+    let config_dir = picture_config_dir(
+        &st.cfg.data_dir,
+        qoder_home.as_deref(),
+        &PICTURE_SIGN_IN_SAID,
+    )?;
     let marker = close_marker(&uuid::Uuid::new_v4().simple().to_string());
     let prompt = format!("{PROMPT}\n\n{}", close_instructions(&marker));
     let phase = timing.begin("vision_qoder", true);
