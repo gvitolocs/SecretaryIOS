@@ -402,7 +402,7 @@ mod tests {
         assert!(g.backend().await.unwrap_err().contains("xAI"));
         let t = tempfile::tempdir().unwrap();
         let key = t.path().join("xai.key");
-        std::fs::write(&key, "xai-test-key-0123456789\n").unwrap();
+        std::fs::write(&key, "not-a-real-key\n").unwrap();
         let g = Grok::new(
             GrokConfig {
                 backend: "auto".into(),
