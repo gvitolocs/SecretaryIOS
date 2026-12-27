@@ -193,9 +193,7 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
             // The turn's clock cut the loop (review 7, finding 1): a watch he set or a save to the
             // gallery stands whatever the model was doing when the time went, so the arm says what ran.
             // Nothing writable ran, and the fall-through is the honest answer.
-            let Some(text) = super::cut_loop_answer(&reg, &out) else {
-                return None;
-            };
+            let text = super::cut_loop_answer(&reg, &out)?;
             let mut f = super::effects_to_finish(&ctx.effects(), text);
             f.action = PRIVATE_ACTION.into();
             t.note_loop(&mut f, &out, budget);

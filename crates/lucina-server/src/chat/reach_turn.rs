@@ -244,9 +244,7 @@ pub(super) async fn try_turn(
             // The turn's clock cut the loop (review 7, finding 1): a message that went out is with the
             // other assistant now, so the arm says what ran instead of letting the turn answer "ask me
             // again" — which reads as "send it", and he would be messaged twice. Nothing sent: out.
-            let Some(text) = super::cut_loop_answer(&reg, &out) else {
-                return None;
-            };
+            let text = super::cut_loop_answer(&reg, &out)?;
             let calls: Vec<String> = out.records.iter().map(|x| x.name.clone()).collect();
             let mut f = super::effects_to_finish(&ctx.effects(), text).with(
                 format!("[reach: {}]", calls.join(", ")),

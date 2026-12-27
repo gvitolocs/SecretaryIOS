@@ -122,9 +122,7 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
             // The turn's clock cut the loop (review 7, finding 1): the card it opened is under his
             // message, and a secret it moved is moved, so the arm says what ran instead of letting the
             // turn answer "ask me again" to a request it had already acted on. Nothing ran: out.
-            let Some(text) = super::cut_loop_answer(&reg, &out) else {
-                return None;
-            };
+            let text = super::cut_loop_answer(&reg, &out)?;
             let calls = out.records.len();
             let mut f = super::effects_to_finish(&ctx.effects(), text).with(
                 format!("[secret request: {calls} call(s)]"),

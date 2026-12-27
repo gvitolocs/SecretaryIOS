@@ -122,9 +122,7 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
             // The turn's clock cut the loop (review 7, finding 1): a `tasks add` that already ran is a
             // task he now has, so the arm says what did run rather than letting the turn answer
             // "ask me again" and him asking for the task twice. Nothing writable ran: fall through.
-            let Some(text) = super::cut_loop_answer(&reg, &out) else {
-                return None;
-            };
+            let text = super::cut_loop_answer(&reg, &out)?;
             let mut f = super::effects_to_finish(&ctx.effects(), text);
             f.action = "memos".into();
             t.note_loop(&mut f, &out, budget);

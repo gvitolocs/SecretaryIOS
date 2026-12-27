@@ -600,9 +600,7 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
             // whatever the model was writing when the time went, so the arm says what did run, on the
             // same finish its answer uses, instead of letting the turn answer "ask me again". Nothing
             // writable ran: the fall-through is honest.
-            let Some(text) = super::cut_loop_answer(&reg, &out) else {
-                return None;
-            };
+            let text = super::cut_loop_answer(&reg, &out)?;
             let mut f = effects_to_finish(&ctx.effects(), text);
             t.note_loop(&mut f, &out, budget);
             Some(f)

@@ -337,9 +337,7 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
             // Notes now, so the arm says what ran (with the gallery the search found, which is what
             // `effects_to_finish` carries) instead of the turn answering "ask me again". Nothing
             // writable ran: the fall-through is honest.
-            let Some(text) = super::cut_loop_answer(&reg, &out) else {
-                return None;
-            };
+            let text = super::cut_loop_answer(&reg, &out)?;
             let mut f = super::effects_to_finish(&ctx.effects(), text);
             f.action = "media".into();
             t.note_loop(&mut f, &out, budget);

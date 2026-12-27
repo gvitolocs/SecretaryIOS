@@ -131,9 +131,7 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
             // The turn's clock cut the loop (review 7, finding 1): a fact he told her and she stored is
             // stored whether or not the sentence about it got written, so the arm says what did run
             // instead of letting the turn answer "ask me again" and him repeating it. Nothing ran: out.
-            let Some(text) = super::cut_loop_answer(&reg, &out) else {
-                return None;
-            };
+            let text = super::cut_loop_answer(&reg, &out)?;
             let mut f = super::effects_to_finish(&ctx.effects(), text).with(
                 format!("[about me: {} call(s)]", out.records.len()),
                 Some(Meta::kind("about_turn")),
