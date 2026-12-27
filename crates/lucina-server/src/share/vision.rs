@@ -1082,9 +1082,23 @@ fn carries_more_than_a_caption(ocr: &str) -> bool {
 /// The marks inside such a run are how the paper wrote the token and not a divider of it: `12'345'678` and
 /// `4111·1111·1111·1111` are one number, so every character that is neither a letter nor a digit is
 /// dropped before the run is counted. Only a space ends one.
+///
+/// A space, then, cannot be what decides whether a reference is read in the cloud, because the same
+/// identifier is printed with its groups separated as often as with a dash between them: `AB12 CDEF GHIJ KLMN`
+/// is `AB12-CDEF-GHIJ-KLMN` with the other mark. So the runs are read in windows too, and a window of them
+/// holding fourteen characters or more of letters and digits, with letters and at least two digits among
+/// them, is the same token. The window floor sits eight above a single run's because a line of ordinary
+/// words reaches fourteen characters on its own; at that height every picture the counts release is still
+/// released — the closest one is the street sign at thirteen characters, and a caption without a digit in it
+/// is no token whatever its length.
 fn a_mixed_token_is_printed(folded: &str) -> bool {
     const A_MIXED_TOKEN: usize = 6;
-    folded.split_whitespace().any(|run| {
+    const A_GROUPED_TOKEN: usize = 14;
+    // Adding a run to a window only ever adds to what it holds, so the window that decides the second
+    // question is the one holding every run: the page's own letters and digits, totalled as it goes.
+    let mut grouped_letters: usize = 0;
+    let mut grouped_digits: usize = 0;
+    for run in folded.split_whitespace() {
         let mut letters: usize = 0;
         let mut digits: usize = 0;
         for c in run.chars() {
@@ -1094,8 +1108,15 @@ fn a_mixed_token_is_printed(folded: &str) -> bool {
                 letters += 1;
             }
         }
-        letters + digits >= A_MIXED_TOKEN && letters > 0 && digits >= 2
-    })
+        if letters + digits >= A_MIXED_TOKEN && letters > 0 && digits >= 2 {
+            return true;
+        }
+        grouped_letters += letters;
+        grouped_digits += digits;
+    }
+    grouped_letters + grouped_digits >= A_GROUPED_TOKEN
+        && grouped_letters > 0
+        && grouped_digits >= 2
 }
 
 /// A digit's value in whichever script wrote it. The decimal digits of a script — the `Nd` category,
@@ -4642,6 +4663,85 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
                 a_mixed_token_is_printed(&fold_text(text)),
                 is_token,
                 "{text} is{} a token",
+                if is_token { "" } else { " not" }
+            );
+        }
+    }
+
+    /// This round's finding: the third count read each space-free run on its own, so a reference a paper
+    /// prints in groups — `AB12 CDEF GHIJ KLMN` — was four short runs and no token, while the very same
+    /// reference written `AB12-CDEF-GHIJ-KLMN` was one, the dash being dropped inside a run. Whether the
+    /// owner's contract number is read in the cloud cannot depend on the mark between its groups, so the
+    /// runs are read again as a window: fourteen characters or more of letters and digits across
+    /// consecutive runs, holding letters and at least two digits. The floor sits eight above a single run's
+    /// because a line of ordinary words reaches fourteen characters on its own, and it is high enough to
+    /// leave every released row of this suite released — the closest of them the lead's street sign at
+    /// thirteen, and a caption with no digits in it is no token whatever its length.
+    #[test]
+    fn a_reference_whose_groups_a_paper_separated_with_spaces_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = app_with_qoder(
+            &dir,
+            Path::new("/bin/false"),
+            "http://127.0.0.1:1",
+            true,
+            20,
+        );
+        let source = Path::new("/home/owner/photos/x.png");
+        // The reviewer's two pictures, each the whole OCR of it, name `foto.png`, no note. Neither has a
+        // run long enough on its own: what they hold is fourteen characters of letters and digits spread
+        // over the spaces the paper printed between the groups.
+        for text in ["Kundenref AB12 CDEF GHIJ KLMN", "JENSEN/ANDERS  PNR K7X2Q"] {
+            assert!(
+                carries_more_than_a_caption(text),
+                "{text} is a reference printed in groups"
+            );
+            let choice = choose_reader(&st, source, "", "foto.png", text, true, true);
+            assert_eq!(choice.reader, Reader::Local, "{text} went out to the cloud");
+            assert_eq!(
+                choice.reason, "its text is more than a caption",
+                "{text} was kept by some other rule"
+            );
+        }
+        // The rows that must still reach the cloud, whatever the new window adds: a picture with no text,
+        // a street sign of thirteen characters, a caption with no digits in it, a shop's opening hours and
+        // a receipt's two amounts.
+        for (name, text) in [
+            ("IMG_0411.jpg", ""),
+            ("street.png", "STOP\nVia Roma 12"),
+            ("foto.png", "Sommerhus ved havnen"),
+            ("shop.png", "Åbent 9-17"),
+            ("kvittering.png", "Netto 12.50"),
+            ("note.png", "husk mælk og brød"),
+        ] {
+            assert!(
+                !carries_more_than_a_caption(text),
+                "{name}: {text} holds more than a caption"
+            );
+            let choice = choose_reader(&st, source, "", name, text, true, true);
+            assert_eq!(
+                choice.reader,
+                Reader::Qoder,
+                "{name}: {text} stayed home for {}",
+                choice.reason
+            );
+        }
+        // The window's own line, on folded text: fourteen characters across the spaces is a token, thirteen
+        // is not, and a window without two digits in it is no token at any length.
+        for (text, is_token) in [
+            ("ab12 cdef ghij klmn", true),
+            ("kundenref ab12 cdef ghij klmn", true),
+            ("jensen/anders  pnr k7x2q", true),
+            ("ab12 cdef ghij k", false),
+            ("stop via roma 12", false),
+            ("husk mælk og brød", false),
+            ("ab 12 cd", false),
+            ("kundenref ab12", false),
+        ] {
+            assert_eq!(
+                a_mixed_token_is_printed(&fold_text(text)),
+                is_token,
+                "{text} is{} a grouped token",
                 if is_token { "" } else { " not" }
             );
         }

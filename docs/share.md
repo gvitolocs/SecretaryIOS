@@ -281,7 +281,16 @@ picture on this machine —
 - **A token that mixes the two**: a run of characters with no space in it, six or more, holding letters and
   at least two digits. `C01X00T47`, a coupon, a boarding code, an article number, an Italian tax identifier.
   The marks inside such a run are dropped before it is counted, because they are how the paper wrote the
-  token and not a divider of it; only a space ends one.
+  token and not a divider of it. A space ends a run, and now also stops being the end of a *token*: a paper
+  prints some identifiers with a space between their groups, and whether the owner's contract number is read
+  in the cloud cannot depend on which mark the paper used. So the runs are counted in windows as well —
+  fourteen characters or more of letters and digits standing in consecutive runs, holding letters and at
+  least two digits, is the same token. What that catches is `Kundenref AB12 CDEF GHIJ KLMN` and a booking
+  reference under the traveller's name, `JENSEN/ANDERS  PNR K7X2Q`: a customer or contract number, a voucher,
+  a booking key. The window floor sits eight above a single run's because a line of ordinary words reaches
+  fourteen characters by itself, and at that height the pictures the counts release are still released:
+  `STOP Via Roma 12` is thirteen characters and `Åbent 9-17` is eight, and a caption with no digit in it —
+  `Sommerhus ved havnen`, `husk mælk og brød` — is no token whatever its length.
 - **The papers a list names** — an identity paper, or a bank, tax, payslip, medical, contract or travel one,
   matched at a word's start and in the forms its name is written in (below).
 
