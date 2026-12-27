@@ -961,9 +961,9 @@ mod tests {
 
     /// The reviewer's own sequence, at the shipped settings (round 4, F2): a name that last answered on day 1
     /// at noon, has climbed to the six-hour ceiling, and sits due at 15:00 on day 3. The process restarts at
-    /// 10:00 that day. The window is day 2 between 11:30 and 12:30, so 15:00 is outside it, and the re-plan
-    /// this function used to do puts the next read at noon on day 2 — in the past. Nothing may read that
-    /// name before 15:00.
+    /// 10:00 that day. With a 23 h interval and 30 minutes of jitter the window is day 2 between 10:30 and
+    /// 11:30, so 15:00 on day 3 is outside it — and the re-plan this function used to do lands at 11:00 on day
+    /// 2, the day before the boot that reads it. Nothing may read that name before 15:00.
     #[test]
     fn a_backoff_that_has_not_come_due_survives_the_restart_and_the_interval() {
         let noon = 1_700_000_000;
