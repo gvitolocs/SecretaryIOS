@@ -562,9 +562,14 @@ pub fn looks_like_generate_image(text: &str) -> bool {
 
 /// A message about the reminders he already has rather than a new one: delete it, move it, correct
 /// it ("cancella i promemoria di oggi", "the reminder you sent was wrong", "modify the reminder at
-/// 10:00 to 11:00").
+/// 10:00 to 11:00"), or wave one away ("no, forget the reminder at 09:00").
+///
+/// The last reading is a phrase, not a stem, and it is the phrase and not the verb: `forget` alone would
+/// reach `don't forget to call the dentist at 09:00`, which is the ask the refusal guard exempts
+/// (2026-12-27, TC-C044 review 6 finding 2's third input — the owner's cancellation of an entry read as a
+/// request to create one).
 pub fn names_a_reminder_change(text: &str) -> bool {
-    re!(r"(?<![\p{L}\p{N}_])(?:cancel|delete|remove|clear|edit|change|move|modify|snooze|postpone|wrong|cancella|elimina|rimuovi|sposta|modifica|rimanda|sbagliat[oaie]|slet|fjern|ændr|ændre|flyt|udsæt|forkert)(?![\p{L}\p{N}_])", "iu").test(text)
+    re!(r"(?<![\p{L}\p{N}_])(?:cancel|delete|remove|clear|edit|change|move|modify|snooze|postpone|wrong|cancella|elimina|rimuovi|sposta|modifica|rimanda|sbagliat[oaie]|slet|fjern|ændr|ændre|flyt|udsæt|forkert|forget\s+(?:the|a|an|my|il|la|lo|i|tutti)\s+(?:reminders?|promemoria|promemori|påmindels\w*)|dimentic\w*\s+(?:il|la|lo|i|tutti)\s+(?:promemoria|promemori|reminder|reminders))(?![\p{L}\p{N}_])", "iu").test(text)
 }
 
 pub fn looks_like_reminder_list(text: &str) -> bool {
@@ -797,22 +802,26 @@ fn changes_one_he_has(text: &str) -> bool {
     !(opens_with_its_hour(text) && !names_an_existing_entry(text))
 }
 
-/// A turn that refuses the entry instead of asking for one: a negation opening the message in front of a
+/// A turn that refuses the entry instead of asking for one: a negation anywhere in a clause in front of a
 /// word for putting something in (`non aggiungere niente al calendario alle 8:00`, `don't put it in the
-/// calendar`, `non mi ricordare alle 09:00`), a negation in front of nothing at all (`tilføj ikke
-/// noget i kalenderen`), or a negation anywhere in a clause in front of a wanting/needing verb that
-/// governs the reminder noun (`non voglio un promemoria alle 09:00`, `non mi serve un promemoria alle
-/// 09:00`, `ok, non voglio un promemoria alle 09:00`) — the declination that puts the *no* on the entry
-/// itself, which the first two clauses missed (2026-12-26, TC-C044 review 4 finding 1), and which read
-/// only the message's first word until review 5's finding 2. The exemption is `non …
-/// dimenticare`/`don't forget`: negated forgetting is the ask, which is why this reads a shape and not a
-/// word list. It exempts nothing else — an ask in the message's own words is still a refusal when the
-/// message refuses it, and `ricordami` inside `non mi ricordare …` is the reading round 3 armed
-/// (2026-12-26, TC-C044 review 3 finding 5).
+/// calendar`, `non mi ricordare alle 09:00`, `ok, do not remind me at 09:00`), a negation in front of
+/// nothing at all (`tilføj ikke noget i kalenderen`), or a negation anywhere in a clause in front of a
+/// wanting/needing verb that governs the reminder noun (`non voglio un promemoria alle 09:00`, `non mi
+/// serve un promemoria alle 09:00`, `ok, non voglio un promemoria alle 09:00`) — the declination that puts
+/// the *no* on the entry itself, which the first two clauses missed (2026-12-26, TC-C044 review 4 finding
+/// 1), and which read only the message's first word until review 5's finding 2 took the anchor off the
+/// third clause; review 6's finding 1 is the same anchor still standing on the first one, the clause that
+/// carries the ask's own verbs, so the refusal armed one word later. The exemption is `non …
+/// dimenticare`/`don't forget to`: negated forgetting *governing an ask* is the ask, which is why this reads
+/// a shape and not a word list. It exempts nothing else — an ask in the message's own words is still a
+/// refusal when the message refuses it, `ricordami` inside `non mi ricordare …` is the reading round 3
+/// armed (2026-12-26, TC-C044 review 3 finding 5), and a refusal that closes with a dismissal —
+/// `do not remind me at 09:00, forget it`, `non mi ricordare alle 09:00, dimentica` — is still the refusal
+/// (2026-12-27, TC-C044 review 6 finding 2).
 fn refuses_the_ask(text: &str) -> bool {
     let text = text.trim();
     re!(
-        r"^(?:non|don'?t|do not|does not|never|ikke)(?![\p{L}\p{N}_])(?![^.!?\n]{0,30}?(?<![\p{L}\p{N}_])(?:forget\w*|dimentic\w*)(?![\p{L}\p{N}_]))[^.!?\n]{0,30}?(?<![\p{L}\p{N}_])(?:aggiung\w*|mett\w*|inser\w*|remind\w*|ricord\w*|avvis\w*|add\w*|put\w*|place\w*|husk\w*|påmind\w*|tilføj|føj)(?![\p{L}\p{N}_])",
+        r"(?<![\p{L}\p{N}_])(?:non|don'?t|do not|does not|never|ikke)(?![\p{L}\p{N}_])(?![^.!?\n]{0,4}?(?:forget|dimentic)\w*\s+(?:to|di|a|che|om|at)\b)[^.!?\n]{0,30}?(?<![\p{L}\p{N}_])(?:aggiung\w*|mett\w*|inser\w*|remind\w*|ricord\w*|avvis\w*|add\w*|put\w*|place\w*|husk\w*|påmind\w*|tilføj|føj)(?![\p{L}\p{N}_])",
         "i"
     )
     .test(text)
@@ -828,7 +837,7 @@ fn refuses_the_ask(text: &str) -> bool {
         // review put `bisogno` beside the wanting verbs, which is the negation of the wording the
         // exemption in `is_an_owned_reminder_ask` exists for.
         || re!(
-            r"(?<![\p{L}\p{N}_])(?:non|no|don'?t|do not|does not|never|ikke)(?![\p{L}\p{N}_])(?![^.!?\n]{0,30}?(?<![\p{L}\p{N}_])(?:forget\w*|dimentic\w*)(?![\p{L}\p{N}_]))[^.!?\n]{0,20}?(?<![\p{L}\p{N}_])(?:vogli\w*|bisogno|serve|servono|need|want|har|have|behov)(?![\p{L}\p{N}_])[^.!?\n]{0,30}?(?<![\p{L}\p{N}_])(?:promemoria|reminder|påmindelse|påmindelser)(?![\p{L}\p{N}_])",
+            r"(?<![\p{L}\p{N}_])(?:non|no|don'?t|do not|does not|never|ikke)(?![\p{L}\p{N}_])(?![^.!?\n]{0,4}?(?:forget|dimentic)\w*\s+(?:to|di|a|che|om|at)\b)[^.!?\n]{0,20}?(?<![\p{L}\p{N}_])(?:vogli\w*|bisogno|serve|servono|need|want|har|have|behov)(?![\p{L}\p{N}_])[^.!?\n]{0,30}?(?<![\p{L}\p{N}_])(?:promemoria|reminder|påmindelse|påmindelser)(?![\p{L}\p{N}_])",
             "i"
         )
         .test(text)
@@ -1488,7 +1497,66 @@ mod tests {
         ] {
             assert!(!refuses_the_ask(t), "{t}");
             assert!(looks_like_reminder_request(t), "{t}");
+            assert!(
+                !names_a_reminder_change(t),
+                "{t}: the dismissal reading does not reach a forgetting verb that governs an ask"
+            );
         }
+        // Review 6 finding 1: the anchor review 5 took off the third clause was still on the first one,
+        // which is the clause that carries the ask's own verbs — so `do not remind me` refused as the
+        // message's first words and armed one word later. `ok, ` is exactly what the owner types when he
+        // answers the assistant's offer.
+        //
+        // Review 6 finding 2: the exemption beside it was a thirty-character proximity test, so a refusal
+        // that closes with a dismissal (`…, forget it`, `…, dimentica`) switched its own refusal off.
+        let s = Settings {
+            fast_chat: true,
+            ..Settings::default()
+        };
+        for (t, why) in [
+            ("ok, do not remind me at 09:00", "finding 1"),
+            ("fine, non mi ricordare alle 09:00", "finding 1"),
+            (
+                "do not remind me at 09:00, forget it",
+                "finding 2: a dismissal is not the ask",
+            ),
+            (
+                "non mi ricordare alle 09:00, dimentica",
+                "finding 2: a dismissal is not the ask",
+            ),
+            (
+                "no, forget the reminder at 09:00",
+                "finding 2: waving an entry away cancels it, it does not ask for one",
+            ),
+        ] {
+            assert!(
+                !looks_like_reminder_request(t),
+                "review 6 {why}: {t} must not arm"
+            );
+            assert_ne!(
+                crate::tier0::classify_tier0(t, "", &s)
+                    .map(|c| c.intent)
+                    .as_deref(),
+                Some("schedule_reminder"),
+                "review 6 {why}: {t} must not be armed by the pattern path"
+            );
+        }
+        assert!(
+            refuses_the_ask("ok, do not remind me at 09:00"),
+            "review 6 finding 1: the refusal reads the clause, not the message's first word"
+        );
+        assert!(
+            refuses_the_ask("do not remind me at 09:00, forget it"),
+            "review 6 finding 2: the dismissal closes the refusal, it does not exempt it"
+        );
+        assert!(
+            refuses_the_ask("non mi ricordare alle 09:00, dimentica"),
+            "review 6 finding 2: the same in Italian"
+        );
+        assert!(
+            names_a_reminder_change("no, forget the reminder at 09:00"),
+            "review 6 finding 2: the third input cancels the entry he has, which is no refusal shape"
+        );
         // A refusal that says nothing about an entry is not this veto: `non tutti i promemoria` is the list
         // the message narrows, and it read false before this round for that reason.
         assert!(!refuses_the_ask(
