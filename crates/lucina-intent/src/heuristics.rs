@@ -745,12 +745,29 @@ fn a_guard_objects(text: &str) -> bool {
 }
 
 /// Guard: the turn reports something done. A message that asks in its own words is not a report of the
-/// ask, which is the exemption on [`a_guard_objects`].
+/// ask, which is the exemption on [`a_guard_objects`]. The greeting he closes the note with is read off
+/// before the report: an ask that ends `…, grazie` is the note it was before the thanks-words joined the
+/// report list (2026-12-27, TC-C044 review 5 finding 5).
 fn reports_something_done(text: &str) -> bool {
     if asks_to_be_reminded(text) || is_an_owned_reminder_ask(text) {
         return false;
     }
-    looks_like_a_report(text)
+    looks_like_a_report(without_a_trailing_politeness(text))
+}
+
+/// The message with one closing politeness word and its punctuation taken off the end:
+/// `at 09:00 call the bank, thanks` → `at 09:00 call the bank`. Only the end is read, because the word
+/// that *governs* the reminder noun is the report the list carries it for — `thanks for the reminder at
+/// 09:00` is a note about the entry he has, and `grazie per il promemoria delle 07:00` the same.
+fn without_a_trailing_politeness(text: &str) -> &str {
+    let Some((at, _, _)) = re!(
+        r"(?<![\p{L}\p{N}_])(?:grazie\s+mille|grazie|thanks|thank\s+you|thank|please|per\s+favore|per\s+piacere|ok)(?![\p{L}\p{N}_])[\s.,!?;:]*$",
+        "i"
+    )
+    .find(text) else {
+        return text;
+    };
+    text[..at].trim_end_matches([' ', '\t', ',', '.', ';', ':', '!', '?'])
 }
 
 /// Guard: the turn is about the entries he has — it asks for the list, asks which reminder stands at the
@@ -1958,6 +1975,58 @@ mod tests {
         ] {
             assert!(looks_like_reminder_request(t), "review 5 finding 4: {t} must arm");
         }
+    }
+
+    /// TC-C044 review 5 finding 5: round 5 put the politeness words in the report list to catch
+    /// `thanks for the reminder at 09:00`, and the report is read unexempted by a note that opens with its
+    /// hour — so the closing *grazie* of an ordinary note to self vetoed it, and the owner lost a reminder
+    /// he had asked for with nothing telling him. The two rows the finding names armed at the previous tip.
+    #[test]
+    fn a_note_that_closes_with_politeness_arms_the_way_it_did() {
+        let s = Settings {
+            fast_chat: true,
+            ..Settings::default()
+        };
+        for t in [
+            "at 09:00 call the bank, thanks",
+            "alle 18:30 pagare l'affitto, grazie",
+            "promemoria alle 09:00 per la bolletta, grazie",
+        ] {
+            assert!(
+                looks_like_reminder_request(t),
+                "review 5 finding 5: {t} must arm"
+            );
+            assert_eq!(
+                crate::tier0::classify_tier0(t, "", &s)
+                    .map(|c| c.intent)
+                    .as_deref(),
+                Some("schedule_reminder"),
+                "review 5 finding 5: {t} must keep its route"
+            );
+        }
+        // Where the same word governs the noun, it is the report it was listed for, and the strip does
+        // not reach it: the entry he has, thanked for.
+        for t in [
+            "thanks for the reminder at 09:00",
+            "grazie per il promemoria delle 07:00",
+            "ho già un promemoria alle 09:00, grazie",
+        ] {
+            assert!(!looks_like_reminder_request(t), "review 5 finding 5: {t}");
+        }
+        // The greeting comes off the report test only: `grazie` at the end of a refusal is still refused.
+        assert!(!looks_like_reminder_request(
+            "non voglio un promemoria alle 09:00, grazie"
+        ));
+        assert_eq!(
+            without_a_trailing_politeness("at 09:00 call the bank, thanks."),
+            "at 09:00 call the bank",
+            "the strip takes the word and its punctuation"
+        );
+        assert_eq!(
+            without_a_trailing_politeness("thanks for the reminder at 09:00"),
+            "thanks for the reminder at 09:00",
+            "and nothing else"
+        );
     }
 
     /// TC-C044 review 3 finding 4: a question about the reminders he has carried an hour, and the hour
