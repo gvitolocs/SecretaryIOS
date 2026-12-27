@@ -745,7 +745,7 @@ fn a_guard_objects(text: &str) -> bool {
 }
 
 /// Guard: the turn reports something done. A message that asks in its own words is not a report of the
-/// ask, which is the exemption on [`a_guard_objects`]. The greeting he closes the note with is read off
+/// ask, which is the exemption written in this function. The greeting he closes the note with is read off
 /// before the report: an ask that ends `…, grazie` is the note it was before the thanks-words joined the
 /// report list (2026-12-27, TC-C044 review 5 finding 5).
 fn reports_something_done(text: &str) -> bool {
@@ -780,8 +780,8 @@ fn asks_about_the_entries_he_has(text: &str) -> bool {
         || re!(r"remind me\s+(what|why|when|whether)\b", "i").test(text)
 }
 
-/// Guard: the turn is about an entry he already has — a move, a change or a cancel. The two exemptions
-/// are on [`a_guard_objects`]: the ask's own wording, and the note that opens with the hour it is about
+/// Guard: the turn is about an entry he already has — a move, a change or a cancel. The two exemptions are
+/// written in this function: the ask's own wording, and the note that opens with the hour it is about
 /// and names no entry of his, which is a task for that hour rather than a move (`at 16:00 change the
 /// battery` keeps its reminder, `alle 10:00 sposta il promemoria` does not — 2026-12-26, TC-C044 review
 /// 3 finding 2 and review 4 finding 3).
