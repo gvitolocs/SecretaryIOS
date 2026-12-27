@@ -87,4 +87,10 @@ describe("instagramApi", () => {
     expect(calls[1]!.body).toEqual({ autoSave: false });
     expect(calls.slice(1, 5).every((c) => c.headers["x-secretary-csrf"] === "1")).toBe(true);
   });
+
+  it("asks the backend what it said about itself", async () => {
+    const calls = stubFetch(() => ({ body: { ok: true, data: { state: "needs_account_check", since: 1_764_000_000 } } }));
+    expect(await instagramApi.backendState()).toEqual({ state: "needs_account_check", since: 1_764_000_000 });
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual(["GET /v1/instagram/backend"]);
+  });
 });
