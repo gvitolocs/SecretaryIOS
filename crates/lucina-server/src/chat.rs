@@ -2410,33 +2410,28 @@ async fn json_turn(
     }
 
     // New CardTrader/Pokoin expansions ("are there new pokoin sets?"): factual answers from the
-    // local snapshot, the upstream-watch state and the ops record — never a live check. Its answers are
-    // `generate_reply` calls under no bound of their own, so the turn's clock bounds the dispatch:
-    // a skill that cannot answer before the turn is over falls through like any other "not mine"
-    // (review 5, finding 4).
-    if let Some(f) = asked_in_time(
-        t.turn_left(),
-        expansions_turn::try_turn(t, memory, Utc::now()),
-    )
-    .await
-    .flatten()
-    {
+    // local snapshot, the upstream-watch state and the ops record — never a live check. These three arms
+    // are read-only, and some of what they answer needs no model at all: the bound belongs on their
+    // `generate_reply` calls, not across the whole arm — a dispatch-level `asked_in_time` would drop the
+    // future before its model-free branch is reached and cancel the very answer the arm is for
+    // (review 6, finding 2; it undoes the placement of review 5's finding 4, whose calls now carry their
+    // own bound). `try_turn` returns the same "not mine" `None` when a message is not its own, so the
+    // fall-through is unchanged.
+    if let Some(f) = expansions_turn::try_turn(t, memory, Utc::now()).await {
         return f;
     }
 
     // The ops record (crate::ops): "what happened with X" from the record; the owner's decisions recorded.
-    if let Some(f) = asked_in_time(t.turn_left(), ops_turn::try_turn(t, memory, Utc::now()))
-        .await
-        .flatten()
-    {
+    // Self-bounded since review 6 finding 1 (its reply calls carry the turn's clock, and a decision the
+    // turn cannot report is not written), so it is dispatched like the read-only arms around it.
+    if let Some(f) = ops_turn::try_turn(t, memory, Utc::now()).await {
         return f;
     }
 
-    // AU Find (Aarhus University people, buildings, campus maps): read-only, MCP turns included.
-    if let Some(f) = asked_in_time(t.turn_left(), au_turn::try_turn(t, memory))
-        .await
-        .flatten()
-    {
+    // AU Find (Aarhus University people, buildings, campus maps): read-only, MCP turns included. Its
+    // reply and extraction calls are bounded inside the arm (review 6, finding 2); the numbered
+    // "several matches" list and the "AU Find is down" line are model-free and stay reachable.
+    if let Some(f) = au_turn::try_turn(t, memory).await {
         return f;
     }
 
@@ -5402,14 +5397,15 @@ mod composer_clock_tests {
             );
             wrapped += 1;
         }
-        // One wrapper per model call of this file, plus the three of the sub-turn dispatches, which
-        // bound a whole `try_turn` of their own file rather than a call of this one: not_run, replan,
-        // the guarded share, the two read-out replies, the plan and its classifier, the skill relay,
-        // the writer, the unavailable tool, the hand-over relay, the tools loop and its two
-        // fall-through answers (`a_sub_turn_answer_is_asked_through_the_turns_clock` is the fourth).
+        // One wrapper per model call of this file, and nothing else: not_run, replan, the guarded share,
+        // the two read-out replies, the plan and its classifier, the skill relay, the writer, the
+        // unavailable tool, the hand-over relay, the tools loop and its two fall-through answers. The
+        // three sub-turn dispatches are no longer counted here — review 6 moved their bound off the
+        // whole `try_turn` and onto the reply calls inside each arm, which is what
+        // `a_sub_turn_answer_is_asked_through_the_turns_clock` now checks in their own files.
         assert_eq!(
             wrapped,
-            calls + 3,
+            calls,
             "{wrapped} wrappers for {calls} model calls of the turn: the planner path's answer calls \
              are bounded one per call, and a call without its bound is what this equality catches"
         );
@@ -5435,53 +5431,131 @@ mod composer_clock_tests {
         assert_eq!(relays, 2, "one relay of a confirmed action per file");
     }
 
-    /// Review 5, finding 4, with the reviewer's input: "what's new on AU campus, and what happened
-    /// with the CardTrader sets?" reached `au_turn` and `expansions_turn`, whose replies are
-    /// `generate_reply` calls under no bound of their own, so the turn spent its whole clock there and
-    /// came back to find nothing left for its plan — a full-budget wait, then finding 1's sentence, with
-    /// the delegation and the composer cut behind it (`chat.rs:961-967` then logs "a loop starts with
-    /// nothing left of its budget"). Their files are outside what this branch may change, so the bound
-    /// goes on the dispatch, one line each, which bounds every call inside them at once. Their
-    /// `Option<Finish>` is what makes the cut the same "not mine" the skill already falls through on.
+    /// Review 5, finding 4, moved by review 6, finding 2. The three read-only arms (`expansions`, `ops`,
+    /// `au`) hold `generate_reply` calls that must not spend the turn's clock and leave nothing for its
+    /// plan — so each of those calls is asked under `t.turn_left()`. But the bound belongs on the call,
+    /// not across the whole `try_turn`: these arms answer some questions with no model at all (the
+    /// "no snapshot, no records" line, "I have nothing in my record about X", AU's numbered "several
+    /// matches" list and its "AU Find is down" line), and a dispatch-level `asked_in_time` drops the
+    /// future before those branches run, cancelling the answer that was reachable without a model. So
+    /// the dispatch awaits them bare, and each arm carries its own bound in its own file — which is what
+    /// a dispatch-level wrap could not tell apart.
     #[test]
     fn a_sub_turn_answer_is_asked_through_the_turns_clock() {
-        let src = include_str!("chat.rs");
-        let json_turn = source_body(src, "async fn json_turn(");
-        for (site, body) in [
-            (
-                "expansions_turn",
-                source_body(
-                    include_str!("chat/expansions_turn.rs"),
-                    "async fn try_turn(",
-                ),
-            ),
-            (
-                "ops_turn",
-                source_body(include_str!("chat/ops_turn.rs"), "async fn try_turn("),
-            ),
-            (
-                "au_turn",
-                source_body(include_str!("chat/au_turn.rs"), "async fn try_turn("),
-            ),
+        let json_turn = source_body(include_str!("chat.rs"), "async fn json_turn(");
+        let reply_calls = [".generate_reply(", ".generate_skill_reply("];
+        for (site, file) in [
+            ("expansions_turn", include_str!("chat/expansions_turn.rs")),
+            ("ops_turn", include_str!("chat/ops_turn.rs")),
+            ("au_turn", include_str!("chat/au_turn.rs")),
         ] {
+            // The arm is dispatched bare: no whole-arm `asked_in_time`, no `.flatten()`, so its
+            // model-free answers are polled even when the turn's clock is spent.
             let at = json_turn
                 .find(&format!("{site}::try_turn("))
                 .unwrap_or_else(|| panic!("{site} is dispatched by json_turn, at one line"));
-            let before = &json_turn[at.saturating_sub(120)..at];
+            let before = window(&json_turn, at.saturating_sub(120), at);
             assert!(
-                before.contains("asked_in_time(") && before.contains("t.turn_left(),"),
-                "{site} is awaited outside the turn's clock: {before}"
+                !before.contains("asked_in_time("),
+                "{site} is still bounded as a whole arm, which cancels its model-free answers: {before}"
             );
-            let after = &json_turn[at..json_turn.len().min(at + 200)];
+            let after = window(&json_turn, at, at + 80);
             assert!(
-                after.contains(".flatten()"),
-                "{site} cut by the turn must fall through as its own \"not mine\" does: {after}"
+                after.contains(".await") && !after.contains(".flatten()"),
+                "{site} is not awaited bare, so a cut drops it where a model-free answer was owed: {after}"
             );
+
+            // Inside the arm, every reply call is asked under the turn's own clock (its own number, not
+            // a constant), so the arm cannot spend past the deadline on a model that is not answered.
+            let head = &file[..file.find("#[cfg(test)]").expect("the arm's own tests")];
+            for name in reply_calls {
+                let mut from = 0;
+                while let Some(h) = head[from..].find(name) {
+                    let call = from + h;
+                    from = call + name.len();
+                    let windowed = window(head, call.saturating_sub(200), call);
+                    assert!(
+                        windowed.contains("asked_in_time(") && windowed.contains("t.turn_left()"),
+                        "{site}'s reply call at byte {call} is a model call outside the turn's clock"
+                    );
+                }
+            }
+            // The arm still answers with the shape its fall-through expects.
             assert!(
-                body.contains("-> Option<Finish>"),
-                "{site} no longer answers with the shape its dispatch falls through: {body}"
+                head.contains("-> Option<Finish>"),
+                "{site} no longer answers with the shape its dispatch falls through: {head}"
             );
         }
+    }
+
+    /// Review 6, finding 2: an answer an arm can give without a model is given even when the turn's
+    /// clock has run out. The mechanism has two halves, and this test reads both.
+    ///
+    /// A model call the turn has no time for is not sent — `asked_in_time` returns `None` for it, proven
+    /// here directly with no server and no network — and each read-only arm maps that miss to its own
+    /// fixed model-free sentence. Because those sentences are produced from the arm's reads (a snapshot,
+    /// an ops search, an AU status page) and not from a model, removing the dispatch-level wrap (which
+    /// dropped the whole `try_turn` before any of it ran, cancelling the very answer the arm exists for)
+    /// is what lets them reach the owner; the reply calls that *do* need a model carry their own bound
+    /// now, so bounding them no longer bounds the arm.
+    #[tokio::test]
+    async fn a_model_free_sub_turn_answer_survives_the_turn_running_out() {
+        // (1) A bounded call with nothing left is the miss — the arm's "not answered by the model".
+        let miss = asked_in_time(Duration::ZERO, async {
+            Result::<String, ()>::Ok("the model answered".to_owned())
+        })
+        .await;
+        assert_eq!(miss, None, "a call asked with no time left must not run");
+        let routed = miss
+            .and_then(|r| r.ok())
+            .unwrap_or_else(|| "model-free".to_owned());
+        assert_eq!(
+            routed, "model-free",
+            "the miss is what routes to the arm's fixed line"
+        );
+
+        // (2) expansions: the fact is given before the model call that would only phrase it.
+        let exp = include_str!("chat/expansions_turn.rs");
+        let exp_fact = exp
+            .find("No CardTrader expansion check has run yet")
+            .expect("the model-free no-snapshot answer");
+        let exp_bound = exp
+            .find("asked_in_time(")
+            .expect("expansions bounds its reply call inside the arm (not on the dispatch)");
+        assert!(
+            exp_fact < exp_bound,
+            "the model-free expansions answer is not ahead of the arm's bound"
+        );
+
+        // ops: "nothing in my record yet" is answered with no model, ahead of the bounded record answer.
+        let ops = include_str!("chat/ops_turn.rs");
+        let ops_empty = ops
+            .find("I have nothing in my record about")
+            .expect("the model-free empty-record answer");
+        let ops_bound = ops
+            .find("asked_in_time(")
+            .expect("ops bounds its reply calls inside the arm");
+        assert!(
+            ops_empty < ops_bound,
+            "the model-free ops record answer is not ahead of the arm's bound"
+        );
+
+        // au: the numbered "several matches" list and the "AU Find is down" line are model-free (given by
+        // render_people), and the reply/extraction models that decorate them are bounded inside the arm.
+        let au = include_str!("chat/au_turn.rs");
+        assert!(
+            au.contains("asked_in_time("),
+            "au's model calls are not bounded inside the arm (so the arm was bounded instead)"
+        );
+        assert!(
+            au.contains("Status::Ambiguous => {")
+                || au.contains("if r.status == Status::Ambiguous"),
+            "au no longer answers several-matches without a model"
+        );
+        assert!(
+            au.contains("Status::Unavailable => w.down"),
+            "au no longer has a deterministic AU-Find-is-down line"
+        );
     }
 
     /// A state on a temp dir, and a turn built the way `run_turn_scoped` builds one: enough for the
