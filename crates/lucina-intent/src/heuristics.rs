@@ -645,9 +645,12 @@ pub fn names_a_reminder(text: &str) -> bool {
 /// comes with the shape: [`looks_like_reminder_request`]'s other two arms are a note that opens with
 /// its hour and a dated note, and both run on whatever length he wrote them, which
 /// `tests/agent_text.rs` pins with an 189-unit note and `28 August 2026 — unsubscribe from Google AI
-/// Plus`. The reviews found the cap on the second of those (2026-12-26, TC-C044 review 2 N2).
+/// Plus`. The reviews found the cap on the second of those (2026-12-26, TC-C044 review 2 N2), and review
+/// 7's finding 2 found it eating the asks that open with their own wording: trunk's list is uncapped, and
+/// `remind me at 09:00 to call the bank and then at 18:00 to take the pills to the pharmacy` is 87 units of
+/// nothing but the request. So the cap is read unless the message opens with its ask.
 fn names_one_in_words(text: &str) -> bool {
-    fits_the_naming_shape(text)
+    (fits_the_naming_shape(text) || opens_with_an_ask(text))
         && (looks_like_timer(text)
             || asks_to_be_reminded(text)
             || names_one_without_a_verb(text)
@@ -655,10 +658,21 @@ fn names_one_in_words(text: &str) -> bool {
 }
 
 /// The 80 units the naming shapes and the mid-sentence hour have always read. A size of the shape, not
-/// a guard: the two notes that open with what they are about are exempt, and the rows that say so are
-/// on [`names_one_in_words`].
+/// a guard: the two notes that open with what they are about are exempt, and so is a message that opens
+/// with its ask wording ([`opens_with_an_ask`]); the rows that say so are on [`names_one_in_words`].
 fn fits_the_naming_shape(text: &str) -> bool {
     utf16_len(text) <= 80
+}
+
+/// The message opening with the wording that asks: [`asks_to_be_reminded`]'s imperatives in the first
+/// seat. A turn that begins `remind me …` has said what it wants before its length, and the length that
+/// follows is the ask and not an aside (2026-12-27, TC-C044 review 7 finding 2).
+fn opens_with_an_ask(text: &str) -> bool {
+    re!(
+        r"^(?:remind me|set a reminder|add a reminder|ricordami|avvisami|mandami un promemoria|husk at|påmind)(?![\p{L}\p{N}_])",
+        "i"
+    )
+    .test(text.trim_start())
 }
 
 /// The wordings that ask to be reminded in their own words, in English, Danish and Italian: the
@@ -1467,7 +1481,9 @@ mod tests {
             !looks_like_reminder_request(timer_asked_for_the_list),
             "{timer_asked_for_the_list}"
         );
-        // The timer arm and the phrase-list arm, both past the cap the clock branch has always read.
+        // The timer arm past the cap the clock branch has always read, and the explicit ask past it too. The
+        // second of these two is the row TC-C044 review 7 finding 2 moves: an ask that *opens* with its
+        // wording is not lost on size, because trunk's ask list is uncapped and arms it whatever follows.
         let long_timer = "tra 20 minuti dimmi di spegnere il forno, poi controlla che la porta sia chiusa e che la lavatrice sia già partita";
         let long_ask = "ricordami alle 18:00 di pagare la bolletta della luce, poi controlla il conto in banca e prepara la lista della spesa per domani sera";
         assert!(utf16_len(long_timer) > 80 && utf16_len(long_ask) > 80);
@@ -1479,10 +1495,16 @@ mod tests {
             asks_to_be_reminded(long_ask),
             "{long_ask}: the arm still sees the ask"
         );
-        for t in [long_timer, long_ask] {
-            assert!(!names_a_reminder(t), "{t}: the cap refuses it");
-            assert!(!looks_like_reminder_request(t), "{t}");
-        }
+        assert!(
+            !names_a_reminder(long_timer),
+            "{long_timer}: the cap refuses it"
+        );
+        assert!(!looks_like_reminder_request(long_timer), "{long_timer}");
+        assert!(
+            names_a_reminder(long_ask),
+            "{long_ask}: it opens with the ask, so the cap does not reach it"
+        );
+        assert!(looks_like_reminder_request(long_ask), "{long_ask}");
         // The arm for a reminder named without a verb: the review's two inputs, refused by the list reading
         // and by the cap.
         for t in [
@@ -2612,6 +2634,40 @@ mod tests {
         ] {
             assert!(is_an_owned_reminder_ask(t), "{t}");
             assert!(looks_like_reminder_request(t), "{t}");
+        }
+    }
+
+    /// TC-C044 review 7 finding 2: the 80-unit size term stood on the naming shapes and trunk's ask list is
+    /// uncapped, so a two-part reminder — the shape the owner writes when he wants both halves in one message
+    /// — armed on neither arm and reached no guard either (`guards=-`): the ask was answered as chat for
+    /// wanting room. An explicit ask that *opens* with its wording is not lost on size. The cap stays where
+    /// review 2 N2 left it, on the shapes that infer an entry from a duration or a noun beside an hour.
+    #[test]
+    fn a_long_ask_that_opens_with_its_wording_is_not_lost_on_size() {
+        for t in [
+            "remind me tomorrow at 09:00 to call the dentist and then at 18:00 to take the pills",
+            "remind me at 09:00 to call the bank and then at 18:00 to take the pills to the pharmacy",
+            "remind me to call the dentist at 09:00 and then to take the pills to the pharmacy at 18:00 tonight please",
+        ] {
+            assert!(utf16_len(t) > 80, "{t}: the reviewer's row is past the cap");
+            assert!(opens_with_an_ask(t), "{t}: it opens with its ask");
+            assert!(!a_guard_objects(t), "{t}: nothing objects to it");
+            assert!(
+                looks_like_reminder_request(t),
+                "review 7 finding 2: {t} must arm"
+            );
+        }
+        // What the bypass is not: a long turn that only mentions an ask later, or names an entry beside an
+        // hour without asking for one, keeps the size the clock branch has always read.
+        let filler = format!("{} call the bank alle 09:00", "x".repeat(60));
+        for t in [
+            "tra 20 minuti dimmi di spegnere il forno, poi controlla che la porta sia chiusa e che la lavatrice sia già partita",
+            "ho bisogno che tu tenga a mente una cosa: mi serve un promemoria, niente di complicato, verso sera, alle 21:30, prima che chiuda il laboratorio",
+            filler.as_str(),
+        ] {
+            assert!(utf16_len(t) > 80, "{t}: past the cap");
+            assert!(!opens_with_an_ask(t), "{t}: it opens with no ask");
+            assert!(!looks_like_reminder_request(t), "{t}");
         }
     }
 
