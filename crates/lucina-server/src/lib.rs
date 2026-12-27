@@ -140,6 +140,9 @@ pub struct Inner {
     pub usage: Option<Arc<UsageTotals>>,
     /// LS-C036: usage totals of the Qoder CLI free-model backup; `None` when unavailable.
     pub qoder_usage: Option<Arc<UsageTotals>>,
+    /// TC-C039: that same backup client, so a picture read by Qoder is counted with the text calls and
+    /// guarded by the one credit latch instead of a second client that keeps its own books.
+    pub qoder: Option<Arc<lucina_llm::QoderFree>>,
     /// LS-C036: the fallback wrapper (present only when qoder is available and no test override was passed).
     pub fallback: Option<Arc<lucina_llm::FallbackModel>>,
     pub deepseek_has_key: KeyProbe,
@@ -813,6 +816,9 @@ impl AppState {
         }
         // The owner's shared files: owner turns only, so added after the MCP registries.
         let share = crate::share::ShareRuntime::new(&cfg.share);
+        // A picture copy a killed run left in the data directory goes now, not at the next picture read:
+        // `Drop` never ran for the run that made it, and these are the owner's picture bytes (finding 9).
+        crate::share::vision::sweep_picture_copies(&cfg.data_dir);
         for tool in crate::share::tools::all(share.memory.clone()) {
             registry.register(tool).expect("attachment tools register");
         }
@@ -849,6 +855,7 @@ impl AppState {
             named_models: Arc::new(named_models),
             usage,
             qoder_usage,
+            qoder,
             fallback,
             deepseek_has_key: has_key,
             grocery,
