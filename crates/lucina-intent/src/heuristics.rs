@@ -932,7 +932,7 @@ fn a_turn_that_quotes_or_reports(text: &str) -> bool {
 
 /// The quoted-ask reading on its own: a pair of quote marks objects only when the *request* is what stands
 /// between them — the ask's own wording ([`asks_to_be_reminded`]) or one of the reminder nouns of
-/// [`speaks_of_one_at_an_hour`]. Quotation marks anywhere else carry the thing the entry is about, not
+/// [`names_an_entry_noun`]. Quotation marks anywhere else carry the thing the entry is about, not
 /// someone else's instruction: `remind me to buy "Dune" at 18:00`, `promemoria alle 09:00 per
 /// "la bolletta"` and `ricordami alle 09:00 di rispondere a "Gaia"` are the owner's own asks, armed on
 /// trunk, and a guard that read the pair wherever it stood took the entry from them
