@@ -2187,6 +2187,7 @@ impl ChannelTurnReasoner {
                 &path,
                 &media.filename,
                 &media.mime,
+                &media.caption,
             )
             .await;
             container_media_turn(

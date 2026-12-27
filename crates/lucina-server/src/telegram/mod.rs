@@ -1023,7 +1023,8 @@ impl Bot {
                 .download(&file_id, MAX_FILE_BYTES, dir.path(), &name)
                 .await?;
             let (section, _) =
-                crate::share::read_local_file(&self.st, dir.path(), &path, &name, &mime).await;
+                crate::share::read_local_file(&self.st, dir.path(), &path, &name, &mime, &caption)
+                    .await;
             drop(dir);
             anyhow::Ok(section)
         }

@@ -1513,12 +1513,18 @@ pub(crate) fn named_sources_note(message: &str, own: &[String]) -> String {
 /// One local file through the per-file-type handling, outside a share job
 /// (Telegram photos and documents): the section for the turn message and the
 /// timeline attachment. Nothing is stored in the attachment memory.
+///
+/// `note` is the caption that will be printed in front of this section, by the caller's
+/// [`turn_message`]. Round 9, finding 3: the part is budgeted from the room that note leaves, the same
+/// rule [`parts_room`] gives a share job's parts — so the marker a part prints is the cut it earned, on
+/// the channel path as on the share path, and not a message-level clip the part never heard about.
 pub(crate) async fn read_local_file(
     st: &AppState,
     dir: &Path,
     path: &Path,
     name: &str,
     mime: &str,
+    note: &str,
 ) -> (String, Attachment) {
     let (p, n, m) = (path.to_owned(), name.to_owned(), mime.to_owned());
     let routed = tokio::task::spawn_blocking(move || router::route(&p, &n, &m))
@@ -1574,7 +1580,11 @@ pub(crate) async fn read_local_file(
             x
         }
     };
-    let mut budget = TURN_TEXT_BUDGET;
+    // Round 9, finding 3: the caption this section is printed under spends part of the same cap, and it is
+    // charged before the part is read — the room is [`parts_room`]'s, one rule for both paths. It measures
+    // the owner's head, six characters above the channel's, so the marker a part prints is its own cut and
+    // the message built on it has nothing left to take off an end already paid for.
+    let mut budget = parts_room(note, "");
     // Its caller asks the text model next: the lease the read may have left goes back first.
     give_the_lease_back(st).await;
     (section(1, &part, &x, &mut budget), part.attachment)
@@ -2919,6 +2929,61 @@ mod tests {
         assert!(!message.contains(NAMED_SOURCES_HEADING), "{message}");
     }
 
+    /// Round 9, finding 3, the reviewer's input: a document arrives on a channel with a caption of 20 000
+    /// characters. `read_local_file` builds the part and `turn_message` prints that caption in front of it,
+    /// against the same cap — so the part is budgeted from the room the caption leaves, by the one rule
+    /// [`parts_room`] is, as a share job's parts have been since round 8. It is cut below its own cap and
+    /// says so itself, and the message takes nothing off an end that had already been paid for.
+    #[tokio::test]
+    async fn a_channel_caption_pays_for_its_room_before_the_part_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::Config::for_data_dir(dir.path());
+        cfg.model_provider = crate::ModelProvider::DeepSeek;
+        for provider in [&mut cfg.deepseek, &mut cfg.mistral, &mut cfg.raffy] {
+            provider.base_url = "http://127.0.0.1:1/v1".into();
+        }
+        let st = AppState::build(cfg, Some(Arc::new(lucina_llm::ScriptedModel::new()))).unwrap();
+        let caption = "c".repeat(20_000);
+        let file = dir.path().join("report.txt");
+        // Under the part's own cap of 12 000, so nothing but the room the caption left can cut it.
+        std::fs::write(&file, format!("{}\nEND OF THE DOCUMENT", "d".repeat(11_500))).unwrap();
+        let (section, _) =
+            read_local_file(&st, dir.path(), &file, "report.txt", "text/plain", &caption).await;
+        assert!(
+            section.contains("Text (beginning; the rest is stored and searchable)"),
+            "a part cut by the room its note left printed no marker: {section}"
+        );
+        assert!(
+            !section.contains("END OF THE DOCUMENT"),
+            "the part took the whole cap, which its note had already spent: {section}"
+        );
+        let message = turn_message(&caption, "en", &section);
+        assert!(
+            !message.contains("(the message ends here:"),
+            "the message clipped a part that had been told it fit: {message}"
+        );
+        // The last thing the part printed is the last thing she is shown.
+        let printed_end: String = section
+            .chars()
+            .rev()
+            .take(30)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        assert!(
+            message.contains(&printed_end),
+            "the message cut off the end the part had already spent: {message}"
+        );
+        assert!(
+            message.chars().count() <= TURN_TEXT_BUDGET,
+            "the turn printed {} characters against its cap of {TURN_TEXT_BUDGET}",
+            message.chars().count()
+        );
+        assert_eq!(message.matches(SHARED_OPEN).count(), 1, "{message}");
+        assert_eq!(message.matches(SHARED_CLOSE).count(), 1, "{message}");
+    }
+
     /// Round 7, finding 1: nothing a share can carry makes the renderer panic. Every shape of it — the
     /// delimiters, the marker's words, the clip, an empty turn, and a part of only the characters the
     /// escaping grows — goes through `section`, `share_message` and the drawing of the list.
@@ -3670,7 +3735,8 @@ mod tests {
         let (st, pid) = state_with_the_lease(dir.path()).await;
         let file = dir.path().join("notes.txt");
         std::fs::write(&file, "a short note").unwrap();
-        let (section, _) = read_local_file(&st, dir.path(), &file, "notes.txt", "text/plain").await;
+        let (section, _) =
+            read_local_file(&st, dir.path(), &file, "notes.txt", "text/plain", "").await;
         assert!(section.contains("a short note"), "{section}");
         assert!(!vision::test_support::alive(pid), "the lease was kept");
     }
@@ -3696,7 +3762,8 @@ mod tests {
             .status()
             .unwrap();
         assert!(made.success());
-        let (section, _) = read_local_file(&st, dir.path(), &file, "photo.jpg", "image/jpeg").await;
+        let (section, _) =
+            read_local_file(&st, dir.path(), &file, "photo.jpg", "image/jpeg", "").await;
         // Which reader answered is in the text: the local one's words, not Qoder's.
         assert!(
             section.contains("A red rectangle on a white ground."),
