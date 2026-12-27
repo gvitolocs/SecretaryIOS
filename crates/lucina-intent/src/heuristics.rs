@@ -718,9 +718,10 @@ fn names_an_entry_noun(text: &str) -> bool {
 
 /// The guards, asked once for the whole message above every arm: a refusal or negation of the ask, a
 /// report of something done, the hour as one that has gone by, an ask that is quoted or reported rather
-/// than asked, a question about the entries he has, a change or cancel of one of them, and a turn that
-/// states he will do the reminding. A message that any of them catches is undecided and reaches the
-/// classifier; the pattern path arms nothing, whatever wording the arms would have matched (2026-12-27,
+/// than asked, a question about the entries he has or one that opens with the hour it asks about, a change
+/// or cancel of one of them, and a turn that states he will do the reminding. A message that any of them
+/// catches is undecided and reaches the classifier; the pattern path arms nothing, whatever wording the
+/// arms would have matched (2026-12-27,
 /// TC-C044 review 5's finding 1, whose dated note read none of them because an arm could be reached
 /// without asking, and finding 4, whose vetoes were read on one of the three clock shapes only).
 ///
@@ -741,15 +742,18 @@ fn names_an_entry_noun(text: &str) -> bool {
 ///
 /// Nothing else steps aside. The refusal is read on a quoted turn too, and the past is a fact about the
 /// hour rather than about the wording, so `I already set a reminder at 09:00` is refused although `set a
-/// reminder` is the ask's own wording. Not the `?` at the end of a message either: that is what a second
-/// ask looks like, and [`looks_like_question`] cannot be consulted from [`names_a_reminder`] because it
-/// asks that predicate back.
+/// reminder` is the ask's own wording. A `?` at the end of a message is not a signal on its own either —
+/// that is what a second ask looks like — so the two question guards read *words* instead:
+/// [`asks_about_the_entries_he_has`] for the entries he has and [`a_question_that_leads_with_its_hour`] for
+/// the hour the note opens with, and [`looks_like_question`] cannot be consulted from [`names_a_reminder`]
+/// because it asks that predicate back.
 fn a_guard_objects(text: &str) -> bool {
     refuses_the_ask(text)
         || reports_something_done(text)
         || sets_the_entry_in_the_past(text)
         || a_turn_that_quotes_or_reports(text)
         || asks_about_the_entries_he_has(text)
+        || a_question_that_leads_with_its_hour(text)
         || changes_one_he_has(text)
         || states_he_will_remind(text)
 }
@@ -1120,6 +1124,32 @@ fn a_self_question_at_the_hour(text: &str) -> bool {
         "i"
     )
     .test(text)
+}
+
+/// Guard: a question that opens with the hour it asks about. The hour-first note is the shape the arms read
+/// without a `?` test, so a question in that seat reached the entry: `at 09:00 what time is it?`,
+/// `at 09:00 who is coming?`, `at 09:00 does the bank open?` and `alle 09:00 chi viene?` each asked the
+/// clock, a person, a shop or a person and armed a reminder whose text was the question (2026-12-27, TC-C044
+/// review 6 finding 3 — the same wording with the hour *inside* the sentence was refused, which is the
+/// word-order asymmetry review 5's finding 4 was about and the reason this is a guard and not a third veto
+/// on the arm).
+///
+/// The test is a word test, and its own absence is the exemption the pinned rows need: a note that opens with
+/// its hour, closes in `?` and carries no question word is the thing to do, so
+/// `alle 09:00 chiamare il dentista?` (Table A row 17) and `at 12:30 on 6 november?` keep arming, and
+/// `at 09:00 call the bank` is untouched for wanting the `?`. The word list is the reviewer's, and it is
+/// wider than [`a_self_question_at_the_hour`]'s in the words and narrower in the shape: that predicate is a
+/// question *about his own* doing and needs a verb beside the word, which is the reading
+/// `at 09:00 do I have the dentist?` and `alle 09:00 cosa faccio?` are pinned on, so it stays on the arm.
+fn a_question_that_leads_with_its_hour(text: &str) -> bool {
+    let text = text.trim();
+    opens_with_its_hour(text)
+        && text.ends_with('?')
+        && re!(
+            r"(?<![\p{L}\p{N}_])(?:who|what|when|where|why|how|which|does|did|chi|cosa|che|quale|quando|come|hvem|hvad|hvornår|vil|kan)(?![\p{L}\p{N}_])",
+            "i"
+        )
+        .test(text)
 }
 
 /// The assistant reminding the owner is a statement about a future action, not the owner asking to be
@@ -2229,6 +2259,7 @@ mod tests {
         for t in [
             "alle 09:00 chiamare il dentista?",
             "aggiungi in calendario dentista domani alle 9:30 e cosa c è in lista?",
+            "at 12:30 on 6 november?",
             "call the bank at 09:00",
         ] {
             assert!(
@@ -2236,6 +2267,36 @@ mod tests {
                 "review 5 finding 6: {t} must arm"
             );
         }
+        // Review 6 finding 3: the same question asked from the hour's own seat armed an entry, because the
+        // veto that reads that seat needed a verb from a short list beside its question word, and the note
+        // that opens with its hour is the one shape no `?` test covered. The guard is a word test, so the
+        // two rows above — a `?` on the thing to do, a `?` on a bare hour — stay armed.
+        for t in [
+            "at 09:00 what time is it?",
+            "at 09:00 who is coming?",
+            "at 09:00 does the bank open?",
+            "alle 09:00 chi viene?",
+        ] {
+            assert!(
+                a_question_that_leads_with_its_hour(t),
+                "review 6 finding 3: {t} asks, from the hour's own seat"
+            );
+            assert!(
+                !looks_like_reminder_request(t),
+                "review 6 finding 3: {t} must not arm"
+            );
+            assert_ne!(
+                crate::tier0::classify_tier0(t, "", &s)
+                    .map(|c| c.intent)
+                    .as_deref(),
+                Some("schedule_reminder"),
+                "review 6 finding 3: {t} must not be armed by the pattern path"
+            );
+        }
+        // The ask the guard must not swallow: a note that leads with its hour and never asks.
+        assert!(!a_question_that_leads_with_its_hour(
+            "at 09:00 call the bank"
+        ));
     }
 
     /// The Lead's structural demand for this round: every arm exercised with every guard's trigger added to
@@ -2268,7 +2329,10 @@ mod tests {
             ("the dated note", "2026-08-28 — call mum"),
         ];
         // Each guard's trigger, added as its own clause at the end: where the owner adds it. Each is the
-        // reviewer's own wording where the review writes one.
+        // reviewer's own wording where the review writes one. The eighth guard, `a_question_that_leads_with_its_hour`,
+        // is not in this list because it reads the message's *opening* — appended as a clause it can never
+        // trip, which is what the shape means — and its rows are the ones review 6 finding 3 names in
+        // [`a_question_about_the_day_keeps_the_shapes_that_ask`].
         const GUARDS: &[(&str, &str)] = &[
             ("refuses the ask", ", no, non voglio un promemoria"),
             ("reports something done", ", and the fix deployed"),
