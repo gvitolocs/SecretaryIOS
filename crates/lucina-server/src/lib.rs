@@ -36,6 +36,7 @@ pub mod delivery_monitor;
 pub mod desk;
 pub mod device;
 pub mod discord;
+pub mod evaluate;
 pub mod facts;
 pub mod fake;
 pub mod flaws;

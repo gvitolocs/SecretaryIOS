@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 
-use super::{api_key, has_key, responses, Agent, AgentJob, AgentReply};
+use super::{api_key, has_key, refuse_locked, responses, Agent, AgentJob, AgentReply};
 use crate::config::ChatgptConfig;
 use crate::sandbox::{self, Mounts};
 use crate::types::{AgentId, Kind};
@@ -207,6 +207,7 @@ impl Agent for Chatgpt {
     }
 
     async fn run(&self, job: &AgentJob) -> Result<AgentReply, String> {
+        refuse_locked("chatgpt", job)?;
         match self.pick()? {
             "openai-api" => self.run_openai(job).await,
             _ => self.run_codex(job).await,
@@ -253,9 +254,35 @@ mod tests {
             "Your workspace is out of credits. Add credits to continue."
         );
         assert_eq!(
-            codex_error("2026 INFO x auth_retry_after_error=false\n", "thread error: boom"),
+            codex_error(
+                "2026 INFO x auth_retry_after_error=false\n",
+                "thread error: boom"
+            ),
             "thread error: boom"
         );
         assert_eq!(codex_error("2026 INFO x error=none\n", ""), "");
+    }
+
+    /// Finding 1: an API agent never runs under the locked pilot kind, and its
+    /// sandboxed `codex` path carries no permission-skipping flag.
+    #[tokio::test]
+    async fn the_locked_kind_is_refused() {
+        let c = Chatgpt::new(ChatgptConfig::default(), reqwest::Client::new(), None);
+        let job = AgentJob {
+            job_id: "j".into(),
+            kind: Kind::Research,
+            prompt: "p".into(),
+            workdir: "/s/j".into(),
+            writable: "/s/j".into(),
+            timeout: Duration::from_secs(1),
+            max_turns: 1,
+            resume_session: None,
+            isolation: Isolation::Locked,
+        };
+        let e = c.run(&job).await.unwrap_err();
+        assert!(e.contains("locked") && e.contains("API agent"), "{e}");
+        let a = c.codex_args(&job).join(" ");
+        assert!(a.contains("-s read-only"), "{a}");
+        assert!(!a.contains("dangerously"), "{a}");
     }
 }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use lucina_llm::{ChatModel, ChatRequest, Message};
 
-use super::{Agent, AgentJob, AgentReply};
+use super::{refuse_locked, Agent, AgentJob, AgentReply};
 use crate::types::{AgentId, Kind};
 
 pub const BACKEND: &str = "mistral-api";
@@ -44,6 +44,7 @@ impl Agent for Mistral {
     }
 
     async fn run(&self, job: &AgentJob) -> Result<AgentReply, String> {
+        refuse_locked("mistral", job)?;
         let req = ChatRequest {
             messages: vec![Message::system(SYSTEM), Message::user(job.prompt.clone())],
             temperature: Some(0.3),
@@ -116,5 +117,21 @@ mod tests {
             m.run(&job("again")).await.unwrap_err(),
             "mistral-api: empty answer"
         );
+    }
+
+    /// Finding 1: an API agent never runs under the locked pilot kind, and it is
+    /// refused before its model is called.
+    #[tokio::test]
+    async fn the_locked_kind_is_refused() {
+        let model = Arc::new(ScriptedModel::new());
+        model.push_text("should never be asked");
+        let m = Mistral::new(model.clone(), 100);
+        let j = AgentJob {
+            isolation: Isolation::Locked,
+            ..job("q")
+        };
+        let e = m.run(&j).await.unwrap_err();
+        assert!(e.contains("locked") && e.contains("API agent"), "{e}");
+        assert!(model.requests.lock().unwrap().is_empty());
     }
 }
