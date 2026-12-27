@@ -679,7 +679,7 @@ pub fn clean_outbound(text: &str) -> (String, bool) {
 }
 
 /// A model Lucina Agents may run for her: never Codex, never a paid DeepSeek model (free
-/// OpenCode Zen ones end in `-free`).
+/// OpenCode Zen ones end in `-free`), and a Qoder lane only when the free list holds it.
 pub fn allowed_model(provider: &str, model: Option<&str>) -> Result<(), String> {
     let all = format!("{provider} {}", model.unwrap_or("")).to_ascii_lowercase();
     if all.contains("codex") || all.contains("gpt-") || provider.eq_ignore_ascii_case("codex") {
@@ -692,6 +692,26 @@ pub fn allowed_model(provider: &str, model: Option<&str>) -> Result<(), String> 
             .all(|w| w.ends_with("-free"))
     {
         return Err("a paid DeepSeek model is never used; pick a free one".into());
+    }
+    // A Qoder lane is the free list's business, not this tool's: the daemon refuses a name it does not
+    // hold, so the agent loop says so before a thread opens rather than after a run started spending
+    // (TC-C038 fix 3, N6). The wrapper's word for the free lane needs no special case here: the list maps
+    // it to the lane itself (TC-C038, finding 3).
+    //
+    // A name that costs credits is a Qoder name whatever `LUCINA_REACH_AGENTS_PROVIDER` says, so it is
+    // refused here whoever the provider is: left to the daemon, the thread had already opened (TC-C038,
+    // finding 8). The rest of the free list is asked only of a setting that really runs on Qoder, because
+    // another provider's model id — the default `opencode/…-free` — is not a Qoder lane at all and has no
+    // business on its list. The refusal says which provider this was read under, since that is the other
+    // half of what the owner has to fix.
+    if let Some(m) = model.map(str::trim).filter(|m| !m.is_empty()) {
+        let paid_lane = lucina_llm::paid_qoder_model(m);
+        if (paid_lane || all.contains("qoder")) && !lucina_llm::free_qoder_model(m) {
+            return Err(format!(
+                "{m:?} is not a free Qoder lane, and {provider:?} is the provider this was read under; \
+                 leave LUCINA_REACH_AGENTS_MODEL unset, or name a lane that costs nothing"
+            ));
+        }
     }
     Ok(())
 }
@@ -3052,6 +3072,29 @@ mod tests {
         assert!(allowed_model("codex", None).is_err());
         assert!(allowed_model("opencode", Some("deepseek/deepseek-v4.1-flash")).is_err());
         assert!(allowed_model("opencode/deepseek-flash", None).is_err());
+        // A Qoder model is the free list's business: a paid lane and one nobody listed are both refused,
+        // and no model at all — the free lane, and the wrapper's name for it — runs (fix 3, N6).
+        assert!(allowed_model("qoder", Some("ultimate")).is_err());
+        assert!(allowed_model("qoder", Some("auto")).is_err());
+        assert!(allowed_model("qoder", Some("quantum-9000")).is_err());
+        assert!(allowed_model("qoder", None).is_ok());
+        assert!(allowed_model("qoder", Some("")).is_ok());
+        assert!(allowed_model("qoder", Some("auto-free")).is_ok());
+        assert!(allowed_model("qoder", Some("efficient")).is_ok());
+        // TC-C038, finding 8: a paid Qoder lane named while `LUCINA_REACH_AGENTS_PROVIDER` is left alone is
+        // refused here rather than at the daemon after the thread opened, and the sentence says which
+        // provider this was read under, since that is the other half of what the owner has to fix.
+        let e = allowed_model("opencode", Some("ultimate")).unwrap_err();
+        assert!(e.contains("ultimate"), "{e}");
+        assert!(
+            e.contains("opencode"),
+            "the message hides the provider: {e}"
+        );
+        assert!(allowed_model("zcode", Some("performance")).is_err());
+        assert!(allowed_model("opencode", Some("auto")).is_err());
+        // And a name that is no Qoder lane is still the other provider's business: nothing here reaches for
+        // the Qoder list when the setting names an id of its own.
+        assert!(allowed_model("opencode", Some("opencode/kimi-k2-free")).is_ok());
     }
 
     #[test]

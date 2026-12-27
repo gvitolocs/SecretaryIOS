@@ -552,6 +552,14 @@ fn a_run_on_an_online_host_comes_back_as_commits_on_nezopt() {
     let run = job["runId"].as_str().unwrap();
     let row = json(&d, &["id", "show", run]);
     assert_eq!(row["view"]["where"], "s20", "{row}");
+    // TC-C038, finding 9: and its row of the start names the lane the run was given, which is the word the
+    // argv above carries, and not the word the lane file held. `auto-free` is the wrapper's name for the
+    // free lane and no `qodercli` has a model by that name: a row saying it is a ledger that reports a
+    // lane which never answered, in the place the owner looks to see whether a paid lane ran.
+    let started = &row["rows"].as_array().unwrap()[0];
+    assert_eq!(started["state"], "started", "{row}");
+    assert_eq!(started["model"], "efficient", "{row}");
+    assert_eq!(started["by"], "qoder efficient", "{row}");
     // ls prints the host of the run and the host's own line.
     let ls = lagent(&d, &["work", "ls"]);
     assert_eq!(ls.code, 0, "{}", ls.stderr);

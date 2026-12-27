@@ -14,6 +14,10 @@
 //!
 //! [`ChatModel`] is the seam the agent loop uses; tests plug in a scripted
 //! model instead of the network.
+//!
+//! [`FreeChain`] is how the server asks the free models: Qoder first, the other
+//! free choices behind it, and a paid provider in the chain only when the owner
+//! named it as the primary.
 
 use std::borrow::Cow;
 use std::path::PathBuf;
@@ -25,11 +29,17 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod chain;
 mod fallback;
 mod qoder;
 
-pub use fallback::{should_fallback, FallbackModel, FallbackSnapshot};
-pub use qoder::{QoderConfig, QoderFree, QODER_DEFAULT_MODEL};
+pub use chain::FreeChain;
+pub use fallback::{should_fallback, FallbackModel, FallbackSnapshot, PAYMENT_COOLDOWN};
+pub use qoder::{
+    free_qoder_model, free_qoder_model_on, listed_free_models, paid_qoder_model,
+    qoder_lane_refused, turn_tier, with_turn_tier, QoderConfig, QoderFree, Tier, TurnTier,
+    DEFAULT_HARD_TIMEOUT, KNOWN_FREE_QODER_MODELS, QODER_DEFAULT_MODEL,
+};
 
 pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com/v1";
 pub const DEFAULT_MODEL: &str = "deepseek-flash";
@@ -324,6 +334,17 @@ impl ChatResponse {
 pub enum LlmError {
     #[error("no model API key (DEEPSEEK_KEY_FILE / DEEPSEEK_API_KEY, MISTRAL_KEY_FILE / MISTRAL_API_KEY)")]
     NoKey,
+    /// Nothing free can answer: no `qodercli` to run and no free HTTP model keyed. Kept apart from
+    /// [`NoKey`](Self::NoKey) because that one names a paid provider's variables, and an owner who has
+    /// configured nothing should be pointed at the free remedy (TC-C038 review, finding 7).
+    #[error("no free model here: no qodercli to run (LUCINA_QODER_FALLBACK=off takes it out) and MISTRAL_KEY_FILE / MISTRAL_API_KEY are unset")]
+    NoModel,
+    /// A notebook keeps its documents on this machine, and the model here is not answering. Kept apart
+    /// from [`NoModel`](Self::NoModel) because that one is about the free *cloud* lanes and points the
+    /// owner at a key, while this one is the route that must not be left for a cloud model at all
+    /// (TC-C038, finding 1).
+    #[error("the local model is not available (`LUCINA_NOTEBOOKS_QWEN_URL`)")]
+    NoLocalModel,
     #[error("model HTTP {status}: {body}")]
     Status { status: u16, body: String },
     #[error("model request timed out")]
@@ -339,7 +360,25 @@ impl LlmError {
         match self {
             LlmError::Status { status, .. } => *status == 429 || *status >= 500,
             LlmError::Timeout | LlmError::Transport(_) => true,
-            LlmError::NoKey | LlmError::Decode(_) => false,
+            LlmError::NoKey | LlmError::NoModel | LlmError::NoLocalModel | LlmError::Decode(_) => {
+                false
+            }
+        }
+    }
+
+    /// The error's class alone (`"status-429"`, `"timeout"`, `"transport"`, …): what a log line says
+    /// about a failure. A provider's body and a CLI's own words ride inside [`LlmError::Status`] and
+    /// [`LlmError::Transport`], and the redactor does not pass through a log statement, so anything
+    /// printed goes through here (TC-C038 review, finding 12).
+    pub fn code(&self) -> String {
+        match self {
+            LlmError::Status { status, .. } => format!("status-{status}"),
+            LlmError::Timeout => "timeout".into(),
+            LlmError::Transport(_) => "transport".into(),
+            LlmError::Decode(_) => "decode".into(),
+            LlmError::NoKey => "no-key".into(),
+            LlmError::NoModel => "no-model".into(),
+            LlmError::NoLocalModel => "no-local-model".into(),
         }
     }
 }
@@ -448,6 +487,19 @@ impl DeepSeekConfig {
             "local"
         } else {
             self.dialect.name()
+        }
+    }
+
+    /// Is a key here, asked of the config so no client has to exist to answer it (TC-C038, finding 1):
+    /// the default provider builds no paid client, yet `/health` still says what that provider holds.
+    /// Says only whether one is there — never what it is.
+    pub fn key_present(&self) -> bool {
+        match &self.key {
+            KeySource::Inline(k) => !clean_key(k).is_empty(),
+            KeySource::None => false,
+            KeySource::File(p) => {
+                std::fs::read_to_string(p).is_ok_and(|raw| !clean_key(&raw).is_empty())
+            }
         }
     }
 }
@@ -591,6 +643,8 @@ pub struct DeepSeek {
     http: reqwest::Client,
     key_cache: Mutex<KeyCache>,
     pub usage: Arc<UsageTotals>,
+    /// Whether a call may go out with no credential. See [`DeepSeek::key_optional`].
+    key_optional: bool,
 }
 
 impl std::fmt::Debug for DeepSeek {
@@ -658,16 +712,29 @@ impl DeepSeek {
                 checked: None,
             }),
             usage: Arc::new(UsageTotals::default()),
+            key_optional: false,
         })
+    }
+
+    /// This address is asked whether or not a key is configured: the call goes out with no credential, and
+    /// whatever the endpoint says is the answer. A model on the owner's own machine usually takes none —
+    /// `llama-server` and `ollama` answer without one — so whether it is there is something only asking it can
+    /// tell, and a key file cannot stand in for the question (`notebooks.rs`, TC-C038, finding 1). Every
+    /// client built for a provider that does hold a key keeps [`LlmError::NoKey`], which is what the free
+    /// chain's legs and `/health` read.
+    pub fn key_optional(mut self) -> Self {
+        self.key_optional = true;
+        self
     }
 
     pub fn config(&self) -> &DeepSeekConfig {
         &self.cfg
     }
 
-    /// Is a key available right now (without revealing it)?
+    /// Is a key available right now (without revealing it)? One rule with
+    /// [`DeepSeekConfig::key_present`], which is the same question asked without a client.
     pub fn has_key(&self) -> bool {
-        self.api_key().is_some()
+        self.cfg.key_present()
     }
 
     fn api_key(&self) -> Option<String> {
@@ -727,16 +794,19 @@ impl DeepSeek {
         model: &str,
         stream: bool,
     ) -> Result<reqwest::Response, (LlmError, Option<Duration>)> {
-        let key = self.api_key().ok_or((LlmError::NoKey, None))?;
+        let key = match (self.api_key(), self.key_optional) {
+            (Some(k), _) => Some(k),
+            (None, true) => None,
+            (None, false) => return Err((LlmError::NoKey, None)),
+        };
         let url = format!(
             "{}/chat/completions",
             self.cfg.base_url.trim_end_matches('/')
         );
-        let mut builder = self
-            .http
-            .post(url)
-            .bearer_auth(key)
-            .json(&self.body(req, model, stream));
+        let mut builder = self.http.post(url).json(&self.body(req, model, stream));
+        if let Some(key) = key {
+            builder = builder.bearer_auth(key);
+        }
         if !stream {
             builder = builder.timeout(self.cfg.timeout);
         }
@@ -792,7 +862,14 @@ impl DeepSeek {
                     let wait = retry_after.unwrap_or_else(|| {
                         Duration::from_millis((base + jitter(base / 2 + 1)).min(10_000))
                     });
-                    tracing::warn!(provider = self.cfg.provider_label(), model, attempt = attempt + 1, wait_ms = wait.as_millis() as u64, error = %err, "model retry");
+                    tracing::warn!(
+                        provider = self.cfg.provider_label(),
+                        model,
+                        attempt = attempt + 1,
+                        wait_ms = wait.as_millis() as u64,
+                        error = err.code(),
+                        "model retry"
+                    );
                     tokio::time::sleep(wait).await;
                     attempt += 1;
                 }

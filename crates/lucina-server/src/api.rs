@@ -77,6 +77,16 @@ impl ApiError {
         e.allow = Some(allowed.join(", "));
         e
     }
+
+    /// What the caller sees, through the redactor (TC-C038, finding N10): an error made while reading a body
+    /// the owner wrote, or from what a provider answered, can carry a credential in its text — the success
+    /// value of a route is redacted, and this is the other way out of it.
+    pub fn redacted(mut self) -> Self {
+        let r = lucina_secrets::redactor();
+        self.code = r.redact(&self.code).into_owned();
+        self.message = r.redact(&self.message).into_owned();
+        self
+    }
 }
 
 fn json_response(status: StatusCode, body: &Value) -> Response {
@@ -378,7 +388,9 @@ async fn health(State(st): State<AppState>) -> Response {
             "botHospital": crate::bot_hospital::health_value(&st.hospital_health),
             "presence": {"context": c.presence_context, "fresh": lucina_discord::store::context_line(&c.presence_dir, c.time_zone, Utc::now(), c.presence_max_age).is_some()},
             "deepseek": {"model": c.deepseek.model, "hasKey": (st.deepseek_has_key)(), "usage": st.usage.as_ref().map(|u| u.snapshot())},
-            "modelProvider": match c.model_provider { crate::ModelProvider::DeepSeek => "deepseek", crate::ModelProvider::Mistral => c.mistral.provider_label(), crate::ModelProvider::Raffy => "raffy" },
+            // The provider that answers her turns: `qoder` by default, and Mistral keeps naming the
+            // endpoint it really is (a local one says "local"), as it did before.
+            "modelProvider": match c.model_provider { crate::ModelProvider::Mistral => c.mistral.provider_label(), p => p.label() },
             "mistral": {"model": c.mistral.model, "hasKey": st.named_models.mistral.is_some()},
             "raffy": {"model": c.raffy.model, "hasKey": st.named_models.raffy.is_some()},
             "qoder": {
@@ -777,7 +789,9 @@ async fn route(
             Ok(ok(job.public()))
         }
         // Routing diagnostics (calibration, drift): what tier 0, Jev and the live router make of a
-        // text. Reads only (no turn, no timeline, no memory); not forwarded by secretary-server.
+        // text. Reads only (no turn, no timeline, no memory); not forwarded by secretary-server. It
+        // judges the text the way a turn would and writes the tier nowhere: outside a turn there is no
+        // cell to write it on, so no later turn runs on the lane this replay was judged for.
         (Some("jev"), Some("route")) => {
             only(&["POST"])?;
             let body = read_json(body, MAX_BODY_BYTES).await?;
@@ -852,12 +866,18 @@ async fn route(
             ))
         }
         // One model call through a named provider (crate::model_try): no turn, no timeline, no tool runs.
+        // Both ways out of it can hold a word the request or the provider wrote, so the error is redacted
+        // as well as the value (TC-C038, finding N10).
         (Some("models"), Some("try")) => {
             only(&["POST"])?;
             let body = read_json(body, MAX_BODY_BYTES).await?;
-            let mut v = crate::model_try::handle(st, &body).await?;
-            lucina_secrets::redactor().redact_json(&mut v);
-            Ok(ok(v))
+            match crate::model_try::handle(st, &body).await {
+                Ok(mut v) => {
+                    lucina_secrets::redactor().redact_json(&mut v);
+                    Ok(ok(v))
+                }
+                Err(e) => Err(e.redacted()),
+            }
         }
         // Yes/no questions (crate::jev_yesno): Jev's gate on a text and the answer it would give from
         // the owner's live data. Reads only (no turn, no timeline); not forwarded by secretary-server.
@@ -2152,21 +2172,28 @@ mod tests {
         assert!(q["fallback"].is_null(), "no fallback when disabled");
     }
 
-    #[tokio::test]
-    async fn health_reports_qoder_fallback_when_available() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("qodercli");
-        std::fs::write(
+    /// The CLI built from a config that only has a fake `qodercli` to run.
+    fn qoder_cfg(dir: &std::path::Path) -> crate::Config {
+        let bin = dir.join("qodercli");
+        crate::fake::write_exec(
             &bin,
             "#!/bin/sh\ncat >/dev/null; echo '{\"result\":\"ok\",\"is_error\":false,\"total_credits\":0}'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut cfg = crate::Config::for_data_dir(dir.path());
+        );
+        let mut cfg = crate::Config::for_data_dir(dir);
         cfg.qoder.enabled = true;
         cfg.qoder.bin = bin;
-        cfg.qoder.cwd = dir.path().to_path_buf();
+        cfg.qoder.cwd = dir.to_path_buf();
+        cfg
+    }
+
+    /// TC-C038 moved the default provider to the free Qoder, so a bare config now runs Qoder as the
+    /// primary with no fallback to report. Naming a paid provider puts Qoder back in the fallback seat
+    /// the old default held, which is the fact this test is about.
+    #[tokio::test]
+    async fn health_reports_qoder_fallback_when_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = qoder_cfg(dir.path());
+        cfg.model_provider = crate::ModelProvider::DeepSeek;
         let st = crate::AppState::build(cfg, None).unwrap();
         let j = health_json(st).await;
         let q = &j["qoder"];
@@ -2175,6 +2202,33 @@ mod tests {
         assert_eq!(q["model"], "efficient");
         assert!(!q["usage"].is_null(), "usage snapshot present");
         assert!(!q["fallback"].is_null(), "fallback snapshot present");
+        assert_eq!(q["fallback"]["active"], serde_json::Value::Bool(false));
+        assert_eq!(q["fallback"]["backup"], "qoder-free");
+    }
+
+    /// TC-C038: the free Qoder model answers her turns, so there is no paid primary to fall back from
+    /// and the health route has no `fallback` at all. Naming a paid provider brings it back, with the
+    /// free chain behind it under the name the chain really starts with.
+    #[tokio::test]
+    async fn the_free_model_is_the_primary_and_a_named_paid_provider_keeps_a_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::AppState::build(qoder_cfg(dir.path()), None).unwrap();
+        let j = health_json(st).await;
+        let q = &j["qoder"];
+        assert_eq!(q["enabled"], serde_json::Value::Bool(true));
+        assert_eq!(q["available"], serde_json::Value::Bool(true));
+        assert_eq!(q["model"], "efficient");
+        assert!(!q["usage"].is_null(), "usage snapshot present");
+        assert_eq!(j["modelProvider"], "qoder");
+        assert!(
+            q["fallback"].is_null(),
+            "the free model is the primary, not the thing behind a paid one"
+        );
+
+        let mut paid = qoder_cfg(dir.path());
+        paid.model_provider = crate::ModelProvider::DeepSeek;
+        let st = crate::AppState::build(paid, None).unwrap();
+        let q = &health_json(st).await["qoder"];
         assert_eq!(q["fallback"]["active"], serde_json::Value::Bool(false));
         assert_eq!(q["fallback"]["backup"], "qoder-free");
     }
