@@ -219,15 +219,22 @@ const START_WAIT: Duration = Duration::from_secs(GPU_READY_SECS + 30);
 /// A vision server outlives a restart of lucina-rs: it runs in its own scope (`scoped-llama-server`) and its
 /// `Drop` never ran. It then holds VRAM the lease no longer accounts for. Stop any left over at startup.
 ///
-/// The owner's `LUCINA_VISION_URL` is no reason to skip the sweep: a notebook's picture read takes the lease and
-/// starts this server even with that address set (`share/extract.rs`, TC-C038 round 6, finding 2), so a process
-/// left across a restart can be one this machine leased. What decides is the command line, which is only ours
-/// when it carries our `--mmproj`.
+/// Two things say which process that may be. The owner's `LUCINA_VISION_URL` says *none of them*: an endpoint
+/// he manages himself serves the same weights, so it carries the same `--mmproj` and a name ending in
+/// `llama-server`, and `docs/share.md` and `deploy/lucina-rs/share.env.example` both make it his to manage
+/// (TC-C038, round 7, finding 1). What the address does not answer, the record does: `note_lease` writes one
+/// line per start of this machine's own server, and only a process standing in one of those groups is
+/// signalled. The command line on its own is the discriminator it is not — it is the one field a second
+/// endpoint on the same model shares.
 pub fn stop_orphans(cfg: &super::ShareConfig) {
+    if cfg.vision_url.is_some() {
+        return;
+    }
     let Ok(dir) = std::fs::read_dir("/proc") else {
         return;
     };
     let mmproj = cfg.vision_mmproj.to_string_lossy();
+    let ours = our_lease_groups(&cfg.dir);
     for pid in dir
         .flatten()
         .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
@@ -239,12 +246,17 @@ pub fn stop_orphans(cfg: &super::ShareConfig) {
             .split(|b| *b == 0)
             .map(String::from_utf8_lossy)
             .collect();
-        if is_vision_server(&args, &mmproj) {
-            tracing::info!(pid, "stopping a vision server left by an earlier lucina-rs");
-            // SAFETY: a signal to the process whose command line was just read as ours.
-            unsafe {
-                libc::kill(pid, libc::SIGTERM);
-            }
+        if !is_vision_server(&args, &mmproj) {
+            continue;
+        }
+        if !ours.iter().any(|&group| process_group(pid) == Some(group)) {
+            tracing::info!(pid, "leaving a vision server this lucina-rs did not start");
+            continue;
+        }
+        tracing::info!(pid, "stopping a vision server left by an earlier lucina-rs");
+        // SAFETY: a signal to the process standing in the group of a server this code started.
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
         }
     }
 }
@@ -255,6 +267,89 @@ fn is_vision_server(args: &[std::borrow::Cow<'_, str>], mmproj: &str) -> bool {
         && args
             .windows(2)
             .any(|w| w[0] == "--mmproj" && w[1] == mmproj)
+}
+
+/// Where this machine's own picture servers are written down, one start per line.
+fn lease_file(dir: &Path) -> std::path::PathBuf {
+    dir.join("vision-lease.pid")
+}
+
+/// `/proc/<pid>/stat`, the fields after the parenthesised command name (which may itself hold spaces and
+/// parentheses): field `n` of `stat` is the `n - 3`rd of them. `None` for a process that is gone.
+fn stat_field(pid: i32, n: usize) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    Some(
+        stat.rsplit_once(')')?
+            .1
+            .split_whitespace()
+            .nth(n.checked_sub(3)?)?
+            .to_owned(),
+    )
+}
+
+/// The process group a process stands in — field 5, the one the sweep aims by.
+fn process_group(pid: i32) -> Option<i32> {
+    stat_field(pid, 5)?.parse().ok()
+}
+
+/// When the kernel started it, in clock ticks (field 22): stable for the process's whole life, so a pid the
+/// kernel recycled can be seen for the different process it is.
+fn start_ticks(pid: i32) -> Option<String> {
+    stat_field(pid, 22)
+}
+
+/// Write down the group this start made, so the next start of this machine knows which server it leased. Its
+/// payload stays in that group: a scope is a new cgroup, not a new process group (`confirm_gone` below). The
+/// newest line comes first and at most four are kept — the sweep runs before anything of this process's own is
+/// started, and an orphan older than that holds the card against the lease's own accounting anyway.
+fn note_lease(dir: &Path, pid: u32) {
+    let record = format!("{pid} {pid} {}\n", start_ticks(pid as i32).unwrap_or_default());
+    let kept = earlier_leases(dir);
+    let text: String = std::iter::once(record).chain(kept).collect();
+    let written = std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::write(lease_file(dir), text));
+    if let Err(e) = written {
+        // Nothing is signalled without a line here, so a write that fails leaves an orphan standing until
+        // the idle stop or the next machine takes it. The read itself does not depend on it.
+        tracing::warn!(error = %e, "vision: could not write down this lease for the start-up sweep");
+    }
+}
+
+/// The lines the record file held before this start, newest first.
+fn earlier_leases(dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(lease_file(dir))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .take(4)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The process groups this machine started a picture server in. A record whose leader id is alive again as
+/// another process (different start ticks) is dropped: that group is the new leader's own, and a server of
+/// someone else standing in it is nobody this machine leased.
+fn our_lease_groups(dir: &Path) -> Vec<i32> {
+    let Ok(text) = std::fs::read_to_string(lease_file(dir)) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|l| {
+            let mut fields = l.split_whitespace();
+            let pid = fields.next()?.parse::<i32>().ok()?;
+            let group = fields.next()?.parse::<i32>().ok()?;
+            let ticks = fields.next().unwrap_or_default();
+            if group <= 1 {
+                return None;
+            }
+            if !ticks.is_empty()
+                && start_ticks(pid).is_some_and(|now| now.as_str() != ticks)
+            {
+                return None;
+            }
+            Some(group)
+        })
+        .collect()
 }
 
 async fn start(st: &AppState, gpu: bool) -> anyhow::Result<Server> {
@@ -319,6 +414,11 @@ async fn start(st: &AppState, gpu: bool) -> anyhow::Result<Server> {
         .stderr(out)
         .kill_on_drop(true)
         .spawn()?;
+    // Written down for the start-up sweep of the next lucina-rs: this group is ours to stop, and no other one
+    // is (TC-C038, round 7, finding 1).
+    if let Some(pid) = child.id() {
+        note_lease(&cfg.dir, pid);
+    }
     Ok(Server {
         process_group: child.id().map(|id| id as i32),
         child: Some(child),
@@ -983,6 +1083,126 @@ mod tests {
             &cow(&["/bin/llama-server", "--mmproj", "other"]),
             m
         ));
+    }
+
+    /// The arguments a process stands under, as the sweep reads them.
+    fn cmdline(pid: u32) -> Option<Vec<std::borrow::Cow<'static, str>>> {
+        let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        Some(
+            raw.split(|b| *b == 0)
+                .map(|s| std::borrow::Cow::Owned(String::from_utf8_lossy(s).into_owned()))
+                .collect(),
+        )
+    }
+
+    /// A process that looks exactly like this machine's picture server to a walk of `/proc`: `argv[0]` ending
+    /// in `llama-server` (the shipped wrapper `scoped-llama-server` does), our `--mmproj` among its arguments,
+    /// a group of its own, and alive. Started by the calling test, which is the only thing allowed to signal it.
+    fn lookalike(mmproj: &Path) -> (Child, u32) {
+        let argv0 = mmproj
+            .parent()
+            .unwrap()
+            .join("scoped-llama-server")
+            .to_string_lossy()
+            .into_owned();
+        let child = Command::new("/bin/bash")
+            .arg("-c")
+            .arg(r#"exec -a "$0" /bin/bash -c 'sleep 40 & wait' "$0" "$1" "$2""#)
+            .arg(argv0)
+            .arg("--mmproj")
+            .arg(mmproj)
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        (child, pid)
+    }
+
+    /// Until the process really stands under the arguments it was given: `exec` is not instant, and a sweep run
+    /// in the meantime would see the shell that is about to become the server.
+    async fn standing(mmproj: &Path, pid: u32) -> bool {
+        let mmproj = mmproj.to_string_lossy();
+        for _ in 0..250 {
+            if cmdline(pid).is_some_and(|args| is_vision_server(&args, &mmproj)) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    /// A start of this server never stops the picture endpoint the owner runs himself. His endpoint is the
+    /// shape the shipped deployment documents (`deploy/lucina-rs/share.env.example`, `docs/share.md`: an
+    /// explicitly configured `LUCINA_VISION_URL` is managed externally), and it serves the same weights, so
+    /// every field the sweep used to decide on — the name, the `--mmproj` — it shares with ours. The record is
+    /// deliberately written for it here as well, so nothing but his own address says hands off: that is the
+    /// guard round 6 removed, and the one thing this test is about
+    /// (TC-C038, round 7, finding 1).
+    #[tokio::test]
+    async fn a_start_never_stops_the_picture_endpoint_the_owner_runs_himself() {
+        let dir = tempfile::tempdir().unwrap();
+        let mmproj = dir.path().join("mmproj-gemma-4.gguf");
+        let mut cfg = crate::Config::for_data_dir(dir.path()).share;
+        // Read from the tree, not from the machine running the tests: the record file and the address are both
+        // things the owner's own environment can set.
+        cfg.dir = dir.path().join("share");
+        cfg.vision_mmproj = mmproj.clone();
+        cfg.vision_url = Some("http://127.0.0.1:18830".into());
+        let (mut child, pid) = lookalike(&mmproj);
+        assert!(
+            standing(&mmproj, pid).await,
+            "the test's process is not the shape the sweep matches"
+        );
+        std::fs::create_dir_all(&cfg.dir).unwrap();
+        note_lease(&cfg.dir, pid);
+        stop_orphans(&cfg);
+        // Not gone, and not merely unread: a signal that reached it would have ended it well inside this wait.
+        let died = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+        assert!(
+            died.is_err(),
+            "a start of the server stopped the picture endpoint the owner manages himself"
+        );
+    }
+
+    /// The same sweep with no address of the owner's: it reaches the server this machine started, which is the
+    /// one it wrote down at the start, and no other. This is what keeps the orphan of a crashed lucina-rs from
+    /// holding the card across the next start, which is the gap the guard alone would open again.
+    #[tokio::test]
+    async fn the_start_up_sweep_stops_the_lease_this_machine_started_and_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let mmproj = dir.path().join("mmproj-gemma-4.gguf");
+        let mut cfg = crate::Config::for_data_dir(dir.path()).share;
+        cfg.dir = dir.path().join("share");
+        cfg.vision_mmproj = mmproj.clone();
+        cfg.vision_url = None;
+        let (mut ours, our_pid) = lookalike(&mmproj);
+        let (mut other, other_pid) = lookalike(&mmproj);
+        assert!(
+            standing(&mmproj, our_pid).await && standing(&mmproj, other_pid).await,
+            "the test's processes are not the shape the sweep matches"
+        );
+        // What `start` leaves behind for the next start of this machine, for the server it leased.
+        std::fs::create_dir_all(&cfg.dir).unwrap();
+        note_lease(&cfg.dir, our_pid);
+        assert_eq!(
+            our_lease_groups(&cfg.dir),
+            vec![our_pid as i32],
+            "the record does not name the group this machine started"
+        );
+        stop_orphans(&cfg);
+        // The signal is confirmed rather than guessed at: a process sent one is not gone the instant `kill`
+        // returns, and waiting for the child that was started is the honest way to say it died.
+        let died = tokio::time::timeout(Duration::from_secs(5), ours.wait()).await;
+        assert!(
+            matches!(died, Ok(Ok(_))),
+            "the vision server this machine leased was left holding the card: {died:?}"
+        );
+        assert!(
+            alive(other_pid),
+            "the sweep reached a matching server this machine never started"
+        );
+        let _ = other.start_kill();
     }
 
     #[test]
