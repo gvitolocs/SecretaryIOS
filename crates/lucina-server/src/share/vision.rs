@@ -1345,62 +1345,125 @@ const PICTURE_CONFIG_DIR: &str = "vision-qoder-config";
 /// directory under his own Qoder home. One symbolic link between the two is all the tool is given.
 const SIGN_IN: &str = ".auth";
 
-/// The line this process writes about a picture call it cannot give a sign-in. A share of twenty pictures
-/// meets the same fact twenty times, and the twentieth says nothing new; the line names no path, since a
-/// path into the owner's home is not a thing to print about his sign-in.
+/// Why a picture call could not be given the owner's sign-in. Five facts, each of them said once rather than
+/// all of them hiding behind whichever one a first picture happened to meet.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SignInReason {
+    /// No `HOME`, so no Qoder home to look in.
+    NoHome,
+    /// His Qoder home holds no sign-in directory: not signed in on this machine.
+    NoSignIn,
+    /// The sign-in directory, or the Qoder home above it, is not this uid's own real directory that
+    /// nobody else may write.
+    SignInNotTrusted,
+    /// Something else stands where the link goes: a home this call did not make.
+    ForeignName,
+    /// The link could not be made at all.
+    LinkFailed,
+}
+
+/// How many reasons there are, which is how many lines this process can ever write about the sign-in.
+const SIGN_IN_REASONS: usize = 5;
+
+impl SignInReason {
+    /// The words the line carries. Never a path: an address into the owner's home is not a thing to print
+    /// about his sign-in.
+    fn text(self) -> &'static str {
+        match self {
+            SignInReason::NoHome => "there is no home to find a Qoder sign-in in",
+            SignInReason::NoSignIn => "his Qoder home holds no sign-in directory",
+            SignInReason::SignInNotTrusted => {
+                "the sign-in directory or the home above it is not trusted"
+            }
+            SignInReason::ForeignName => "something else stands where the sign-in link goes",
+            SignInReason::LinkFailed => "the sign-in link could not be made",
+        }
+    }
+
+    /// The counter this reason speaks through.
+    fn index(self) -> usize {
+        match self {
+            SignInReason::NoHome => 0,
+            SignInReason::NoSignIn => 1,
+            SignInReason::SignInNotTrusted => 2,
+            SignInReason::ForeignName => 3,
+            SignInReason::LinkFailed => 4,
+        }
+    }
+}
+
+/// The lines this process writes about a picture call it cannot give a sign-in: one per reason. A share of
+/// twenty pictures meets the same fact twenty times and the twentieth says nothing new, but a *different*
+/// fact found at noon — the sign-in went group-readable, a file turned up at the link's name — is worth its
+/// own line, and a latch with one bit for six facts hides the five that come later.
 #[derive(Default)]
 struct SignInSaid {
-    /// Whether the line has gone out: it is written once, and never again.
-    lines: AtomicUsize,
+    /// One claimed-or-not counter per reason: each line is written once, and never again.
+    lines: [AtomicUsize; SIGN_IN_REASONS],
 }
 
 impl SignInSaid {
-    /// The warning, the first time only.
-    fn say(&self) {
-        if self
-            .lines
+    /// A latch with nothing said yet.
+    const fn new() -> Self {
+        Self {
+            lines: [const { AtomicUsize::new(0) }; SIGN_IN_REASONS],
+        }
+    }
+
+    /// The warning, the first time this reason comes up.
+    fn say(&self, reason: SignInReason) {
+        let line = &self.lines[reason.index()];
+        if line
             .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
         {
             return;
         }
         tracing::warn!(
-            "the picture call has no Qoder sign-in to be given; its pictures are read here"
+            "the picture call has no Qoder sign-in to be given ({reason}); its pictures are read here",
+            reason = reason.text()
         );
     }
 
-    /// How many times the line has gone out: one after the first picture that met the reason, and still
+    /// Whether the line for this reason has gone out: one after the first picture that met it, and still
     /// one after the last. Read by the latch's own test, never by the server.
     #[cfg(test)]
-    fn lines(&self) -> usize {
-        self.lines.load(Ordering::Relaxed)
+    fn lines(&self, reason: SignInReason) -> usize {
+        self.lines[reason.index()].load(Ordering::Relaxed)
     }
 }
 
-/// The process's own: one line for one fact about this machine.
-static PICTURE_SIGN_IN_SAID: SignInSaid = SignInSaid {
-    lines: AtomicUsize::new(0),
-};
+/// The process's own: one line for each fact about this machine.
+static PICTURE_SIGN_IN_SAID: SignInSaid = SignInSaid::new();
 
-// The tests stand in for the owner's `HOME` with this, so none of them is ever run standing in his real
-// Qoder home. A `thread_local` rather than the environment variable itself: many other parts of the server
-// read `HOME`, and a test that changed it would change them with it.
+// The tests' stand-in for the owner's `HOME`. In a test build it is the *only* source of the Qoder home:
+// a test thread that has not set one gets `None`, so no test can reach his real home however the picture
+// call is later scheduled. A `thread_local` rather than the variable itself, because many other parts of
+// the server read `HOME` and a test that changed it would change them with it.
 #[cfg(test)]
 thread_local! {
     static TEST_HOME: std::cell::RefCell<Option<PathBuf>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// The home the owner's Qoder tool keeps its configuration in: `<HOME>/.qoder`. `HOME` is asked for here,
-/// at the one call site that needs it, and nothing of the home is read beyond the sign-in directory's own
-/// metadata — no settings, hooks, MCP servers, plugins, skills, memories, projects.
+/// The home the owner's Qoder tool keeps its configuration in: `<HOME>/.qoder`, derived from `HOME` at this
+/// one point and by nothing else in the sign-in decision. What the caller does with it is one `lstat` of the
+/// home, one of the sign-in directory inside it, and one link — no settings, hooks, MCP servers, plugins,
+/// skills, memories or projects, and nothing opened inside any of them.
+///
+/// A test build never asks the environment: with no test home on the calling thread the answer is `None`,
+/// which closes the picture home rather than reaching into his real one.
 fn owner_qoder_home() -> Option<PathBuf> {
     #[cfg(test)]
-    if let Some(home) = TEST_HOME.with(|h| h.borrow().clone()) {
-        return Some(home.join(".qoder"));
+    {
+        let home = TEST_HOME.with(|h| h.borrow().clone())?;
+        Some(home.join(".qoder"))
     }
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
-    Some(PathBuf::from(home).join(".qoder"))
+    #[cfg(not(test))]
+    {
+        let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
+        Some(PathBuf::from(home).join(".qoder"))
+    }
 }
 
 /// The picture call's own configuration home (finding 2): `qodercli` reads whatever directory it is
@@ -1414,7 +1477,9 @@ fn owner_qoder_home() -> Option<PathBuf> {
 /// the local reader, so the home is also given the owner's sign-in the only way that keeps the rest of his
 /// configuration out of it: a symbolic link from `<home>/.auth` to `<qoder home>/.auth`, and nothing else
 /// linked, copied or read. `qoder_home` is the caller's `HOME`-derived Qoder home (`None`: no `HOME`), so
-/// a test can give its own; a sign-in that cannot be handed over is said once, through `sign_in_said`.
+/// a test can give its own; the reason a sign-in could not be handed over is said once, through
+/// `sign_in_said`. This runs with the one picture slot held, so two pictures in flight never work on the
+/// same name at the same time.
 fn picture_config_dir(
     data_dir: &Path,
     qoder_home: Option<&Path>,
@@ -1430,80 +1495,124 @@ fn picture_config_dir(
         tracing::warn!("the picture call's configuration directory is not this process's own");
         return None;
     }
-    // Made here and checked before anything is written into it, so a home somebody else planted never
-    // even gets the link.
-    if !link_the_sign_in(&dir, qoder_home) {
-        sign_in_said.say();
+    // The link is only ever written into a home this function has just verified, so a home somebody else
+    // planted never receives it; the home itself is made owner-only above, which is the pre-existing half.
+    if let Err(reason) = link_the_sign_in(&dir, qoder_home) {
+        sign_in_said.say(reason);
         return None;
     }
     Some(dir)
 }
 
+/// What a failed `lstat` of the owner's Qoder home, or of the sign-in inside it, means: nothing at the name
+/// is "not signed in", while a name this process cannot even ask about is a name it cannot trust.
+fn looked_but_nothing(e: std::io::Error) -> SignInReason {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        SignInReason::NoSignIn
+    } else {
+        SignInReason::SignInNotTrusted
+    }
+}
+
 /// The owner's sign-in directory: `<qoder home>/.auth`, a real directory of this uid that nobody else on
-/// the machine may read. This is a `lstat` of the directory itself and nothing more: what stands inside it
+/// the machine may read, standing in a Qoder home that is a real directory of this uid that nobody else may
+/// write. Both are `lstat`s of the directories themselves and nothing more: what stands inside the sign-in
 /// is the tool's own business, and is never opened, listed or written by this server.
-fn trusted_sign_in(qoder_home: Option<&Path>) -> Option<PathBuf> {
+///
+/// The parent is part of the question because the link holds a *path* the tool resolves again every time it
+/// reads its sign-in, months after this check. Whoever may write into `<qoder home>` can move `.auth` aside
+/// and put a directory of their own behind that name, and the leaf's own mode would say nothing about it.
+fn trusted_sign_in(qoder_home: Option<&Path>) -> Result<PathBuf, SignInReason> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let home = qoder_home?;
+    let home = qoder_home.ok_or(SignInReason::NoHome)?;
     let sign_in = home.join(SIGN_IN);
     // The link is made with this exact target, which the tool then reads from inside the configuration
     // home: a target relative to anything else points at nothing.
     if !sign_in.is_absolute() {
-        return None;
+        return Err(SignInReason::SignInNotTrusted);
     }
-    // A sign-in that is itself a link is somebody else's choice of where the tool's credentials come from.
-    let Ok(meta) = std::fs::symlink_metadata(&sign_in) else {
-        return None;
-    };
     // SAFETY: a read of this process's own effective uid.
     let euid = unsafe { libc::geteuid() };
-    if !meta.is_dir() || meta.uid() != euid || meta.permissions().mode() & 0o077 != 0 {
-        return None;
+    // The home itself, not a link standing where the home is: a link would make whose directory the sign-in
+    // name really belongs to somebody else's choice. No write bit for group or others.
+    let home_meta = std::fs::symlink_metadata(home).map_err(looked_but_nothing)?;
+    if !home_meta.is_dir() || home_meta.uid() != euid || home_meta.permissions().mode() & 0o022 != 0
+    {
+        return Err(SignInReason::SignInNotTrusted);
     }
-    Some(sign_in)
+    // A sign-in that is itself a link is somebody else's choice of where the tool's credentials come from,
+    // and one with a bit for group or others is not this owner's alone.
+    let meta = std::fs::symlink_metadata(&sign_in).map_err(looked_but_nothing)?;
+    if !meta.is_dir() || meta.uid() != euid || meta.permissions().mode() & 0o077 != 0 {
+        return Err(SignInReason::SignInNotTrusted);
+    }
+    Ok(sign_in)
 }
 
-/// `<configuration home>/.auth` standing at the owner's sign-in directory, and whether the home may be
-/// used. The names the tool is handed are the ones it writes its own logs beside, so what is already there
-/// is dealt with rather than trusted: the right link stays, a link anywhere else is replaced, an empty
-/// directory the tool left behind is replaced by the link, and anything else — a file, a directory holding
-/// entries — is a home this call did not make, which closes it. `false` writes nothing.
-fn link_the_sign_in(dir: &Path, qoder_home: Option<&Path>) -> bool {
-    let Some(sign_in) = trusted_sign_in(qoder_home) else {
-        return false;
-    };
+/// `<configuration home>/.auth` standing at the owner's sign-in directory, and why not. The names the tool
+/// is handed are the ones it writes its own logs beside, so what is already there is dealt with rather than
+/// trusted: the right link stays, a link anywhere else is replaced, an empty directory the tool left behind
+/// is replaced by the link, and anything else — a file, a directory holding entries, a name this process
+/// cannot look at — is a home this call did not make, which closes it. A name that went away or changed
+/// while this was running is retried rather than lost, so a race is not a reason to read a picture locally.
+fn link_the_sign_in(dir: &Path, qoder_home: Option<&Path>) -> Result<(), SignInReason> {
+    let sign_in = trusted_sign_in(qoder_home)?;
     let at = dir.join(SIGN_IN);
     let meta = match std::fs::symlink_metadata(&at) {
         Ok(meta) => meta,
         // Nothing has been put here yet, which is what a home this process made looks like.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return make_the_link(&sign_in, &at),
         // A name this process cannot even look at is not one to write through.
-        Err(_) => return false,
+        Err(_) => return Err(SignInReason::ForeignName),
     };
     if meta.file_type().is_symlink() {
         // Only the link at exactly his sign-in directory is his sign-in.
         if std::fs::read_link(&at).is_ok_and(|target| target == sign_in) {
-            return true;
+            return Ok(());
         }
-        // `remove_file` takes the link itself away, never what it pointed at.
-        return std::fs::remove_file(&at).is_ok() && make_the_link(&sign_in, &at);
+        // `remove_file` is `unlink`: it takes the link itself away and never what it pointed at. Whether it
+        // succeeded or somebody else had the name first, the next step is the same link, which checks what
+        // now stands there.
+        let _ = std::fs::remove_file(&at);
+        return make_the_link(&sign_in, &at);
     }
     if meta.is_dir() {
         // The tool made this directory on an earlier run and wrote nothing in it; it may stand where the
-        // link goes. With anything in it the choice is the tool's and not ours to undo.
-        let empty = std::fs::read_dir(&at).map(|mut entries| entries.next().is_none());
-        return match empty {
-            Ok(true) => std::fs::remove_dir(&at).is_ok() && make_the_link(&sign_in, &at),
-            _ => false,
-        };
+        // link goes. `rmdir` takes an empty directory or fails, so an entry that arrived meanwhile leaves
+        // the tool's own work untouched.
+        match std::fs::read_dir(&at) {
+            Ok(mut entries) => {
+                // With anything in it the choice is the tool's and not ours to undo.
+                if entries.next().is_some() {
+                    return Err(SignInReason::ForeignName);
+                }
+                let _ = std::fs::remove_dir(&at);
+                make_the_link(&sign_in, &at)
+            }
+            // A directory this process cannot even list is not one to write through.
+            Err(_) => Err(SignInReason::ForeignName),
+        }
+    } else {
+        // A file, a socket, a device: not the server's to move.
+        Err(SignInReason::ForeignName)
     }
-    false
 }
 
 /// The one link, made to the target and nothing else: `qodercli` reads its sign-in through it, and this
-/// server never follows it anywhere.
-fn make_the_link(sign_in: &Path, at: &Path) -> bool {
-    std::os::unix::fs::symlink(sign_in, at).is_ok()
+/// server never follows it anywhere. `AlreadyExists` is not simply a failure — a second picture call can
+/// reach this name while the first is making the same link — so the name is looked at again, and the very
+/// link this call wanted is success whichever call put it there.
+fn make_the_link(sign_in: &Path, at: &Path) -> Result<(), SignInReason> {
+    match std::os::unix::fs::symlink(sign_in, at) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match std::fs::read_link(at) {
+            Ok(target) if target == sign_in => Ok(()),
+            // Something else won the name, and it is not this link.
+            _ => Err(SignInReason::ForeignName),
+        },
+        // A read-only mount, a full disk, a filesystem without symlinks.
+        Err(_) => Err(SignInReason::LinkFailed),
+    }
 }
 
 /// Take every picture copy that is on disk. Called once when the server is built (finding 9): a run that
@@ -1565,24 +1674,26 @@ async fn qoder_look(st: &AppState, jpg: &Path, timing: &ShareTiming) -> Option<P
     // one guard. A picture subprocess is bounded to one at a time (finding 11): a share and a library
     // read are not behind the same worker slot and would otherwise stack two cloud calls.
     let qoder = st.qoder.clone()?;
-    // The subprocess is given a configuration home it owns alone, and none of the server's environment
-    // (finding 2); a home that cannot be trusted keeps the picture on this machine. Its sign-in is the
-    // owner's own, reached through the one link `picture_config_dir` makes and checks.
-    let qoder_home = owner_qoder_home();
-    let config_dir = picture_config_dir(
-        &st.cfg.data_dir,
-        qoder_home.as_deref(),
-        &PICTURE_SIGN_IN_SAID,
-    )?;
     let marker = close_marker(&uuid::Uuid::new_v4().simple().to_string());
     let prompt = format!("{PROMPT}\n\n{}", close_instructions(&marker));
     let phase = timing.begin("vision_qoder", true);
     // The copy is made inside the slot, not before it (finding 3): the first copy of a state removes
     // everything the private directory holds, and a share read and a library read run in one state — so a
     // copy that existed while the slot was somebody else's could be swept out from under its own call.
-    // One slot, one copy, one call, and the copy is gone before the slot is handed on.
+    // One slot, one copy, one call, and the copy is gone before the slot is handed on. The configuration
+    // home is decided in the same place for the same reason: two pictures in flight would otherwise work on
+    // the one name the sign-in link goes at at the same time.
     let answer = match st.share.picture_call.acquire().await {
         Ok(permit) => {
+            // The subprocess is given a configuration home it owns alone, and none of the server's
+            // environment (finding 2); a home that cannot be trusted, or a sign-in that cannot be handed
+            // over, keeps the picture on this machine.
+            let qoder_home = owner_qoder_home();
+            let config_dir = picture_config_dir(
+                &st.cfg.data_dir,
+                qoder_home.as_deref(),
+                &PICTURE_SIGN_IN_SAID,
+            )?;
             let copied = match PrivatePicture::copy(st, jpg).await {
                 Ok(c) => c,
                 Err(e) => {
@@ -2164,16 +2275,19 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         )
     }
 
-    /// The owner's Qoder home as the picture tests stand in for it: `<dir>/owner-home`, holding a sign-in
-    /// directory that is a real directory of this uid with no permission bit for group or others — the
-    /// shape `picture_config_dir` hands its one link to. It is made inside the caller's own temporary
-    /// directory and goes when that does; it holds nothing a test wrote or reads, and no test runs the tool
-    /// in it. The owner's real home is never a test's input.
+    /// The owner's Qoder home as the picture tests stand in for it: `<dir>/owner-home`, holding a Qoder home
+    /// and a sign-in directory in it — both real directories of this uid, `0700`, so neither the parent nor
+    /// the leaf is refused. `picture_config_dir` hands its one link to the sign-in. The home is made inside
+    /// the caller's own temporary directory and goes when that does; it holds nothing a test wrote or reads,
+    /// and no test runs the tool in it. `TEST_HOME` is set for this thread, and a test build asks nothing
+    /// else: with no test home the picture home is simply closed, so his real one is never an input.
     pub(crate) fn owner_home(dir: &Path) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let home = dir.join("owner-home");
-        let sign_in = home.join(".qoder").join(SIGN_IN);
+        let qoder = home.join(".qoder");
+        let sign_in = qoder.join(SIGN_IN);
         std::fs::create_dir_all(&sign_in).unwrap();
+        std::fs::set_permissions(&qoder, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&sign_in, std::fs::Permissions::from_mode(0o700)).unwrap();
         TEST_HOME.with(|h| *h.borrow_mut() = Some(home.clone()));
         home
@@ -5668,15 +5782,29 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
 /// never an input, no tool is run and nothing is asked of a network.
 #[cfg(test)]
 mod sign_in_tests {
-    use super::{picture_config_dir, SignInSaid, PICTURE_CONFIG_DIR, SIGN_IN};
+    use super::{
+        make_the_link, owner_qoder_home, picture_config_dir, SignInReason, SignInSaid,
+        PICTURE_CONFIG_DIR, SIGN_IN,
+    };
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
 
-    /// `home`, made real, with a sign-in directory of `mode` in it — and with no sign-in at all when there
-    /// is no mode. The modes the tests use keep this uid's own read and search, so the temporary directory
-    /// that holds them can still be taken away at the end of the test.
+    /// Every reason a sign-in cannot be handed over, so a test can say that none of them has been said.
+    const ALL_REASONS: [SignInReason; 5] = [
+        SignInReason::NoHome,
+        SignInReason::NoSignIn,
+        SignInReason::SignInNotTrusted,
+        SignInReason::ForeignName,
+        SignInReason::LinkFailed,
+    ];
+
+    /// `home`, made real at `0755` — a Qoder home another account could not write into — with a sign-in
+    /// directory of `mode` in it, and with no sign-in at all when there is no mode. The modes the tests use
+    /// keep this uid's own read and search, so the temporary directory that holds them can still be taken
+    /// away at the end of the test.
     fn qoder_home(home: &Path, mode: Option<u32>) -> PathBuf {
         std::fs::create_dir_all(home).unwrap();
+        std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o755)).unwrap();
         if let Some(mode) = mode {
             let sign_in = home.join(SIGN_IN);
             std::fs::create_dir(&sign_in).unwrap();
@@ -5700,6 +5828,13 @@ mod sign_in_tests {
             Ok(meta) => Some(meta),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => panic!("the picture home could not be looked at: {e}"),
+        }
+    }
+
+    /// No line has gone out for any reason.
+    fn said_nothing(said: &SignInSaid) {
+        for reason in ALL_REASONS {
+            assert_eq!(said.lines(reason), 0, "{} was spoken of", reason.text());
         }
     }
 
@@ -5771,17 +5906,25 @@ mod sign_in_tests {
             "the owner's own",
             "his settings were written through"
         );
-        assert_eq!(said.lines(), 0, "a given sign-in has nothing to warn about");
+        said_nothing(&said);
+        // A test build never asks the environment: this thread was given no test home, so there is no Qoder
+        // home to look in, and the picture home is closed rather than linked into the owner's real one.
+        assert_eq!(
+            owner_qoder_home(),
+            None,
+            "a test was let at the owner's real Qoder home"
+        );
     }
 
-    /// Every reason there is no sign-in to hand over — no `HOME`, no sign-in directory, a sign-in that is
-    /// itself a link, one the machine's other accounts could read — closes the home, and closes it without
-    /// writing anything at the link's name.
+    /// Every reason there is no sign-in to hand over — no home to look in, no sign-in directory, a sign-in
+    /// that is itself a link, a file standing where the directory is, one the machine's other accounts could
+    /// read, a Qoder home they could write into or that is not a directory at all, a home given as a relative
+    /// path — closes the home, and closes it without writing anything at the link's name.
     #[test]
     fn a_sign_in_that_cannot_be_given_closes_the_home() {
         let data = tempfile::tempdir().unwrap();
         let said = SignInSaid::default();
-        let closed = |qoder: Option<&Path>| {
+        let closed = |qoder: Option<&Path>, reason: SignInReason| {
             assert_eq!(
                 picture_config_dir(data.path(), qoder, &said),
                 None,
@@ -5791,29 +5934,88 @@ mod sign_in_tests {
                 standing(&data.path().join(PICTURE_CONFIG_DIR)).is_none(),
                 "something was written at the sign-in name anyway"
             );
+            assert_eq!(
+                said.lines(reason),
+                1,
+                "the line for {} was never written",
+                reason.text()
+            );
         };
 
         // No HOME, so no Qoder home and no sign-in in it.
-        closed(None);
+        closed(None, SignInReason::NoHome);
 
         // A Qoder home of his with no sign-in directory: not signed in on this machine.
         let unsigned = qoder_home(&data.path().join("home-unsigned"), None);
-        closed(Some(&unsigned));
+        closed(Some(&unsigned), SignInReason::NoSignIn);
+
+        // A Qoder home that is not there at all.
+        closed(
+            Some(&data.path().join("no-such-home")),
+            SignInReason::NoSignIn,
+        );
 
         // A sign-in that is itself a link: whose credentials those are, this server cannot know.
         let borrowed = qoder_home(&data.path().join("home-borrowed"), None);
         let elsewhere = tempfile::tempdir().unwrap();
         let someone_else = qoder_home(&elsewhere.path().join("real"), Some(0o700));
         std::os::unix::fs::symlink(someone_else.join(SIGN_IN), borrowed.join(SIGN_IN)).unwrap();
-        closed(Some(&borrowed));
+        closed(Some(&borrowed), SignInReason::SignInNotTrusted);
+
+        // A plain file standing where the sign-in directory is, at a mode nobody but this uid could read:
+        // the bits alone would let it through, so it is the *not a directory* that refuses it.
+        let plain = data.path().join("home-plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(plain.join(SIGN_IN), b"not a directory").unwrap();
+        std::fs::set_permissions(plain.join(SIGN_IN), std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        closed(Some(&plain), SignInReason::SignInNotTrusted);
 
         // A sign-in with a bit for group, for others, or for both.
         for mode in [0o750, 0o705, 0o777] {
             let open = qoder_home(&data.path().join(format!("home-{mode:o}")), Some(mode));
-            closed(Some(&open));
+            closed(Some(&open), SignInReason::SignInNotTrusted);
         }
 
-        assert_eq!(said.lines(), 1, "six closed homes wrote six warning lines");
+        // A Qoder home another account could write into. The link holds a path the tool resolves again
+        // whenever it reads its sign-in, so whoever may write that name may swap the directory behind it.
+        let shared = qoder_home(&data.path().join("home-shared"), Some(0o700));
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o775)).unwrap();
+        closed(Some(&shared), SignInReason::SignInNotTrusted);
+
+        // A Qoder home that is itself a link, at a sign-in directory that would pass every leaf test.
+        let via_link = data.path().join("home-via-link");
+        std::fs::create_dir_all(&via_link).unwrap();
+        std::os::unix::fs::symlink(&someone_else, via_link.join(".qoder")).unwrap();
+        closed(
+            Some(&via_link.join(".qoder")),
+            SignInReason::SignInNotTrusted,
+        );
+
+        // A relative Qoder home: the link is made with this exact target, and a relative one points at
+        // nothing the tool could find from inside its own home.
+        closed(
+            Some(Path::new("tc-c059-relative-qoder-home")),
+            SignInReason::SignInNotTrusted,
+        );
+        assert!(
+            std::fs::symlink_metadata("tc-c059-relative-qoder-home").is_err(),
+            "a relative home was created in the working directory on the way to refusing it"
+        );
+
+        // Eleven closed homes, three reasons, one line each — and the two reasons these homes never met are
+        // still unsaid, so a later picture that meets them will get its line.
+        assert_eq!(
+            ALL_REASONS
+                .iter()
+                .filter(|reason| said.lines(**reason) == 1)
+                .count(),
+            3,
+            "eleven closed homes did not come down to one line for each of the three reasons"
+        );
+        assert_eq!(said.lines(SignInReason::ForeignName), 0);
+        assert_eq!(said.lines(SignInReason::LinkFailed), 0);
     }
 
     /// What may already stand at the link's name, and what becomes of it. The tool writes its own files
@@ -5843,7 +6045,7 @@ mod sign_in_tests {
             first.ino(),
             "the link his own call made was rewritten"
         );
-        assert_eq!(said.lines(), 0);
+        said_nothing(&said);
 
         // A link to somewhere else: replaced, and what it pointed at is left alone.
         let data = tempfile::tempdir().unwrap();
@@ -5903,7 +6105,11 @@ mod sign_in_tests {
             "the tool's own",
             "what stood in that directory was moved"
         );
-        assert_eq!(said.lines(), 1, "the closed home said nothing");
+        assert_eq!(
+            said.lines(SignInReason::ForeignName),
+            1,
+            "the closed home said nothing"
+        );
 
         // A plain file at the name: the same. It is not the server's to delete.
         let data = tempfile::tempdir().unwrap();
@@ -5925,23 +6131,59 @@ mod sign_in_tests {
             "not a sign-in",
             "the file was written through"
         );
-        assert_eq!(said.lines(), 1, "the closed home said nothing");
+        assert_eq!(
+            said.lines(SignInReason::ForeignName),
+            1,
+            "the closed home said nothing"
+        );
+
+        // A directory at the name that this process cannot list: not one to write through, and it is left
+        // standing because a call that cannot read a directory cannot be trusted to empty it either.
+        let data = tempfile::tempdir().unwrap();
+        let home = qoder(data.path());
+        let dir = private_home(data.path());
+        std::fs::create_dir(dir.join(SIGN_IN)).unwrap();
+        std::fs::set_permissions(dir.join(SIGN_IN), std::fs::Permissions::from_mode(0o300))
+            .unwrap();
+        let said = SignInSaid::default();
+        assert_eq!(
+            picture_config_dir(data.path(), Some(&home), &said),
+            None,
+            "a link name the call could not read was written through anyway"
+        );
+        assert!(
+            standing(&dir).is_some_and(|m| m.is_dir()),
+            "the unreadable directory was removed"
+        );
+        assert_eq!(
+            said.lines(SignInReason::ForeignName),
+            1,
+            "the unreadable name said nothing"
+        );
+        // Given back its read bit, so the temporary home can be taken away at all.
+        std::fs::set_permissions(dir.join(SIGN_IN), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
     }
 
-    /// The once-latch itself: twenty pictures that all meet the same missing sign-in are one line in the
-    /// log, not twenty, and the line is the same one the first picture wrote.
+    /// The latch, per reason: twenty pictures that all meet the same missing sign-in are one line in the
+    /// log, not twenty — and a *different* fact that turns up afterwards is still said, once, in its own
+    /// line. This is the whole of finding 3: one bit for every cause hid five of the six.
     #[test]
-    fn the_missing_sign_in_is_said_of_once() {
+    fn each_reason_is_said_of_once() {
         let data = tempfile::tempdir().unwrap();
         let unsigned = qoder_home(&data.path().join("qoder-home"), None);
         let said = SignInSaid::default();
-        assert_eq!(said.lines(), 0, "a fresh process has said nothing");
+        said_nothing(&said);
         assert_eq!(
             picture_config_dir(data.path(), Some(&unsigned), &said),
             None,
             "the first picture was not closed"
         );
-        assert_eq!(said.lines(), 1, "the first picture was never warned about");
+        assert_eq!(
+            said.lines(SignInReason::NoSignIn),
+            1,
+            "the first picture was never warned about"
+        );
         for _ in 1..20 {
             assert_eq!(
                 picture_config_dir(data.path(), Some(&unsigned), &said),
@@ -5949,9 +6191,83 @@ mod sign_in_tests {
             );
         }
         assert_eq!(
-            said.lines(),
+            said.lines(SignInReason::NoSignIn),
             1,
             "a share of twenty pictures said it twenty times"
         );
+        assert_eq!(
+            said.lines(SignInReason::ForeignName),
+            0,
+            "a reason nobody met has spent its line"
+        );
+
+        // The sign-in arrives, and then something is planted at the link's name: a new fact, and a line.
+        let signed_in = qoder_home(&data.path().join("qoder-home"), Some(0o700));
+        let dir = data.path().join(PICTURE_CONFIG_DIR);
+        assert_eq!(
+            picture_config_dir(data.path(), Some(&signed_in), &said).as_deref(),
+            Some(dir.as_path())
+        );
+        // The link the call made is taken away by hand and a plain file put in its place. Removing the link
+        // is the only way to do that without writing through it into his sign-in directory.
+        std::fs::remove_file(dir.join(SIGN_IN)).unwrap();
+        std::fs::write(dir.join(SIGN_IN), b"not a link").unwrap();
+        assert_eq!(
+            picture_config_dir(data.path(), Some(&signed_in), &said),
+            None,
+            "a file at the link's name left the home open"
+        );
+        assert_eq!(
+            said.lines(SignInReason::ForeignName),
+            1,
+            "the second fact was never spoken of"
+        );
+        assert_eq!(
+            said.lines(SignInReason::NoSignIn),
+            1,
+            "the first reason spent a second line"
+        );
+    }
+
+    /// The race finding 1 is about, and the reason behind a link that cannot be made at all. Two picture
+    /// calls used to reach this name at the same time; now the slot keeps them apart, and a name that was
+    /// taken in between is still read again rather than lost.
+    #[test]
+    fn a_name_taken_in_the_meantime_is_dealt_with_not_lost() {
+        let data = tempfile::tempdir().unwrap();
+        let home = qoder_home(&data.path().join("qoder-home"), Some(0o700));
+        let dir = private_home(data.path());
+        let at = dir.join(SIGN_IN);
+        let sign_in = home.join(SIGN_IN);
+
+        // The other call got there first with exactly this link: `EEXIST`, and both of them are right.
+        std::os::unix::fs::symlink(&sign_in, &at).unwrap();
+        make_the_link(&sign_in, &at).expect("a lost race closed the home");
+        // A link somebody else made to somewhere else is not this link, and the home is closed.
+        let other = qoder_home(&data.path().join("other-home"), Some(0o700));
+        std::fs::remove_file(&at).unwrap();
+        std::os::unix::fs::symlink(other.join(SIGN_IN), &at).unwrap();
+        assert_eq!(
+            make_the_link(&sign_in, &at).err(),
+            Some(SignInReason::ForeignName),
+            "a link at some other target was accepted as this one"
+        );
+        assert_eq!(
+            std::fs::read_link(at).unwrap(),
+            other.join(SIGN_IN),
+            "somebody else's link was torn down to make room"
+        );
+
+        // A name this process may not write into at all: the link cannot be made, which is its own reason —
+        // not "there is no sign-in", because there is one and it is trusted.
+        let read_only = data.path().join("read-only-home");
+        std::fs::create_dir(&read_only).unwrap();
+        std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert_eq!(
+            make_the_link(&sign_in, &read_only.join(SIGN_IN)).err(),
+            Some(SignInReason::LinkFailed),
+            "a link that could not be made was reported as some other fact"
+        );
+        std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 }
