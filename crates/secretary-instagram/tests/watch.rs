@@ -2590,8 +2590,9 @@ async fn an_outage_blames_nobody_and_is_nobody_s_backoff() {
 }
 
 /// A restart in the middle of the doubling: the count is kept with the account in `watch.json`, so the
-/// second process carries on from the fortieth minute rather than starting the five again
-/// (TC-C057, point 4).
+/// second process carries on from the fortieth minute rather than starting the five again (TC-C057,
+/// point 4). Since round 4 it keeps the *wait* too, and its second failure runs on the fresh health question
+/// rather than on the probe at the head of the pass (round 4, F2, F3).
 #[tokio::test]
 async fn a_restart_in_the_middle_of_the_doubling_keeps_the_count() {
     let o = backoff_opts();
@@ -2628,7 +2629,13 @@ async fn a_restart_in_the_middle_of_the_doubling_keeps_the_count() {
             "the wait before the restart"
         );
     }
-    assert_eq!(svc.watch.get("u9").unwrap().failed, 3);
+    let stored = svc.watch.get("u9").unwrap();
+    assert_eq!(stored.failed, 3);
+    assert!(
+        stored.next_due > chrono::Utc::now().timestamp(),
+        "the name is backed off into the future, which is what the restart is about to do to it"
+    );
+    let due_before = stored.next_due;
 
     // The restart: a service over the same watch file.
     let svc2 = std::sync::Arc::new(
@@ -2668,10 +2675,17 @@ async fn a_restart_in_the_middle_of_the_doubling_keeps_the_count() {
         "and so is what it reads as"
     );
     assert!(a.last_failure.is_some(), "and when it last failed");
+    assert_eq!(
+        a.next_due, due_before,
+        "and the wait it was given survives the boot: the window `reschedule_watched` keeps is measured \
+         from the last check that answered, and this is outside it"
+    );
 
-    // The new process has heard nothing: its mark is empty, and the count it read from the file is not
-    // evidence. Round 3 is what carries it — a pass whose mark cannot answer asks `GET /health` (F1), so
-    // the doubling goes on here with no healthy account read first to move the mark.
+    // The new process has heard nothing about the backend, so its first pass learns it from the health
+    // question at the head of the pass (TC-C052's `refresh_backend_if_unheard`, not TC-C057's): that answer
+    // is later than the stored failure, so the mark answers and the arm asks nothing (round 4, F3). What the
+    // arm cannot get from the head a second time is why the next failure is here.
+    let health_before = requests_to(&e, "/health").await.len();
     after_the_failure(&svc2, "u9").await;
     check_now(&svc2, "u9").await;
     assert_eq!(
@@ -2680,6 +2694,30 @@ async fn a_restart_in_the_middle_of_the_doubling_keeps_the_count() {
         "the doubling goes on from the stored count instead of starting again at five minutes"
     );
     assert_eq!(svc2.watch.get("u9").unwrap().failed, 4);
+    assert_eq!(
+        requests_to(&e, "/health").await.len() - health_before,
+        1,
+        "and the one question of that pass was the head's: the mark it stamped answered for the failure"
+    );
+
+    // The next failure, in the same process: the head's probe is spent for the life of it, and the mark
+    // stands at the second that probe was read — not later than the failure this pass stamps. Only the
+    // round-3 question can carry the doubling on, so this is the pass that needs it.
+    tokio::time::sleep(Duration::from_millis(240)).await;
+    let health_before = requests_to(&e, "/health").await.len();
+    after_the_failure(&svc2, "u9").await;
+    check_now(&svc2, "u9").await;
+    assert_eq!(
+        requests_to(&e, "/health").await.len(),
+        health_before + 1,
+        "the backend was asked again, and it was the failure that asked (round 3, F1)"
+    );
+    assert_eq!(
+        waited_after(&svc2, "u9"),
+        4_800,
+        "and the answer is what the doubled wait was measured from"
+    );
+    assert_eq!(svc2.watch.get("u9").unwrap().failed, 5);
 }
 
 /// Round 3, F1, at the shape the live incident had: two names on a list of ten that the backend refuses
@@ -2865,5 +2903,53 @@ async fn a_list_of_one_refused_name_is_read_ten_times_a_day_then_four() {
         day / *waits.last().unwrap(),
         4,
         "and four a day every day after it"
+    );
+}
+
+/// A backend that cannot be asked whether it is ready, because it has no `GET /health` that names a state:
+/// an older deployment, or a proxy with no such route. Round 3's question is then answered by nothing, and
+/// by decision an account is never blamed on a backend this service cannot read — so none of TC-C057 applies
+/// and the name keeps TC-C052's rule exactly: a flat `backend_retry`, `backend_unavailable`, and a count that
+/// never grows (round 4, F4 for the wiring, F5 for what it costs). The 288 reads a day this change was written
+/// against are what such a backend still costs, and the tests above are the ones that stop it being a lie.
+///
+/// Fake answers: `GET /api/v1/users/dead/bundle` → `500 {"detail":"boom"}`, and nothing mounted on
+/// `GET /health` at all — the harness's own 404, which names no state.
+#[tokio::test]
+async fn a_health_that_names_no_state_blames_nobody_and_doubles_nothing() {
+    let e = env_with(backoff_opts()).await;
+    mount_notify(&e).await;
+    mount_refused(&e, "dead").await;
+    let svc = &e.st.service;
+    watch(&e, "dead", json!({})).await;
+    let now = chrono::Utc::now().timestamp();
+    svc.watch.update("dead", |a| {
+        a.last_check = Some(now - 600);
+        a.next_due = now;
+    });
+
+    for round in 1..=4 {
+        after_the_failure(svc, "dead").await;
+        check_now(svc, "dead").await;
+        let a = svc.watch.get("dead").unwrap();
+        assert_eq!(
+            a.failed, 0,
+            "round {round}: an unreadable backend counts nothing"
+        );
+        assert_eq!(
+            a.status.as_deref(),
+            Some("backend_unavailable"),
+            "round {round}: and says so as the backend's, not the name's"
+        );
+        let waited = waited_after(svc, "dead");
+        assert!(
+            (300..=315).contains(&waited),
+            "round {round}: the flat backend_retry plus its jitter, never a step of the doubling: {waited}"
+        );
+    }
+    assert_eq!(
+        86_400 / 300,
+        288,
+        "which is the number the rule exists to avoid, and does not avoid here"
     );
 }
