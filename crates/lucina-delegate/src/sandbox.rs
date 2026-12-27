@@ -746,8 +746,8 @@ pub fn bwrap_args(workdir: &Path, writable: &Path, mounts: &Mounts) -> Vec<Strin
 /// mounts, `/sys`, `/run` and the rest of `/etc` are simply not present, so nothing of
 /// the owner's is readable inside it by construction. **What is disclosed:** bwrap creates the
 /// ancestor chain of a bind destination on the run's own root, empty and owned by nobody else, so
-/// the *path* of the job directory is visible inside it — a job under `/home/nez/scratch/…` shows
-/// the components `home`, `nez`, `scratch`, `lucina-delegate` and the job id, as empty directories
+/// the *path* of the job directory is visible inside it — a job under `/home/owner/scratch/…` shows
+/// the components `home`, `owner`, `scratch`, `lucina-delegate` and the job id, as empty directories
 /// containing nothing but the run's own. No host content comes with them, and the owner's name is
 /// already in the bound `/etc/passwd` (finding 1). The environment is cleared to a
 /// fixed minimal set (finding 11); the `mounts` — an API agent's own state — are **never**
@@ -3859,8 +3859,8 @@ mod tests {
             ("http://github.com/o/r", "https://"),
             ("git://github.com/o/r", "https://"),
             ("ssh://github.com/o/r", "https://"),
-            ("file:///home/nez/Projects/demo", "https://"),
-            ("/home/nez/Projects/demo", "https://"),
+            ("file:///home/owner/Projects/demo", "https://"),
+            ("/home/owner/Projects/demo", "https://"),
             ("https://evil.example/o/r", "not one of the public hosts"),
             (
                 "https://github.com.evil.example/o/r",
@@ -4321,8 +4321,9 @@ mod tests {
     }
 
     /// The live locked fence, run here rather than argued. From inside it: the host's home
-    /// directories, its other mounts and its system-information tree are absent, an owner secret
-    /// (by path name; never read) is unreadable, the network is only loopback, the injected
+    /// directories, its other mounts and its system-information tree are absent, the running user's own
+    /// home directory is not reachable (asked by path name from this process's environment, never read),
+    /// the network is only loopback, the injected
     /// variable is *unset* rather than present-and-empty, the run's own `report.md` is written in
     /// its job directory, and **the writable set is what the builder says it is** (findings 4, N1):
     /// a new name refused in each of `/`, `/etc`, `/usr` and `/dev` and by a traversal out of `$HOME`;
@@ -4332,7 +4333,7 @@ mod tests {
     /// is built **outside every home directory** so that the
     /// emptiness assertions are the true ones: bwrap creates the ancestors of a bind destination
     /// on the run's own root, so a home-rooted job directory necessarily shows the owner's user
-    /// name as a path component, and `/home/nez/scratch/lucina-delegate` would show the job ids
+    /// name as a path component, and `/home/owner/scratch/lucina-delegate` would show the job ids
     /// beside it (finding 1). Here the parent of the run's directory holds exactly the run's own
     /// component, and nothing else on the host is beside it. Skipped where the fence cannot run,
     /// and failed there when `LUCINA_REQUIRE_FENCE=1` is set (round 2's finding 2).
@@ -4376,7 +4377,12 @@ mod tests {
         // bound. `jobparent` is the one ancestor the fence *does* create, and it holds exactly one
         // entry: the run's own directory. Interfaces come from /proc/net/dev because /sys is gone;
         // the absent-variable probe `${VAR+set}` distinguishes unset (empty output) from
-        // set-but-empty (`set`).
+        // set-but-empty (`set`). `credential` asks about the *running user's own* home directory, taken
+        // from this process's environment and handed to the shell as an argument rather than written
+        // into the script: the question then means the same on every host, this file names no machine,
+        // and no value of `HOME` can be read as shell syntax. The fence binds nothing under `/home`, so
+        // the path is simply absent inside it.
+        let owner_home = std::env::var("HOME").unwrap_or_default();
         let script = "echo routes=$(awk 'NR>1' /proc/net/route | wc -l); \
                       echo nonlo=$(awk 'NR>2{print $1}' /proc/net/dev | grep -vc '^lo:'); \
                       echo secret_set=${SHOULD_BE_GONE+set}; echo home=$HOME; \
@@ -4384,7 +4390,7 @@ mod tests {
                       echo jobparent=$(ls -A /var/tmp 2>/dev/null | tr '\\n' ','); \
                       echo mnt=$(ls -A /mnt 2>/dev/null | tr '\\n' ','); \
                       echo sysnet=$(ls -A /sys/class/net 2>/dev/null | tr '\\n' ','); \
-                      echo credential=$(test -r /home/nez/.claude/.credentials.json && echo READABLE || echo GONE); \
+                      echo credential=$(test -r \"$1\" && echo READABLE || echo GONE); \
                       echo shadow=$(test -r /etc/shadow && echo READABLE || echo GONE); \
                       echo cg=$(cat /proc/self/cgroup); \
                       echo fsize=$(awk '/Max file size/{print $4}' /proc/self/limits); \
@@ -4433,8 +4439,15 @@ mod tests {
             None
         };
         // The arguments outlive the `join!` below as named values: a temporary in the call would be
-        // dropped while the run's future still holds a borrow of it.
-        let argv: Vec<String> = vec!["-c".into(), script.into()];
+        // dropped while the run's future still holds a borrow of it. The two names after the script are
+        // `/bin/sh`'s own `$0` and `$1`; `sh -c` takes them as arguments, so the home directory reaches
+        // the probe without ever being pasted into the script text.
+        let argv: Vec<String> = vec![
+            "-c".into(),
+            script.into(),
+            "lucina-fence-probe".into(),
+            owner_home.clone(),
+        ];
         let fence_mounts = Mounts::default();
         let leaked_env = [("SHOULD_BE_GONE".to_owned(), "leaked".to_owned())];
         let (res, during) = tokio::join!(
@@ -4501,12 +4514,24 @@ mod tests {
             o.contains(&format!("jobparent={own},\n")),
             "beside the run's own directory, the host is visible: {o}"
         );
-        // Nothing of the owner is readable: neither his agent credential nor the shadow
-        // file (which is in neither the allowlist nor readable).
+        // Nothing of the owner is reachable: neither his own home directory (asked from inside above,
+        // by the path this process carries) nor the shadow file (in neither the allowlist nor
+        // readable). A `HOME` this host has no such directory under would make the first claim a pass
+        // nobody earned, so it is a gap in the proof and is stated as one.
+        let owner_home_here = !owner_home.is_empty() && std::fs::metadata(&owner_home).is_ok();
         assert!(
-            !o.contains("credential=READABLE"),
-            "owner file readable: {o}"
+            owner_home_here || !fence_required(),
+            "LUCINA_REQUIRE_FENCE=1 but the home probe measures nothing here: {owner_home:?} is not a \
+             directory this process can reach"
         );
+        if owner_home_here {
+            assert!(
+                !o.contains("credential=READABLE"),
+                "the owner's home directory is readable inside the locked fence: {o}"
+            );
+        } else {
+            eprintln!("no home directory to probe from this environment: the claim is skipped");
+        }
         assert!(!o.contains("shadow=READABLE"), "{o}");
         // The run's own artifact is written and readable inside the job directory. Finding 5:
         // the token is `report-wrote`, so it cannot be read as the escape probe's success.

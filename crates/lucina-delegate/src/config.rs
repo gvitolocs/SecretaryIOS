@@ -42,7 +42,7 @@ pub enum Isolation {
     /// the server's environment (`--clearenv` plus a fixed minimal set). **What it does disclose:**
     /// bwrap creates the ancestor chain of a bind destination on the run's root as empty
     /// directories, so the *path* of the job directory is visible inside the fence — a job under
-    /// `/home/nez/scratch/…` shows the components `home`, `nez`, `scratch`, `lucina-delegate` and
+    /// `/home/owner/scratch/…` shows the components `home`, `owner`, `scratch`, `lucina-delegate` and
     /// the job id, holding nothing of the host (the owner's name is already in the bound
     /// `/etc/passwd`). Network is off entirely (`--unshare-net`), so nothing of the owner's is
     /// readable inside it by construction and none of his can reach the report the run
