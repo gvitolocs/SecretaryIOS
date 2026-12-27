@@ -4413,21 +4413,46 @@ mod tests {
                       echo found > report.md; test -f report.md && echo report-wrote";
         // Finding 1 (round 7), the outside half: the run holds its multiplexer open for a moment and
         // leaves a marker in its own job directory when it has it, so the **host's** `/dev/pts` can be
-        // counted while the run is alive. A slave allocated in the host's `devpts` instance is gone
-        // once the run's descriptor closes, so an after-the-fact count could not see it at all.
-        let host_ptys = || -> Vec<String> {
-            let mut v: Vec<String> = std::fs::read_dir("/dev/pts")
-                .map(|rd| {
-                    rd.filter_map(|e| e.ok())
-                        .map(|e| e.file_name().to_string_lossy().into_owned())
-                        .filter(|n| n.chars().all(|c| c.is_ascii_digit()))
-                        .collect()
+        // asked while the run is alive. A slave allocated in the host's `devpts` instance is gone once
+        // the run's descriptor closes, so an after-the-fact count could not see it at all.
+        //
+        // Two things this no longer does (review 6's finding 2). It never reads an empty set as a pass:
+        // a `/dev/pts` this process cannot open — no devpts mounted, or a mode that refuses the listing
+        // — is an error here, the same shape the rules beside it refuse rather than read nothing. And it
+        // asks about **ownership**, not about how many names the host happens to hold, because a name
+        // set compared as a count blames the argv for an SSH login, a tmux pane or another test in this
+        // binary that opens a terminal in the same two seconds. What is counted is the slave only this
+        // run can have made: one of **this process's uid**, absent before it, present while `pty.held`
+        // existed, and gone again once its descriptor closed. The claim itself stays the strict in-run
+        // count below, which no host activity can confuse.
+        use std::os::unix::fs::MetadataExt;
+        let host_ptys = || -> Vec<(String, u32)> {
+            let rd = std::fs::read_dir("/dev/pts").unwrap_or_else(|e| {
+                panic!(
+                    "the host's /dev/pts cannot be read here ({e}), so the outside half of the pty \
+                     claim would be an empty set read as a success: that is an error, not a pass"
+                )
+            });
+            let mut v: Vec<(String, u32)> = rd
+                .filter_map(|e| {
+                    let e = e.ok()?;
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    if !n.chars().all(|c| c.is_ascii_digit()) {
+                        return None;
+                    }
+                    Some((n, e.metadata().ok()?.uid()))
                 })
-                .unwrap_or_default();
+                .collect();
             v.sort();
             v
         };
         let before = host_ptys();
+        // This run's uid, from the directory it made for itself: the host's `devpts` gives a slave the
+        // uid of the process that opened the multiplexer, so this is the owner a leaked slave of *this*
+        // run would carry.
+        let ours = std::fs::metadata(t.path())
+            .expect("this test made its own job directory")
+            .uid();
         let held = t.path().join("pty.held");
         let watch = async {
             for _ in 0..200 {
@@ -4470,21 +4495,36 @@ mod tests {
         let during = during.expect(
             "the live run never reported an open /dev/ptmx, so its pty was never held for the count",
         );
-        assert_eq!(
-            during,
-            before,
-            "the locked run allocated a pty in the host's /dev/pts while it held its multiplexer \
-             open ({} → {} names): the node the argv handed it is the host's, not its own. A \
-             terminal opened on the host in the same instant shows here too; re-run to tell them \
-             apart.",
-            before.len(),
-            during.len()
+        let added: Vec<&(String, u32)> = during
+            .iter()
+            .filter(|(n, _)| !before.iter().any(|(b, _)| b == n))
+            .collect();
+        let the_run_alloced: Vec<&String> = added
+            .iter()
+            .filter(|(n, uid)| *uid == ours && !after.iter().any(|(a, _)| a == n))
+            .map(|(n, _)| n)
+            .collect();
+        assert!(
+            the_run_alloced.is_empty(),
+            "the locked run allocated {the_run_alloced:?} in the host's /dev/pts: the node the argv \
+             handed it is the host's, not its own. Each name above carries this process's uid \
+             ({ours}), appeared while the run held its multiplexer open and vanished when its \
+             descriptor closed, which is the life of a slave the run's own open made. A terminal of \
+             another uid, or one still held after the run, is not counted here.",
         );
-        assert_eq!(
-            after, before,
-            "the host's /dev/pts did not come back to its own set once the run ended: {before:?} → \
-             {after:?}"
-        );
+        // The names this run is *not* blamed for are said out loud rather than swallowed: a gate that
+        // passed on a busy host reads as one, in the run's own output.
+        let bystanders: Vec<&String> = added
+            .iter()
+            .map(|(n, _)| n)
+            .filter(|n| !the_run_alloced.contains(n))
+            .collect();
+        if !bystanders.is_empty() {
+            eprintln!(
+                "the host's /dev/pts held {bystanders:?} beside this run's own: not this uid's, or \
+                 still open after the run ended, so not the argv's doing"
+            );
+        }
         assert_eq!(out.status, Some(0), "{}", out.stderr);
         let o = &out.stdout;
         // Network off: no default route and only the loopback interface (finding 2).
