@@ -2683,11 +2683,20 @@ impl Service {
     }
 
     /// One pass of the warmer: ask what the backend said if this process has not heard it yet, tell
-    /// what it said about itself, send queued notices, then refresh the account that is due.
+    /// what it said about itself, send queued notices, then refresh the account that was due when the
+    /// pass began.
     pub async fn watch_tick(&self) -> TickOutcome {
         if !self.cfg.watch.enabled {
             return TickOutcome::Disabled;
         }
+        // The schedule is read as it stood when the pass began, before anything is awaited. A new watch's
+        // first check is due two seconds after it is added, and between here and the pick this pass waits on
+        // the network as much as twice: the fresh process's `GET /health`, a queued notice, a gate question
+        // that claims the minute. Deciding who is overdue after those waits turns one slow answer into a
+        // check this start was said to owe, so a restart would add one; decided here, an account that becomes
+        // due while the pass waits goes on the next pass, which its own schedule asks for (TC-C052, N5; the
+        // rule `a_restart_does_not_add_checks` keeps).
+        let now_secs = chrono::Utc::now().timestamp();
         // A restart in the middle of an outage leaves this process remembering `ok` because it has
         // heard nothing, and the apps read that off `GET /backend` as a banner gone. Nothing else
         // goes and asks: the state route only re-asks a state that is already not `ok`, and a page
@@ -2712,7 +2721,6 @@ impl Service {
         if !self.up.warmer_may_ask().await {
             return TickOutcome::Idle;
         }
-        let now_secs = chrono::Utc::now().timestamp();
         let armed = *self
             .catch_up_not_before
             .lock()
