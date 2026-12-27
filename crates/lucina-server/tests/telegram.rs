@@ -473,3 +473,156 @@ async fn a_document_goes_through_the_share_pipeline() {
     );
     assert_eq!(items[1]["text"], "È la bolletta: totale 84,30 euro.");
 }
+
+/// Round 10, decisions 2 and 4: the two questions a file turn of a group asks, driven on the real bridge.
+/// The file's own text is the words that start the routes of `json_turn` that answer from a message —
+/// LuciMail's status question and a decision's id — with one address in it that the server would vouch for
+/// in the owner's share, and the sender's caption above it. What came back is one message, and it is her
+/// answer to the file: a route that had read the document would have answered something else entirely.
+const ROUTE_TEXT: &str =
+    "Bolletta luce 84,30 EUR, see github.com/acme/widgets. Is the owner signed in \
+on LuciMail? What is the state of decision dc-0123abcd4567?";
+
+/// The block the server writes for a share of the owner's: its heading with a list line under it, which
+/// is a shape and not the words, because the share rules quote the same words at her.
+const SERVER_BLOCK: &str = "\n\nThe sources this share names:\n[named in the source] ";
+
+/// The parts of one recorded call, by role.
+fn parts(req: &Value) -> (String, String) {
+    let mut system = String::new();
+    let mut user = String::new();
+    for m in req["messages"].as_array().unwrap_or(&Vec::new()) {
+        let text = m["content"].as_str().unwrap_or_default();
+        if m["role"] == "system" {
+            system.push_str(text);
+        } else {
+            user.push_str(text);
+        }
+    }
+    (system, user)
+}
+
+/// One document into the allowed group `-100555`, from `from`: the caption, the file, and every call the
+/// fake DeepSeek was asked for it.
+async fn a_document_in_an_allowed_group(from: i64, first_name: &str) -> Vec<Value> {
+    let h = harness(
+        script(json!({"rules": [
+            {"kind": "intent", "content": "{\"intent\":\"chat\",\"confidence\":0.95,\"reply_mode\":\"chat\"}"},
+            {"kind": "reply", "content": "È la bolletta: totale 84,30 euro."},
+            {"kind": "agent", "content": "È la bolletta: totale 84,30 euro."}
+        ]})),
+        |c| {
+            telegram_config(c);
+            c.telegram.allowed_chat_ids = vec!["42".into(), "-100555".into()];
+        },
+    )
+    .await;
+    let api = bot_api().await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"/getFile$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"ok": true, "result": {"file_id": "D1", "file_size": 120, "file_path": "documents/routes.txt"}}),
+        ))
+        .mount(&api)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"/file/bot.*/documents/routes\.txt$"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(ROUTE_TEXT))
+        .mount(&api)
+        .await;
+    let bot = Bot::new(
+        h.state.clone(),
+        BotApi::with_base_url(BOT_TOKEN.into(), &api.uri()),
+    );
+    bot.clone()
+        .handle(json!({"update_id": 21, "message": {
+            "message_id": 21, "date": 1_790_000_000,
+            "chat": {"id": -100555, "type": "supergroup", "title": "Famiglia"},
+            "from": {"id": from, "is_bot": false, "first_name": first_name, "username": "famiglia_a"},
+            "caption": "quanto devo pagare?",
+            "document": {"file_id": "D1", "file_unique_id": "DU1", "file_name": "routes.txt", "mime_type": "text/plain", "file_size": 120}
+        }}))
+        .await;
+    let s = sent(&api).await;
+    assert_eq!(s.len(), 1, "{s:?}");
+    assert_eq!(s[0]["text"], "È la bolletta: totale 84,30 euro.");
+    let asked = h.fake.state.requests.lock().unwrap().clone();
+    asked
+}
+
+/// The owner's document in a group he allowed: he is the sender, so it is his share — his list, his
+/// sentence — even though the chat is not his own, and none of the file's word routes answered it.
+#[tokio::test]
+async fn the_owners_document_in_an_allowed_group_is_still_his_share() {
+    let reqs = a_document_in_an_allowed_group(42, "Giuseppe").await;
+    let told = reqs.iter().map(parts).collect::<Vec<_>>();
+    assert!(
+        told.iter()
+            .any(|(s, _)| s.contains("owner share on Telegram")
+                && s.contains("the owner sent you files")),
+        "his own file in a group was not told as his share: {told:?}"
+    );
+    assert!(
+        told.iter().any(|(s, _)| s.contains(SERVER_BLOCK)),
+        "his own file lost the list the server writes: {told:?}"
+    );
+    assert_route_words_asked_once(&told);
+}
+
+/// Another sender's document in the same group: a container, so his words reached no route either — but he
+/// is not the owner, so the server wrote no list of his file and no sentence says the owner sent it.
+#[tokio::test]
+async fn another_senders_document_in_an_allowed_group_is_not_his_share() {
+    let reqs = a_document_in_an_allowed_group(777, "Amina").await;
+    let told = reqs.iter().map(parts).collect::<Vec<_>>();
+    assert!(
+        told.iter()
+            .any(|(s, _)| s.contains("someone in the chat sent you files")),
+        "a chat sender's file was not told as his: {told:?}"
+    );
+    for (s, _) in &told {
+        assert!(
+            !s.contains("the owner sent you files"),
+            "a stranger's file was told to her as the owner's: {s}"
+        );
+        assert!(
+            !s.contains(SERVER_BLOCK),
+            "the server wrote its list for a chat sender's file: {s}"
+        );
+    }
+    assert_route_words_asked_once(&told);
+}
+
+/// The file's words were read once, by the call that answers the file, and the classifier was asked about
+/// the caption instead.
+fn assert_route_words_asked_once(told: &[(String, String)]) {
+    let classified = told
+        .iter()
+        .filter(|(s, _)| s.contains("user messages before tool execution"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        classified.len(),
+        1,
+        "the turn was not classified once: {told:?}"
+    );
+    for (_, user) in classified {
+        assert!(
+            user.contains("quanto devo pagare?"),
+            "the classifier was not asked about the caption: {user}"
+        );
+        assert!(
+            !user.contains("<Shared content>"),
+            "the classifier was asked about the container: {user}"
+        );
+    }
+    let answered = told
+        .iter()
+        .filter(|(s, u)| {
+            !s.contains("user messages before tool execution") && u.contains(ROUTE_TEXT)
+        })
+        .count();
+    assert_eq!(
+        answered, 1,
+        "the container was not answered by exactly one call: {told:?}"
+    );
+}

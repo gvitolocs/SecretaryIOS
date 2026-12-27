@@ -1034,7 +1034,11 @@ impl Bot {
         match read {
             Ok(section) => {
                 let message = crate::share::turn_message(&caption, &m.language, &section);
-                let (share, extra) = file_turn_share(self.surface(m).is_owner());
+                // Whose the file is is the person who sent it, not the chat it arrived in: his own
+                // document in a group she allows is still his share (round 10, finding 2). What the chat
+                // is stays `run_turn`'s own question, and it is what keeps her tools away from a turn
+                // that is not his.
+                let (share, extra) = file_turn_share(self.is_owner_update(m));
                 self.run_turn(m, message, Some(caption), vec![attachment], share, extra)
                     .await;
             }
