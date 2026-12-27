@@ -2134,25 +2134,18 @@ async fn json_turn(
     let st = t.st;
     let memory = prepared.memory_context.as_str();
 
-    // The owner's answer to a decision Lucina asked him about (crate::decide): his own turns only.
-    if !t.guarded && t.mcp.is_none() {
-        if let Some(f) = crate::decide::owner_answer(st, &t.message).await {
-            return Finish::reply(f.reply, "decision")
-                .with(f.action_result, Some(Meta::kind("decision")));
-        }
-    }
-    // A decision's status ("what's the state of dc-…?"), for anyone who asks: from the log, no routing.
-    if let Some(reply) = crate::decide::status_answer(st, &t.message) {
-        return Finish::reply(reply, "decision")
-            .with("[decision status]", Some(Meta::kind("decision")));
-    }
-
-    // A YouTube link and "transcribe / report / summarise" (crate::video): a background job.
-    if let Some(f) = youtube_turn::try_turn(t, cmid) {
-        return f;
-    }
-
-    if t.share.is_owner_share() {
+    // A container is the server's own wrapper around what was read out of a file, and the file's text is
+    // nobody's instruction — so a file turn is answered from here, before any route below that decides
+    // from the words of the message. Round 10, finding 1: the routes are guarded against the container
+    // because of what the turn *is* (`ShareKind::is_container`), not because of whose file it was, which
+    // is the other question the record answers and which only decides whether the server's list of named
+    // sources and the owner's sentence about it go with the turn. A stranger's bill that says "signed in",
+    // a decision id, a phone number or a room code used to be read as the owner asking about his mail, a
+    // decision, a caller or AU Find, because every one of those routes sits above the share block that
+    // used to be the only container gate. The two are the same block now: the owner's own turn in his own
+    // chat keeps the share pipeline, and a file turn of any sender in a chat that is not his own keeps the
+    // answer from the content alone.
+    if t.share.is_container() {
         if t.guarded {
             // Not the owner: no tools, an answer from the extracted content only.
             let reply = match st
@@ -2181,6 +2174,24 @@ async fn json_turn(
             return Finish::reply(reply, "reply");
         }
         return share_turn::run(t, memory).await;
+    }
+
+    // The owner's answer to a decision Lucina asked him about (crate::decide): his own turns only.
+    if !t.guarded && t.mcp.is_none() {
+        if let Some(f) = crate::decide::owner_answer(st, &t.message).await {
+            return Finish::reply(f.reply, "decision")
+                .with(f.action_result, Some(Meta::kind("decision")));
+        }
+    }
+    // A decision's status ("what's the state of dc-…?"), for anyone who asks: from the log, no routing.
+    if let Some(reply) = crate::decide::status_answer(st, &t.message) {
+        return Finish::reply(reply, "decision")
+            .with("[decision status]", Some(Meta::kind("decision")));
+    }
+
+    // A YouTube link and "transcribe / report / summarise" (crate::video): a background job.
+    if let Some(f) = youtube_turn::try_turn(t, cmid) {
+        return f;
     }
 
     // A letter written out in the message (from, to, subject, body) goes through LuciMail
@@ -4633,6 +4644,10 @@ mod tests {
     }
 
     /// The state of `a_file_turn_on_telegram`: a text model that records every call and answers none.
+    ///
+    /// Hermetic the way `tests/common` is: the sites a route of `json_turn` would read are pointed at a
+    /// refused port or off, so a drive reaches a route at most locally. The routes themselves stay on — a
+    /// drive that turned one off could not show a container leaking into it.
     fn a_state_that_records(
         dir: &std::path::Path,
     ) -> (crate::AppState, Arc<lucina_llm::ScriptedModel>) {
@@ -4642,6 +4657,10 @@ mod tests {
         for provider in [&mut cfg.deepseek, &mut cfg.mistral, &mut cfg.raffy] {
             provider.base_url = "http://127.0.0.1:1/v1".into();
         }
+        cfg.au_url = "http://127.0.0.1:1".into();
+        cfg.callers_public_url = None;
+        cfg.callers_it_url = None;
+        cfg.parcels.enabled = false;
         (
             crate::AppState::build(cfg, Some(model.clone())).unwrap(),
             model,
@@ -4847,7 +4866,7 @@ mod tests {
             "telegram_chat-8".into(),
             "telegram".into(),
             surface,
-            a_telegram_file_turn_origin(&st, true),
+            a_telegram_file_turn_origin(&st, true, true),
         )
         .await;
         assert_no_block_written(
@@ -4871,7 +4890,7 @@ mod tests {
                 "telegram",
                 None,
             ),
-            a_telegram_file_turn_origin(&st, true),
+            a_telegram_file_turn_origin(&st, true, true),
         )
         .await;
         let block = format!(
@@ -4903,8 +4922,16 @@ mod tests {
     /// The origin Telegram builds for a file turn: the record of whose share it is and the rules that go
     /// with it, both from `telegram::file_turn_share` on the sender, which is the pair `run_turn` writes
     /// into `ChannelOrigin` (`telegram/mod.rs`, round 9, finding 1). The block is keyed on the record.
-    fn a_telegram_file_turn_origin(st: &crate::AppState, owner: bool) -> ChannelOrigin {
-        let (share, extra_system) = crate::telegram::file_turn_share(owner);
+    ///
+    /// Round 10, finding 2: the bridge is asked two different questions here and they are not one answer.
+    /// `sender_is_owner` is whose the file is — the person who sent it; `thread_is_owner` is what the chat
+    /// is, which is all `ChannelOrigin::owner` ever said and what decides whether she may use her tools.
+    fn a_telegram_file_turn_origin(
+        st: &crate::AppState,
+        sender_is_owner: bool,
+        thread_is_owner: bool,
+    ) -> ChannelOrigin {
+        let (share, extra_system) = crate::telegram::file_turn_share(sender_is_owner);
         ChannelOrigin {
             planner_platform: "telegram",
             platform_label: "Telegram",
@@ -4920,7 +4947,7 @@ mod tests {
             reminder_chat_id: "chat-8".into(),
             reminder_source: "telegram",
             reminders_refused: None,
-            owner,
+            owner: thread_is_owner,
             share,
             on_job_done: None,
             channel_actions: None,
@@ -4948,7 +4975,7 @@ mod tests {
             format!("telegram_chat-{owner}"),
             "telegram".into(),
             surface,
-            a_telegram_file_turn_origin(&st, owner),
+            a_telegram_file_turn_origin(&st, owner, owner),
         )
         .await;
         every_system_text(&model)
@@ -4993,5 +5020,118 @@ mod tests {
             }),
             "the owner's own file turn no longer reads as his share: {his:?}"
         );
+    }
+
+    /// Round 10, finding 1: what a container holds is a stranger's text, and `json_turn` has routes that
+    /// answer from a message's words — some of them asking nothing else first. These are the words that
+    /// start the ones a shared bill or screenshot plausibly carries: LuciMail's status question, a
+    /// decision's id, a caller screen's number with its cue, AU Find's building and room.
+    const ROUTE_WORDS: &str = "Is the owner signed in on LuciMail? What is the state of decision \
+        dc-0123abcd4567? Who called from +4512345678, is it spam? And where is Aarhus University \
+        building 1532, stanza 316?";
+
+    /// A channel's file turn of that container, driven: the caption above, the words inside. The two
+    /// booleans are the two questions round 10 separated (finding 2) — whose the sender of the file is,
+    /// and what the chat is — which on Telegram are not the same answer.
+    async fn a_file_turn_of_route_words(
+        sender_is_owner: bool,
+        thread_is_owner: bool,
+    ) -> (Vec<lucina_llm::ChatRequest>, Value) {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, model) = a_state_that_records(dir.path());
+        let message = crate::share::turn_message(
+            "che ne pensi?",
+            "en",
+            &format!("Text from the file:\n{ROUTE_WORDS}"),
+        );
+        let surface = crate::surface::chat_surface(
+            &st.cfg,
+            Some(crate::surface::BearerVerified::checked()),
+            "telegram",
+            None,
+        );
+        let out = channel_turn(
+            st.clone(),
+            message,
+            "telegram_chat-8".into(),
+            "telegram".into(),
+            surface,
+            a_telegram_file_turn_origin(&st, sender_is_owner, thread_is_owner),
+        )
+        .await;
+        let calls = model.requests.lock().unwrap().clone();
+        (
+            calls,
+            out.unwrap_or_else(|e| json!({"error": e.code, "reply": e.message})),
+        )
+    }
+
+    /// The routes of `json_turn` that read a message's words, by the `action` each one answers with, and
+    /// what each of them says when it took the turn. Neither may come out of a file turn.
+    fn assert_no_word_route_answered(
+        calls: &[lucina_llm::ChatRequest],
+        reply: &Value,
+        where_: &str,
+    ) {
+        let action = reply["action"].as_str().unwrap_or_default();
+        for route in [
+            "decision",
+            "email.accounts",
+            "email.send",
+            "email.list",
+            "email.read",
+            "caller_screen",
+            "au_find",
+            "youtube_report",
+        ] {
+            assert_ne!(action, route, "{where_}: a file turn was answered by the route its container's words happen to be: {action}");
+        }
+        let said = reply["reply"].as_str().unwrap_or_default();
+        for words in [
+            "is signed in on LuciMail",
+            "I don't have a decision",
+            "Here's what Jev makes of",
+            "AU Find",
+        ] {
+            assert!(
+                !said.contains(words),
+                "{where_}: a word route answered the container: {said}"
+            );
+        }
+        // And it was answered, once, from the content: of the calls that may produce the reply there was
+        // one. (The intent call is the classifier's, before the turn is routed.)
+        let answered = calls
+            .iter()
+            .filter(|r| r.purpose == "reply" || r.purpose == "agent")
+            .count();
+        assert_eq!(
+            answered,
+            1,
+            "{where_}: the container was not answered by exactly one call: {:?}",
+            calls.iter().map(|r| r.purpose).collect::<Vec<_>>()
+        );
+    }
+
+    /// The owner's own file, in his own chat: his share, read by the share pipeline, and nothing else.
+    #[tokio::test]
+    async fn the_owners_file_turn_in_his_own_chat_reaches_no_word_route() {
+        let (calls, reply) = a_file_turn_of_route_words(true, true).await;
+        assert_no_word_route_answered(&calls, &reply, "the owner's file in his own chat");
+    }
+
+    /// The owner's file in a group he allowed: the sender is who he is, so it stays his share, and the
+    /// thread is not his own, so it is answered from the content with no tools (round 9, finding 2).
+    #[tokio::test]
+    async fn the_owners_file_turn_in_an_allowed_group_reaches_no_word_route() {
+        let (calls, reply) = a_file_turn_of_route_words(true, false).await;
+        assert_no_word_route_answered(&calls, &reply, "the owner's file in an allowed group");
+    }
+
+    /// A chat sender's file in an allowed group: not the owner's share, but a container all the same, and
+    /// the container is what keeps his words out of the routes.
+    #[tokio::test]
+    async fn a_chat_senders_file_turn_in_an_allowed_group_reaches_no_word_route() {
+        let (calls, reply) = a_file_turn_of_route_words(false, false).await;
+        assert_no_word_route_answered(&calls, &reply, "a chat sender's file in an allowed group");
     }
 }

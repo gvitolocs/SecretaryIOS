@@ -2295,7 +2295,7 @@ fn container_media_turn(turn: &mut MediaTurn, caption: &str, section: &str, owne
     turn.share = if owner {
         crate::chat::ShareKind::OwnerShare
     } else {
-        crate::chat::ShareKind::NotShare
+        crate::chat::ShareKind::SenderShare
     };
     if !owner {
         turn.share_note
@@ -5766,9 +5766,10 @@ mod tests {
 
         let mut sender = MediaTurn::default();
         container_media_turn(&mut sender, "che roba è?", named, false);
-        assert!(
-            sender.share == crate::chat::ShareKind::NotShare,
-            "a chat sender's file was recorded as the owner's"
+        assert_eq!(
+            sender.share,
+            crate::chat::ShareKind::SenderShare,
+            "a chat sender's file was not recorded as a container that is nobody's share of the owner's"
         );
         assert_eq!(
             sender.share_note.matches(shape.as_str()).count(),
