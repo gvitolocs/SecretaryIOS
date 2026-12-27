@@ -227,9 +227,21 @@ pub struct Ran {
 ///
 /// Bounded at its own call sites, not here: the plan this turn is asked with, through
 /// `asked_in_time(t.turn_left(), …)` in `chat::json_turn_planner` (`chat.rs`, the `plan_response` and
-/// `route_classified` calls). Not bounded anywhere on this branch: the intent classification that
-/// comes before them, whose model calls live in files this change may not touch (`planner.rs:614`,
-/// `:540`, `context.rs:188`, `jev_route.rs:153`).
+/// `route_classified` calls), and the three sub-turns that answer from their own files —
+/// `expansions_turn`, `ops_turn`, `au_turn` — whose dispatch `chat::json_turn` wraps the same way
+/// (review 5, finding 4). Those two files hold every model call the planner path makes after the
+/// turn's start, and every one of them is under the turn's clock.
+///
+/// What is asked before the plan has no bound of the turn's, and it is these five and nothing else,
+/// each with the number it does have (review 4, finding 3, closed as its list rather than a count):
+/// the intent classification (`chat.rs:1474`, `context.rs:188`), whose busy-wait is
+/// `busy_wait::bound_for` — half the turn's *deadline*, not what the turn has *left*; the memory read
+/// of the context, 12 s of its own (`context.rs:717`); Jev's route and its verdict, 2.5 s and 5 s
+/// (`jev_route.rs:153`, `jev_yesno.rs:58-59`); the secrets pre-check, which asks no model but waits on
+/// an approval for `guard_wait` seconds (`chat.rs:1443`, `secrets.rs:254`); and the replies inside the
+/// planner's own fallbacks, each under `generate_reply`'s client bound (`planner.rs:533`, `:595`,
+/// `:610`). A bound of the turn's for any of these needs the file it sits in, which this branch may
+/// not touch.
 pub async fn run(d: &Arc<Delegator>, req: Request, turn_left: Option<Duration>) -> Ran {
     let began = Instant::now();
     let lang = req

@@ -2410,18 +2410,33 @@ async fn json_turn(
     }
 
     // New CardTrader/Pokoin expansions ("are there new pokoin sets?"): factual answers from the
-    // local snapshot, the upstream-watch state and the ops record — never a live check.
-    if let Some(f) = expansions_turn::try_turn(t, memory, Utc::now()).await {
+    // local snapshot, the upstream-watch state and the ops record — never a live check. Its answers are
+    // `generate_reply` calls under no bound of their own, so the turn's clock bounds the dispatch:
+    // a skill that cannot answer before the turn is over falls through like any other "not mine"
+    // (review 5, finding 4).
+    if let Some(f) = asked_in_time(
+        t.turn_left(),
+        expansions_turn::try_turn(t, memory, Utc::now()),
+    )
+    .await
+    .flatten()
+    {
         return f;
     }
 
     // The ops record (crate::ops): "what happened with X" from the record; the owner's decisions recorded.
-    if let Some(f) = ops_turn::try_turn(t, memory, Utc::now()).await {
+    if let Some(f) = asked_in_time(t.turn_left(), ops_turn::try_turn(t, memory, Utc::now()))
+        .await
+        .flatten()
+    {
         return f;
     }
 
     // AU Find (Aarhus University people, buildings, campus maps): read-only, MCP turns included.
-    if let Some(f) = au_turn::try_turn(t, memory).await {
+    if let Some(f) = asked_in_time(t.turn_left(), au_turn::try_turn(t, memory))
+        .await
+        .flatten()
+    {
         return f;
     }
 
@@ -4913,6 +4928,20 @@ mod composer_clock_tests {
         src[at..at + end].to_owned()
     }
 
+    /// The text between two byte offsets, each one moved to the nearest character boundary: a needle's
+    /// index minus a window is not a boundary, and these files carry Danish and em-dashes.
+    fn window(s: &str, from: usize, to: usize) -> &str {
+        let mut at = from;
+        while !s.is_char_boundary(at) {
+            at += 1;
+        }
+        let mut end = to.min(s.len());
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        &s[at..end]
+    }
+
     #[test]
     fn the_turn_takes_one_instant_and_no_path_another() {
         // Review M2, and the lead's rule for it: a test must fail if a second origin is introduced.
@@ -5044,18 +5073,31 @@ mod composer_clock_tests {
             // loops are the turn's.
             ("share_turn", include_str!("chat/share_turn.rs"), 2),
         ] {
-            // The shape of one clock, not the spelling of one call (review 4, finding 3). Two rules,
-            // counted so a second loop cannot hide: every loop config of the site takes the
-            // remainder the turn handed it, and every loop is reported against the `budget` of that
-            // same call. The needles this replaces only checked that a name was typed, so writing
-            // `deadline: t.st.cfg.turn_deadline.max(REQUEST_DEADLINE)` back at `share_turn.rs:302`
-            // kept `t.loop_clock_at(` where it stood, matched nothing, and stayed green.
-            assert!(
-                body.contains("(budget, left) = ") && body.contains("t.loop_clock_at("),
-                "{site} takes both ends of its loop's clock from the turn"
+            // The shape of one clock, not the spelling of one call (review 4, finding 3), and counted
+            // by what a broken rule would look like (review 5, note 6): the destructure binds the pair
+            // once and nothing named `left` is bound by hand beside it, so no shadowing `let left = …`
+            // of the site's own can stand in for the turn's remainder, and the bound is written
+            // `deadline: left,` — the comma, so `deadline: left.max(REQUEST_DEADLINE)` at
+            // `share_turn.rs:302` fails the count instead of keeping it. The needles this replaces only
+            // checked that a name was typed, so writing `deadline: t.st.cfg.turn_deadline.max(…)` back
+            // there kept `t.loop_clock_at(` where it stood, matched nothing, and stayed green.
+            assert_eq!(
+                body.matches("let (budget, left)").count(),
+                1,
+                "{site} takes both ends of its loop's clock from the turn, once"
             );
             assert_eq!(
-                body.matches("deadline: left").count(),
+                body.matches("t.loop_clock_at(").count(),
+                loops,
+                "{site} asks the turn for one clock per loop it can start"
+            );
+            assert_eq!(
+                body.matches("left =").count() + body.matches("left=").count(),
+                0,
+                "{site} binds a `left` of its own, so the loop is bounded by something other than the turn"
+            );
+            assert_eq!(
+                body.matches("deadline: left,").count(),
                 loops,
                 "{site} bounds {loops} loop(s) with what the turn has left"
             );
@@ -5073,9 +5115,20 @@ mod composer_clock_tests {
         // Juno builds its config through a helper of its own, so its remainder goes in as the
         // argument; the one `deadline:` of that file is the helper's own parameter.
         let juno = include_str!("chat/juno_turn.rs");
-        assert!(
-            juno.contains("(budget, left) = ") && juno.contains("t.loop_clock_at("),
-            "juno takes both ends of its loop's clock from the turn"
+        assert_eq!(
+            juno.matches("let (budget, left)").count(),
+            1,
+            "juno takes both ends of its loop's clock from the turn, once"
+        );
+        assert_eq!(
+            juno.matches("t.loop_clock_at(").count(),
+            1,
+            "and asks the turn for the one clock of its one loop"
+        );
+        assert_eq!(
+            juno.matches("left =").count() + juno.matches("left=").count(),
+            0,
+            "with no `left` of its own to bound the loop instead of the turn's"
         );
         assert_eq!(
             juno.matches("loop_config(left)").count(),
@@ -5230,25 +5283,40 @@ mod composer_clock_tests {
     /// The wiring of the same finding: every answer and plan call the turn makes is asked *through*
     /// the turn's clock, and the bound it is asked under is the turn's own number — not a constant
     /// that would keep the spelling and drop the rule.
+    ///
+    /// Review 5, note 7, for the two holes in the first version of it: it walked a list of named
+    /// bodies, so a model call added anywhere else on the turn's path stayed green, and it counted the
+    /// wrappers as `wrapped >= 14`, which a file holding exactly 14 proved nothing about. The scan is
+    /// the whole of this file above its tests, and the count is an equality between the model calls
+    /// found and the wrappers found.
     #[test]
     fn the_turns_answer_and_plan_calls_ask_through_its_clock() {
         let src = include_str!("chat.rs");
+        // Only the code above the tests is scanned: what a test passes to the helper proves nothing
+        // about a turn.
+        let stop = src.find("#[cfg(test)]").expect("the first test module");
+        let head = &src[..stop];
+        let names = [
+            ".generate_reply(",
+            ".generate_skill_reply(",
+            ".plan_response(",
+            ".route_classified(",
+        ];
+        let mut calls = 0;
+        for name in names {
+            let mut from = 0;
+            while let Some(h) = head[from..].find(name) {
+                let at = from + h;
+                from = at + name.len();
+                calls += 1;
+                assert!(
+                    window(head, at.saturating_sub(400), at).contains("asked_in_time("),
+                    "the turn's {name}, at byte {at} of itself, is a model call outside the turn's clock"
+                );
+            }
+        }
+        // The two relays of a confirmed action, each in its sub-turn's file, where this scan is blind.
         for (site, body) in [
-            ("not_run", source_body(src, "async fn not_run(")),
-            ("json_turn", source_body(src, "async fn json_turn(")),
-            (
-                "json_turn_planner",
-                source_body(src, "async fn json_turn_planner("),
-            ),
-            ("replan", source_body(src, "async fn replan(")),
-            (
-                "delegated_finish",
-                source_body(src, "async fn delegated_finish("),
-            ),
-            // The tools path: its loop was put inside the turn's clock by review M4, and the calls
-            // after it are the turn's last words of its own (review 4, finding 2).
-            ("tools_turn", source_body(src, "async fn tools_turn(")),
-            // The two relays of a confirmed action, each in its sub-turn's file.
             (
                 "juno_turn::try_turn",
                 source_body(include_str!("chat/juno_turn.rs"), "async fn try_turn("),
@@ -5258,18 +5326,13 @@ mod composer_clock_tests {
                 source_body(include_str!("chat/meshy_turn.rs"), "async fn try_turn("),
             ),
         ] {
-            for name in [
-                ".generate_reply(",
-                ".generate_skill_reply(",
-                ".plan_response(",
-                ".route_classified(",
-            ] {
+            for name in names {
                 let mut from = 0;
                 while let Some(h) = body[from..].find(name) {
                     let at = from + h;
                     from = at + name.len();
                     assert!(
-                        body[at.saturating_sub(400)..at].contains("asked_in_time("),
+                        window(&body, at.saturating_sub(400), at).contains("asked_in_time("),
                         "{site}'s {name} is a turn model call outside the turn's clock"
                     );
                 }
@@ -5277,30 +5340,30 @@ mod composer_clock_tests {
         }
         // The bound each wrapper hands over is read from the turn: its own remainder, or the loop's
         // (`tools_turn` has no `Turn` before its loop, review M2). A literal here would bound the
-        // call with someone else's clock. Only the code above the tests is scanned: what a test
-        // passes to the helper proves nothing about a turn.
-        let head = src.find("async fn asked_in_time").expect("the helper");
-        let stop = src
-            .find("mod composer_clock_tests")
-            .expect("the clock tests");
-        let mut from = head;
+        // call with someone else's clock.
+        let helper = head.find("async fn asked_in_time").expect("the helper");
+        let mut from = helper;
         let mut wrapped = 0;
-        while let Some(h) = src[from..stop].find("asked_in_time(") {
+        while let Some(h) = head[from..].find("asked_in_time(") {
             let at = from + h;
             from = at + 1;
-            let arg = &src[at..stop.min(at + 90)];
+            let arg = window(head, at, at + 90);
             assert!(
                 arg.contains("t.turn_left()") || arg.contains("loop_budget(began, deadline)"),
                 "a turn model call bounded by something other than the turn's clock: {arg}"
             );
             wrapped += 1;
         }
-        // Not_run, replan, the guarded share, the two read-out replies, the plan and its classifier,
-        // the skill relay, the writer, the unavailable tool, the hand-over relay, the tools loop and
-        // its two fall-through answers.
-        assert!(
-            wrapped >= 14,
-            "the planner path's answer calls are the ones bounded here, and there are fewer: {wrapped}"
+        // One wrapper per model call of this file, plus the three of the sub-turn dispatches, which
+        // bound a whole `try_turn` of their own file rather than a call of this one: not_run, replan,
+        // the guarded share, the two read-out replies, the plan and its classifier, the skill relay,
+        // the writer, the unavailable tool, the hand-over relay, the tools loop and its two
+        // fall-through answers (`a_sub_turn_answer_is_asked_through_the_turns_clock` is the fourth).
+        assert_eq!(
+            wrapped,
+            calls + 3,
+            "{wrapped} wrappers for {calls} model calls of the turn: the planner path's answer calls \
+             are bounded one per call, and a call without its bound is what this equality catches"
         );
         // The two relays of a confirmed action are the same helper, and their only clock is the
         // turn's: they have no loop budget of their own to borrow.
@@ -5322,6 +5385,55 @@ mod composer_clock_tests {
             }
         }
         assert_eq!(relays, 2, "one relay of a confirmed action per file");
+    }
+
+    /// Review 5, finding 4, with the reviewer's input: "what's new on AU campus, and what happened
+    /// with the CardTrader sets?" reached `au_turn` and `expansions_turn`, whose replies are
+    /// `generate_reply` calls under no bound of their own, so the turn spent its whole clock there and
+    /// came back to find nothing left for its plan — a full-budget wait, then finding 1's sentence, with
+    /// the delegation and the composer cut behind it (`chat.rs:961-967` then logs "a loop starts with
+    /// nothing left of its budget"). Their files are outside what this branch may change, so the bound
+    /// goes on the dispatch, one line each, which bounds every call inside them at once. Their
+    /// `Option<Finish>` is what makes the cut the same "not mine" the skill already falls through on.
+    #[test]
+    fn a_sub_turn_answer_is_asked_through_the_turns_clock() {
+        let src = include_str!("chat.rs");
+        let json_turn = source_body(src, "async fn json_turn(");
+        for (site, body) in [
+            (
+                "expansions_turn",
+                source_body(
+                    include_str!("chat/expansions_turn.rs"),
+                    "async fn try_turn(",
+                ),
+            ),
+            (
+                "ops_turn",
+                source_body(include_str!("chat/ops_turn.rs"), "async fn try_turn("),
+            ),
+            (
+                "au_turn",
+                source_body(include_str!("chat/au_turn.rs"), "async fn try_turn("),
+            ),
+        ] {
+            let at = json_turn
+                .find(&format!("{site}::try_turn("))
+                .unwrap_or_else(|| panic!("{site} is dispatched by json_turn, at one line"));
+            let before = &json_turn[at.saturating_sub(120)..at];
+            assert!(
+                before.contains("asked_in_time(") && before.contains("t.turn_left(),"),
+                "{site} is awaited outside the turn's clock: {before}"
+            );
+            let after = &json_turn[at..json_turn.len().min(at + 200)];
+            assert!(
+                after.contains(".flatten()"),
+                "{site} cut by the turn must fall through as its own \"not mine\" does: {after}"
+            );
+            assert!(
+                body.contains("-> Option<Finish>"),
+                "{site} no longer answers with the shape its dispatch falls through: {body}"
+            );
+        }
     }
 
     /// A state on a temp dir, and a turn built the way `run_turn_scoped` builds one: enough for the
