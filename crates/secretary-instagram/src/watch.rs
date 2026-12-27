@@ -233,7 +233,8 @@ pub fn apply_observation(acc: &mut Account, obs: &Observation, now: i64) -> Vec<
 /// a random `offset` in `-jitter..=jitter`. A `next_due` inside `last_check + interval ± jitter` is
 /// kept; one outside it (an older schedule, or a changed setting) becomes
 /// `last_check + interval + offset`, so a restart or a deploy never adds a check. Kept as well:
-/// an account never checked, and a `rate_limited` one pushed past the window's start by a 429.
+/// an account never checked, a `rate_limited` one pushed past the window's start by a 429, and a
+/// backoff of the account's own that has not come due yet (TC-C057, round 4, F2).
 pub fn rescheduled_due(acc: &Account, interval: i64, jitter: i64, offset: i64) -> i64 {
     let Some(last) = acc.last_check else {
         return acc.next_due;
@@ -243,6 +244,21 @@ pub fn rescheduled_due(acc: &Account, interval: i64, jitter: i64, offset: i64) -
         return acc.next_due;
     }
     if acc.status.as_deref() == Some("rate_limited") && acc.next_due > start {
+        return acc.next_due;
+    }
+    // A ladder the warmer wrote is a schedule the file already owes. The window above is measured from the
+    // last check that *answered*, so a name that has been failing for a day sits outside it however its
+    // waits were chosen — and `last_check + interval` is then *earlier* than the stored wait, often in the
+    // past: a restart would read a name the schedule said was hours away, which is the one thing this
+    // function exists to prevent. Kept while the count stands, the moment it was counted from is stored, and
+    // the wait is one this rule could have written: no longer than [`BACKOFF_MAX_SECS`] from its own failure,
+    // and not already due. A changed interval re-plans everything else and not this — shortening it does not
+    // make a dead name worth reading sooner, and its count comes down again the first time it answers.
+    let pending_backoff = acc.failed > 0
+        && acc.last_failure.is_some_and(|f| {
+            acc.next_due > f && acc.next_due.saturating_sub(f) <= BACKOFF_MAX_SECS
+        });
+    if pending_backoff {
         return acc.next_due;
     }
     last + interval + offset.clamp(-jitter, jitter)
@@ -937,6 +953,59 @@ mod tests {
         // One due before the window is moved like any other.
         a.next_due = t + 30 * 60;
         assert_eq!(rescheduled_due(&a, DAY, J, 0), t + DAY);
+    }
+
+    /// The reviewer's own sequence, at the shipped settings (round 4, F2): a name that last answered on day 1
+    /// at noon, has climbed to the six-hour ceiling, and sits due at 15:00 on day 3. The process restarts at
+    /// 10:00 that day. The window is day 2 between 11:30 and 12:30, so 15:00 is outside it, and the re-plan
+    /// this function used to do puts the next read at noon on day 2 — in the past. Nothing may read that
+    /// name before 15:00.
+    #[test]
+    fn a_backoff_that_has_not_come_due_survives_the_restart_and_the_interval() {
+        let noon = 1_700_000_000;
+        let failed_at = noon + 45 * H; // day 3, 09:00
+        let due = failed_at + BACKOFF_MAX_SECS; // day 3, 15:00: the ceiling exactly, its own boundary
+        let mut a = checked(noon, due);
+        a.failed = 9;
+        a.last_failure = Some(failed_at);
+        a.status = Some("error".into());
+        assert_eq!(
+            rescheduled_due(&a, DAY, J, J),
+            due,
+            "the restart keeps the wait and spends no offset on it"
+        );
+        // A changed interval is the same call with another `interval`, and keeps it too — both the shortening
+        // that used to pull the read forward and the lengthening that left it where it was.
+        for interval in [4 * H, 6 * H, DAY, 2 * DAY] {
+            assert_eq!(
+                rescheduled_due(&a, interval, J, 0),
+                due,
+                "interval {interval}"
+            );
+        }
+        // A ladder still on its first step survives the same way: it is the pending wait that decides, not
+        // its length.
+        let mut early = a.clone();
+        early.failed = 1;
+        early.next_due = failed_at + RETRY;
+        assert_eq!(rescheduled_due(&early, DAY, J, 0), early.next_due);
+
+        // The mirror, every one of them re-planned exactly as TC-C052 wrote: no count, no moment to measure
+        // the wait from, a wait longer than the ceiling this rule could never have written, and a due that
+        // has passed so the name is overdue rather than backed off.
+        let replan = noon + DAY;
+        let mut plain = a.clone();
+        plain.failed = 0;
+        assert_eq!(rescheduled_due(&plain, DAY, J, 0), replan);
+        let mut unplaced = a.clone();
+        unplaced.last_failure = None;
+        assert_eq!(rescheduled_due(&unplaced, DAY, J, 0), replan);
+        let mut beyond = a.clone();
+        beyond.next_due = failed_at + BACKOFF_MAX_SECS + 1;
+        assert_eq!(rescheduled_due(&beyond, DAY, J, 0), replan);
+        let mut elapsed = a.clone();
+        elapsed.next_due = failed_at;
+        assert_eq!(rescheduled_due(&elapsed, DAY, J, 0), replan);
     }
 
     // ---- catching overdue accounts up after the backend comes back (TC-C052, fix 5) --------------
