@@ -638,6 +638,9 @@ pub const NO_MCP_TOOLS: &[&str] = &[
     "telegram",
     // Root commands (owner approval): never for a guarded MCP caller.
     "root_exec",
+    // Reads a shared name or cut-off link against the public source hosts: the
+    // owner's own turns only (TC-C041), so never for an MCP caller.
+    "resolve_source",
     // The owner's house facts sheet (`OWNER_ONLY_TOOLS`).
     "house_facts",
 ];

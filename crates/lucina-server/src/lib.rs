@@ -635,6 +635,13 @@ impl AppState {
                 }))
                 .expect("web_extract registers");
         }
+        if cfg.tools.allows("resolve_source") {
+            registry
+                .register(Arc::new(
+                    lucina_tools::tools::sources::ResolveSourceTool::default(),
+                ))
+                .expect("resolve_source registers");
+        }
         // The house facts sheet (§3-e): machines, runtimes, gateways, GPU budget,
         // boundaries — read-only, and the owner's own house (F6: `NO_MCP_TOOLS`).
         // The file is host config the owner writes himself, and the installer seeds
@@ -1154,6 +1161,32 @@ mod tests {
                 "{name} leaks into owner_relay_mcp_registry"
             );
         }
+
+        // TC-C041: `resolve_source` is guarded differently, on purpose, and this is the
+        // assert that fails if either half of the decision moves. It is out of
+        // `mcp_registry`, the surface a foreign MCP caller reaches. It is *in*
+        // `trusted_mcp_registry` and `owner_relay_mcp_registry`: those two are Lucina's
+        // own processes, and the tool's value is a link resolving to a licence fact for
+        // the pieces that run there. `NO_MCP_TOOLS` (`lucina-tools/src/lib.rs`) is the
+        // list, and the line above `mcp_registry` in `AppState::build` is the only place
+        // it is applied — so a change to `OWNER_ONLY_TOOLS` cannot quietly widen the
+        // guarded surface, and a change to this registration cannot quietly narrow it.
+        assert!(
+            st.registry.get("resolve_source").is_some(),
+            "resolve_source is an owner tool"
+        );
+        assert!(
+            st.mcp_registry.get("resolve_source").is_none(),
+            "resolve_source leaks into mcp_registry"
+        );
+        assert!(
+            st.trusted_mcp_registry.get("resolve_source").is_some(),
+            "resolve_source is held by trusted_mcp_registry on purpose"
+        );
+        assert!(
+            st.owner_relay_mcp_registry.get("resolve_source").is_some(),
+            "resolve_source is held by owner_relay_mcp_registry on purpose"
+        );
     }
 
     /// Without a live bridge the tools are not registered at all, owner registry included.
