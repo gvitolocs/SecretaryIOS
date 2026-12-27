@@ -635,6 +635,9 @@ pub const NO_MCP_TOOLS: &[&str] = &[
     "telegram",
     // Root commands (owner approval): never for a guarded MCP caller.
     "root_exec",
+    // Reads a shared name or cut-off link against the public source hosts: the
+    // owner's own turns only (TC-C041), so never for an MCP caller.
+    "resolve_source",
 ];
 
 /// Which tools are enabled.
@@ -805,10 +808,10 @@ mod tests {
             .unwrap_err()
             .contains("no money movement"));
         let all = Registry::builtin(&ToolSelection::All);
-        assert_eq!(all.names().len(), 44);
-        assert_eq!(all.without(OWNER_ONLY_TOOLS).names().len(), 27);
+        assert_eq!(all.names().len(), 45);
+        assert_eq!(all.without(OWNER_ONLY_TOOLS).names().len(), 28);
         let mcp = all.without(NO_MCP_TOOLS);
-        assert_eq!(mcp.names().len(), 21);
+        assert_eq!(mcp.names().len(), 22);
         for n in tools::reach::REACH_TOOLS {
             assert!(
                 OWNER_ONLY_TOOLS.contains(n) && NO_MCP_TOOLS.contains(n),
