@@ -2947,7 +2947,11 @@ mod tests {
         let caption = "c".repeat(20_000);
         let file = dir.path().join("report.txt");
         // Under the part's own cap of 12 000, so nothing but the room the caption left can cut it.
-        std::fs::write(&file, format!("{}\nEND OF THE DOCUMENT", "d".repeat(11_500))).unwrap();
+        std::fs::write(
+            &file,
+            format!("{}\nEND OF THE DOCUMENT", "d".repeat(11_500)),
+        )
+        .unwrap();
         let (section, _) =
             read_local_file(&st, dir.path(), &file, "report.txt", "text/plain", &caption).await;
         assert!(
