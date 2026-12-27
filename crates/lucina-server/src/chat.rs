@@ -5536,6 +5536,9 @@ mod composer_clock_tests {
     /// dropped the whole `try_turn` before any of it ran, cancelling the very answer the arm exists for)
     /// is what lets them reach the owner; the reply calls that *do* need a model carry their own bound
     /// now, so bounding them no longer bounds the arm.
+    ///
+    /// Review 7, finding 3: the structural half is read against each arm's `try_turn` body rather than
+    /// against the file, and the driven test below runs an arm to the limit.
     #[tokio::test]
     async fn a_model_free_sub_turn_answer_survives_the_turn_running_out() {
         // (1) A bounded call with nothing left is the miss — the arm's "not answered by the model".
@@ -5552,47 +5555,119 @@ mod composer_clock_tests {
             "the miss is what routes to the arm's fixed line"
         );
 
-        // (2) expansions: the fact is given before the model call that would only phrase it.
-        let exp = include_str!("chat/expansions_turn.rs");
-        let exp_fact = exp
-            .find("No CardTrader expansion check has run yet")
-            .expect("the model-free no-snapshot answer");
-        let exp_bound = exp
-            .find("asked_in_time(")
-            .expect("expansions bounds its reply call inside the arm (not on the dispatch)");
-        assert!(
-            exp_fact < exp_bound,
-            "the model-free expansions answer is not ahead of the arm's bound"
+        // (2) Each arm returns its model-free answer from inside its own `try_turn`: ahead of the first
+        // call the arm bounds, handed back, and with no look at the clock on the way (review 7, finding
+        // 3 — the file's byte order is not the rule, so these are read against the arm's body).
+        model_free_answer_is_returned_before_the_bound(
+            include_str!("chat/expansions_turn.rs"),
+            "expansions",
+            "No CardTrader expansion check has run yet",
+        );
+        model_free_answer_is_returned_before_the_bound(
+            include_str!("chat/ops_turn.rs"),
+            "ops",
+            "I have nothing in my record about",
         );
 
-        // ops: "nothing in my record yet" is answered with no model, ahead of the bounded record answer.
-        let ops = include_str!("chat/ops_turn.rs");
-        let ops_empty = ops
-            .find("I have nothing in my record about")
-            .expect("the model-free empty-record answer");
-        let ops_bound = ops
-            .find("asked_in_time(")
-            .expect("ops bounds its reply calls inside the arm");
-        assert!(
-            ops_empty < ops_bound,
-            "the model-free ops record answer is not ahead of the arm's bound"
-        );
-
-        // au: the numbered "several matches" list and the "AU Find is down" line are model-free (given by
-        // render_people), and the reply/extraction models that decorate them are bounded inside the arm.
+        // au: several matches are answered by `render_people`'s numbered list, with no model asked at
+        // all, and the arm takes that branch before it reaches the reply model that only phrases it.
         let au = include_str!("chat/au_turn.rs");
+        let body = source_body(au, "async fn try_turn(");
+        let ambiguous = body
+            .find("r.status == Status::Ambiguous")
+            .expect("au no longer answers several-matches without a model, inside try_turn");
         assert!(
-            au.contains("asked_in_time("),
-            "au's model calls are not bounded inside the arm (so the arm was bounded instead)"
+            window(&body, ambiguous, ambiguous + 90).contains("fallback"),
+            "au's several-matches branch does not take the model-free line: {}",
+            window(&body, ambiguous, ambiguous + 220)
+        );
+        let phrased = body
+            .find("write_reply(")
+            .expect("au's try_turn no longer asks a reply model");
+        assert!(
+            ambiguous < phrased,
+            "au reaches its reply model before it can take the model-free list"
+        );
+        let wr = source_body(au, "async fn write_reply(");
+        let bound = wr.find("asked_in_time(").expect(
+            "au's reply model is not bounded where it is asked, so the arm is bounded again",
         );
         assert!(
-            au.contains("Status::Ambiguous => {")
-                || au.contains("if r.status == Status::Ambiguous"),
-            "au no longer answers several-matches without a model"
+            window(&wr, bound, bound + 60).contains("t.turn_left()"),
+            "au's reply call is bounded by something other than the turn's clock: {}",
+            window(&wr, bound, bound + 120)
         );
         assert!(
-            au.contains("Status::Unavailable => w.down"),
-            "au no longer has a deterministic AU-Find-is-down line"
+            window(&wr, bound, wr.len()).contains("_ => fallback"),
+            "au's bounded reply does not hand the miss back to the model-free line it was given"
+        );
+        // The AU-Find-is-down line is deterministic where it lives: the renderer, not behind a model.
+        let render = source_body(au, "fn render_people(");
+        assert!(
+            render.contains("Status::Unavailable => w.down"),
+            "au's AU-Find-is-down answer is no longer a model-free line of the renderer"
+        );
+    }
+
+    /// An arm's answer that needs no model, read where it is given: built and handed back inside
+    /// `try_turn`, before the first call the arm bounds with the turn's clock, with no clock check on
+    /// the way to it. Whole-file needles cannot say this — a comment satisfies them, and they held while
+    /// the answer sat behind a `return None` on the turn's time (review 7, finding 3).
+    fn model_free_answer_is_returned_before_the_bound(src: &str, site: &str, answer: &str) {
+        let body = source_body(src, "async fn try_turn(");
+        let at = body.find(answer).unwrap_or_else(|| {
+            panic!("{site}: {answer:?} is not inside try_turn, so it is not the arm's own answer")
+        });
+        let bound = body.find("asked_in_time(").unwrap_or_else(|| {
+            panic!("{site}: try_turn bounds no model call of its own, so the bound sits on its dispatch")
+        });
+        assert!(
+            at < bound,
+            "{site}: its model-free answer sits after the arm's first bounded call, so a turn out of \
+             time never reaches it"
+        );
+        assert!(
+            window(&body, at, at + 400).contains("return Some("),
+            "{site}: the model-free answer is built but never handed back"
+        );
+        assert!(
+            !window(&body, 0, at).contains("turn_left()"),
+            "{site}: a clock check stands between the arm's start and its model-free answer, which is \
+             what made it unreachable late in a turn"
+        );
+    }
+
+    /// Review 7, finding 3, driven: the half no needle could see. A turn whose clock is spent still gets
+    /// the arm's model-free answer — the arm runs, and nothing is asked of a model, which is what the
+    /// dispatch-level `asked_in_time` around `try_turn` used to cancel. This executes the arm.
+    #[tokio::test]
+    async fn an_arm_that_needs_no_model_answers_a_turn_that_has_no_time_left() {
+        let m = Arc::<NoCall>::default();
+        let (st, _d) = cut_state(m.clone());
+        let mut t = turn_saying(&st, "any new pokoin expansions?");
+        t.began = t
+            .began
+            .checked_sub(Duration::from_secs(600))
+            .expect("a turn start six minutes back");
+        assert_eq!(
+            t.turn_left(),
+            Duration::ZERO,
+            "this turn is not at the limit its arm is tested at"
+        );
+        let f = expansions_turn::try_turn(&t, "", chrono::Utc::now())
+            .await
+            .expect("the arm falls through instead of answering what it can say without a model");
+        assert_eq!(
+            m.asked.load(Ordering::SeqCst),
+            0,
+            "an answer the arm can give with no model asked for one anyway"
+        );
+        assert!(!f.reply.trim().is_empty(), "the arm answered with nothing");
+        assert_eq!(f.action, expansions_turn::ACTION);
+        assert!(
+            !f.reply.contains(plan_ran_out_text()),
+            "the turn's ran-out line stands over an answer the arm had: {:?}",
+            f.reply
         );
     }
 
@@ -5682,13 +5757,17 @@ mod composer_clock_tests {
     }
 
     /// A model that neither answers nor calls anything: the loop ends with no records, so the arm's
-    /// fall-through is the honest one (the mirror of every cut below).
+    /// fall-through is the honest one (the mirror of every cut below). It counts its rounds, so a test
+    /// can say an answer cost no model call at all.
     #[derive(Default)]
-    struct NoCall;
+    struct NoCall {
+        asked: AtomicUsize,
+    }
 
     #[async_trait::async_trait]
     impl ChatModel for NoCall {
         async fn complete(&self, _: ChatRequest) -> Result<ChatResponse, LlmError> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
             Ok(answer(""))
         }
     }
@@ -6000,7 +6079,8 @@ mod composer_clock_tests {
         Mock::given(method("PUT"))
             .and(path("/v1/instagram/watch/nordiskdesign"))
             .respond_with(
-                ResponseTemplate::new(500).set_body_json(json!({"error": {"message": "plugin is down"}})),
+                ResponseTemplate::new(500)
+                    .set_body_json(json!({"error": {"message": "plugin is down"}})),
             )
             .mount(&server)
             .await;
