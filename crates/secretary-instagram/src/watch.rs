@@ -359,9 +359,12 @@ pub fn account_backoff(failed: u32, backend_retry: i64, interval: i64) -> i64 {
 /// and the wait is that count's doubling (point 2). One check that answers ends the run
 /// ([`apply_observation`]).
 ///
-/// Both sides live on whole UTC seconds, the only clock either is stamped with, and a well-signal in the
-/// same second as the account's last failure counts as after it: a backend that answered some request in
-/// that second was not one that could not answer. `now` is the moment of this check.
+/// Both sides live on whole UTC seconds, the only clock either is stamped with, and that resolution is
+/// what the rule turns on: a well-signal in the *same second* as the account's last failure is inside it,
+/// not since it, and only a strictly later one says the backend was answering after the failure. So the
+/// comparison is `>`, and a failure the backend excuses only in the next second costs one more flat retry
+/// before the doubling goes on — one second of doubt is never settled by blaming the account.
+/// `now` is the moment of this check.
 pub fn note_failed_check(
     acc: &mut Account,
     well_at: Option<i64>,
@@ -370,7 +373,8 @@ pub fn note_failed_check(
     interval: i64,
 ) -> Fault {
     let about_account = match (well_at, acc.last_failure) {
-        (Some(w), Some(f)) => w >= f,
+        // A mark from the failure's own second was reached inside it, which says nothing either way.
+        (Some(w), Some(f)) => w > f,
         // Never failed before, so everything up to this check is "since": and the backend has said well.
         (Some(_), None) => true,
         // A process that has never been told the backend is well cannot blame an account for it.
@@ -1478,11 +1482,22 @@ mod tests {
             Fault::Account(2 * RETRY)
         );
         assert_eq!(a.failed, 2);
-        // A well-signal in the very second of the last failure is a well-signal: the backend answered
-        // something then, which is not a backend that cannot answer.
+        // The boundary, both ways. A well-signal in the *same second* as the last failure is inside it,
+        // not since it: this failure is still the backend's, and one that is not about the account
+        // writes nothing about it — the count stands where it was.
+        assert_eq!(a.last_failure, Some(1_400));
         assert_eq!(
             note_failed_check(&mut a, Some(1_400), 1_400, RETRY, DAY),
-            Fault::Account(4 * RETRY)
+            Fault::Backend,
+            "the backend said well at the failure's own second, which is not *since* it"
+        );
+        assert_eq!(a.failed, 2);
+        assert_eq!(a.status.as_deref(), Some("backend_unavailable"));
+        // One second later it has: and the doubling goes on from the count it kept, not from the start.
+        assert_eq!(
+            note_failed_check(&mut a, Some(1_401), 1_401, RETRY, DAY),
+            Fault::Account(4 * RETRY),
+            "the third failure of the run, doubled twice from the retry it started on"
         );
         assert_eq!(a.failed, 3);
     }
@@ -1521,11 +1536,14 @@ mod tests {
         // the account's own first failure is the one it is blamed for, and that failure's wait is the
         // short retry — so no schedule moves a whole interval anywhere in the outage (point 3).
         let mut a = Account::new("x", 0);
+        // Blamed because there is no earlier failure to compare the mark with, not because it came after.
         assert_eq!(
             note_failed_check(&mut a, Some(1_000), 1_000, RETRY, DAY),
             Fault::Account(RETRY),
             "the last thing heard was that it is well"
         );
+        // The same mark a second later excuses nothing: it is not *since* the failure at 1_000, and
+        // this is where the count stops growing for good.
         for t in [2_000, 3_000, 5_000, 9_000] {
             assert_eq!(
                 note_failed_check(&mut a, Some(1_000), t, RETRY, DAY),
@@ -1543,7 +1561,8 @@ mod tests {
         let mut waits = Vec::new();
         let mut t = 1_000_000;
         for _ in 0..6 {
-            // The backend is seen well again before every one of them, so every one is about the account.
+            // The mark moves with the clock, so it always sits in a later second than the previous
+            // failure: every one of these is about the account.
             let Fault::Account(w) = note_failed_check(&mut a, Some(t), t, RETRY, DAY) else {
                 panic!("the backend answered another request at {t}: this failure is about the account");
             };
@@ -1589,8 +1608,10 @@ mod tests {
             t += w;
         }
         assert_eq!(
-            checks, 9,
-            "tries 300, 600, 1200 … seconds apart, the tenth not before 42 h — not the {} a fixed short retry makes",
+            checks,
+            9,
+            "tries 300, 600, 1200 … seconds apart, the tenth not before 42 h — \
+             not the {} a fixed short retry makes in a day",
             day / RETRY
         );
         assert_eq!(a.failed, 9);
