@@ -12,7 +12,10 @@
 //!   While the state is not `ok` nothing is retried at it: the owner's pages come from the store
 //!   and `GET /health` is asked no more than twice a `health_interval` whatever the page or poll
 //!   rate, and only when health says ready do requests go again. One log line per change, never
-//!   one per request.
+//!   one per request. Every answer that says the backend is well — a request it answered, or a
+//!   health that named `ok` — also moves the mark [`backend_well_at`](Upstream::backend_well_at)
+//!   reads, which is how a caller tells an account's own server error from a backend that cannot
+//!   answer anybody (TC-C057, point 1).
 //! - **Media** (Instagram CDN): only `*.cdninstagram.com` and `*.fbcdn.net`, https, no
 //!   redirects, a small concurrency and a spacing of its own (a CDN is not the rate-limited
 //!   API; one request per second would make a profile page take a minute). Streams to a file
@@ -210,6 +213,13 @@ struct BackendStatus {
     /// does not ask once an interval for the life of a process that only ever meets wordless answers; the
     /// owner's notices do not, because a wordless answer is not a recovery (TC-C052, finding 2).
     reached: bool,
+    /// The last moment this process learned the backend was generally well: a request it answered, or a
+    /// `GET /health` that named `ok` (TC-C057, point 1). Unlike `since`, which stands at the moment a
+    /// state *began*, this moves on every such answer — the question asked of it is whether the backend
+    /// said well *since some account last failed*, and a backend that has been well the whole time never
+    /// begins being well again. `None` while no answer has said it: the `ok` this starts on is this
+    /// service's own default, not the backend's word.
+    well_at: Option<i64>,
 }
 
 struct Limiter {
@@ -319,6 +329,7 @@ impl Upstream {
                 since: chrono::Utc::now().timestamp(),
                 seen: false,
                 reached: false,
+                well_at: None,
             }),
             health_next: Mutex::new(Instant::now()),
             health_returned: Mutex::new(None),
@@ -365,6 +376,19 @@ impl Upstream {
         self.status.lock().unwrap_or_else(|e| e.into_inner()).seen
     }
 
+    /// The last moment (UTC seconds) this process learned the backend was generally well — a request it
+    /// answered, or a `GET /health` that named `ok` — and `None` while it has heard neither. Whose failure
+    /// a server error on one account is comes from this and from when that account last failed: a backend
+    /// seen well since then answers everybody else, so its answer about this one is about this one
+    /// (TC-C057, point 1). Contact is not enough: an answer that named no state, and an answer that was a
+    /// server error, say nothing about the backend being well.
+    pub fn backend_well_at(&self) -> Option<i64> {
+        self.status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .well_at
+    }
+
     /// The backend answered a request, whatever it had to say: mark that this process has reached it,
     /// so the fresh-process health probe of [`refresh_backend_if_unheard`](Self::refresh_backend_if_unheard)
     /// stops at the first contact — not only at an answer that named a state (TC-C052, finding 2). It sets
@@ -382,6 +406,12 @@ impl Upstream {
     /// ahead, or a millisecond value read as seconds) must not mean the owner is never told, and one
     /// far in the past is the backend's guess, not our notice clock (TC-C052, finding 8). One log
     /// line when the state changes; nothing when it is what it already was (TC-C052).
+    ///
+    /// An answer of `ok` also moves [`well_at`](BackendStatus::well_at) whether or not the state changed:
+    /// every request the backend answers, and every health that says ready, is word that it is well
+    /// *now* (TC-C057, point 1). The mark is this process's clock, not the `since` the backend carries:
+    /// both sides of the comparison TC-C057 makes — this and the moment an account last failed — are
+    /// seconds we stamp.
     fn set_state(&self, state: BackendState, since: i64) {
         let now = chrono::Utc::now().timestamp();
         let since = since.clamp(now - SINCE_WINDOW_SECS, now);
@@ -390,12 +420,17 @@ impl Upstream {
             let changed = g.state != state;
             let reached = g.reached;
             g.seen = true;
+            if state == BackendState::Ok {
+                g.well_at = Some(now);
+            }
+            let well_at = g.well_at;
             if changed {
                 *g = BackendStatus {
                     state,
                     since,
                     seen: true,
                     reached,
+                    well_at,
                 };
             }
             changed
@@ -937,5 +972,75 @@ mod tests {
             .expect("the refresh task died");
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(asked(&server, "/api/v1/users/warm/bundle").await, 1);
+    }
+
+    /// The mark TC-C057 asks about moves on **every** answer that says the backend is well, not only on the
+    /// one that changed its state: a backend that has been `ok` the whole time changes nothing, and a state
+    /// that changed nothing writes no `since`, so reading `since` would leave a long-healthy backend's word
+    /// stuck at the moment it recovered — older than every failure since, and every account's own server
+    /// error would read as the outage's (TC-C057, point 1).
+    #[tokio::test]
+    async fn every_answer_that_says_the_backend_is_well_moves_the_mark_of_it() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/users/natgeo/bundle"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"items": []})),
+            )
+            .mount(&server)
+            .await;
+        // No retries: the `500` at the end is one request, not three with their waits.
+        let up = Upstream::new(UpstreamConfig {
+            base: server.uri(),
+            api_interval: Duration::from_millis(1),
+            max_retries: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            up.backend_well_at(),
+            None,
+            "the `ok` this process starts on is its own default, not the backend's word"
+        );
+
+        up.api_get("/api/v1/users/natgeo/bundle").await.unwrap();
+        let first = up
+            .backend_well_at()
+            .expect("an answer it made is word that it is well");
+        let since = up.backend_status().1;
+
+        // A second answer, next second: the state was `ok` and stays `ok`, so its `since` is not written,
+        // and the mark moves anyway.
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        up.api_get("/api/v1/users/natgeo/bundle").await.unwrap();
+        let second = up.backend_well_at().unwrap();
+        assert!(
+            second > first,
+            "the mark says the backend was well again, not only once"
+        );
+        assert_eq!(
+            up.backend_status().1,
+            since,
+            "and it is a separate record: the state's own `since` stands at the change"
+        );
+
+        // A server error is contact, and nothing else: it is not the backend saying it is well.
+        Mock::given(method("GET"))
+            .and(path("/api/v1/users/dead/bundle"))
+            .respond_with(
+                ResponseTemplate::new(500).set_body_json(serde_json::json!({"detail": "boom"})),
+            )
+            .mount(&server)
+            .await;
+        let e = up
+            .api_get("/api/v1/users/dead/bundle")
+            .await
+            .expect_err("a 500 is an error");
+        assert!(matches!(e, UpstreamError::Status(500)), "{e:?}");
+        assert_eq!(
+            up.backend_well_at(),
+            Some(second),
+            "an answer that was a server error moves nothing"
+        );
     }
 }
