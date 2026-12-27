@@ -732,7 +732,7 @@ impl Bot {
             user_text.to_owned(),
             timeline_text,
             attachments,
-            false,
+            crate::chat::ShareKind::NotShare,
             String::new(),
         )
         .await;
@@ -759,7 +759,7 @@ impl Bot {
         message: String,
         timeline_text: Option<String>,
         attachments: Vec<Attachment>,
-        share: bool,
+        share: crate::chat::ShareKind,
         extra_system: String,
     ) {
         let id = self.identity(m);
@@ -1065,10 +1065,10 @@ impl Bot {
 ///
 /// A function of the sender rather than two lines at the call site, because the turn it decides is driven
 /// from the chat tests: what Telegram records is what that turn is told.
-pub(crate) fn file_turn_share(owner: bool) -> (bool, String) {
+pub(crate) fn file_turn_share(owner: bool) -> (crate::chat::ShareKind, String) {
     if owner {
         return (
-            true,
+            crate::chat::ShareKind::OwnerShare,
             crate::share::SHARE_SYSTEM.replace(
                 "owner share from the Secretary app",
                 "owner share on Telegram",
@@ -1076,7 +1076,7 @@ pub(crate) fn file_turn_share(owner: bool) -> (bool, String) {
         );
     }
     (
-        false,
+        crate::chat::ShareKind::NotShare,
         crate::share::SHARE_SYSTEM.replace(
             "an authenticated owner share from the Secretary app: the owner sent you files",
             "a Telegram share from a chat sender: someone in the chat sent you files",

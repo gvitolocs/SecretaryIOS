@@ -2233,9 +2233,9 @@ struct MediaTurn {
     attachments: Vec<Attachment>,
     /// What the item says instead of the file's content.
     timeline_text: Option<String>,
-    /// The server's record of the turn: whether it reads and writes the owner's own memory, which a
-    /// file only does for the owner, and which is what `chat` keys the list of named sources on.
-    share: bool,
+    /// The server's record of the turn: what its message is and whose file it was built on, which is what
+    /// `chat` keys the list of named sources on and which decides what may run on its words.
+    share: crate::chat::ShareKind,
 }
 
 /// Above this a document is described rather than read: an archive of that size holds files nobody can walk
@@ -2292,7 +2292,11 @@ fn whatsapp_share_note() -> String {
 fn container_media_turn(turn: &mut MediaTurn, caption: &str, section: &str, owner: bool) {
     turn.user_text = crate::share::turn_message(caption, "en", section);
     turn.share_note = whatsapp_share_note();
-    turn.share = owner;
+    turn.share = if owner {
+        crate::chat::ShareKind::OwnerShare
+    } else {
+        crate::chat::ShareKind::NotShare
+    };
     if !owner {
         turn.share_note
             .push_str(&crate::share::named_sources_note(&turn.user_text, &[]));
@@ -5763,7 +5767,7 @@ mod tests {
         let mut sender = MediaTurn::default();
         container_media_turn(&mut sender, "che roba è?", named, false);
         assert!(
-            !sender.share,
+            sender.share == crate::chat::ShareKind::NotShare,
             "a chat sender's file was recorded as the owner's"
         );
         assert_eq!(
@@ -5788,7 +5792,10 @@ mod tests {
 
         let mut owner = MediaTurn::default();
         container_media_turn(&mut owner, "che roba è?", named, true);
-        assert!(owner.share, "the owner's own file turn lost its record");
+        assert!(
+            owner.share == crate::chat::ShareKind::OwnerShare,
+            "the owner's own file turn lost its record"
+        );
         assert!(
             !owner.share_note.contains(&shape),
             "the owner's turn was written a second list over the one `chat` draws: {}",

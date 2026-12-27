@@ -508,6 +508,37 @@ pub type ChannelActions = Arc<
         + Sync,
 >;
 
+/// What the server's record says one turn's message is: the caller's own words, or the container it
+/// built around what was read out of a file — and whose that file was. Round 10 split the `share` flag
+/// into this: one boolean was asked two questions at once, "is this message a container of attachment
+/// content" (which decides what may run on its words) and "did the owner send it" (which decides what
+/// the server vouches for), and a channel file turn that is one without the other answered both wrong.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum ShareKind {
+    /// The caller's own words: no container, and nothing about the turn is the owner's share.
+    #[default]
+    NotShare,
+    /// A container of files the owner sent: it is answered from its content, the owner's note is what he
+    /// asked with it, and the server writes its list of named sources under its rules.
+    OwnerShare,
+    /// A container of a file some chat sender sent: answered from its content like the owner's, and
+    /// vouched for in nothing — no list of its names, and no sentence saying the owner sent it.
+    SenderShare,
+}
+
+impl ShareKind {
+    /// The message is the container the server built around a file's content, whoever sent the file: what
+    /// is in it is source material, never the owner's asking.
+    pub fn is_container(self) -> bool {
+        matches!(self, Self::OwnerShare | Self::SenderShare)
+    }
+
+    /// The files of that container are the owner's own — the only thing the server vouches for.
+    pub fn is_owner_share(self) -> bool {
+        matches!(self, Self::OwnerShare)
+    }
+}
+
 /// A turn from a chat channel other than the Secretary app (Telegram): where
 /// it comes from and where its effects go. The Secretary path has none and
 /// keeps its own values.
@@ -541,8 +572,9 @@ pub struct ChannelOrigin {
     /// The owner himself: otherwise the turn is held to the MCP allowlist
     /// (no owner tools, no secrets).
     pub owner: bool,
-    /// An attachment turn (the share pipeline's focused tool loop).
-    pub share: bool,
+    /// An attachment turn (the share pipeline's focused tool loop), and whose file it was: set by the
+    /// channel that built the turn, from who sent it.
+    pub share: ShareKind,
     /// Where a started job's result is sent when it finishes.
     pub on_job_done: Option<ReplySink>,
     /// Planner actions the channel runs itself.
@@ -814,8 +846,8 @@ struct Turn<'a> {
     consult: bool,
     user_label: String,
     extra_system: String,
-    /// The share pipeline's tool loop.
-    share: bool,
+    /// The share pipeline's tool loop, and whose file a channel turn was built on.
+    share: ShareKind,
     /// What the owner wrote with the attachment: his request (empty: a bare file).
     share_note: String,
     /// `None`: the Secretary app.
@@ -1233,8 +1265,12 @@ async fn run_turn_scoped(
     // owner's own app message, an MCP delegate's — so a message that only names the container earns
     // nothing: not the heading, not a list. The note is empty unless it is such a turn, the container is
     // really there, and the scan of it named something.
-    let share = normal_share || origin.as_ref().is_some_and(|o| o.share);
-    let extra_system = if share {
+    let share = if normal_share {
+        ShareKind::OwnerShare
+    } else {
+        origin.as_ref().map_or(ShareKind::NotShare, |o| o.share)
+    };
+    let extra_system = if share.is_owner_share() {
         format!(
             "{extra_system}{}",
             crate::share::named_sources_note(&message, &own)
@@ -1247,7 +1283,7 @@ async fn run_turn_scoped(
     } else {
         origin
             .as_ref()
-            .filter(|o| o.share)
+            .filter(|o| o.share.is_owner_share())
             .and_then(|o| o.timeline_text.clone())
             .unwrap_or_default()
     };
@@ -1324,7 +1360,7 @@ async fn run_turn_scoped(
                 peer: t.peer(),
                 voice: t.channel == VOICE_CHANNEL,
                 // A share's intent is his note, never the shared content's words.
-                intent_text: t.share.then_some(t.share_note.as_str()),
+                intent_text: t.share.is_owner_share().then_some(t.share_note.as_str()),
                 device: t.device(),
             };
             let prepare = crate::context::prepare_keyed(
@@ -2116,7 +2152,7 @@ async fn json_turn(
         return f;
     }
 
-    if t.share {
+    if t.share.is_owner_share() {
         if t.guarded {
             // Not the owner: no tools, an answer from the extracted content only.
             let reply = match st
@@ -4040,7 +4076,7 @@ async fn tools_turn(
         consult: false,
         user_label: USER_LABEL.into(),
         extra_system: String::new(),
-        share: false,
+        share: ShareKind::NotShare,
         share_note: String::new(),
         origin: None,
     };
@@ -4457,7 +4493,7 @@ mod tests {
             reminder_source: "telegram",
             reminders_refused: None,
             owner: true,
-            share: true,
+            share: ShareKind::OwnerShare,
             on_job_done: None,
             channel_actions: None,
         };
@@ -4702,7 +4738,7 @@ mod tests {
             reminder_source: "telegram",
             reminders_refused: None,
             owner: false,
-            share: false,
+            share: ShareKind::NotShare,
             on_job_done: None,
             channel_actions: None,
         };

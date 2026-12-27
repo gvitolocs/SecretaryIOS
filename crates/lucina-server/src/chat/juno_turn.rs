@@ -252,7 +252,7 @@ fn loop_for(asker: &Asker) -> Option<LoopSet> {
 
 fn asker_of(t: &Turn<'_>) -> Asker {
     asker_for(
-        t.share,
+        t.share.is_container(),
         t.mcp.as_ref().map(|m| m.allows(BROWSER)),
         t.guarded,
         t.consult,
