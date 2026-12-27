@@ -485,9 +485,11 @@ impl Upstream {
     ///
     /// It is the same capped question every other caller asks: [`health_gate`](Self::health_gate) with its
     /// early answer for a remembered `ok` skipped, so a backend that has said nothing for a day is actually
-    /// asked. The `health_next` slot is what bounds it — one ask per `health_interval` however many names
-    /// are refusing, and an unreadable answer hands the minute back the way [`refresh_backend_if_waiting`]
-    /// does, so `GET /health` is still asked no more than twice an interval (TC-C052, finding 1).
+    /// asked. The `health_next` slot is what bounds it, and what it bounds is the *process*, not this
+    /// caller: one claim per `health_interval`, plus the hand-back that interval allows — one, and only one
+    /// — for a minute spent learning nothing, the way [`refresh_backend_if_waiting`] gives its minute back.
+    /// Two asks an interval for everybody together is the ceiling TC-C052 left and `tests/backend_state.rs`
+    /// measures. A minute another caller is holding is an answer of `false` in itself.
     ///
     /// `true` only when the answer *named a ready state*: a health that named another state says the
     /// backend is not well, and one this service could not read says nothing, so neither excuses an
@@ -1075,5 +1077,131 @@ mod tests {
             Some(second),
             "an answer that was a server error moves nothing"
         );
+    }
+
+    /// What the warmer's fresh question (TC-C057, round 3, F1) answers, one backend per case, since the
+    /// decision it feeds is the account's whole schedule: only a health that *named* `ok` excuses an account,
+    /// and none of the others may move the mark of the backend being well (round 4, F4). A named state that
+    /// is not ready, an answer with no state in it, a health that cannot be reached, and a minute this process
+    /// is still holding are each `false` by a different route, and the ceiling on the whole thing stays two
+    /// asks an interval — the second ask of a minute is what the hand-back allows, not a third.
+    ///
+    /// Fake answers: `GET /health` says `200 {"state":"ok"}`, `503 {"state":"needs_account_check"}` or
+    /// `200 {"detail": …}` with no state in it, and one case where nothing listens at all.
+    #[tokio::test]
+    async fn only_a_health_that_names_ready_answers_the_warmer_s_fresh_question() {
+        // `ok`: the one answer that says the backend is ready — and it is word that it is well, so the mark
+        // moves to this second.
+        let ready = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/health"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"state": "ok"})),
+            )
+            .mount(&ready)
+            .await;
+        let up = question_upstream(ready.uri());
+        assert!(
+            up.asked_whether_ready().await,
+            "a health that names `ok` says the backend is ready"
+        );
+        assert!(
+            up.backend_well_at().is_some(),
+            "and it is the mark the warmer was missing"
+        );
+        // The minute this one just claimed stands to the end of itself: the second question is refused, and
+        // refused without reaching the backend.
+        assert!(
+            !up.asked_whether_ready().await,
+            "a minute spent is a minute asked once"
+        );
+        assert_eq!(
+            asked(&ready, "/health").await,
+            1,
+            "and the refusal never became a request"
+        );
+
+        // A state that is not ready: the backend said something, and what it said was not well.
+        let busy = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/health"))
+            .respond_with(
+                ResponseTemplate::new(503)
+                    .set_body_json(serde_json::json!({"state": "needs_account_check"})),
+            )
+            .mount(&busy)
+            .await;
+        let up = question_upstream(busy.uri());
+        assert!(
+            !up.asked_whether_ready().await,
+            "a named state that is not `ok` excuses nobody"
+        );
+        assert_eq!(
+            up.backend_well_at(),
+            None,
+            "and it is not word that the backend is well"
+        );
+        assert_eq!(
+            asked(&busy, "/health").await,
+            1,
+            "one ask, and the answer was heard"
+        );
+
+        // An answer with no state in it: an older backend, a proxy that rewrote the route. It claims the
+        // minute and learns nothing, so it hands the minute back — which is why the next question is asked
+        // rather than held, and why the interval still costs two asks and not a third.
+        let silent = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/health"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"detail": "no state here"})),
+            )
+            .mount(&silent)
+            .await;
+        let up = question_upstream(silent.uri());
+        assert!(
+            !up.asked_whether_ready().await,
+            "a health that names nothing is not a promise"
+        );
+        assert!(
+            !up.asked_whether_ready().await,
+            "and the second question, asked on the minute that came back, names nothing either"
+        );
+        assert_eq!(
+            asked(&silent, "/health").await,
+            2,
+            "twice inside one interval is the cap TC-C052 left, not a leak"
+        );
+        assert_eq!(
+            up.backend_well_at(),
+            None,
+            "and neither answer said the backend was well"
+        );
+
+        // A health that cannot be reached at all: nothing listens, so `health()` is no answer, and a backend
+        // this service cannot read excuses no account.
+        let up = question_upstream("http://127.0.0.1:0".to_string());
+        assert!(
+            !up.asked_whether_ready().await,
+            "an unreachable health says nothing about being ready"
+        );
+        assert_eq!(
+            up.backend_well_at(),
+            None,
+            "and it leaves the mark exactly where it was"
+        );
+    }
+
+    /// An upstream for a caller that only ever asks `/health`: no retries, and the minute kept long enough
+    /// that none of the cases above depends on a timer expiring mid-test.
+    fn question_upstream(base: String) -> Upstream {
+        Upstream::new(UpstreamConfig {
+            base,
+            max_retries: 0,
+            health_interval: Duration::from_secs(60),
+            ..Default::default()
+        })
+        .expect("a base and a default are an upstream")
     }
 }
