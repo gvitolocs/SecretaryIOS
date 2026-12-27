@@ -10,6 +10,7 @@ import { deferred, stubFetch, type Call } from "../test/fetch";
 import { renderAt } from "../test/router";
 import { stubWide } from "../test/wide";
 import { instagramBadges, resetInstagramBadges } from "../state/instagramBadge";
+import { refreshInstagramBackend, resetInstagramBackend } from "../state/instagramBackend";
 import InstagramView, { createFeed, errorText } from "./Instagram";
 
 const item = (id: string, kind: IgItem["kind"] = "image", extra: Partial<IgItem> = {}): IgItem => ({
@@ -69,6 +70,7 @@ function serve(r: Routes) {
     if (url.startsWith("/v1/instagram/watch/") && url.endsWith("/opened")) return { body: { ok: true, data: r.opened ?? { total: 0, accounts: {} } } };
     if (url.startsWith("/v1/instagram/watch/")) return { body: { ok: true, data: { username: "natgeo", autoSave: true } } };
     if (url === "/v1/instagram/badges") return { body: { ok: true, data: { total: 0, accounts: {} } } };
+    if (url === "/v1/instagram/backend") return r.backend ? { body: { ok: true, data: r.backend } } : { status: 404, body: {} };
     if (url.startsWith("/v1/instagram/archive/")) return { body: { ok: true, data: r.archive ?? { items: [], nextCursor: null } } };
     if (url === "/v1/instagram/recent") return { body: { ok: true, data: { items: r.recent ?? [] } } };
     if (url === "/v1/instagram/save") return { body: { ok: true, data: r.save ?? { saved: [{ index: 0, itemId: "itm_1", duplicate: false }], failed: [] } } };
@@ -1083,5 +1085,68 @@ describe("Instagram close keeps a shared feed alive", () => {
     // The feed survived: "Load more" fetches page 2 and "Posts 7: caption p7" appears.
     fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
     expect(await screen.findByRole("button", { name: /^Posts 7: caption p7/ })).toBeInTheDocument();
+  });
+});
+
+// TC-C052: the backend's own state, so the screens say why nothing is fresh instead of quietly showing saved pages.
+describe("Instagram says what the backend said", () => {
+  const since = Math.floor(Date.now() / 1000) - 3_600;
+  const cases: [string, string][] = [
+    ["needs_account_check", "Instagram asks you to confirm the account in the Instagram app."],
+    ["session_expired", "The Instagram sign-in expired."],
+    ["throttled", "Instagram answers too slowly, so nothing is being refreshed."],
+    ["no_session", "The Instagram service has no sign-in to refresh with."],
+    ["unknown", "The Instagram service isn't answering, so nothing is being refreshed."],
+  ];
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    resetInstagramBadges();
+    resetInstagramBackend();
+    cleanup();
+  });
+
+  // The banner is one paragraph of three sentences, so it is found by the sentence it starts with.
+  const banner = (words: string) => screen.findByText((_, el) => !!el?.textContent?.startsWith(words));
+
+  it("shows one banner per state, saying since when and that these are the saved pages", async () => {
+    for (const [state, words] of cases) {
+      cleanup();
+      resetInstagramBackend();
+      serve({ profile: bundle(), backend: { state, since } });
+      renderIg("/instagram/natgeo");
+      const note = await banner(words);
+      expect(note).toHaveClass("ig-note");
+      expect(note.getAttribute("role")).toBe("status");
+      expect(note.textContent).toContain("Since");
+      expect(note.textContent).toContain("What is shown here is what was saved earlier.");
+    }
+  });
+
+  it("shows nothing while the backend answers normally", async () => {
+    serve({ profile: bundle(), backend: { state: "ok", since } });
+    renderIg("/instagram/natgeo");
+    await screen.findByRole("heading", { name: /National Geographic/ });
+    expect(screen.queryByText(/refreshed/)).toBeNull();
+    expect(document.querySelectorAll(".ig-note")).toHaveLength(0);
+  });
+
+  it("comes from a page answer too, and goes away by itself once the backend is ok again", async () => {
+    await pageCache.clear("instagram");
+    // The route is not asked by this one (an older server): the state arrives with the profile bundle.
+    serve({ profile: { ...bundle(), backend: { state: "session_expired", since }, posts: { ...posts(["p1", "p2", "p3"], "C2"), backend: { state: "session_expired", since } } } });
+    renderIg("/instagram/natgeo");
+    expect(await banner("The Instagram sign-in expired.")).toBeInTheDocument();
+    // The next ask says it is well again: the banner is gone, with no reload of the page.
+    serve({ profile: bundle(), backend: { state: "ok", since } });
+    await refreshInstagramBackend();
+    await waitFor(() => expect(screen.queryByText(/Instagram sign-in expired/)).toBeNull());
+  });
+
+  it("keeps the desk layout's own notice style", async () => {
+    stubWide();
+    serve({ profile: bundle(), backend: { state: "throttled", since } });
+    renderIg("/instagram/natgeo");
+    expect(await banner("Instagram answers too slowly, so nothing is being refreshed.")).toHaveClass("pg-notice");
   });
 });

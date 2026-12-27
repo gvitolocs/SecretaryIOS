@@ -32,6 +32,20 @@ mkdir -p "$UNITS" /home/nez/Projects/Lucina/data/lucina-rs
 CATALOG=/home/nez/Projects/Lucina/data/shopping-catalog.v1.json
 install -m 0664 "$REPO/assets/catalog/catalog.v1.json" "$CATALOG.new"
 mv -f "$CATALOG.new" "$CATALOG"
+# The house facts sheet (crates/lucina-server/src/facts.rs) is host config, not repo content, and the
+# installer seeds NOTHING: deploy/facts/lucina-house.example.json is its shape with invented values,
+# kept in the tree as documentation only and copied nowhere. The owner writes <data dir>/lucina-house.json
+# himself (a copy of that example with its "example": true marker removed); until he does, and for as
+# long as a copy still carries that marker, house_facts says in one plain sentence that this server has
+# no house facts sheet it may read (none installed, or one that still marks itself as the example)
+# rather than inventing a machine: an example file that somehow lands there is read exactly like no
+# file. Deleting the marker is not the whole job: House::load also recognises the example's own machine
+# ids and its invented card and says in the sheet that it still carries the example's values, so a copy
+# whose hardware was never changed cannot answer a feasibility question either (N5). facts_dir resolves
+# the directory once, for the tool that reads and the refresh that writes alike: LUCINA_HOUSE_FACTS_DIR
+# wins outright, and with it unset the sheet is always <LUCINA_DATA_DIR>/lucina-house.json — so the
+# data dir this script and the unit use (lucina.env's LUCINA_DATA_DIR) is where the owner keeps the
+# sheet unless he names another directory, and no checkout path is ever consulted (N8).
 
 install -m 0644 "$REPO/deploy/lucina-rs.service" "$REPO/deploy/lucina-rs-health.service" "$REPO/deploy/lucina-rs-health.timer" "$UNITS/"
 # The watchdog and the maintenance marker are part of this deploy too: nezopt runs the copies in
