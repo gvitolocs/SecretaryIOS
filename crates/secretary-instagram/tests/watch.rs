@@ -1834,3 +1834,122 @@ async fn a_wordless_refusal_does_not_stop_the_warmer_for_good() {
         "the warmer reached the backend again on its own"
     );
 }
+
+/// The warmer's question to the gate and the warmer's request are **one** claim on the health slot, not
+/// two. `GET /backend` is polled by the web on its own schedule, and a poll that learned nothing hands the
+/// minute back at most once an interval; when that one is spent, the warmer's pass is told it may ask and
+/// would then be refused by its own gate a moment later — before the fix it wrote the account off
+/// (`status`, a `backend_retry` `next_due`) for a request that never left the box. It stands down instead,
+/// and stands down only until the interval ends (TC-C052, finding 1).
+#[tokio::test]
+async fn the_warmer_makes_no_request_its_own_gate_would_refuse() {
+    let o = Opts {
+        health_interval: Duration::from_millis(400),
+        // No retries: the first bare `503` is one request and leaves the state `unknown`.
+        max_retries: 0,
+        watch: WatchConfig {
+            interval: Duration::from_secs(24 * 3600),
+            jitter: Duration::ZERO,
+            first_check_jitter: Duration::ZERO,
+            backend_retry: Duration::from_secs(2),
+            catch_up_gap: Duration::from_secs(30),
+            ..WatchConfig::default()
+        },
+        ..Default::default()
+    };
+    let e = env_with(o).await;
+    mount_notify(&e).await;
+    // An older backend: `/health` answers 404 and names no state. natgeo refuses once, in words the
+    // service cannot place, and answers well from then on.
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&e.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/natgeo/bundle"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&e.server)
+        .await;
+    mount_json(
+        &e.server,
+        "/api/v1/users/natgeo/bundle",
+        bundle_of("natgeo"),
+    )
+    .await;
+    mount_json(
+        &e.server,
+        "/api/v1/users/natgeo/stories",
+        page(vec![], None),
+    )
+    .await;
+    mount_json(&e.server, "/api/v1/users/natgeo/highlights", json!([])).await;
+    let svc = &e.st.service;
+    assert_eq!(watch(&e, "natgeo", json!({})).await.status, StatusCode::OK);
+    let now = chrono::Utc::now().timestamp();
+    svc.watch.update("natgeo", |a| {
+        a.last_check = Some(now - 86_400);
+        a.next_due = now - 86_400;
+    });
+
+    // The warmer's first pass reaches the backend and is answered the wordless `503`: a real request, so
+    // writing this off is the ordinary short retry.
+    assert_eq!(
+        svc.watch_tick().await,
+        TickOutcome::Checked("natgeo".into())
+    );
+    assert_eq!(svc.up.backend_status().0, BackendState::Unknown);
+    let asked = requests_to(&e, "/api/v1/users/natgeo/bundle").await.len();
+    svc.watch.update("natgeo", |a| {
+        a.status = None;
+        a.next_due = chrono::Utc::now().timestamp() - 86_400;
+    });
+
+    // The web's minute-poll, past the minute the probe above spent: it claims, learns nothing, and hands
+    // the minute back — which spends the one hand-back this interval allows.
+    tokio::time::sleep(Duration::from_millis(430)).await;
+    assert_eq!(
+        get(&e.app, "/v1/instagram/backend").await.json["data"]["state"],
+        "unknown"
+    );
+
+    // The warmer's pass, milliseconds later, still inside the same interval: its gate claims the minute
+    // the poll just gave back, `/health` names nothing, and the hand-back it needs for its own request is
+    // refused. So the request would be refused by this service's own gate — the pass stands down.
+    let before = svc.watch.get("natgeo").unwrap();
+    assert_eq!(
+        svc.watch_tick().await,
+        TickOutcome::Idle,
+        "a pass that cannot make its request checks nothing"
+    );
+    let a = svc.watch.get("natgeo").unwrap();
+    assert_eq!(a.last_check, before.last_check, "nothing was checked");
+    assert_eq!(
+        a.next_due, before.next_due,
+        "and no schedule moved for a request that never left the box"
+    );
+    assert_eq!(a.status, before.status, "and no account was written off");
+    assert_eq!(
+        requests_to(&e, "/api/v1/users/natgeo/bundle").await.len(),
+        asked,
+        "and nothing at all went to an account"
+    );
+
+    // Past the interval the hand-back is allowed again and the pass reaches the backend: standing down is
+    // not the outage-shaped stand-down, and it does not last for the life of the process either.
+    tokio::time::sleep(Duration::from_millis(430)).await;
+    assert_eq!(
+        svc.watch_tick().await,
+        TickOutcome::Checked("natgeo".into())
+    );
+    assert_eq!(
+        svc.up.backend_status().0,
+        BackendState::Ok,
+        "the one attempt the interval allows cleared the state"
+    );
+    assert_eq!(
+        requests_to(&e, "/api/v1/users/natgeo/bundle").await.len(),
+        asked + 1
+    );
+}

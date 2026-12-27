@@ -2677,7 +2677,10 @@ impl Service {
         // nothing) leaves the remembered state at `unknown`; reading the state alone would stop the warmer
         // for the life of the process, so the gate hands back the health minute it spent learning nothing
         // and lets the one account request per interval the request path is allowed through — that attempt
-        // either clears the state or is retried short on `backend_retry` (TC-C052, finding 1).
+        // either clears the state or is retried short on `backend_retry`. The question and the request are
+        // that one claim: when the hand-back is refused the minute is somebody else's until it ends, so the
+        // pass stands down here rather than making a request its own gate would refuse and writing the
+        // account off for it (TC-C052, finding 1).
         if !self.up.warmer_may_ask().await {
             return TickOutcome::Idle;
         }

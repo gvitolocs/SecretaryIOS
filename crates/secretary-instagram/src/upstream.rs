@@ -407,12 +407,19 @@ impl Upstream {
     /// [`refresh_backend_if_waiting`](Self::refresh_backend_if_waiting) did — which makes the account
     /// request the warmer is about to make the one attempt per interval the request path is allowed. That
     /// attempt either succeeds (clearing the state) or lands in the short `backend_retry` (TC-C052, finding 1).
+    ///
+    /// The question and the request are *one* claim on the slot, not two: the warmer may ask only when the
+    /// minute it just spent came back to it. When the hand-back is refused — the one this interval allows
+    /// was already spent, by the state route's poll — the slot stands to the end of the minute, so the
+    /// warmer would be refused by its own gate a moment after being told it may ask. It stands down
+    /// instead, which costs nothing, moves no schedule, and leaves the minute to the owner's pages
+    /// ("Owner requests go first", TC-C052, finding 1).
     pub async fn warmer_may_ask(&self) -> bool {
         let (ask, until) = self.health_gate(false).await;
-        if let Some(until) = until {
-            self.give_slot_back(until).await;
+        match until {
+            Some(until) => self.give_slot_back(until).await,
+            None => ask,
         }
-        ask
     }
 
     /// The gate behind [`may_ask`](Self::may_ask). The `bool` is whether a request may go now; the
@@ -459,7 +466,10 @@ impl Upstream {
     /// finding 1). The first poll of an interval still leaves its minute to the pages; a second one
     /// inside the same interval keeps what it claimed, which is the pre-round-3 behaviour, so any poll
     /// rate costs at most two asks per interval.
-    async fn give_slot_back(&self, until: Instant) {
+    ///
+    /// The answer is whether the slot actually came back: a caller that needs it for a request of its own
+    /// (the warmer) does better to stand down when it did not (TC-C052, finding 1).
+    async fn give_slot_back(&self, until: Instant) -> bool {
         let now = Instant::now();
         let can_return = {
             let mut returned = self.health_returned.lock().await;
@@ -471,12 +481,15 @@ impl Upstream {
             }
         };
         if !can_return {
-            return;
+            return false;
         }
         let mut next = self.health_next.lock().await;
-        if *next <= until {
-            *next = now;
+        if *next > until {
+            // Someone else claimed a later minute while this one was asking: it is theirs to keep.
+            return false;
         }
+        *next = now;
+        true
     }
 
     /// `GET /backend` is polled by the web on entry and every minute, but it is not itself a health

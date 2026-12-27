@@ -168,9 +168,12 @@ read on `/health` — an older one, or a single bare `503`/`502` that named no s
 remembered state at `unknown` — must not stop the warmer for the life of the process: the gate hands back
 the health minute it spent learning nothing and lets the **one account request per interval** the request
 path is allowed through, so that attempt either reaches a healthy backend (and the `200` clears the state)
-or lands in the short `INSTAGRAM_WATCH_RETRY_SECS` retry. A restart that has heard nothing yet re-asks the
-capped `GET /health` first, so a recovery the previous process never saw is noticed with nobody looking at
-a page; it stops at the first answer that comes back, whether or not that answer named a state.
+or lands in the short `INSTAGRAM_WATCH_RETRY_SECS` retry. The question and the request are **one claim** on
+that minute, not two: when the hand-back is refused — this interval's one was spent by a poll of
+`GET /backend` — the pass stands down instead of making a request its own gate would refuse and writing an
+account off for it, and it is through again on the next interval. A restart that has heard nothing yet
+re-asks the capped `GET /health` first, so a recovery the previous process never saw is noticed with nobody
+looking at a page; it stops at the first answer that comes back, whether or not that answer named a state.
 
 **The backlog is caught up a gap at a time.** Once the state is `ok`, overdue accounts are worked off at
 most **one per `INSTAGRAM_WATCH_CATCHUP_SECS`** (300 s, clamped to 60-1800 where it is read), in this
@@ -331,10 +334,12 @@ attempt instead of the usual three, the pages come from the store, and the only 
 `GET /health` on the address the service already has, **no more than twice a minute**
 (`UpstreamConfig::health_interval`): the pages ask once, and the state route `GET /backend` — which the
 web polls on entry and every minute — hands back the minute it spent learning nothing at most once a
-minute, so no client's poll rate outruns the cap. Real requests resume when health says the backend is
-ready. A `/health` this service cannot read is no reason to keep the owner's requests from the backend,
-and a warmer pass of a process that has not heard from the backend stops asking its own health as soon
-as any request has reached it — even an answer that named no state.
+minute, so no client's poll rate outruns the cap. The warmer's pass asks the same gate, and the request it
+is about to make rides on that one claim: when the interval's hand-back was already spent, the pass stands
+down (above) instead of writing an account off for a request its own gate would refuse. Real requests
+resume when health says the backend is ready. A `/health` this service cannot read is no reason to keep the
+owner's requests from the backend, and a warmer pass of a process that has not heard from the backend stops
+asking its own health as soon as any request has reached it — even an answer that named no state.
 
 | Route | `data` |
 |---|---|
