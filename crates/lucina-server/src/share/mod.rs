@@ -1442,6 +1442,11 @@ pub(crate) const NAMED_SOURCES_HEADING: &str = "The sources this share names:";
 ///
 /// A turn whose message carries no container (a plain message, a voice note's transcript) earns no
 /// list. `own` holds the addresses the owner shared himself, which the content names nothing about.
+/// Round 8, finding 1: the container is a necessary shape, not the trigger — only a turn the server's
+/// own record marks a share may ask for this at all, because on any other turn the message, tags and
+/// all, is the caller's words. `chat::run_turn_scoped` holds that record and is the only production
+/// caller.
+///
 /// The line is bounded by [`evaluate::named_in_source`]: at most 16 names, each of them an address or
 /// a work the text points at, and about a thousand characters in all.
 pub(crate) fn named_sources_note(message: &str, own: &[String]) -> String {
@@ -2935,7 +2940,9 @@ mod tests {
     /// Round 7: the list is drawn for a turn that shares content. A turn with no container — the
     /// owner's plain message, a voice transcript on its own — earns nothing, because there is no
     /// shared material whose pointers she could be told about. (This is where the voice-only case
-    /// lives now: the message decides, not a flag on the renderer.)
+    /// lives now: the shape of the message is what this function can see. Round 8, finding 1: the shape
+    /// is necessary and not enough — `chat::run_turn_scoped` asks only for the turns its own record
+    /// marks a share, so a caller who types these words is not handed the server's list.)
     #[test]
     fn a_turn_with_no_shared_content_earns_no_list() {
         let plain = "look at github.com/foo/bar and read https://acme.org/a";
