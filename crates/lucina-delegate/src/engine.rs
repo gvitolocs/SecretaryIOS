@@ -317,6 +317,14 @@ impl Delegator {
         self.audit.write(line);
     }
 
+    /// The ledger line of a refusal the caller holds and no `start()` returned. The planner path's own
+    /// clock can run out while its start is still asking, which leaves the engine before it ever had a
+    /// job to audit — and an operator reading the ledger then finds nothing of a refusal the owner was
+    /// told about (review 5, finding 3).
+    pub fn note_refusal(&self, req: &Request, r: &Refusal) {
+        self.audit_refusal(req, req.to, r);
+    }
+
     async fn announce_pause(&self, n: &PauseNotice, lang: &str, channel: &str) {
         let text = card::pause_text(lang, &n.why);
         tracing::warn!(scope = %n.scope, why = %n.why, "delegation paused by a daily cap");

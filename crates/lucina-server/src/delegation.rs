@@ -243,31 +243,41 @@ pub async fn run(d: &Arc<Delegator>, req: Request, turn_left: Option<Duration>) 
         .unwrap_or_else(|| guess_lang(&req.task));
     let started = match turn_left {
         None => d.start_within(req, None).await,
-        Some(left) => match tokio::time::timeout(left, d.start_within(req, Some(left))).await {
-            Ok(out) => out,
-            // Nothing of a start this late reached the store: no job exists to report, so the turn
-            // says so itself rather than waiting for an answer no job will send.
-            Err(_) => {
-                tracing::warn!(
-                    seconds = left.as_secs_f64(),
-                    "delegation: the turn's clock ran out before the start did"
-                );
-                return Ran {
-                    lang,
-                    job: None,
+        Some(left) => {
+            // `req` goes into the start, and a start the turn cuts is refused from here rather than
+            // from the engine, which never had a job to write: the copy carries its ledger line.
+            let asked = req.clone();
+            match tokio::time::timeout(left, d.start_within(req, Some(left))).await {
+                Ok(out) => out,
+                // Nothing of a start this late reached the store: no job exists to report, so the turn
+                // says so itself rather than waiting for an answer no job will send.
+                Err(_) => {
+                    tracing::warn!(
+                        seconds = left.as_secs_f64(),
+                        "delegation: the turn's clock ran out before the start did"
+                    );
                     // The turn's clock is what stopped this, not an agent that was busy and not a
                     // folder that is not allowed (review 4, finding 1): its own kind of refusal, so
                     // the owner's sentence, the memory line and the API code say the same thing. What
                     // this arm got as far as doing is its own to say, and here it is the truth: the
                     // start never reached the store, so nothing was started (review 5, finding 2).
-                    refusal: Some(Refusal::OutOfTime(format!(
+                    let refusal = Refusal::OutOfTime(format!(
                         "{}s was all it had left, and nothing was started",
                         left.as_secs_f64()
-                    ))),
-                    finished: false,
-                };
+                    ));
+                    // And the surface the operator reads: every other refusal, this engine's own clone
+                    // cut included, has its `refused:…` line in the delegation ledger (review 5,
+                    // finding 3).
+                    d.note_refusal(&asked, &refusal);
+                    return Ran {
+                        lang,
+                        job: None,
+                        refusal: Some(refusal),
+                        finished: false,
+                    };
+                }
             }
-        },
+        }
     };
     match started {
         StartOutcome::Refused(r) => Ran {
@@ -710,5 +720,28 @@ mod tests {
         assert!(da.contains("spørge igen"), "{da}");
         assert!(!da.contains("Ingen agent"), "{da}");
         assert!(!da.contains("mappe"), "{da}");
+    }
+
+    /// Review 5, finding 3, with the reviewer's input (the owner asks for a research job 0.5 s before
+    /// his turn's deadline): he is told it ran out, and the operator who checks why finds the same
+    /// refusal in the delegation ledger. This was the one refusal with no line there — `audit_refusal`
+    /// was private to the engine, and a start the turn cut never reached it.
+    #[tokio::test]
+    async fn a_cut_start_is_audited_like_every_other_refusal() {
+        let (d, dir) = engine(true);
+        let ran = run(&d, research(), Some(Duration::from_millis(500))).await;
+        assert!(ran.job.is_none(), "a start the turn cut stores no job");
+        assert_eq!(
+            ran.refusal.as_ref().map(|r| r.code()),
+            Some("out_of_time"),
+            "the same refusal the owner reads"
+        );
+        let ledger = std::fs::read_to_string(dir.path().join("lucina-rs/delegate-audit.jsonl"))
+            .expect("the cut leaves its line in the ledger the operator reads");
+        assert!(
+            ledger.contains("\"outcome\":\"refused:out_of_time\""),
+            "{ledger}"
+        );
+        assert!(ledger.contains("\"kind\":\"research\""), "{ledger}");
     }
 }
