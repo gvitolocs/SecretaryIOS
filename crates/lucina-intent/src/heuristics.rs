@@ -2599,8 +2599,8 @@ mod tests {
                 "changes one he has",
                 "fjern mødet fra kalenderen og husk at ringe bagefter (Table A row 20)",
             ),
-            // The report guard reads the clause that carries the hour, so an aside appended after the ask's
-            // own `?` is in another clause and steps aside (TC-C044 review 7 finding 3).
+            // The report guard reads the clause that carries the hour, so an aside behind a comma
+            // stands in another clause and no longer objects to this arm (review 7 finding 3).
             (
                 "the noun beside the hour",
                 "reports something done",
