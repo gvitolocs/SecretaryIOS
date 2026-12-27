@@ -1273,9 +1273,15 @@ fn a_question_that_leads_with_its_hour(text: &str) -> bool {
 /// reach `mi ricordi alle 09:00 di firmare il foglio`, which is the ask 130-table row 42 and
 /// [`asks_to_be_reminded`] both keep armed — and the Italian stem carries the file's own Unicode tail because
 /// `\w` here is ASCII and `ricorderò` ends in an accented letter.
+///
+/// The person is read, not the stem: `ricorder…` with any suffix and an optional `ti` took `mi ricorderai
+/// alle 09:00 di firmare il foglio` — *you* will remind *me*, which is the ask — as a statement, and
+/// `will\s+remind` matched whoever will do it, so `you will remind me at 09:00 to take the pills, right?`
+/// went the same way. Only the endings that cannot be the second person join, and the English half needs
+/// its `you` (2026-12-27, TC-C044 review 7 finding 6).
 fn states_he_will_remind(text: &str) -> bool {
     re!(
-        r"(?<![\p{L}\p{N}_])(?:reminds?\s+you|reminding\s+you|will\s+remind|'?ll\s+remind|(?:ti\s+)?ricorder[\p{L}\p{N}_]*|(?:minder|mindede|skal\s+minde|påminder)\s+dig)(?![\p{L}\p{N}_])",
+        r"(?<![\p{L}\p{N}_])(?:reminds?\s+you|reminding\s+you|will\s+remind\s+you|'?ll\s+remind\s+you|ricorder(?:ò|à|anno|emo)|(?:minder|mindede|skal\s+minde|påminder)\s+dig)(?![\p{L}\p{N}_])",
         "i"
     )
     .test(text)
@@ -2894,6 +2900,49 @@ mod tests {
         // finding 7: it is not read as reported speech and stays an arm the review calls residual.
         assert!(!a_turn_that_quotes_or_reports(
             "luca: remind me at 09:00 to stretch"
+        ));
+    }
+
+    /// TC-C044 review 7 finding 6: the Italian half of the statement guard is a stem with an optional `ti`,
+    /// which cannot tell `ricorderò` (I will, the statement) from `ricorderai` (you will, the ask), and the
+    /// English half matched `will remind` whoever will do it. The guard reads the person now: the Italian
+    /// endings that cannot be "you will remind me", and `remind you` on the English side, which is what its
+    /// own `reminds you|reminding you` forms and its name already said. The `?` form of the second-person
+    /// future stays refused, as the review holds: no ask wording reaches it.
+    #[test]
+    fn the_statement_guard_reads_who_will_remind() {
+        for t in [
+            "mi ricorderai alle 09:00 di firmare il foglio",
+            "you will remind me at 09:00 to take the pills, right?",
+        ] {
+            assert!(
+                !states_he_will_remind(t),
+                "review 7 finding 6: {t}: nobody states that he will remind"
+            );
+            assert!(
+                looks_like_reminder_request(t),
+                "review 7 finding 6: {t} must arm"
+            );
+        }
+        // The statement of the assistant's own future, in each of the three languages.
+        for t in [
+            "ti ricorderò alle 09:00 di pagare la bolletta",
+            "jeg minder dig om det at 09:00",
+            "I'll remind you at 09:00",
+            "at 09:00 I'll remind you to stretch",
+        ] {
+            assert!(states_he_will_remind(t), "{t}");
+            assert!(!looks_like_reminder_request(t), "{t}");
+        }
+        // The asks of the same shape that armed before this round and must keep arming.
+        for t in [
+            "mi ricordi alle 09:00 di firmare il foglio",
+            "puoi ricordarmi alle 18:00 di pagare la bolletta?",
+        ] {
+            assert!(looks_like_reminder_request(t), "{t}");
+        }
+        assert!(!looks_like_reminder_request(
+            "mi ricorderai alle 09:00 di firmare il foglio?"
         ));
     }
     /// TC-C044 review 2 N4: the review's two tables — its 53 messages and its 77 more — as one table
