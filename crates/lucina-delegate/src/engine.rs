@@ -1385,6 +1385,16 @@ mod tests {
         assert!(en.contains("This turn ran out of time"), "{en}");
         assert!(en.contains("ask again"), "{en}");
         assert!(!en.contains("folder"), "{en}");
+        // Review 5, finding 2: this arm stores and posts the job *before* it refuses, so a sentence
+        // that tells the owner nothing was started is a lie the moment the app lists a failed card.
+        // The truth of what happened is the reason's own, and the card carries the same words.
+        assert!(!en.contains("nothing was started"), "{en}");
+        let card = d
+            .recent(3)
+            .into_iter()
+            .find(|j| j.error.as_deref() == Some(why.as_str()))
+            .expect("the cut clone left the job the app lists");
+        assert_eq!(card.status, JobStatus::Error);
         assert!(
             !matches!(r, Refusal::Workspace(_) | Refusal::NoAgent(_)),
             "not the folder's fault, no agent's absence: {r:?}"

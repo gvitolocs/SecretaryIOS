@@ -257,9 +257,11 @@ pub async fn run(d: &Arc<Delegator>, req: Request, turn_left: Option<Duration>) 
                     job: None,
                     // The turn's clock is what stopped this, not an agent that was busy and not a
                     // folder that is not allowed (review 4, finding 1): its own kind of refusal, so
-                    // the owner's sentence, the memory line and the API code say the same thing.
+                    // the owner's sentence, the memory line and the API code say the same thing. What
+                    // this arm got as far as doing is its own to say, and here it is the truth: the
+                    // start never reached the store, so nothing was started (review 5, finding 2).
                     refusal: Some(Refusal::OutOfTime(format!(
-                        "{}s was all it had left",
+                        "{}s was all it had left, and nothing was started",
                         left.as_secs_f64()
                     ))),
                     finished: false,
@@ -688,6 +690,9 @@ mod tests {
         assert!(reply.contains("ask again"), "{reply}");
         assert!(!reply.contains("No agent"), "{reply}");
         assert!(!reply.contains("folder"), "{reply}");
+        // Review 5, finding 2: what was started is this arm's own truth, and here it is that nothing
+        // was — the start was cut before it reached the store, which the refusal's reason says.
+        assert!(reply.contains("nothing was started"), "{reply}");
         let r = ran.refusal.clone().expect("the cut is a refusal");
         // The same kind in memory (what the next turn reads) and in the API's code field.
         assert_eq!(r.code(), "out_of_time");
