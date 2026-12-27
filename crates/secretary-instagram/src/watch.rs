@@ -356,8 +356,9 @@ pub enum Fault {
 /// How far an account's own backoff is allowed to run, whoever its interval is (TC-C057, round 3, F2): the
 /// doubling stops here as well as at the watch interval, so a stretch during which the backend kept saying
 /// it was ready while its data failed cannot leave a whole list written off for a day. Six hours is the
-/// longest an account that *is* answering is ever left alone by this rule; one check that answers still
-/// clears the run outright ([`apply_observation`]).
+/// longest an account that is *not* answering is ever left alone by this rule — an account that answers is
+/// not left alone by it at all, since one check that came back and parses clears the run outright
+/// ([`apply_observation`]).
 pub const BACKOFF_MAX_SECS: i64 = 6 * 3600;
 
 /// The wait an account's own consecutive failures ask for (TC-C057, point 2): `backend_retry` doubled once
@@ -400,8 +401,11 @@ pub fn well_since(well_at: Option<i64>, last_failure: Option<i64>) -> bool {
 /// Both sides live on whole UTC seconds, the only clock either is stamped with, and that resolution is
 /// what the rule turns on: a well-signal in the *same second* as the account's last failure is inside it,
 /// not since it, and only a strictly later one says the backend was answering after the failure. So the
-/// comparison is `>`, and a failure the backend excuses only in the next second costs one more flat retry
-/// before the doubling goes on — one second of doubt is never settled by blaming the account.
+/// comparison is `>`: one second of doubt is never settled by blaming the account. What the second costs
+/// depends on whether the mark is the whole answer — with the fresh question below it usually is not, since
+/// the ask stamps its own later second, and `last_failure` here is still the *previous* failure — so the
+/// strictness decides only where no ask can run: a health that names nothing, or a minute somebody else is
+/// holding (round 4, F7).
 ///
 /// `well_at` is only what this process has heard *so far*, and on a deployment that is often nothing since
 /// this account failed: the successes that move the mark come once an interval per account. So the warmer
