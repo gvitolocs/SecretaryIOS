@@ -2552,6 +2552,19 @@ fn with_juno_rule(rule: &str) -> String {
     format!("{base}\n{rule}").trim().to_owned()
 }
 
+/// What she says when the turn's own clock was spent before its plan could be asked (review 5,
+/// finding 1). The plan was never sent, so nothing of it got tangled and no message was misread:
+/// asking the owner to send the message again is [`crate::planner::plan_failed_text`]'s case, a plan
+/// that failed twice. English outside a turn, like that one.
+fn plan_ran_out_text() -> &'static str {
+    let line = crate::planner::turn_lang();
+    if line.starts_with("Reply language: Danish") {
+        "Den her sag tog længere tid, end jeg har til en tur; spørg mig igen."
+    } else {
+        "This one took me longer than I have for a turn; ask me again."
+    }
+}
+
 /// [`json_turn_rest`] after the Juno turn: the other skills, then the JSON planner.
 async fn json_turn_planner(
     t: &Turn<'_>,
@@ -2839,11 +2852,12 @@ async fn json_turn_planner(
         .await
     };
     let plan = match routed {
-        // No time left of the turn for its plan: the brief sentence a plan that failed twice gets,
-        // and the composer is judged by the same clock as always.
+        // No time left of the turn for its plan, which was therefore never sent: the owner is told his
+        // turn ran out, not that the plan got tangled or that he should resend the message (review 5,
+        // finding 1), and the composer is judged by the same clock as always.
         None => {
             tracing::warn!("turn: its plan is not sent, the turn has no time left");
-            json!({"action": "reply", "text": crate::planner::plan_failed_text()})
+            json!({"action": "reply", "text": plan_ran_out_text()})
         }
         Some(Ok(p)) => p,
         Some(Err(e)) => {
@@ -5179,6 +5193,38 @@ mod composer_clock_tests {
             "the bound was the turn's, not the client's: {:?}",
             began.elapsed()
         );
+    }
+
+    /// Review 5, finding 1, with the reviewer's input: a 90 s turn whose local model is held by a
+    /// picture job, so the intent call busy-waits its 45 s and the context and a sub-turn take the rest
+    /// — the plan is reached with nothing left and is never sent. The owner read *"Sorry, I got tangled
+    /// up working out how to handle that message. Could you send it again?"*, which is the line for a
+    /// plan that failed twice (`planner.rs:159-161`) and an ask to resend a message nothing misread; the
+    /// warn four lines above it says the plan was not sent, and the comment below it says that asking
+    /// the owner to send the message again "would be a lie". The cut arm says its own event now.
+    #[tokio::test]
+    async fn a_cut_plan_is_said_as_the_turn_running_out_and_not_a_tangled_plan() {
+        let src = include_str!("chat.rs");
+        let body = source_body(src, "async fn json_turn_planner(");
+        let at = body
+            .find("let plan = match routed {")
+            .expect("the arm of a plan the turn did not ask");
+        let cut = &body[at..at + body[at..].find("Some(Ok(").expect("the arm of the asked plan follows")];
+        assert!(cut.contains("plan_ran_out_text()"), "{cut}");
+        assert!(!cut.contains("plan_failed_text()"), "{cut}");
+        // What the owner reads is that sentence, and it says only what happened here: her turn ran out.
+        let en = plan_ran_out_text();
+        assert!(en.contains("longer than I have for a turn"), "{en}");
+        assert!(!en.contains("tangled"), "{en}");
+        assert!(!en.contains("send it again"), "{en}");
+        let da = crate::planner::TURN_LANG
+            .scope(
+                lucina_intent::lang::language_line(lucina_intent::lang::Lang::Da),
+                async { plan_ran_out_text() },
+            )
+            .await;
+        assert!(da.contains("end jeg har til en tur"), "{da}");
+        assert!(!da.contains("viklet"), "{da}");
     }
 
     /// The wiring of the same finding: every answer and plan call the turn makes is asked *through*
