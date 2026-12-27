@@ -1449,8 +1449,9 @@ pub(crate) const NAMED_SOURCES_HEADING: &str = "The sources this share names:";
 /// list. `own` holds the addresses the owner shared himself, which the content names nothing about.
 /// Round 8, finding 1: the container is a necessary shape, not the trigger — only a turn the server's
 /// own record marks a share may ask for this at all, because on any other turn the message, tags and
-/// all, is the caller's words. `chat::run_turn_scoped` holds that record and is the only production
-/// caller.
+/// all, is the caller's words. `chat::run_turn_scoped` holds that record for the app, the job and every
+/// channel; `whatsapp::container_media_turn` is the one caller outside it, and it asks for the list of
+/// the container it builds itself, on the turn of a sender who is not the owner.
 ///
 /// The line is bounded by [`evaluate::named_in_source`]: at most 16 names, each of them an address or
 /// a work the text points at, and about a thousand characters in all.
