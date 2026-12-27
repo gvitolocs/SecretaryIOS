@@ -351,7 +351,7 @@ pub const BACKOFF_MAX_SECS: i64 = 6 * 3600;
 /// restarts and a dead name can drive it past what fits in an `i64`.
 pub fn account_backoff(failed: u32, backend_retry: i64, interval: i64) -> i64 {
     let doubled = backend_retry.saturating_mul(1i64 << failed.saturating_sub(1).min(30));
-    doubled.min(interval.max(0).min(BACKOFF_MAX_SECS)).max(1)
+    doubled.min(interval.clamp(0, BACKOFF_MAX_SECS)).max(1)
 }
 
 /// Has the backend said it is well *since* this account last failed (TC-C057, point 1)? The one question
