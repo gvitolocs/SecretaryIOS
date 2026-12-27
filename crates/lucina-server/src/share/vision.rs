@@ -886,11 +886,32 @@ impl Reaping {
 ///
 /// The owner's `LUCINA_VISION_URL` is not one of the conditions: a notebook's picture read takes the lease and
 /// starts this server with that address set too, and the lease it took is the lease this call gives back
-/// (TC-C038 round 6, finding 2).
+/// (TC-C038 round 6, finding 2). A read that does not end in the share's own text ask is released by
+/// [`release_for_reader`] instead.
 pub(crate) async fn release_for_text(st: &AppState) -> anyhow::Result<()> {
     if !text_model_is_local(st) {
         return Ok(());
     }
+    release_lease(st).await
+}
+
+/// Give the card back to whoever reads next on this machine, whether or not the turn's model runs here.
+///
+/// The gate of [`release_for_text`] is the share's question — *will the model I am about to ask need the GPU* —
+/// and it is the wrong one for a notebook's picture read. A notebook's pages are read by this machine, and the
+/// reader that wants the card back is the notebook's own route (`notebooks.rs`), which on the default deployment
+/// (`ModelProvider::Qoder`, the free chain) is not the model her turns run on: `model_is_local` is false there,
+/// so nothing was ever given back and the leased server held 11 GB for the whole idle limit
+/// (TC-C038, round 7, finding 3).
+pub(crate) async fn release_for_reader(st: &AppState) -> anyhow::Result<()> {
+    release_lease(st).await
+}
+
+/// Stop the leased vision server and return only once its process group is gone. Returns Ok only when nothing
+/// leased is left — no server in the slot, and every leased server this code ended (idle stop, a start dropped
+/// by cancellation, a leader found dead, this release's own take) confirmed gone. An `Err` is "still in use" or
+/// "signalled, not confirmed gone"; callers go on regardless, so it is never fatal.
+async fn release_lease(st: &AppState) -> anyhow::Result<()> {
     // Nothing leased in the slot and nothing leased dying: there is nothing to give back, and a vision use
     // of another share is no reason to wait (it used to cost the whole RELEASE_WAIT and end in "still in use").
     {

@@ -799,24 +799,6 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
         AppState::build(config_of(dir, cli, mistral, paid, share_vision), None).unwrap()
     }
 
-    /// The machine of [`state_on`] with the model that answers a turn of hers wired in, which is what makes it
-    /// a state whose text model is *this machine's* (`model_is_local`). The GPU lease a picture read gives back
-    /// is decided on that fact, so a test of the release needs a state that has it (TC-C038, round 6, finding 2).
-    fn state_with_turn(
-        dir: &Path,
-        cli: &Path,
-        mistral: &str,
-        paid: &str,
-        share_vision: Option<&str>,
-        turn: Arc<dyn lucina_llm::ChatModel>,
-    ) -> AppState {
-        AppState::build(
-            config_of(dir, cli, mistral, paid, share_vision),
-            Some(turn),
-        )
-        .unwrap()
-    }
-
     /// Every route configured and none chosen, as the owner's settings would hold it. `share_vision` is
     /// `LUCINA_VISION_URL`, the picture endpoint of the *shares*.
     fn config_of(
@@ -1608,10 +1590,11 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
         );
     }
 
-    /// The reviewer's input for finding 2, read from the notebook: the owner set `LUCINA_VISION_URL` for his
-    /// shares, this machine's picture server is up and holds the GPU lease, and a notebook's scan cannot be
-    /// read. The read fails with the plain sentence — and it gives the lease back on the way out, so the card is
-    /// free for the next job rather than parked for the whole idle limit (TC-C038, round 6, finding 2).
+    /// The reviewer's input for finding 2, read from the notebook on the deployment nezopt actually runs (no
+    /// provider set, so her turns answer on the free chain and no turn model is this machine's): the owner set
+    /// `LUCINA_VISION_URL` for his shares, this machine's picture server is up under the GPU lease, and a
+    /// notebook's scan cannot be read. The read fails with the plain sentence — and the lease it took comes back
+    /// to this machine on the way out, counted before the read and after it (TC-C038, round 7, finding 3).
     #[tokio::test]
     async fn a_notebook_s_picture_read_gives_the_gpu_lease_back_behind_a_share_url() {
         use crate::share::vision::test_support;
@@ -1621,22 +1604,15 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
         let paid = server("the paid host answered").await;
         let share_picture = server("CATEGORY: photo\nThe share endpoint read it.").await;
         let log = dir.path().join("qoder-was-run");
-        // A turn of hers answers on this machine, which is the fact `release_for_text` reads.
-        let turn = Arc::new(
-            DeepSeek::new(DeepSeekConfig {
-                base_url: local.base_url.clone(),
-                key: KeySource::None,
-                ..DeepSeekConfig::default()
-            })
-            .unwrap(),
-        );
-        let st = state_with_turn(
+        // The machine as the owner runs it: no turn model wired in, which is the state whose text model is not
+        // this machine's. The lease a notebook read took is given back to the reader that took it, not to the
+        // turn (TC-C038, round 7, finding 3).
+        let st = state_on(
             dir.path(),
             &watched_cli(dir.path(), &log),
             &mistral.base_url,
             &paid.base_url,
             Some(&at_root(&share_picture)),
-            turn,
         );
         let gateway = local_client_on(
             &|k| (k == "LUCINA_NOTEBOOKS_QWEN_URL").then(|| local.base_url.clone()),
@@ -1782,5 +1758,65 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
                 .take(200)
                 .collect::<String>()
         );
+    }
+
+    /// The timeout path of the same decision, on the deployment nezopt runs (no provider set, so no turn model is
+    /// this machine's): the picture server is up, leased, and answers later than `LUCINA_SHARE_VISION_BUDGET`. The
+    /// read gives up and the lease it took comes back with it, counted before the read and after
+    /// (TC-C038, round 7, findings 2 and 3).
+    #[tokio::test]
+    async fn a_notebook_whose_picture_read_never_answered_in_time_gives_the_gpu_lease_back() {
+        use crate::share::vision::test_support;
+        let dir = tempfile::tempdir().unwrap();
+        let local = server("the local gateway answered").await;
+        let mistral = server("mistral answered").await;
+        let paid = server("the paid host answered").await;
+        let slow = slow_server("CATEGORY: photo\nA page from a model that never got to the line.", 4000).await;
+        let log = dir.path().join("qoder-was-run");
+        let mut cfg = config_of(
+            dir.path(),
+            &watched_cli(dir.path(), &log),
+            &mistral.base_url,
+            &paid.base_url,
+            None,
+        );
+        // The reviewer's input is a model slower than the budget, not one that takes minutes: the budget goes to
+        // the millisecond scale of a test.
+        cfg.share.vision_budget = Duration::from_millis(300);
+        let st = AppState::build(cfg, None).unwrap();
+        let gateway = local_client_on(
+            &|k| (k == "LUCINA_NOTEBOOKS_QWEN_URL").then(|| local.base_url.clone()),
+            None,
+        );
+        let nb = pipeline(
+            &st,
+            Clients {
+                primary: primary_client(&st, None, gateway.clone()),
+                qwen: gateway,
+            },
+        );
+        let (child, pid) = test_support::server_child();
+        test_support::hold_server_at(&st, child, Some(pid as i32), true, &at_root(&slow)).await;
+        assert!(
+            crate::share::vision::picture_holds_card(&st),
+            "the read did not begin with this machine holding the card"
+        );
+        let sid = upload_scan(&nb, dir.path()).await;
+        nb.drain().await;
+
+        let (_, source) = call(&nb, "GET", &format!("/sources/{sid}"), None).await;
+        assert_eq!(
+            source["status"], "failed",
+            "a scan whose look never finished was called read: {source}"
+        );
+        assert!(
+            !test_support::alive(pid),
+            "a read that timed out left the server it leased standing"
+        );
+        assert!(
+            !crate::share::vision::picture_holds_card(&st),
+            "the card was still called busy after the read timed out"
+        );
+        assert!(!log.exists(), "a notebook ran the free CLI for want of its picture model");
     }
 }

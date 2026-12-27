@@ -354,6 +354,18 @@ pub(super) async fn lease_back(st: &AppState) {
     let _ = super::vision::release_for_text(st).await;
 }
 
+/// [`lease_back`] for the route that read the picture. A notebook's next ask is this machine's own, not the
+/// share's turn, so its lease is given back to the reader that took it: on the default deployment the turn runs
+/// on the free chain, `release_for_text` returns at its gate, and a lease taken by a notebook's page was never
+/// given back at all (TC-C038, round 7, finding 3).
+async fn lease_back_for_route(st: &AppState, route: super::vision::Route) {
+    if route.fails_without_it() {
+        let _ = super::vision::release_for_reader(st).await;
+    } else {
+        lease_back(st).await;
+    }
+}
+
 /// The close reading (only when vision answered) folded into the extracted text. A close reading that
 /// could not run for want of a server is reported in `x.warnings`, not only in the log.
 async fn image_close(
@@ -535,7 +547,7 @@ async fn image(
     // and 503s while the GPU is busy): the next picture of the share finds the server up, not cold.
     match x.subtype.as_deref() {
         Some("receipt") => {
-            lease_back(st).await;
+            lease_back_for_route(st, route).await;
             let phase = timing.begin("structured", false);
             let fields = super::structured::receipt(text_model, &x.text).await;
             phase.finish(
@@ -550,7 +562,7 @@ async fn image(
             x.structured = fields.unwrap_or(Value::Null);
         }
         Some("document_photo") if super::structured::looks_like_invoice(&text) => {
-            lease_back(st).await;
+            lease_back_for_route(st, route).await;
             let phase = timing.begin("structured", false);
             let fields = super::structured::invoice(text_model, &text).await;
             phase.finish(
@@ -659,11 +671,11 @@ pub(crate) async fn pdf(
                 Ok(p) => Ok(p.text),
                 // A share goes on with the words it has and says what it lost; a notebook has no other
                 // picture model, and its read stops where this machine's did (TC-C038, finding 2). It stops
-                // holding the card with it: the release at the invoice below is the share's own way out, and
-                // a notebook returned before it ever got there (round 6, finding 2).
+                // holding the card with it: the release below is the share's own way out, and a notebook
+                // returned before it ever got there (round 6, finding 2).
                 Err(e) => {
                     if route.fails_without_it() {
-                        lease_back(st).await;
+                        lease_back_for_route(st, route).await;
                         return Err(e);
                     }
                     Err(e)
