@@ -12,7 +12,10 @@ describe("Icons.tsx", () => {
   it("exports every name once", () => {
     const source = readFileSync(join(process.cwd(), "src/components/Icons.tsx"), "utf8");
     const counts = new Map<string, number>();
-    for (const [, name] of source.matchAll(DECLARED)) counts.set(name, (counts.get(name) ?? 0) + 1);
+    for (const m of source.matchAll(DECLARED)) {
+      const name = m[1]!;
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
     const doubled = [...counts].filter(([, n]) => n > 1).map(([name, n]) => `${name} declared ${n} times`);
     expect(doubled).toEqual([]);
   });
