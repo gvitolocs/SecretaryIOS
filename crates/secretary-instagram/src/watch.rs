@@ -34,20 +34,21 @@ pub struct Account {
     pub gone: bool,
     /// The last check's problem, if any. `not_found`/`private` are about the account and keep the
     /// ordinary interval; a check that could not be made because the backend was not ready is kept
-    /// short and reads `backend_unavailable`; a 429 reads `rate_limited` (TC-C052, fix 5). A server
-    /// error from a backend that answers everybody else is about the account too, and reads `error`
-    /// with the account's own `failed` count behind it (TC-C057).
+    /// short and reads `backend_unavailable`; a 429 reads `rate_limited` (TC-C052, fix 5). A check the
+    /// backend refused, or never answered at all, while saying it was ready is about the account too, and
+    /// reads `error` with the account's own `failed` count behind it (TC-C057).
     pub status: Option<String>,
     /// Consecutive checks that failed because of *this* account and not because the backend could not
-    /// answer (TC-C057, point 2). Each one doubles the wait before it is tried again, from
-    /// `backend_retry` up to the watch interval, so a name the backend will not read costs ever fewer
-    /// tries instead of three every five minutes for as long as the service runs. One check that
-    /// answered clears it. It is kept here, with the account, so a restart does not start the doubling
-    /// again, and a watch file from before it has no such field and reads it as zero.
+    /// answer (TC-C057, point 2). Each one doubles the wait before it is tried again, from `backend_retry`
+    /// up to six hours or the watch interval, whichever is shorter, so a name the backend will not read
+    /// costs ever fewer tries instead of three every five minutes for as long as the service runs. One
+    /// check that answered clears it. It is kept here, with the account, so a restart does not start the
+    /// doubling again, and a watch file from before it has no such field and reads it as zero.
     pub failed: u32,
     /// When a check of this account last failed, whichever way it was blamed (TC-C057, point 1): whose
     /// failure the next one is comes from whether the backend has said anything about being well since
-    /// this moment.
+    /// this moment, and when nothing it said is later than it, the warmer goes and asks it
+    /// (TC-C057, round 3).
     pub last_failure: Option<i64>,
     /// The first check only records what is there; later ones report what is new.
     pub baselined: bool,
@@ -336,14 +337,35 @@ pub enum Fault {
     Account(i64),
 }
 
-/// The wait an account's own consecutive failures ask for (TC-C057, point 2): `backend_retry` doubled
-/// once per failure since the last check that answered, and never more than the watch `interval` — a name
-/// that will not be read is retried further and further apart, up to once an interval, which is how long
-/// any account is left alone. Saturating, because the count is kept across restarts and a dead name can
-/// drive it past what fits in an `i64`.
+/// How far an account's own backoff is allowed to run, whoever its interval is (TC-C057, round 3, F2): the
+/// doubling stops here as well as at the watch interval, so a stretch during which the backend kept saying
+/// it was ready while its data failed cannot leave a whole list written off for a day. Six hours is the
+/// longest an account that *is* answering is ever left alone by this rule; one check that answers still
+/// clears the run outright ([`apply_observation`]).
+pub const BACKOFF_MAX_SECS: i64 = 6 * 3600;
+
+/// The wait an account's own consecutive failures ask for (TC-C057, point 2): `backend_retry` doubled once
+/// per failure since the last check that answered, and never more than [`BACKOFF_MAX_SECS`] nor more than
+/// the watch `interval` — whichever of the two is shorter. A name that will not be read is retried further
+/// and further apart, up to once every [`BACKOFF_MAX_SECS`]. Saturating, because the count is kept across
+/// restarts and a dead name can drive it past what fits in an `i64`.
 pub fn account_backoff(failed: u32, backend_retry: i64, interval: i64) -> i64 {
     let doubled = backend_retry.saturating_mul(1i64 << failed.saturating_sub(1).min(30));
-    doubled.min(interval.max(0)).max(1)
+    doubled.min(interval.max(0).min(BACKOFF_MAX_SECS)).max(1)
+}
+
+/// Has the backend said it is well *since* this account last failed (TC-C057, point 1)? The one question
+/// [`note_failed_check`] asks, on its own so that the warmer can ask it before deciding to go and ask the
+/// backend at all: when the mark already answers it, there is nothing to ask (round 3, F1).
+pub fn well_since(well_at: Option<i64>, last_failure: Option<i64>) -> bool {
+    match (well_at, last_failure) {
+        // A mark from the failure's own second was reached inside it, which says nothing either way.
+        (Some(w), Some(f)) => w > f,
+        // Never failed before, so everything up to now is "since": and the backend has said well.
+        (Some(_), None) => true,
+        // A process that has never been told the backend is well cannot blame an account for it.
+        (None, _) => false,
+    }
 }
 
 /// Fold a check the backend could not answer into the account and say whose failure it is (TC-C057).
@@ -364,7 +386,11 @@ pub fn account_backoff(failed: u32, backend_retry: i64, interval: i64) -> i64 {
 /// not since it, and only a strictly later one says the backend was answering after the failure. So the
 /// comparison is `>`, and a failure the backend excuses only in the next second costs one more flat retry
 /// before the doubling goes on — one second of doubt is never settled by blaming the account.
-/// `now` is the moment of this check.
+///
+/// `well_at` is only what this process has heard *so far*, and on a deployment that is often nothing since
+/// this account failed: the successes that move the mark come once an interval per account. So the warmer
+/// asks the backend once more when [`well_since`] says the mark does not answer, and hands what it hears
+/// back in here (round 3, F1). `now` is the moment of this check.
 pub fn note_failed_check(
     acc: &mut Account,
     well_at: Option<i64>,
@@ -372,14 +398,7 @@ pub fn note_failed_check(
     backend_retry: i64,
     interval: i64,
 ) -> Fault {
-    let about_account = match (well_at, acc.last_failure) {
-        // A mark from the failure's own second was reached inside it, which says nothing either way.
-        (Some(w), Some(f)) => w > f,
-        // Never failed before, so everything up to this check is "since": and the backend has said well.
-        (Some(_), None) => true,
-        // A process that has never been told the backend is well cannot blame an account for it.
-        (None, _) => false,
-    };
+    let about_account = well_since(well_at, acc.last_failure);
     acc.last_failure = Some(now);
     if !about_account {
         acc.status = Some("backend_unavailable".into());
@@ -1556,7 +1575,7 @@ mod tests {
     }
 
     #[test]
-    fn an_account_s_own_failures_double_the_wait_and_stop_at_the_interval() {
+    fn an_account_s_own_failures_double_the_wait_and_stop_at_six_hours() {
         let mut a = Account::new("dead", 0);
         let mut waits = Vec::new();
         let mut t = 1_000_000;
@@ -1570,19 +1589,21 @@ mod tests {
             t += w;
         }
         assert_eq!(waits, vec![300, 600, 1_200, 2_400, 4_800, 9_600]);
-        // The interval is the ceiling: the ninth step is 76 800 s, and from the tenth there is no
-        // further than a day to wait, however far the count has been driven past that.
-        assert_eq!(account_backoff(9, RETRY, DAY), 76_800);
-        assert_eq!(account_backoff(10, RETRY, DAY), DAY);
-        assert_eq!(account_backoff(31, RETRY, DAY), DAY);
+        // Six hours is the ceiling, whatever the interval says (round 3, F2): the seventh step is still
+        // under it, the eighth would be 38 400 s, and from there the name is tried four times a day.
+        assert_eq!(account_backoff(7, RETRY, DAY), 19_200);
+        assert_eq!(account_backoff(8, RETRY, DAY), 6 * H);
+        assert_eq!(account_backoff(9, RETRY, DAY), 6 * H);
+        assert_eq!(account_backoff(31, RETRY, DAY), 6 * H);
         assert_eq!(
             account_backoff(u32::MAX, RETRY, DAY),
-            DAY,
-            "and it cannot overflow"
+            6 * H,
+            "and the count cannot drive it past the ceiling"
         );
-        // A shorter setting binds earlier: a 6 h interval is the most any account is held off.
-        assert_eq!(account_backoff(7, RETRY, 6 * H), 19_200);
-        assert_eq!(account_backoff(8, RETRY, 6 * H), 6 * H);
+        assert_eq!(6 * H, BACKOFF_MAX_SECS, "the one constant the docs name");
+        // A shorter interval still binds earlier: a name kept on a 2 h schedule is written off 2 h,
+        // not six.
+        assert_eq!(account_backoff(9, RETRY, 2 * H), 2 * H);
         // The first failure is `backend_retry` itself, never less.
         assert_eq!(account_backoff(1, RETRY, DAY), RETRY);
         assert_eq!(
@@ -1593,28 +1614,69 @@ mod tests {
     }
 
     #[test]
-    fn one_unreadable_name_costs_nine_checks_a_day_not_two_hundred_and_eighty_eight() {
-        // The shape seen live: the backend healthy, one username it answers `500` for every single
-        // time. The warmer's own schedule walked over a day at the shipped numbers.
-        let day = 24 * 3600;
+    fn one_unreadable_name_costs_ten_reads_its_first_day_and_four_a_day_after() {
+        // The shape seen live, with nothing else on the list to answer for it: the backend healthy, one
+        // username it answers `500` for every single time. The warmer walks a day of its own schedule at
+        // the shipped numbers — `backend_retry` 300 s, interval 23 h — and each failure is settled by the
+        // health answer round 3 added, which is what `Some(t)` below stands for.
+        let calendar = 24 * H;
+        let walk = |a: &mut Account, until: i64, t: &mut i64| {
+            let mut reads = 0;
+            while *t < until {
+                reads += 1;
+                let Fault::Account(w) = note_failed_check(a, Some(*t), *t, RETRY, DAY) else {
+                    panic!(
+                        "the backend said ready at {}: this failure is about the account",
+                        *t
+                    );
+                };
+                *t += w;
+            }
+            reads
+        };
         let mut a = Account::new("dead", 0);
         let mut t = 0;
-        let mut checks = 0;
-        while t < day {
-            checks += 1;
-            let Fault::Account(w) = note_failed_check(&mut a, Some(t), t, RETRY, DAY) else {
-                panic!("the backend was seen well at {t}: this failure is about the account");
-            };
-            t += w;
-        }
+        let first_day = walk(&mut a, calendar, &mut t);
         assert_eq!(
-            checks,
-            9,
-            "tries 300, 600, 1200 … seconds apart, the tenth not before 42 h — \
-             not the {} a fixed short retry makes in a day",
-            day / RETRY
+            first_day,
+            10,
+            "300, 600, 1200 … seconds apart and six hours once the doubling reaches it — \
+             not the {} a flat short retry makes in a day",
+            calendar / RETRY
         );
-        assert_eq!(a.failed, 9);
+        let later = walk(&mut a, 2 * calendar, &mut t);
+        assert_eq!(later, 4, "and every day after the first is four reads");
+        assert_eq!(a.failed, 14, "the run the walk counted");
+    }
+
+    #[test]
+    fn a_mark_that_already_answers_the_question_needs_no_asking() {
+        // The warmer asks the backend only when this says the mark does not answer (round 3, F1), so the
+        // predicate is the whole of that decision and it is asserted on its own.
+        assert!(
+            well_since(Some(1_000), None),
+            "no failure yet: it is the account's"
+        );
+        assert!(
+            well_since(Some(1_001), Some(1_000)),
+            "said well since it failed"
+        );
+        assert!(
+            !well_since(Some(1_000), Some(1_000)),
+            "the same second is inside the failure, not since it"
+        );
+        assert!(
+            !well_since(Some(999), Some(1_000)),
+            "older than the failure"
+        );
+        assert!(
+            !well_since(None, Some(1_000)),
+            "never told: ask, do not assume"
+        );
+        assert!(
+            !well_since(None, None),
+            "and the same for a name never failed before"
+        );
     }
 
     #[test]
