@@ -784,6 +784,36 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
         paid: &str,
         share_vision: Option<&str>,
     ) -> AppState {
+        AppState::build(config_of(dir, cli, mistral, paid, share_vision), None).unwrap()
+    }
+
+    /// The machine of [`state_on`] with the model that answers a turn of hers wired in, which is what makes it
+    /// a state whose text model is *this machine's* (`model_is_local`). The GPU lease a picture read gives back
+    /// is decided on that fact, so a test of the release needs a state that has it (TC-C038, round 6, finding 2).
+    fn state_with_turn(
+        dir: &Path,
+        cli: &Path,
+        mistral: &str,
+        paid: &str,
+        share_vision: Option<&str>,
+        turn: Arc<dyn lucina_llm::ChatModel>,
+    ) -> AppState {
+        AppState::build(
+            config_of(dir, cli, mistral, paid, share_vision),
+            Some(turn),
+        )
+        .unwrap()
+    }
+
+    /// Every route configured and none chosen, as the owner's settings would hold it. `share_vision` is
+    /// `LUCINA_VISION_URL`, the picture endpoint of the *shares*.
+    fn config_of(
+        dir: &Path,
+        cli: &Path,
+        mistral: &str,
+        paid: &str,
+        share_vision: Option<&str>,
+    ) -> Config {
         let mut cfg = Config::for_data_dir(dir);
         cfg.share.vision_url = share_vision.map(str::to_owned);
         cfg.qoder.enabled = true;
@@ -803,7 +833,7 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
             max_retries: 0,
             ..DeepSeekConfig::default()
         };
-        AppState::build(cfg, None).unwrap()
+        cfg
     }
 
     /// The pipeline open on a folder of its own, with the models the server hands it.
@@ -1563,6 +1593,96 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
         assert!(
             !log.exists(),
             "a notebook ran the free CLI for want of its picture model"
+        );
+    }
+
+    /// The reviewer's input for finding 2, read from the notebook: the owner set `LUCINA_VISION_URL` for his
+    /// shares, this machine's picture server is up and holds the GPU lease, and a notebook's scan cannot be
+    /// read. The read fails with the plain sentence — and it gives the lease back on the way out, so the card is
+    /// free for the next job rather than parked for the whole idle limit (TC-C038, round 6, finding 2).
+    #[tokio::test]
+    async fn a_notebook_s_picture_read_gives_the_gpu_lease_back_behind_a_share_url() {
+        use crate::share::vision::test_support;
+        let dir = tempfile::tempdir().unwrap();
+        let local = server("the local gateway answered").await;
+        let mistral = server("mistral answered").await;
+        let paid = server("the paid host answered").await;
+        let share_picture = server("CATEGORY: photo\nThe share endpoint read it.").await;
+        let log = dir.path().join("qoder-was-run");
+        // A turn of hers answers on this machine, which is the fact `release_for_text` reads.
+        let turn = Arc::new(
+            DeepSeek::new(DeepSeekConfig {
+                base_url: local.base_url.clone(),
+                key: KeySource::None,
+                ..DeepSeekConfig::default()
+            })
+            .unwrap(),
+        );
+        let st = state_with_turn(
+            dir.path(),
+            &watched_cli(dir.path(), &log),
+            &mistral.base_url,
+            &paid.base_url,
+            Some(&at_root(&share_picture)),
+            turn,
+        );
+        let gateway = local_client_on(
+            &|k| (k == "LUCINA_NOTEBOOKS_QWEN_URL").then(|| local.base_url.clone()),
+            None,
+        );
+        // This machine's picture server: started under the lease, and answering nothing — a port that was free
+        // a moment ago, which is the read failing rather than the server being absent.
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let (child, pid) = test_support::server_child();
+        test_support::hold_server_at(
+            &st,
+            child,
+            Some(pid as i32),
+            true,
+            &format!("http://{dead}"),
+        )
+        .await;
+        assert!(test_support::alive(pid), "the leased server is up to begin with");
+        assert!(
+            crate::share::vision::picture_holds_card(&st),
+            "this machine holds the card before the read"
+        );
+        let nb = pipeline(
+            &st,
+            Clients {
+                primary: primary_client(&st, None, gateway.clone()),
+                qwen: gateway,
+            },
+        );
+        let sid = upload_scan(&nb, dir.path()).await;
+        nb.drain().await;
+
+        let (_, source) = call(&nb, "GET", &format!("/sources/{sid}"), None).await;
+        assert_eq!(
+            source["status"], "failed",
+            "a scan was called read with nothing to read it: {source}"
+        );
+        assert!(
+            source["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("the local model is not available"),
+            "the read failed for another reason: {source}"
+        );
+        assert!(
+            !test_support::alive(pid),
+            "a notebook's picture read left the server it leased holding the card"
+        );
+        assert!(
+            !crate::share::vision::picture_holds_card(&st),
+            "the card is still called busy after the read gave up on it"
+        );
+        assert!(
+            share_picture.requests().is_empty(),
+            "a notebook's page went to the endpoint the owner wrote for shares"
         );
     }
 }

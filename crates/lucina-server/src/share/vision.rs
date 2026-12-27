@@ -218,10 +218,12 @@ const START_WAIT: Duration = Duration::from_secs(GPU_READY_SECS + 30);
 
 /// A vision server outlives a restart of lucina-rs: it runs in its own scope (`scoped-llama-server`) and its
 /// `Drop` never ran. It then holds VRAM the lease no longer accounts for. Stop any left over at startup.
+///
+/// The owner's `LUCINA_VISION_URL` is no reason to skip the sweep: a notebook's picture read takes the lease and
+/// starts this server even with that address set (`share/extract.rs`, TC-C038 round 6, finding 2), so a process
+/// left across a restart can be one this machine leased. What decides is the command line, which is only ours
+/// when it carries our `--mmproj`.
 pub fn stop_orphans(cfg: &super::ShareConfig) {
-    if cfg.vision_url.is_some() {
-        return;
-    }
     let Ok(dir) = std::fs::read_dir("/proc") else {
         return;
     };
@@ -686,11 +688,11 @@ fn text_model_is_local(st: &AppState) -> bool {
 /// through `gpu-lease` and is still alive in the slot, or one this code ended and has not yet confirmed
 /// gone (LA-C066, TURN-15). A look only — it never waits for the slot, never takes a vision use, signals
 /// nothing and reaps nothing — so the turn that is about to answer a failure can ask it.
+///
+/// The answer is the bookkeeping and not the owner's `LUCINA_VISION_URL`: a notebook's picture read starts and
+/// leases this server even when that address is set, and the card is held whoever pointed the read elsewhere
+/// (TC-C038 round 6, finding 2).
 pub(crate) fn picture_holds_card(st: &AppState) -> bool {
-    // An endpoint another service manages: reading a picture from it never took this machine's lease.
-    if st.cfg.share.vision_url.is_some() {
-        return false;
-    }
     // An ended leased server holds the card until its group is confirmed gone, and that list needs no
     // lock of the async kind.
     if st.share.ending.has_leased() {
@@ -776,14 +778,17 @@ impl Reaping {
 }
 
 /// Give the text model its GPU back before asking it: stop the leased vision server and return only once
-/// its process group is gone. Does nothing unless it would free something the turn's text model needs (no
-/// external vision URL is set, and the text model is local); then it returns Ok only when nothing leased is
-/// left — no server in the slot, and every leased server this code ended (idle stop, a start dropped by
-/// cancellation, a leader found dead, this release's own take) confirmed gone. Every point where the share
-/// asks the text model calls this after its close reading. An `Err` is "still in use" or "signalled, not
-/// confirmed gone"; callers go on regardless, so it is never fatal.
+/// its process group is gone. Does nothing unless it would free something the turn's text model needs (the
+/// text model is local); then it returns Ok only when nothing leased is left — no server in the slot, and every
+/// leased server this code ended (idle stop, a start dropped by cancellation, a leader found dead, this release's
+/// own take) confirmed gone. Every point where the share asks the text model calls this after its close reading.
+/// An `Err` is "still in use" or "signalled, not confirmed gone"; callers go on regardless, so it is never fatal.
+///
+/// The owner's `LUCINA_VISION_URL` is not one of the conditions: a notebook's picture read takes the lease and
+/// starts this server with that address set too, and the lease it took is the lease this call gives back
+/// (TC-C038 round 6, finding 2).
 pub(crate) async fn release_for_text(st: &AppState) -> anyhow::Result<()> {
-    if st.cfg.share.vision_url.is_some() || !text_model_is_local(st) {
+    if !text_model_is_local(st) {
         return Ok(());
     }
     // Nothing leased in the slot and nothing leased dying: there is nothing to give back, and a vision use
@@ -1355,8 +1360,11 @@ mod tests {
         assert!(running(&st).await.is_some(), "and it stays in the slot");
     }
 
+    /// A managed endpoint is not ours to stop, and that is still true while nothing of ours holds the lease. What
+    /// changed with round 5 is that a *notebook* read can be the one that took it — and a lease this machine took
+    /// is a lease this machine gives back, whatever the owner's URL says (TC-C038 round 6, finding 2).
     #[tokio::test]
-    async fn no_lease_is_given_back_for_a_cpu_server_or_a_configured_url() {
+    async fn no_lease_is_given_back_for_a_cpu_server_and_one_is_for_a_configured_url() {
         // A CPU start holds no lease: nothing to give back.
         let dir = tempfile::tempdir().unwrap();
         let st = app(&dir, "http://127.0.0.1:1/v1", None, None);
@@ -1365,20 +1373,26 @@ mod tests {
         release_for_text(&st).await.unwrap();
         assert!(alive(pid), "a CPU server is not stopped");
 
-        // An already-managed vision endpoint is not ours to stop, even for a local text model.
+        // A URL of the owner's and a leased server of ours in the slot: the release gives it back, because the
+        // bookkeeping says this machine holds the card — which is the fact the operator needs.
         let dir2 = tempfile::tempdir().unwrap();
         let st2 = app(
             &dir2,
             "http://127.0.0.1:1/v1",
-            Some("http://127.0.0.1:1/v1"),
+            Some("http://127.0.0.1:9/v1"),
             None,
         );
         let (child2, pid2) = server_child();
         put_leased_server(&st2, child2, Some(pid2 as i32), true).await;
+        assert!(alive(pid2), "the leased server is up before the release");
         release_for_text(&st2).await.unwrap();
         assert!(
-            alive(pid2),
-            "a configured vision URL means the release does nothing"
+            !alive(pid2),
+            "a leased server was left holding the card behind a configured vision URL"
+        );
+        assert!(
+            running(&st2).await.is_none(),
+            "and it stayed in the slot"
         );
     }
 
@@ -1515,10 +1529,11 @@ mod tests {
         assert!(picture_holds_card(&st));
     }
 
-    /// An endpoint another service manages never took this machine's lease, so it is never the reader
-    /// that holds the card.
+    /// A managed endpoint took no lease of itself, so nothing of ours holds the card. A lease this machine took
+    /// while that address was set does hold it — a notebook's picture read is how — and the turn that wants the
+    /// card is told so rather than being sent at a server that is busy (TC-C038 round 6, finding 2).
     #[tokio::test]
-    async fn a_managed_vision_endpoint_holds_no_card() {
+    async fn a_managed_vision_endpoint_holds_no_card_until_this_machine_leases_one() {
         let dir = tempfile::tempdir().unwrap();
         let st = app(
             &dir,
@@ -1526,11 +1541,16 @@ mod tests {
             Some("http://127.0.0.1:9/v1"),
             None,
         );
+        assert!(
+            !picture_holds_card(&st),
+            "the owner's URL is not itself a lease of ours"
+        );
+
         let (child, pid) = server_child();
         put_leased_server(&st, child, Some(pid as i32), true).await;
         assert!(
-            !picture_holds_card(&st),
-            "with a vision URL there is no lease of ours"
+            picture_holds_card(&st),
+            "this machine leased the card for a picture read and says it did not"
         );
     }
 }

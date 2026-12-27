@@ -648,9 +648,12 @@ pub(crate) async fn pdf(
             match image(st, &img, ShareTiming::silent(), text_model, route).await {
                 Ok(p) => Ok(p.text),
                 // A share goes on with the words it has and says what it lost; a notebook has no other
-                // picture model, and its read stops where this machine's did (TC-C038, finding 2).
+                // picture model, and its read stops where this machine's did (TC-C038, finding 2). It stops
+                // holding the card with it: the release at the invoice below is the share's own way out, and
+                // a notebook returned before it ever got there (round 6, finding 2).
                 Err(e) => {
                     if route.fails_without_it() {
+                        lease_back(st).await;
                         return Err(e);
                     }
                     Err(e)
