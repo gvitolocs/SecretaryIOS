@@ -1,5 +1,5 @@
 import type { JSX } from "solid-js";
-import { BookIcon, ChartUpIcon, FilmIcon, GamepadIcon, MusicNoteIcon, PlugIcon, RemoteIcon, TelevisionIcon } from "./Icons";
+import { BookIcon, ChartUpIcon, FilmIcon, GamepadIcon, MusicNoteIcon, PlugIcon, RemoteIcon, TvIcon } from "./Icons";
 
 // A store plugin says which picture it wants with one short word — the same word iOS reads as an SF
 // Symbol name (ios/Secretary/Features/Plugins/PluginsView.swift, Plugin.glyph(for:)). Here the word
@@ -11,7 +11,7 @@ const TABLE = new Map<string, () => JSX.Element>([
   // The TV remote (vesta-remote) and anything else that steers a screen.
   ["av.remote", RemoteIcon],
   ["remote", RemoteIcon],
-  ["tv", TelevisionIcon],
+  ["tv", TvIcon],
   // LucinaTrading, however its record spells the chart.
   ["chart", ChartUpIcon],
   ["chart.line.uptrend.xyaxis", ChartUpIcon],

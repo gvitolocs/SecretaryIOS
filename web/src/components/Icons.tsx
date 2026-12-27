@@ -869,9 +869,8 @@ export function RemoteIcon() {
   );
 }
 
-/** A television: a 16:9 screen on a short A-frame stand with a foot wider than the computer's. The store's
- * picture for a plugin that calls itself a tv; the Play on TV button above draws `TvIcon`. */
-export function TelevisionIcon() {
+/** A television: a 16:9 screen on a short A-frame stand with a foot wider than the computer's. */
+export function TvIcon() {
   return (
     <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
       <rect x="2.5" y="4" width="19" height="11" rx="2.5" />
