@@ -753,6 +753,18 @@ mod route_tests {
             .unwrap()
     }
 
+    /// [`server`], holding its answer back for `delay_ms` milliseconds: a picture model that is up and never
+    /// gets to the line within the read's budget (TC-C038, round 6, finding 3).
+    async fn slow_server(words: &str, delay_ms: u64) -> crate::fake::Fake {
+        let script: crate::fake::Script = serde_json::from_value(json!({
+            "default": { "content": words, "delayMs": delay_ms }
+        }))
+        .unwrap();
+        crate::fake::spawn("127.0.0.1:0".parse().unwrap(), script, None)
+            .await
+            .unwrap()
+    }
+
     /// The free `qodercli`, noting in `log` every time it was run. A notebook that reached it reached a
     /// service whose retention the repo marks UNKNOWN, which is the thing finding 1 refuses.
     fn watched_cli(dir: &Path, log: &Path) -> PathBuf {
@@ -1683,6 +1695,92 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
         assert!(
             share_picture.requests().is_empty(),
             "a notebook's page went to the endpoint the owner wrote for shares"
+        );
+    }
+
+    /// The reviewer's input for finding 3: this machine's picture model is up and answers later than the read's
+    /// budget. The source is not called ready — it fails with the plain sentence, before a word of the page is
+    /// asked of any model — and a retry once the model answers in time completes the same source
+    /// (TC-C038, round 6, finding 3).
+    #[tokio::test]
+    async fn a_notebook_whose_picture_read_never_finished_is_not_called_ready() {
+        use crate::share::vision::test_support;
+        let dir = tempfile::tempdir().unwrap();
+        let local = server("the local gateway answered").await;
+        let mistral = server("mistral answered").await;
+        let paid = server("the paid host answered").await;
+        let slow = slow_server("CATEGORY: photo\nA white square from a model that never got to the line.", 4000).await;
+        let log = dir.path().join("qoder-was-run");
+        // The reviewer's input is a picture model slower than the budget, not one that takes minutes: the
+        // budget goes to the millisecond scale of a test.
+        let mut cfg = config_of(
+            dir.path(),
+            &watched_cli(dir.path(), &log),
+            &mistral.base_url,
+            &paid.base_url,
+            None,
+        );
+        cfg.share.vision_budget = Duration::from_millis(300);
+        let st = AppState::build(cfg, None).unwrap();
+        let gateway = local_client_on(
+            &|k| (k == "LUCINA_NOTEBOOKS_QWEN_URL").then(|| local.base_url.clone()),
+            None,
+        );
+        let nb = pipeline(
+            &st,
+            Clients {
+                primary: primary_client(&st, None, gateway.clone()),
+                qwen: gateway,
+            },
+        );
+        let (child, pid) = test_support::server_child();
+        test_support::hold_server_at(&st, child, Some(pid as i32), false, &at_root(&slow)).await;
+        let sid = upload_scan(&nb, dir.path()).await;
+        nb.drain().await;
+
+        let (_, source) = call(&nb, "GET", &format!("/sources/{sid}"), None).await;
+        assert_eq!(
+            source["status"], "failed",
+            "a scan whose look never finished was called read: {source}"
+        );
+        assert!(
+            source["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("the local model is not available"),
+            "the read failed for another reason: {source}"
+        );
+        assert!(
+            local.requests().is_empty() && mistral.requests().is_empty() && paid.requests().is_empty(),
+            "the words of a source that was never read were asked of a model"
+        );
+        assert!(!log.exists(), "a notebook ran the free CLI for want of its picture model");
+
+        // The model comes back answering in time: the retry runs the same read again and it completes.
+        let quick = server("CATEGORY: photo\nA white square on this machine.").await;
+        let (child2, pid2) = test_support::server_child();
+        test_support::hold_server_at(&st, child2, Some(pid2 as i32), false, &at_root(&quick)).await;
+        let (s, _) = call(&nb, "POST", &format!("/sources/{sid}/retry"), None).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "a failed source could not be retried");
+        nb.drain().await;
+
+        let (_, done) = call(&nb, "GET", &format!("/sources/{sid}?text=1"), None).await;
+        assert_eq!(
+            done["status"], "ready",
+            "the retry of a read that timed out did not complete the source: {done}"
+        );
+        assert!(
+            done["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("A white square on this machine"),
+            "the retried page was not read by this machine's picture model: {}",
+            done["text"]
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .take(200)
+                .collect::<String>()
         );
     }
 }

@@ -509,6 +509,16 @@ async fn image(
         }
         Err(_) => {
             vision.finish(Outcome::Timeout, Sizes::NONE);
+            if route.fails_without_it() {
+                // Slow is the same as silent to the owner: the look never happened. A notebook has no other
+                // picture model, and a source called ready on the OCR words alone answers questions from
+                // tesseract while citing the page as read (TC-C038, round 6, finding 3).
+                tracing::warn!(
+                    seconds = st.cfg.share.vision_budget.as_secs(),
+                    "notebooks: this machine did not read the picture in time"
+                );
+                return Err(lucina_llm::LlmError::NoLocalModel.into());
+            }
             tracing::warn!(
                 seconds = st.cfg.share.vision_budget.as_secs(),
                 "vision took too long; going on with the OCR text"
