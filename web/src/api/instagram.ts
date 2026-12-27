@@ -19,6 +19,7 @@ import { request } from "./client";
 // PUT  /v1/instagram/watch/{username} {autoSave?}  -> IgWatch; DELETE removes it
 // GET  /v1/instagram/watch/{username}/new, POST …/opened, GET /v1/instagram/badges, GET /v1/instagram/archive/{username}
 // GET  /v1/instagram/watch-settings                -> IgWatchSettings
+// GET  /v1/instagram/backend                       -> IgBackend (the backend's own state; pages carry it too when not ok)
 // PUT  /v1/instagram/watch-settings {intervalHours} -> IgWatchSettings (1-23; all watched accounts)
 
 export type IgKind = "image" | "video";
@@ -53,6 +54,8 @@ export interface IgPage {
   exhausted?: boolean;
   /** This answer came from the server's store and it is asking the backend behind it: ask again shortly. */
   refreshing?: boolean;
+  /** The backend's own state; only here while it is not `ok`. */
+  backend?: IgBackend | null;
 }
 
 export interface IgProfile {
@@ -87,6 +90,8 @@ export interface IgProfileBundle {
   refreshing?: boolean;
   /** The account stopped answering; this is what was kept. */
   gone?: boolean;
+  /** The backend's own state; only here while it is not `ok`. */
+  backend?: IgBackend | null;
 }
 
 export interface IgRecent {
@@ -147,6 +152,14 @@ export interface IgBadges {
   accounts: Record<string, number>;
 }
 
+/** What the backend said about itself (TC-C052); `since` is Unix seconds of the first answer that said so. */
+export type IgBackendState = "ok" | "needs_account_check" | "session_expired" | "throttled" | "no_session" | "unknown";
+
+export interface IgBackend {
+  state: IgBackendState;
+  since: number;
+}
+
 const BASE = "/v1/instagram";
 
 // Repeat visits answer from the server's store at once. The first visit to an account waits for the backend, 10-35 s
@@ -199,6 +212,8 @@ export const instagramApi = {
     return r.data.urls;
   },
   badges: () => get<IgBadges>("/badges"),
+  /** What the backend said about itself last: `ok` while it refreshes normally. */
+  backendState: () => get<IgBackend>("/backend"),
   /** What was saved to the Gallery for this account (newest first); `cursor` is an offset. */
   archive: (username: string, cursor?: string | null) => get<IgPage>(`/archive/${user(username)}${cursorQuery(cursor)}`),
   async save(items: IgSaveItem[]): Promise<IgSaveResult> {

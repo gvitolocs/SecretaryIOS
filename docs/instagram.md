@@ -138,9 +138,10 @@ caption:"@username <caption>", taken_at, move:true}`. Failures: `bad_url`, `forb
 watched account about once a day: every 23 h ± 30 min per account by default (a random offset per
 refresh, so accounts drift apart; stories last 24 h, hence the cap below 24 h), `INSTAGRAM_WATCH_INTERVAL_H`
 (1-23), or the owner's choice in the app (6, 12 or 23 h) via `watch-settings`, which applies to all watched
-accounts. A new account is first checked within seconds. Each account's next check is persisted
-(`nextDue` in `watch.json`), so restarts don't add checks: when the service starts, and when the setting
-changes, an account whose next check is outside `last check + interval ± jitter` is moved to
+accounts. A new account is first checked within seconds; several watched in one sitting go one at a time,
+on a 20 s spacing of their own (below). Each account's next check is persisted (`nextDue` in `watch.json`),
+so restarts don't add checks: when the service starts, and when the setting changes, an account whose next
+check is outside `last check + interval ± jitter` is moved to
 `last check + interval + a random offset` (one never checked keeps its first check; one pushed out by a 429
 keeps its later time). The refreshes go through the same single queue, spacing, backoff and 429 block as the
 owner's requests. Owner requests go first: the warmer waits while one is pending. When the backend says
@@ -149,6 +150,49 @@ owner's requests. Owner requests go first: the warmer waits while one is pending
 public account, the stories: two backend calls, both read-only (nothing is ever sent that Instagram
 could count as "seen"), then what else is out of date (reels down to the first known one, the tray). All of
 it goes into the store and its media on the download queue, so the owner's next visit is instant.
+
+**A check that could not be made is not a check** (2026-12-26). When a refresh fails because the backend
+was not ready, stood down, was unreachable or answered a server error, the account keeps a short retry of
+its own — `INSTAGRAM_WATCH_RETRY_SECS` (300 s, never under 60) plus a few seconds of jitter — its `status`
+says `backend_unavailable`, and `lastCheck` stays the last check that *did* answer. A reason about the
+account itself keeps the ordinary interval: a name that answers 404, or one that turned private, is tried
+again tomorrow, and a 429 keeps the pause. Before this, one outage pushed every watched account a whole
+interval per failed pass, so a four-day backend failure left most of the list showing week-old content the
+day it came back.
+
+Before a pass checks anything, the warmer asks the **same gate a page request asks**
+(`Upstream::may_ask`, applied at the top of `api_get_inner`) — it does not read the remembered state on
+its own. A backend whose `GET /health` *names* a not-ready state is therefore stood down here exactly as
+it is for a page: the pass checks **nothing** and moves no schedule, so an outage is not spent learning
+nothing nor writing off a day for a failure that is not the account's. But a backend this process cannot
+read on `/health` — an older one, or a single bare `503`/`502` that named no state, which leaves the
+remembered state at `unknown` — must not stop the warmer for the life of the process: the gate hands back
+the health minute it spent learning nothing and lets the **one account request per interval** the request
+path is allowed through, so that attempt either reaches a healthy backend (and the `200` clears the state)
+or lands in the short `INSTAGRAM_WATCH_RETRY_SECS` retry. The question and the request are **one claim** on
+that minute, not two: when the hand-back is refused — this interval's one was spent by a poll of
+`GET /backend` — the pass stands down instead of making a request its own gate would refuse and writing an
+account off for it, and it is through again on the next interval. A restart that has heard nothing yet
+re-asks the capped `GET /health` first, so a recovery the previous process never saw is noticed with nobody
+looking at a page; it stops at the first answer that comes back, whether or not that answer named a state.
+
+**The backlog is caught up a gap at a time.** Once the state is `ok`, overdue accounts are worked off at
+most **one per `INSTAGRAM_WATCH_CATCHUP_SECS`** (300 s, clamped to 60-1800 where it is read), in this
+order: the account the owner opened most recently, then the longest overdue. The spacing applies **only
+while two or more are overdue at once** — a backend coming back, a restart, a changed interval — so a
+service that was off for a week, or that starts right after an outage, never checks its accounts back to
+back; the pattern that gets accounts restricted is requests without the hours between them. The gap
+spaces a *catch-up*, nothing else: a single overdue account is a check on its own schedule, so it goes on
+the pass that finds it **even right after a burst check armed the gap**, and it arms no gap. A never-checked
+account is a fresh watch, whose first check is promised within seconds — that promise holds while a backlog
+is draining too, so the armed gap does not push a new baseline up to `catch_up_gap` late. It is bounded:
+**one at a time**, on a fixed 20 s spacing of its own, so watching ten accounts in one sitting cannot turn
+the catch-up into a burst of first checks nor step around the gap without limit, and a fresh check arms no
+gap of the backlog's. (The gap is measured in milliseconds on the warmer's **monotonic clock**, and the
+warmer's sleep is capped at the usual 30 s however large the setting is: a seconds-wide gap could let two
+checks out 0.0 s apart on either side of a boundary, and a wall-clock gap would freeze the warmer for a step
+of the clock backward.) Twenty-six watched accounts a week stale are therefore caught up over about 125
+minutes, not in the first minute after the start.
 
 **Auto-save.** Each refresh saves the stories that are up and not saved yet (images and videos, the
 original file through our CDN fetcher) into the Gallery through lucina-media's `POST /internal/v1/ingest`:
@@ -181,7 +225,7 @@ a name taken over by another account shows as "now belongs to a different accoun
 
 | Route | `data` |
 |---|---|
-| `GET /watch` | `[{username, autoSave, lastCheck, nextCheck, newStories, newPosts, private, fullName, picUrl, isVerified, gone, status, archived}]` (`lastCheck`, `nextCheck`: unix seconds) |
+| `GET /watch` | `[{username, autoSave, lastCheck, nextCheck, newStories, newPosts, private, fullName, picUrl, isVerified, gone, status, archived}]` (`lastCheck`, `nextCheck`: unix seconds; `status`: `not_found` / `error` / `rate_limited` / `backend_unavailable`, else absent) |
 | `GET /watch-settings` | `{intervalHours, defaultHours, jitterMinutes, choices:[6,12,23]}` (`intervalHours`: the owner's choice, else `defaultHours`) |
 | `PUT /watch-settings {intervalHours}` | the same; 1-23, else 400 `bad_request`. Saved in `watch.json`; every account's next check is moved to the new interval. (Not `/watch/settings`: that is the account `settings`.) |
 | `PUT /watch/{user} {autoSave?}` | the entry (creates it; an empty body keeps the switch) |
@@ -278,6 +322,52 @@ Live curl checks against `100.107.164.33:8871` around 21:54–21:56 UTC (22:54�
 
 The gateway header was supplied to curl through stdin from the configured secret file;
 no secret or signed URL is included here. No deployment was performed.
+
+## The backend's state (2026-12-25)
+
+The backend answers `503` while it cannot refresh, and says why: `state` in its JSON body — `ok`,
+`needs_account_check`, `session_expired`, `throttled`, `no_session` — with `since` (UTC seconds; a
+number or a date). An older backend only has words, and "challenge required" reads as
+`needs_account_check` and "session expired" as `session_expired`; anything else the service cannot
+place is `unknown`. A request that answers sets the state back to `ok`. The service remembers the
+last thing it understood and logs **one line per change**, never one per request.
+
+While the state is not `ok` the service stops spending itself on the backend: a request makes one
+attempt instead of the usual three, the pages come from the store, and the only new request is
+`GET /health` on the address the service already has, **no more than twice a minute**
+(`UpstreamConfig::health_interval`): the pages ask once, and the state route `GET /backend` — which the
+web polls on entry and every minute — hands back the minute it spent learning nothing at most once a
+minute, so no client's poll rate outruns the cap. The warmer's pass asks the same gate, and the request it
+is about to make rides on that one claim: when the interval's hand-back was already spent, the pass stands
+down (above) instead of writing an account off for a request its own gate would refuse. Real requests
+resume when health says the backend is ready. A `/health` this service cannot read is no reason to keep the
+owner's requests from the backend, and a warmer pass of a process that has not heard from the backend stops
+asking its own health as soon as any request has reached it — even an answer that named no state.
+
+| Route | `data` |
+|---|---|
+| `GET /backend` | `{state, since, catch_up}` — always an answer, including `ok`, so a client can ask and learn it is well again. `catch_up` is how many watched accounts are overdue and waiting to be caught up (it says the backlog, not a new kind of state); a client that ignores it reads exactly what it did before |
+
+A page answer that already carries `refreshing` also carries `backend: {state, since}` while the
+state is not `ok`: the profile bundle (at its top and on `posts`), the posts/reels/stories/highlight
+pages and the highlight tray. For `ok` nothing is added, so those answers are what they were. iOS
+reads the same answers and needs no change to get the field; the web shows a quiet one-line banner on
+the Instagram screens while the state is not `ok` — what is wrong, since when, and that the pages
+shown are the saved ones — asked on entry and once a minute, so it disappears by itself.
+
+**The owner is told once.** A `needs_account_check` or `session_expired` that has stood ten minutes
+queues one notice through the same `watch.json` notices as the change notices: *"Instagram asks you to
+confirm the account in the Instagram app."* / *"The Instagram sign-in expired."* — and one more on
+recovery, *"Instagram is refreshing again."* The episode (state, `since`, whether it was told) is
+saved with the watch list, so one stretch of trouble tells once per kind even across a restart. A
+recovery is only a state the backend *named*: an answer that named none (a `404` for a handle, a bare
+`502`) is contact but not a recovery, so a restart inside an outage is not told *"refreshing again"* mid-
+failure, and the stretch it was already told about is not told twice. A
+state that passes in under ten minutes says nothing, and `throttled`/`no_session`/`unknown` send no
+push (they are the banner's business, not the owner's).
+
+Not refreshing: **look at the backend's health** (`GET /v1/instagram/backend`, then the backend's own
+`/health`) before suspecting this service, its spacing or its store.
 
 ## Deploy (nezopt + p1)
 

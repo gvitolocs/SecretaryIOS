@@ -40,6 +40,8 @@ pub struct Opts {
     pub yield_max: Duration,
     /// How long one refresh of an account may take as a whole.
     pub refresh_budget: Duration,
+    /// How often the backend's `/health` is asked while its state is not `ok` (TC-C052).
+    pub health_interval: Duration,
     /// The background download and the backfill's caps.
     pub mirror: MirrorConfig,
     /// Tests of the warmer: a cap, intervals, a notify token.
@@ -60,6 +62,7 @@ impl Default for Opts {
             default_block: Duration::from_secs(2),
             yield_max: Duration::from_secs(5),
             refresh_budget: Duration::from_secs(120),
+            health_interval: Duration::from_secs(60),
             mirror: MirrorConfig::default(),
             watch: WatchConfig {
                 first_check_jitter: Duration::ZERO,
@@ -86,6 +89,7 @@ pub async fn env_with(o: Opts) -> Env {
         media_interval: Duration::from_millis(1),
         media_concurrency: 2,
         max_retries: o.max_retries,
+        health_interval: o.health_interval,
         backoff_base: o.backoff_base,
         backoff_cap: Duration::from_secs(5),
         default_block: o.default_block,
