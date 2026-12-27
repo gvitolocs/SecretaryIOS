@@ -477,6 +477,39 @@ impl Upstream {
         }
     }
 
+    /// The warmer's *fresh* question about a check that failed: is the backend ready now? TC-C057 asks
+    /// whose failure a server error is by whether the backend said well since this account last failed, and
+    /// on a deployment the answers that move that mark are the accounts' own checks — one per interval each
+    /// — so between two failures of the same name five minutes apart the mark is nearly always too old to
+    /// say (round 3, F1). Rather than let a refused name keep the flat retry for ever, the pass asks here.
+    ///
+    /// It is the same capped question every other caller asks: [`health_gate`](Self::health_gate) with its
+    /// early answer for a remembered `ok` skipped, so a backend that has said nothing for a day is actually
+    /// asked. The `health_next` slot is what bounds it — one ask per `health_interval` however many names
+    /// are refusing, and an unreadable answer hands the minute back the way [`refresh_backend_if_waiting`]
+    /// does, so `GET /health` is still asked no more than twice an interval (TC-C052, finding 1).
+    ///
+    /// `true` only when the answer *named a ready state*: a health that named another state says the
+    /// backend is not well, and one this service could not read says nothing, so neither excuses an
+    /// account. A slot still held by somebody else's minute is `false` too — this process asked a backend it
+    /// did not call ready less than an interval ago.
+    ///
+    /// [`refresh_backend_if_waiting`]: Self::refresh_backend_if_waiting
+    pub async fn asked_whether_ready(&self) -> bool {
+        match self.health_gate(true).await {
+            // The health named no state at all: that is the backend saying nothing about being ready, and
+            // the minute it claimed was spent learning nothing, so it goes back to the callers that have a
+            // request to make with it (TC-C052, N1).
+            (_, Some(until)) => {
+                self.give_slot_back(until).await;
+                false
+            }
+            // `true` with no deadline is the health that named `ok`; `false` is one that named a state that
+            // is not ready, or a minute that was somebody else's to spend.
+            (ready, None) => ready,
+        }
+    }
+
     /// The gate behind [`may_ask`](Self::may_ask). The `bool` is whether a request may go now; the
     /// `Option` is the deadline this caller set on the one slot when it claimed it and `GET /health`
     /// named no state — a minute spent learning nothing, which a caller that came only to learn hands
