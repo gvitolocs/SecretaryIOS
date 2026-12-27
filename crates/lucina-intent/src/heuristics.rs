@@ -775,12 +775,62 @@ fn a_guard_objects(text: &str) -> bool {
 /// Guard: the turn reports something done. A message that asks in its own words is not a report of the
 /// ask, which is the exemption written in this function. The greeting he closes the note with is read off
 /// before the report: an ask that ends `…, grazie` is the note it was before the thanks-words joined the
-/// report list (2026-12-27, TC-C044 review 5 finding 5).
+/// report list (2026-12-27, TC-C044 review 5 finding 5). And where the message carries a clock the report
+/// is read on the clause that carries it, so an aside in another clause cannot cancel the ask —
+/// [`a_report_in_the_hour_clause`].
 fn reports_something_done(text: &str) -> bool {
     if asks_to_be_reminded(text) || is_an_owned_reminder_ask(text) {
         return false;
     }
-    looks_like_a_report(without_a_trailing_politeness(text))
+    let text = without_a_trailing_politeness(text);
+    // Review 7's finding 3: with a clock in the message, only a report in the clause that carries it counts.
+    if carries_a_clock_time(text) {
+        return a_report_in_the_hour_clause(text);
+    }
+    looks_like_a_report(text)
+}
+
+/// The clauses a message is cut into for the report read: at `[.;,!?]`, and at a colon that is not inside
+/// a number (`alle 09:00` is one hour, not two clauses). A comma in front of a joining word — `and`, `but`,
+/// `or` and their Italian and Danish forms — does not open a new clause: `promemoria alle 18:30 per la
+/// bolletta, and the fix deployed` reports the hour the way a same-sentence aside does, and trunk, which
+/// reads its report words over the whole message, refuses it (2026-12-27, TC-C044 review 7 finding 3).
+fn the_clauses(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut clauses = Vec::new();
+    let mut start = 0;
+    for at in 0..bytes.len() {
+        let breaks = match bytes[at] {
+            b'.' | b';' | b'!' | b'?' => true,
+            b':' => {
+                !(at > 0 && at + 1 < bytes.len() && bytes[at - 1].is_ascii_digit()
+                    && bytes[at + 1].is_ascii_digit())
+            }
+            b',' => !joins_the_clause(&text[at + 1..]),
+            _ => false,
+        };
+        if breaks {
+            clauses.push(&text[start..at]);
+            start = at + 1;
+        }
+    }
+    clauses.push(&text[start..]);
+    clauses
+}
+
+/// A comma's successor is a clause joiner when it is one of the coordinating words, whole.
+fn joins_the_clause(after: &str) -> bool {
+    re!(r"^\s*(?:and|but|or|e|ed|ma|men|og|eller)(?![\p{L}\p{N}_])", "i").test(after)
+}
+
+/// The report guard read where review 6's finding 4 asked for it to be read: on the clause that carries
+/// the clock. An aside in another clause — a name, a hurry, a thing already paid for — is not a report of
+/// the hour the note is about, and the ask keeps the entry trunk arms for it (2026-12-27, TC-C044 review
+/// 7 finding 3). A message with no clock is answered by [`looks_like_a_report`] on the whole of it.
+fn a_report_in_the_hour_clause(text: &str) -> bool {
+    the_clauses(text)
+        .into_iter()
+        .any(|clause| carries_a_clock_time(clause) && looks_like_a_report(clause))
 }
 
 /// The message with one closing politeness word and its punctuation taken off the end:
@@ -2521,6 +2571,13 @@ mod tests {
                 "changes one he has",
                 "fjern mødet fra kalenderen og husk at ringe bagefter (Table A row 20)",
             ),
+            // The report guard reads the clause that carries the hour, so an aside appended after the ask's
+            // own `?` is in another clause and steps aside (TC-C044 review 7 finding 3).
+            (
+                "the noun beside the hour",
+                "reports something done",
+                "add a reminder at 09:00, the plumber called (review 7 finding 3)",
+            ),
         ];
         for (_, base) in ARMS {
             assert!(looks_like_reminder_request(base), "{base} arms");
@@ -2667,6 +2724,64 @@ mod tests {
         ] {
             assert!(utf16_len(t) > 80, "{t}: past the cap");
             assert!(!opens_with_an_ask(t), "{t}: it opens with no ask");
+            assert!(!looks_like_reminder_request(t), "{t}");
+        }
+    }
+
+    /// TC-C044 review 7 finding 3: round 6 grew the report list with the English simple past and the
+    /// Italian/Danish perfect, and left it read over the whole message — so a two-word aside in another
+    /// clause vetoed the ask that carries the hour, and `promemoria alle 09:00 per la bolletta, Luca ha
+    /// chiamato` lost the entry trunk arms. Where the message carries a clock the report is now read on the
+    /// clause that carries it. A message without one keeps the whole-message read, which is what the dated
+    /// note rows need, and a report standing in the *same* clause as the hour is still a report: the last
+    /// three rows are the residual the review holds not to be lost requests.
+    #[test]
+    fn an_aside_in_another_clause_does_not_report_the_hour() {
+        for t in [
+            "promemoria alle 09:00 per la bolletta, Luca ha chiamato",
+            "promemoria alle 09:00: ho fretta",
+            "add a reminder at 09:00, the plumber called",
+            "ho appuntamento dal dentista, promemoria alle 09:00",
+            "reminder at 09:00 to take the pills, I said thanks",
+        ] {
+            assert!(looks_like_a_report(t), "{t}: the aside is a report wording");
+            assert!(
+                !a_report_in_the_hour_clause(t),
+                "review 7 finding 3: {t}: it stands apart from the hour"
+            );
+            assert!(!a_guard_objects(t), "{t}: no guard objects to it");
+            assert!(
+                looks_like_reminder_request(t),
+                "review 7 finding 3: {t} must arm"
+            );
+        }
+        // A report standing with the hour is the report the guard exists for.
+        for t in [
+            "I called the bank at 09:00",
+            "it shipped at 09:00 without me",
+            "he arrived at 22:00 but left again",
+            "the build failed at 04:00 last night",
+            "ha spedito il pacco alle 09:00",
+            "alle 09:00 ho già controllato",
+        ] {
+            assert!(a_report_in_the_hour_clause(t), "{t}: the report carries the hour");
+            assert!(!looks_like_reminder_request(t), "{t}");
+        }
+        // A message with no clock is read whole, which is what the dated note and the duration need.
+        for t in [
+            "2026-12-27 — deployed the fix and closed the ticket",
+            "tra 20 minuti di spegnere il forno che hai acceso prima",
+        ] {
+            assert!(!carries_a_clock_time(t), "{t}");
+            assert!(looks_like_a_report(t), "{t}");
+            assert!(!looks_like_reminder_request(t), "{t}");
+        }
+        // The two rows whose report sits in the hour's own clause stay refused: review 7 §4 holds them not
+        // to be lost requests, because there the guard cannot tell the aside from the ask.
+        for t in [
+            "promemoria alle 09:00 per la bolletta che ho pagato ieri",
+            "add a reminder at 09:00 to pay what I paid",
+        ] {
             assert!(!looks_like_reminder_request(t), "{t}");
         }
     }
