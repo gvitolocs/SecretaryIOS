@@ -879,12 +879,26 @@ pub fn names_a_calendar_add(text: &str) -> bool {
 /// bolletta`, `ho impostato il promemoria alle 09:00` and `l'ho spostato alle 09:00` armed the entry they
 /// report (2026-12-27, TC-C044 review 5 finding 4). `ricordat[oa]` cannot reach the imperative
 /// `ricordati`, which is an ask.
+///
+/// The morphology is grown the same way rather than the sentence read: the eight English verbs are the
+/// simple past of the things an owner *does* with an hour, and the second reading below is the Italian and
+/// Danish perfect — an auxiliary followed by a participle — which is what `ha spedito il pacco alle 09:00`
+/// is and what five verb stems could never cover (2026-12-27, TC-C044 review 6 finding 4). Danish strong
+/// participles (`købt|solgt|givet|skrevet`) end in none of those suffixes and stay outside it, as the
+/// reviewer notes. A present tense stays outside it on purpose: `the shop closes at 09:00` and `il corriere
+/// passa alle 11:00` (130-table B28) are a fact about the day and arm, which is the class §4 of the report
+/// lists as residual.
 fn looks_like_a_report(text: &str) -> bool {
     re!(
-        r"(?<![\p{L}\p{N}_])(?:applied|fixed|did|done|was|were|happened|finished|started|restarted|restarts|deployed|added|returned|received|since|ho|abbiamo|hai|è stato|sono stat[oi]|fatto|risolto|sistemato|applicato|finito|shared|posted|published|sent|said|wrote|asked|told|grazie|thanks|thank|ha (?:condivis|pubblicat|dett|scritt|mess|inviat)[oaie]|condivis[oa]|pubblicat[oa]|inviat[oa]|dett[oa]|scritt[oa]|chiest[oa]|var|blev|havde|sendte|skrev|spurgte|arrived|left|shipped|failed|ricordat[oa]|impostat[oa]|spostat[oa]|fissat[oa])(?![\p{L}\p{N}_])",
+        r"(?<![\p{L}\p{N}_])(?:applied|fixed|did|done|was|were|happened|finished|started|restarted|restarts|deployed|added|returned|received|since|ho|abbiamo|hai|è stato|sono stat[oi]|fatto|risolto|sistemato|applicato|finito|shared|posted|published|sent|said|wrote|asked|told|grazie|thanks|thank|ha (?:condivis|pubblicat|dett|scritt|mess|inviat)[oaie]|condivis[oa]|pubblicat[oa]|inviat[oa]|dett[oa]|scritt[oa]|chiest[oa]|var|blev|havde|sendte|skrev|spurgte|arrived|left|shipped|failed|ricordat[oa]|impostat[oa]|spostat[oa]|fissat[oa]|called|rang|texted|emailed|mailed|paid|gave|took)(?![\p{L}\p{N}_])",
         "i"
     )
     .test(text)
+        || re!(
+            r"(?<![\p{L}\p{N}_])(?:ho|hai|ha|abbiamo|hanno|har|havde)\s+\w{3,14}(?:uto|ito|ato|so|to|ta|te)(?![\p{L}\p{N}_])",
+            "i"
+        )
+            .test(text)
 }
 
 /// A turn whose ask is not this one's: it stands inside a pair of quotes, or behind a verb of saying with
@@ -2112,6 +2126,37 @@ mod tests {
             "I already set a reminder at 09:00"
         ));
         assert!(looks_like_a_report("mi ha ricordato alle 09:00"));
+        // Review 6 finding 4: the owner's own past tense, in the two forms a list of five Italian stems and
+        // a handful of English words cannot reach — the simple past of what he did with the hour, and the
+        // perfect of a verb that was never written down.
+        for t in [
+            "I called the bank at 09:00",
+            "ha spedito il pacco alle 09:00",
+            "ho pagato la bolletta alle 09:00",
+        ] {
+            assert!(
+                looks_like_a_report(t),
+                "review 6 finding 4: {t} reports a done thing"
+            );
+            assert!(
+                !looks_like_reminder_request(t),
+                "review 6 finding 4: {t} must not arm"
+            );
+            assert_ne!(
+                crate::tier0::classify_tier0(t, "", &s)
+                    .map(|c| c.intent)
+                    .as_deref(),
+                Some("schedule_reminder"),
+                "review 6 finding 4: {t} must not be armed by the pattern path"
+            );
+        }
+        // What that fix is *not*: a present-tense statement of what the day holds stays outside the report
+        // list, as 130-table B28 (`il corriere passa alle 11:00`) requires, so the reviewer's third input is
+        // the residual class of §4 and not a row this round closes.
+        assert!(
+            !looks_like_a_report("at 09:00 the train leaves"),
+            "review 6 finding 4: the fix is morphology, and `leaves` is a present tense"
+        );
         // What the same guards must not reach: an hour that has not gone by, a question the owner asks
         // about his own doing, and the ask that keeps its wording.
         for t in [
