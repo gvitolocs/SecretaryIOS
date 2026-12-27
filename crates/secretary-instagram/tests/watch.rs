@@ -2947,9 +2947,12 @@ async fn a_health_that_names_no_state_blames_nobody_and_doubles_nothing() {
             "round {round}: the flat backend_retry plus its jitter, never a step of the doubling: {waited}"
         );
     }
+    // A day of flat five-minute retries: the number the doubling exists to avoid, and the number this
+    // backend still costs, because the pass can never be told the name is its own fault.
+    let flat = 300;
     assert_eq!(
-        86_400 / 300,
+        86_400 / flat,
         288,
-        "which is the number the rule exists to avoid, and does not avoid here"
+        "against the ten passes and four a day the same name costs once the health can be answered"
     );
 }
