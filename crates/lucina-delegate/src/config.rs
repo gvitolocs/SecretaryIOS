@@ -46,17 +46,47 @@ pub enum Isolation {
     /// the job id, holding nothing of the host (the owner's name is already in the bound
     /// `/etc/passwd`). Network is off entirely (`--unshare-net`), so nothing of the owner's is
     /// readable inside it by construction and none of his can reach the report the run
-    /// writes. Memory, the process count, CPU and the wall clock are enforced on the run as
-    /// one transient systemd *scope* of the user manager (`MemoryMax`/`TasksMax`/`CPUQuota`
-    /// from [`PilotCaps`] and `RuntimeMaxSec` from the run's timeout **plus** the
-    /// [`crate::sandbox::SCOPE_TIME_MARGIN`] that keeps the caller's own deadline the one that
-    /// ends a live run); the largest single file stays an `RLIMIT_FSIZE` (`prlimit`), and the
-    /// total bytes the job directory may hold are bounded by a host-side supervisor that stops
-    /// the run and removes the directory. This is what a pinned pilot run of a stranger's
+    /// writes. Memory, the process count, CPU, the wall clock and the bound on stopping are enforced
+    /// on the run as one transient systemd *scope* of the user manager: `MemoryMax`, `TasksMax` and
+    /// `CPUQuota` from [`PilotCaps`], `RuntimeMaxSec` from the run's timeout **plus** the
+    /// [`crate::sandbox::SCOPE_TIME_MARGIN`] that keeps the caller's own deadline the one that ends a
+    /// live run, and `TimeoutStopSec` from [`crate::sandbox::SCOPE_STOP_TIMEOUT`] so a run that hides
+    /// a child from the stop signal is killed within seconds of its limit rather than at the
+    /// manager's 90 s default. The largest single file stays an `RLIMIT_FSIZE` (`prlimit`), and
+    /// `/tmp` and `/dev/shm` are tmpfses of `--size`. This is what a pinned pilot run of a stranger's
     /// repository gets (TC-C043). It is
     /// **never selected by configuration** — [`DelegateConfig::load`] refuses it, because
     /// the fence is chosen per run by the code that starts a pinned pilot — and no API agent
     /// runs under it (those need network and their own state dir).
+    ///
+    /// **What the run cannot pass, and what is measured afterwards** (round 5's finding 4, so a
+    /// reader knows which promise to lean on): `MemoryMax`, `TasksMax`, `CPUQuota`, `RuntimeMaxSec`,
+    /// `TimeoutStopSec`, the two tmpfs sizes and `RLIMIT_FSIZE` are enforced by the kernel — its
+    /// memory, pids and cpu controllers, its tmpfs, its resource limit — and by the user manager's
+    /// own timers. No write, fork or second of such a run's life exceeds them, whoever wrote the
+    /// program.
+    /// The **total** the job directory may hold is not that kind of bound:
+    /// [`PilotCaps::scratch_total_mib`] is checked after the fact by a host-side supervisor that
+    /// walks the tree in allocated blocks every 250 ms and stops the run when the count passes the
+    /// cap or when the tree stops being readable. Two consequences, stated here rather than
+    /// discovered on a host: the total can exceed the cap by what one interval writes, and
+    /// the walk has no budget of its own — no ceiling on entries visited or on time spent — while
+    /// its cost grows with the tree the run just made. A run that first creates a few hundred thousand
+    /// directories and then streams into the job directory can hold one walk for seconds to minutes;
+    /// during it nothing is compared, the child's exit is not seen and the run's timeout does not
+    /// fire, so the byte bound and the *observed* timeout of a live run take effect only when the
+    /// walk returns (the run is then stopped and its directory removed, which converges). The
+    /// enforced bounds above are never subject to that.
+    ///
+    /// And one cap reports itself as the stranger's code: every `/tmp` and `/dev/shm` write is
+    /// charged to the same `MemoryMax`, and a run the memory controller stops is killed with
+    /// `SIGKILL` **inside** its deadline, so it reaches the delegate as a signal death with no exit
+    /// code and is reported as the run's own exit — not as a limit reached, because a locked run's
+    /// outcome separates only a timeout and the total write bound. [`DelegateConfig::load`] validates
+    /// each [`PilotCaps`] field against zero and against a number no host could bound; the fields are
+    /// never checked against each other, so a `mem_mib` smaller than the run's working set plus twice
+    /// `tmpfs_mib` loads, and every locked run of a build that fills its scratch tmpfs dies of memory
+    /// and is filed as a failing test suite.
     Locked,
     /// No isolation (tests). Code tasks are refused in this mode.
     None,
@@ -66,21 +96,30 @@ pub enum Isolation {
 /// held down by a memory, process-count and CPU quota on its group, a per-file write limit,
 /// size-capped tmpfses and a total write bound. A runaway guard for untrusted code, not a
 /// budget; ignored by [`Isolation::Bwrap`] and [`Isolation::None`].
-/// Memory, the process count and CPU are applied to the run's systemd *scope* (as
-/// a group); the per-file limit is `RLIMIT_FSIZE`, the tmpfs sizes are the `--size`
-/// bwrap puts on the run's `/tmp` and `/dev/shm`, and the total the job directory may
-/// hold is a host-side supervisor. The scope also carries the run's wall clock as
-/// `RuntimeMaxSec`, set from [`DelegateConfig::timeout`] (the engine's `ajob.timeout`)
-/// **plus** the [`crate::sandbox::SCOPE_TIME_MARGIN`] the scope is given so the caller's own
-/// deadline is the one that ends a live run and systemd is only the backstop,
-/// so stopping the scope stops the run however it changed its own process group
-/// (findings 3 and 6).
+///
+/// Five of these six are held by the kernel or the launcher as the run goes on, and one is measured
+/// afterwards by the delegate: `mem_mib` is the scope's `MemoryMax`, `max_pids` its `TasksMax`,
+/// `cpu_percent` its `CPUQuota` (all three on the group, so an agent that forks still shares one
+/// budget). The scope that carries them also carries `RuntimeMaxSec` and `TimeoutStopSec` as its own
+/// wall clock and its own bound on dying — `RuntimeMaxSec` from [`DelegateConfig::timeout`] (the
+/// engine's `ajob.timeout`) **plus** the [`crate::sandbox::SCOPE_TIME_MARGIN`] the scope is given so
+/// the caller's own deadline is the one that ends a live run and systemd is only the backstop, and
+/// `TimeoutStopSec` from [`crate::sandbox::SCOPE_STOP_TIMEOUT`] so stopping the scope stops the run
+/// however it changed its own process group (findings 3 and 6, round 5's finding 3). `disk_mib` is the
+/// same kind of enforceable bound one level down: `RLIMIT_FSIZE`, set by `prlimit`. `tmpfs_mib` is the
+/// `--size` bwrap puts on the run's `/tmp` and on its `/dev/shm`. Only `scratch_total_mib` is checked
+/// after the fact — a host-side supervisor walks the job directory every 250 ms and stops the run when
+/// the allocated blocks pass it. See [`Isolation::Locked`] for what that interval costs, for the walk
+/// that has no budget of its own, and for why a run the memory controller stops is reported as the
+/// run's own exit.
 ///
 /// A field of **zero**, or of a number no host could bound, is refused by
 /// [`DelegateConfig::load`] naming that setting: `MemoryMax=0` kills the scope as soon as
 /// the run exists and `scratch_total_mib = 0` is over the write bound on the supervisor's
 /// first poll, so an unreasonable value does not mean "no limit" — it means every locked
-/// run stops immediately and is reported as having passed its bounds (finding N8).
+/// run stops immediately and is reported as having passed its bounds (finding N8). The fields
+/// are never checked against each other, so `mem_mib` has to be the operator's own concern
+/// against twice `tmpfs_mib` plus the run's working set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PilotCaps {
@@ -632,6 +671,110 @@ mod tests {
         }
         if !src[caps_at..struct_at].contains("SCOPE_TIME_MARGIN") {
             stale.push("the caps' own block sets RuntimeMaxSec from the timeout alone".to_owned());
+        }
+        // Round 5's finding 4, which the lead settled as prose: a bound that only holds for a
+        // well-behaved run is not written as a bound. So the two files an operator reads have to say
+        // *which* limits the kernel or the launcher holds and which one is measured afterwards — and
+        // they have to keep saying it as the code changes, which is why every property the scope the
+        // crate builds sets, the supervisor's interval and the stop bound are read out of the code
+        // here rather than quoted from the prose.
+        let scope = crate::sandbox::pilot_scope_args(
+            Path::new("/usr/bin/systemd-run"),
+            "u.scope",
+            Duration::from_secs(120),
+            &PilotCaps::default(),
+        );
+        let sep = scope
+            .iter()
+            .position(|t| t == "--")
+            .expect("the scope names its separator");
+        let mut held = Vec::new();
+        for t in &scope[..sep] {
+            if let Some((name, _)) = t.split_once('=') {
+                if name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                    held.push(name.to_owned());
+                }
+            }
+        }
+        assert!(
+            held.len() >= 4,
+            "the scope sets no properties for the prose to be checked against: {scope:?}"
+        );
+        let caps_block = &src[caps_at..struct_at];
+        for name in &held {
+            for (where_, text) in [
+                ("the Locked block", doc),
+                ("the caps block", caps_block),
+                ("the shipped example", example.as_str()),
+            ] {
+                if !text.contains(name) {
+                    stale.push(format!(
+                        "every locked run's scope sets {name} and {where_} never names it, so the \
+                         operator tunes a file that does not describe the limit they get"
+                    ));
+                }
+            }
+        }
+        // The supervisor's interval and the stop bound, as the code has them: prose that quotes a
+        // number is the claim a refactor breaks, so the number is taken from the source and the
+        // shipped example has to carry it.
+        let sandbox_src = std::fs::read_to_string(manifest.join("src/sandbox.rs"))
+            .expect("the sandbox this file documents is in the tree");
+        let poll = sandbox_src
+            .split_once("const WRITE_POLL: Duration = Duration::from_millis(")
+            .map(|(_, rest)| rest)
+            .and_then(|rest| rest.split_once(')'))
+            .and_then(|(n, _)| n.parse::<u64>().ok())
+            .expect("the write supervisor measures on a constant this test can read");
+        let stop = scope
+            .iter()
+            .find_map(|t| t.strip_prefix("TimeoutStopSec="))
+            .and_then(|v| v.parse::<u64>().ok());
+        // The split itself, in words an operator reads: which numbers the fence cannot be run past,
+        // which one is measured later, what that measuring costs, and what a run stopped by the
+        // memory controller is reported as.
+        const CLAIMS: [&str; 5] = [
+            "enforced by the kernel",
+            "checked after the fact",
+            "walk has no budget",
+            "reported as the run's own exit",
+            "never checked against each other",
+        ];
+        for (where_, text) in [
+            ("the Locked block", doc),
+            ("the shipped example", example.as_str()),
+        ] {
+            for claim in CLAIMS {
+                if !text.contains(claim) {
+                    stale.push(format!(
+                        "{where_} writes the caps as one kind of bound: it says nothing about \
+                         \"{claim}\""
+                    ));
+                }
+            }
+        }
+        // The example is the file an operator copies and edits, so the numbers in it are read here as
+        // the code has them. The doc blocks above name the constants instead, which is the stronger
+        // claim: a value written as a link cannot go stale.
+        let mut numbers = vec![
+            format!("{poll} ms"),
+            format!("{} s", crate::sandbox::SCOPE_TIME_MARGIN.as_secs()),
+        ];
+        match stop {
+            Some(secs) => numbers.push(format!("{secs} s")),
+            None => stale.push(
+                "the scope this crate builds sets no TimeoutStopSec: a run that ignores the stop \
+                 signal is bounded only by the manager's default, and no operator file can say how \
+                 long a stop may take"
+                    .to_owned(),
+            ),
+        }
+        for number in numbers {
+            if !example.contains(&number) {
+                stale.push(format!(
+                    "the shipped example does not carry the number the code uses: {number}"
+                ));
+            }
         }
         assert!(
             stale.is_empty(),

@@ -1048,6 +1048,11 @@ pub fn pilot_scope_available() -> bool {
 /// file of length 1 TB occupies a handful of blocks) **including the directories
 /// themselves**, so a tree of a million empty ones is charged too (finding 3). Used by the
 /// write-cap supervisor.
+/// The walk has **no budget of its own**: no ceiling on the entries it visits and none on the time
+/// it spends, and its cost grows with the tree that is being measured. A caller that compares what
+/// this returns against a cap therefore enforces that cap, and sees the child's exit and its own
+/// deadline, only when the walk comes back (round 5's finding 4); the bounds a run cannot pass at any
+/// instant are the cgroup, the tmpfs sizes and `RLIMIT_FSIZE`, not this one.
 /// Returns `Err` only for a directory or entry that **refuses** to be measured — a run that
 /// `chmod`s its own tree to hide its writes has not stayed within its bound. A name that is
 /// simply gone by the time the walk reaches it is skipped: ordinary churn (`rm -rf build`,
@@ -1942,10 +1947,17 @@ fn ended_by_scope_clock(
 ///
 /// Overshoot, stated plainly: this is a supervisor converging on a bound, not a
 /// filesystem quota, so between two polls the run can write past the cap by up to one
-/// poll interval of work. The exact bounds that a run cannot turn off are the `--size`
-/// tmpfses inside bwrap (its `/tmp`, capped by `tmpfs_mib`) and the cgroup `MemoryMax`
-/// (which charges every tmpfs write, e.g. `/dev/shm`, against the memory bound), plus the
-/// per-file `RLIMIT_FSIZE`; this one is the total on the writable job directory.
+/// poll interval of work — and one interval is a walk with no budget of its own (see
+/// [`dir_size_bytes`]), so a tree of a few hundred thousand directories can hold a single
+/// poll for seconds to minutes, during which the cap is not compared, the child's exit is
+/// not observed and this run's timeout does not fire either. It converges: the directory is
+/// removed and a failed removal is reported. The exact bounds that a run cannot turn off are
+/// the `--size` tmpfses inside bwrap (its `/tmp`, capped by `tmpfs_mib`) and the cgroup
+/// `MemoryMax` (which charges every tmpfs write, e.g. `/dev/shm`, against the memory bound),
+/// plus the per-file `RLIMIT_FSIZE`; this one is the total on the writable job directory.
+/// A run the memory controller stops is not reported here as a cap either: it dies of
+/// `SIGKILL` inside its deadline, so this returns `Exited(None)` — the shape of the fenced
+/// program's own crash — which is what `config.rs`'s `Locked` block says out loud.
 async fn wait_run(
     child: &mut tokio::process::Child,
     group: &mut RunKill,
@@ -4535,7 +4547,7 @@ mod tests {
         let slaves = |tag: &str| -> usize {
             o.split(&format!("{tag}="))
                 .nth(1)
-                .and_then(|rest| rest.trim_start().split_whitespace().next())
+                .and_then(|rest| rest.split_whitespace().next())
                 .and_then(|n| n.parse().ok())
                 .unwrap_or_else(|| panic!("the live loop printed no {tag}: {o}"))
         };
