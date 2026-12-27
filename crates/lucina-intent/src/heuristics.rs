@@ -752,7 +752,9 @@ fn names_an_entry_noun(text: &str) -> bool {
 /// * the change guard for the same asks, which is the difference between
 ///   `fjern mødet fra kalenderen og husk at ringe bagefter` (Table A row 20) and
 ///   `sposta il promemoria alle 10:00` (Table B row 6), and for a note that opens with the hour it is
-///   about without naming an entry he has: `at 16:00 change the battery` (Table A row 21).
+///   about without naming an entry he has: `at 16:00 change the battery` (Table A row 21). The same "names
+///   no entry he has" is what lets a calendar add through: `put "oil change" in my calendar at 09:00`
+///   (2026-12-27, TC-C044 review 7 finding 4).
 ///
 /// Nothing else steps aside. The refusal is read on a quoted turn too, and the past is a fact about the
 /// hour rather than about the wording, so `I already set a reminder at 09:00` is refused although `set a
@@ -862,9 +864,14 @@ fn asks_about_the_entries_he_has(text: &str) -> bool {
 /// written in this function: the ask's own wording, and the note that opens with the hour it is about
 /// and names no entry of his, which is a task for that hour rather than a move (`at 16:00 change the
 /// battery` keeps its reminder, `alle 10:00 sposta il promemoria` does not — 2026-12-26, TC-C044 review
-/// 3 finding 2 and review 4 finding 3).
+/// 3 finding 2 and review 4 finding 3). A calendar add that names no entry of his steps aside for the same
+/// reason: `put "oil change" in my calendar at 09:00` says the entry's subject, not a move he is asking
+/// for (2026-12-27, TC-C044 review 7 finding 4).
 fn changes_one_he_has(text: &str) -> bool {
     if !names_a_reminder_change(text) || asks_to_be_reminded(text) {
+        return false;
+    }
+    if names_a_calendar_add(text) && !names_an_existing_entry(text) {
         return false;
     }
     !(opens_with_its_hour(text) && !names_an_existing_entry(text))
@@ -2783,6 +2790,55 @@ mod tests {
             "add a reminder at 09:00 to pay what I paid",
         ] {
             assert!(!looks_like_reminder_request(t), "{t}");
+        }
+    }
+
+    /// TC-C044 review 7 finding 4: round 7 turned the `forget` half of the change list into a phrase because a
+    /// bare stem reached an ask, and left five stems bare — `change`, `move`, `clear`, `wrong`, `edit`. When the
+    /// entry's *subject* is one of them the message says its name and nothing about an entry he has:
+    /// `put "oil change" in my calendar at 09:00` is the add trunk arms, and the change guard cancelled it.
+    /// The guard now steps aside for a calendar-add wording that names no entry of his, the same pair of tests
+    /// the hour-first exemption already reads.
+    #[test]
+    fn a_change_that_is_the_entrys_subject_does_not_cancel_the_add() {
+        for t in [
+            "put \"oil change\" in my calendar at 09:00",
+            "add the tire change to my calendar at 09:00",
+            "put the file name change in my calendar at 09:00",
+            "put the version change in my calendar at 09:00",
+            "add the wrong-number report to my calendar at 09:00",
+        ] {
+            assert!(names_a_reminder_change(t), "{t}: the bare noun is in the list");
+            assert!(names_a_calendar_add(t), "{t}: and it is an add");
+            assert!(
+                !names_an_existing_entry(t),
+                "review 7 finding 4: {t}: no entry he has is named"
+            );
+            assert!(
+                !changes_one_he_has(t),
+                "review 7 finding 4: {t}: the guard steps aside"
+            );
+            assert!(!a_guard_objects(t), "{t}: no guard objects to it");
+            assert!(
+                looks_like_reminder_request(t),
+                "review 7 finding 4: {t} must arm"
+            );
+        }
+        // The same two nouns with the entry named, or with no add wording, are still the change it is for.
+        for t in [
+            "sposta il promemoria alle 10:00",
+            "delete the reminder at 09:00",
+            "the reminder you sent at 09:00 was wrong",
+        ] {
+            assert!(changes_one_he_has(t), "{t}");
+            assert!(!looks_like_reminder_request(t), "{t}");
+        }
+        // The probes of the class that already arm, kept as the fence that the step-aside is not a new arm.
+        for t in [
+            "promemoria alle 09:00 per il cambio olio",
+            "sæt flytningen i kalenderen at 09:00",
+        ] {
+            assert!(looks_like_reminder_request(t), "{t}");
         }
     }
 
