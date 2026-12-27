@@ -248,8 +248,10 @@ pub(super) async fn try_turn(
                 return None;
             };
             let calls: Vec<String> = out.records.iter().map(|x| x.name.clone()).collect();
-            let mut f = super::effects_to_finish(&ctx.effects(), text)
-                .with(format!("[reach: {}]", calls.join(", ")), Some(Meta::kind("reach")));
+            let mut f = super::effects_to_finish(&ctx.effects(), text).with(
+                format!("[reach: {}]", calls.join(", ")),
+                Some(Meta::kind("reach")),
+            );
             f.action = ACTION.into();
             t.note_loop(&mut f, &out, budget);
             Some(f)

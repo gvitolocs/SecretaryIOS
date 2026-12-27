@@ -344,9 +344,8 @@ pub(super) async fn run(t: &Turn<'_>, memory: &str) -> Finish {
             // What the cut loop did is said and carried, as when it answers: a call that acted
             // before the clock fell must not leave the turn claiming it produced nothing, and its
             // effects (a reminder, a note, a gallery) go out with the line (review 7, finding 1).
-            let said = super::cut_loop_answer(&registry, &out).unwrap_or_else(|| {
-                "I read the share but couldn't produce a reply.".to_owned()
-            });
+            let said = super::cut_loop_answer(&registry, &out)
+                .unwrap_or_else(|| "I read the share but couldn't produce a reply.".to_owned());
             let mut f = super::effects_to_finish(
                 &ctx.effects(),
                 with_secret_sentence(&t.share_note, &lang, &said),

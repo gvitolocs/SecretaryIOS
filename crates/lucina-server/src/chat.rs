@@ -5329,7 +5329,7 @@ mod composer_clock_tests {
     fn a_recorded_ops_decision_is_always_acknowledged_after_the_turn_runs_out() {
         let body = source_body(include_str!("chat/ops_turn.rs"), "async fn try_turn(");
         // Every reply call of the arm is asked under the turn's own clock, not left to run past it.
-        for name in [".generate_reply("] {
+        for name in [".generate_reply(", ".generate_skill_reply("] {
             let mut from = 0;
             while let Some(h) = body[from..].find(name) {
                 let at = from + h;
