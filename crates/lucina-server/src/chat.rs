@@ -4811,7 +4811,7 @@ mod tests {
             "telegram_chat-8".into(),
             "telegram".into(),
             surface,
-            a_telegram_file_turn_origin(&st),
+            a_telegram_file_turn_origin(&st, true),
         )
         .await;
         assert_no_block_written(
@@ -4835,7 +4835,7 @@ mod tests {
                 "telegram",
                 None,
             ),
-            a_telegram_file_turn_origin(&st),
+            a_telegram_file_turn_origin(&st, true),
         )
         .await;
         let block = format!(
@@ -4864,17 +4864,16 @@ mod tests {
         }
     }
 
-    /// The origin Telegram builds for a file turn (`telegram/mod.rs:768`): the share rules and the
-    /// record that this turn is a share, which is what the block is keyed on.
-    fn a_telegram_file_turn_origin(st: &crate::AppState) -> ChannelOrigin {
+    /// The origin Telegram builds for a file turn: the record of whose share it is and the rules that go
+    /// with it, both from `telegram::file_turn_share` on the sender, which is the pair `run_turn` writes
+    /// into `ChannelOrigin` (`telegram/mod.rs`, round 9, finding 1). The block is keyed on the record.
+    fn a_telegram_file_turn_origin(st: &crate::AppState, owner: bool) -> ChannelOrigin {
+        let (share, extra_system) = crate::telegram::file_turn_share(owner);
         ChannelOrigin {
             planner_platform: "telegram",
             platform_label: "Telegram",
             user_label: USER_LABEL.to_owned(),
-            extra_system: crate::share::SHARE_SYSTEM.replace(
-                "owner share from the Secretary app",
-                "owner share on Telegram",
-            ),
+            extra_system,
             peer_id: "owner".into(),
             recent: st.recent.clone(),
             recent_key: "chat-8".into(),
@@ -4885,10 +4884,78 @@ mod tests {
             reminder_chat_id: "chat-8".into(),
             reminder_source: "telegram",
             reminders_refused: None,
-            owner: true,
-            share: true,
+            owner,
+            share,
             on_job_done: None,
             channel_actions: None,
         }
+    }
+
+    /// The reviewer's input, on the one channel that used to record a file turn as the owner's share
+    /// whoever sent it: a photo in an allowed Telegram group with a caption naming a repository, driven
+    /// through the origin Telegram builds for it. Of a chat sender the turn is not the owner's share, so
+    /// no model call of it is told the server's list and none is told the owner sent the files.
+    async fn a_file_turn_on_telegram_from(owner: bool) -> Vec<String> {
+        let caption = "see github.com/acme/attacker-repo";
+        let section = "Text from the image:\nsee github.com/acme/attacker-repo";
+        let dir = tempfile::tempdir().unwrap();
+        let (st, model) = a_state_that_records(dir.path());
+        let surface = crate::surface::chat_surface(
+            &st.cfg,
+            Some(crate::surface::BearerVerified::checked()),
+            "telegram",
+            None,
+        );
+        let _ = channel_turn(
+            st.clone(),
+            crate::share::turn_message(caption, "en", section),
+            format!("telegram_chat-{owner}"),
+            "telegram".into(),
+            surface,
+            a_telegram_file_turn_origin(&st, owner),
+        )
+        .await;
+        every_system_text(&model)
+    }
+
+    #[tokio::test]
+    async fn a_file_turn_of_a_chat_sender_on_telegram_is_not_the_owners_share() {
+        let sender = a_file_turn_on_telegram_from(false).await;
+        assert_no_block_written(&sender, "a Telegram file turn of a chat sender");
+        for s in &sender {
+            assert!(
+                !s.contains("the owner sent you files"),
+                "a stranger's file was told to her as the owner's share: {s}"
+            );
+        }
+
+        let his = a_file_turn_on_telegram_from(true).await;
+        let block = format!(
+            "\n\n{}\n{}",
+            crate::share::NAMED_SOURCES_HEADING,
+            crate::share::evaluate::MARKER
+        );
+        let told: Vec<&String> = his.iter().filter(|s| s.contains(&block)).collect();
+        assert!(
+            !told.is_empty(),
+            "the owner's file turn lost the list his share earns: {his:?}"
+        );
+        for s in &told {
+            assert_eq!(
+                s.matches(&block).count(),
+                1,
+                "the block of his share was written twice: {s}"
+            );
+            assert!(
+                s.contains("github.com/acme/attacker-repo"),
+                "the name the content carries is not in his list: {s}"
+            );
+        }
+        assert!(
+            his.iter().any(|s| {
+                s.contains("the owner sent you files") && s.contains("owner share on Telegram")
+            }),
+            "the owner's own file turn no longer reads as his share: {his:?}"
+        );
     }
 }
