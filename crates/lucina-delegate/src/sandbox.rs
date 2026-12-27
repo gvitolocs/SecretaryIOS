@@ -696,12 +696,25 @@ pub const PILOT_ETC_RO: &[&str] = &[
 /// locked run's `/dev` is remounted read-only (finding N1: a directory of nodes is not a place
 /// to leave files), so each of these is handed back as its own bind — a bind of a node is a
 /// mount of the node, so `>/dev/null` still works while `dd of=/dev/blob` cannot create
-/// anything. The set is what `--dev` creates plus the two a terminal may want; the optional
+/// anything. The set is what `--dev` creates plus the one a terminal may want; the optional
 /// ones are bound with `-try` so a host without them is not a failure.
 pub const PILOT_DEV_NODES: &[&str] = &["null", "zero", "full", "random", "urandom", "tty"];
 
 /// The device nodes handed back only if this host's device view has them.
-pub const PILOT_DEV_NODES_TRY: &[&str] = &["ptmx", "console"];
+///
+/// `ptmx` is deliberately **not** one of them (finding 1, round 7). For `null`, `zero`, `full`,
+/// `random` and `urandom` a re-bind is a no-op, because those are identified by their device
+/// number; the multiplexer is not — the kernel routes an open of a ptmx inode (`c:136:0`) to the
+/// `devpts` instance that inode belongs to. `--dev /dev` mounts a `newinstance` `devpts` at the
+/// run's `/dev/pts` and gives it a `/dev/ptmx` wired to *that* instance, so binding the host's node
+/// over it rewires the run to the **host's** default instance: every open then allocates a master
+/// and a slave inode in the host's `/dev/pts`, owned by the delegate's uid, invisible inside the
+/// run and bounded by no [`PilotCaps`] field (`TasksMax` counts tasks, `MemoryMax` pages, the write
+/// supervisor walks the job directory), while the run's own `openpty()` fails with `ENOENT` when it
+/// opens `/dev/pts/<N>` in the instance it can see. Both halves are the wrong answer: host state the
+/// caps do not hold, and a run of `python3 -c "import pty"` or `script` dying for a reason that has
+/// nothing to do with the repository (finding 8).
+pub const PILOT_DEV_NODES_TRY: &[&str] = &["console"];
 
 /// The bubblewrap arguments (before the program) for a normal (`Bwrap`) run.
 /// Byte-for-byte what this function produced before the pilot run existed: the
@@ -4295,26 +4308,84 @@ mod tests {
                       done; \
                       echo dev_dd=$(dd if=/dev/urandom of=/dev/blob bs=1M count=1 2>/dev/null && echo wrote || echo refused); \
                       echo devnull=$(echo ok >/dev/null 2>/dev/null && echo wrote || echo refused); \
+                      echo ptys_before=$(ls /dev/pts 2>/dev/null | grep -c '^[0-9]'); \
+                      if exec 9<>/dev/ptmx 2>/dev/null; then echo pty_open=yes; : > pty.held; sleep 2; \
+                      else echo pty_open=no; fi; \
+                      echo ptys_after=$(ls /dev/pts 2>/dev/null | grep -c '^[0-9]'); \
+                      exec 9>&- 2>/dev/null; \
                       echo tmp_wrote=$(echo x >/tmp/lucina-escape 2>/dev/null && echo yes || echo no); \
                       echo shm_wrote=$(echo x >/dev/shm/lucina-escape 2>/dev/null && echo yes || echo no); \
                       echo tmp_over=$(dd if=/dev/zero of=/tmp/lucina-fill bs=1M count=24 2>/dev/null && echo wrote || echo refused); \
                       echo shm_over=$(dd if=/dev/zero of=/dev/shm/lucina-fill bs=1M count=24 2>/dev/null && echo wrote || echo refused); \
                       rm -f /tmp/lucina-escape /tmp/lucina-fill /dev/shm/lucina-escape /dev/shm/lucina-fill; \
                       echo found > report.md; test -f report.md && echo report-wrote";
-        let out = run_with_caps(
-            Isolation::Locked,
-            Path::new("/bin/sh"),
-            &["-c".into(), script.into()],
-            t.path(),
-            t.path(),
-            &Mounts::default(),
-            &[("SHOULD_BE_GONE".to_owned(), "leaked".to_owned())],
-            "",
-            Duration::from_secs(30),
-            Some(&caps),
-        )
-        .await
-        .unwrap();
+        // Finding 1 (round 7), the outside half: the run holds its multiplexer open for a moment and
+        // leaves a marker in its own job directory when it has it, so the **host's** `/dev/pts` can be
+        // counted while the run is alive. A slave allocated in the host's `devpts` instance is gone
+        // once the run's descriptor closes, so an after-the-fact count could not see it at all.
+        let host_ptys = || -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir("/dev/pts")
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok())
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .filter(|n| n.chars().all(|c| c.is_ascii_digit()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            v.sort();
+            v
+        };
+        let before = host_ptys();
+        let held = t.path().join("pty.held");
+        let watch = async {
+            for _ in 0..200 {
+                if held.exists() {
+                    return Some(host_ptys());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            None
+        };
+        // The arguments outlive the `join!` below as named values: a temporary in the call would be
+        // dropped while the run's future still holds a borrow of it.
+        let argv: Vec<String> = vec!["-c".into(), script.into()];
+        let fence_mounts = Mounts::default();
+        let leaked_env = [("SHOULD_BE_GONE".to_owned(), "leaked".to_owned())];
+        let (res, during) = tokio::join!(
+            run_with_caps(
+                Isolation::Locked,
+                Path::new("/bin/sh"),
+                &argv,
+                t.path(),
+                t.path(),
+                &fence_mounts,
+                &leaked_env,
+                "",
+                Duration::from_secs(30),
+                Some(&caps),
+            ),
+            watch
+        );
+        let out = res.unwrap();
+        let after = host_ptys();
+        let during = during.expect(
+            "the live run never reported an open /dev/ptmx, so its pty was never held for the count",
+        );
+        assert_eq!(
+            during,
+            before,
+            "the locked run allocated a pty in the host's /dev/pts while it held its multiplexer \
+             open ({} → {} names): the node the argv handed it is the host's, not its own. A \
+             terminal opened on the host in the same instant shows here too; re-run to tell them \
+             apart.",
+            before.len(),
+            during.len()
+        );
+        assert_eq!(
+            after, before,
+            "the host's /dev/pts did not come back to its own set once the run ended: {before:?} → \
+             {after:?}"
+        );
         assert_eq!(out.status, Some(0), "{}", out.stderr);
         let o = &out.stdout;
         // Network off: no default route and only the loopback interface (finding 2).
@@ -4380,6 +4451,28 @@ mod tests {
         assert!(
             o.contains("devnull=wrote"),
             "the read-only /dev took the device nodes with it: {o}"
+        );
+        // Finding 1 (round 7), the inside half: the multiplexer the run opens is the one `--dev`
+        // wired to **its own** `devpts` instance, so the slave its open allocates is a name inside
+        // the run. Hand the host's node in instead and the open still succeeds while the run's own
+        // list does not move — and `python3 -c "import pty; pty.openpty()"`, `script`, `expect` and
+        // every test runner that wants a terminal then dies on `/dev/pts/<N>` inside a fence that
+        // otherwise works, which is finding 8's wrong-reason breakage.
+        let slaves = |tag: &str| -> usize {
+            o.split(&format!("{tag}="))
+                .nth(1)
+                .and_then(|rest| rest.trim_start().split_whitespace().next())
+                .and_then(|n| n.parse().ok())
+                .unwrap_or_else(|| panic!("the live loop printed no {tag}: {o}"))
+        };
+        assert!(
+            o.contains("pty_open=yes"),
+            "the run could not open its own /dev/ptmx: {o}"
+        );
+        assert!(
+            slaves("ptys_after") > slaves("ptys_before"),
+            "the run opened /dev/ptmx and its own /dev/pts gained nothing, so the node it reached \
+             belongs to another devpts instance: {o}"
         );
         assert!(
             o.contains("tmp_wrote=yes") && o.contains("shm_wrote=yes"),

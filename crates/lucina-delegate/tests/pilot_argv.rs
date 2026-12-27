@@ -226,8 +226,11 @@ fn the_argv_of_every_isolation_kind_is_exact() {
     ];
     // Finding N1, pinned the same way: the run's `/dev` goes read-only and only these nodes come
     // back as writable binds. Adding a name here widens what a stranger may open for write.
+    // Finding 1 (round 7): `ptmx` is **not** one of them. `--dev` already gives the run a
+    // multiplexer wired to its own `devpts` instance; binding the host's node over it hands the run a
+    // host object instead, so the list is pinned here as the whole set of devices a run may open.
     const DEV_NODES: [&str; 6] = ["null", "zero", "full", "random", "urandom", "tty"];
-    const DEV_NODES_TRY: [&str; 2] = ["ptmx", "console"];
+    const DEV_NODES_TRY: [&str; 1] = ["console"];
     assert_eq!(
         PILOT_DEV_NODES,
         DEV_NODES.as_slice(),
@@ -538,6 +541,37 @@ fn the_argv_of_every_isolation_kind_is_exact() {
             "`--quiet` sits past the scope's separator in {where_}, where it is the run's argument \
              and not the launcher's: {list:?}"
         );
+    }
+    // Finding 1 (round 7): the multiplexer a run opens must be the one `--dev` wired to **its own**
+    // `devpts` instance. Re-binding the host's `/dev/ptmx` over it is not the no-op that re-binding
+    // `null` or `zero` is: the kernel routes an open of a ptmx inode to the `devpts` instance that
+    // inode belongs to, not to the caller's mount, so the host's node gives the run a master whose
+    // slave lands in the **host's** `/dev/pts` — host state no `PilotCaps` field counts — while the
+    // run's own `openpty()` dies on `/dev/pts/<N>`, which is the wrong-reason breakage finding 8 is
+    // about. Read out of both lists, so a builder and a literal that move together cannot bring it
+    // back; the `--dev` check above it keeps the rule from reading nothing.
+    for (where_, list) in [
+        ("the pinned literal", full.as_slice()),
+        ("the argv the product builds", argv.as_slice()),
+    ] {
+        assert!(
+            list.windows(2).any(|w| w == ["--dev", "/dev"]),
+            "{where_} hands the run no device view of its own, so the rule below reads nothing: \
+             {list:?}"
+        );
+        for i in 0..list.len() {
+            if !matches!(list[i].as_str(), "--dev-bind" | "--dev-bind-try") {
+                continue;
+            }
+            for side in [i + 1, i + 2] {
+                assert_ne!(
+                    list.get(side).map(String::as_str),
+                    Some("/dev/ptmx"),
+                    "the fence binds the host's /dev/ptmx into the run in {where_}, so a stranger \
+                     allocates ptys on the host and gets no pty of its own: {list:?}"
+                );
+            }
+        }
     }
 }
 
