@@ -1057,24 +1057,34 @@ fn names_an_existing_entry(text: &str) -> bool {
 }
 
 /// A question that asks which reminder he has — a what/which/when/do-I-have opener governing a reminder
-/// noun — rather than a request wearing a `?`. Anchored to the start so a trailing second ask ("… e cosa c
-/// è in lista?") and a reminder-noun-headed note keep their reading (2026-12-26, TC-C044 review 4 findings
-/// 2 and 4). It catches `what's the reminder at 09:00`; the list reading already catches `quali promemoria
-/// ho alle 9:00`.
+/// noun — rather than a request wearing a `?`. It catches `what's the reminder at 09:00` and, since review
+/// 5's finding 6, the standard elision `qual è il promemoria alle 09:00`; the list reading already catches
+/// `quali promemoria ho alle 9:00`.
+///
+/// The opener begins the message or a clause of it — after `, `, `; `, ` — ` and the `e|ed|ma|but` that
+/// joins them — because a note that opens with its hour or carries a date cannot begin with a question
+/// word and still be the question it is: `at 09:00 call the bank, cosa c'è tra i promemoria?` and
+/// `2026-08-28 — call mum, cosa c'è tra i promemoria?` are the shapes review 5's finding 6 named, and the
+/// clause the ask sits in is the clause the veto reads. A bare `e cosa c è in lista` is not a clause
+/// boundary, which is what Table A row 9 keeps (2026-12-26, TC-C044 review 4 findings 2 and 4).
 fn asks_about_the_reminders(text: &str) -> bool {
     re!(
-        r"^(?:what(?:'s| is)?|which|when|how many|do i have|have i(?: got)?|chi|quale|quali|quanti|cosa|quando)(?![\p{L}\p{N}_])[^.!?\n]{0,24}?(?<![\p{L}\p{N}_])(?:reminders|reminder|promemoria|promemori|påmindels(?:erne|en|er|e)?)(?![\p{L}\p{N}_])",
+        r"(?:^|[,;]\s+(?:e|ed|ma|but)?\s*|\s[—–]\s+(?:e|ed|ma|but)?\s*)(?:what(?:'s| is)?|which|when|how many|do i have|have i(?: got)?|chi|quale|quali|qual|quanti|cosa|quando)(?![\p{L}\p{N}_])[^.!?\n]{0,24}?(?<![\p{L}\p{N}_])(?:reminders|reminder|promemoria|promemori|påmindels(?:erne|en|er|e)?)(?![\p{L}\p{N}_])",
         "i"
     )
     .test(text.trim())
 }
 
-/// A note that opens with its hour but asks what to do then — `alle 09:00 cosa faccio?` — rather than
-/// stating the thing to do. The Table A row 18 `alle 09:00 chiamare il dentista?` names no such question and
-/// keeps its reminder (2026-12-26, TC-C044 review 4 finding 3).
+/// A note that opens with its hour but asks what to do then, who does the thing, or whether the appointment
+/// is his — `alle 09:00 cosa faccio?`, `at 09:00 do I have the dentist?`,
+/// `alle 09:00 chi apre il negozio?` — rather than stating the thing to do. The Table A row 18
+/// `alle 09:00 chiamare il dentista?` names no such question and keeps its reminder (2026-12-26, TC-C044
+/// review 4 finding 3), and the words review 5's finding 6 named are read here rather than by
+/// [`opens_a_question`], which is anchored to the message start and so can never see a note that opens with
+/// its hour.
 fn a_self_question_at_the_hour(text: &str) -> bool {
     re!(
-        r"(?<![\p{L}\p{N}_])(?:cosa|what|quando|when)(?![\p{L}\p{N}_])[^.!?\n]{0,12}?(?<![\p{L}\p{N}_])(?:faccio|fai|fa|devo|debbo|do|succede)(?![\p{L}\p{N}_])",
+        r"(?<![\p{L}\p{N}_])(?:cosa|what|quando|when|chi|who|hvem|hvilken|do i|did i)(?![\p{L}\p{N}_])[^.!?\n]{0,12}?(?<![\p{L}\p{N}_])(?:faccio|fai|fa|devo|debbo|do|succede|ha|have|har|aveva|è|er|skal|open\w*|apre|aprono|chiude|chiudono|closes)(?![\p{L}\p{N}_])",
         "i"
     )
     .test(text)
@@ -1945,6 +1955,11 @@ mod tests {
             "the note says: remind me at 09:00 to stretch",
             // The hour behind him rather than the wording: Table B row 51 and a dated turn of the same shape.
             "yesterday at 09:00 he called the office",
+            // Rows 13, 22 and 23 of the same table: a statement of what the day or the deadline holds,
+            // answered by the event veto and the naming shape rather than by a guard.
+            "domani c'è il dentista alle 09:00",
+            "in 3 weeks the trial ends",
+            "tra due settimane scade il passaporto",
         ] {
             assert!(
                 !looks_like_reminder_request(t),
@@ -2027,6 +2042,131 @@ mod tests {
             "thanks for the reminder at 09:00",
             "and nothing else"
         );
+    }
+
+    /// TC-C044 review 5 finding 6: the question veto missed two of the four shapes the Lead named — it
+    /// listed `quale|quali` but not the elision `qual è`, it needed a reminder noun where the question
+    /// names the appointment instead, and a note that opens with its hour or carries a date cannot open
+    /// with a question word and still be the question it is.
+    #[test]
+    fn a_question_about_the_day_keeps_the_shapes_that_ask() {
+        let s = Settings {
+            fast_chat: true,
+            ..Settings::default()
+        };
+        for t in [
+            "qual è il promemoria alle 09:00",
+            "at 09:00 do I have the dentist?",
+            "alle 09:00 chi apre il negozio?",
+            "at 09:00 call the bank, cosa c'è tra i promemoria?",
+            "2026-08-28 — call mum, cosa c'è tra i promemoria?",
+        ] {
+            assert!(
+                !looks_like_reminder_request(t),
+                "review 5 finding 6: {t} must not arm"
+            );
+            assert_ne!(
+                crate::tier0::classify_tier0(t, "", &s)
+                    .map(|c| c.intent)
+                    .as_deref(),
+                Some("schedule_reminder"),
+                "review 5 finding 6: {t} must not be armed by the pattern path"
+            );
+        }
+        // The pinned shapes the veto must not grow into: Table A row 17, whose `?` belongs to the thing to
+        // do, and row 9, whose second ask is joined without a clause boundary.
+        for t in [
+            "alle 09:00 chiamare il dentista?",
+            "aggiungi in calendario dentista domani alle 9:30 e cosa c è in lista?",
+            "call the bank at 09:00",
+        ] {
+            assert!(
+                looks_like_reminder_request(t),
+                "review 5 finding 6: {t} must arm"
+            );
+        }
+    }
+
+    /// The Lead's structural demand for this round: every arm exercised with every guard's trigger added to
+    /// a sentence that arms through that arm alone. A new arm that forgets the guards, which is how review
+    /// 5's finding 1 was found, fails here rather than in the owner's week. The pairs that arm are the
+    /// exemptions of `TC-C044-FIX6-REPORT.md` §3, and each names the row that forces it.
+    #[test]
+    fn every_arm_is_reached_behind_every_guard() {
+        // The arms: the four wordings of `names_one_in_words`, the note at its hour on each of its two
+        // halves, and the dated note.
+        const ARMS: &[(&str, &str)] = &[
+            ("the duration", "tra 20 minuti di spegnere il forno"),
+            (
+                "the explicit ask",
+                "ricordami alle 18:30 di chiamare la mamma",
+            ),
+            (
+                "the bare reminder noun",
+                "promemoria alle 18:30 per la bolletta",
+            ),
+            (
+                "the noun beside the hour",
+                "add a reminder at 09:00 to log the weight?",
+            ),
+            ("the note that opens with its hour", "at 09:00 call the bank"),
+            ("the hour inside the sentence", "call the bank at 09:00"),
+            ("the dated note", "2026-08-28 — call mum"),
+        ];
+        // Each guard's trigger, added as its own clause at the end: where the owner adds it. Each is the
+        // reviewer's own wording where the review writes one.
+        const GUARDS: &[(&str, &str)] = &[
+            ("refuses the ask", ", no, non voglio un promemoria"),
+            ("reports something done", ", and the fix deployed"),
+            ("asks about the entries he has", ", cosa c'è tra i promemoria?"),
+            ("changes one he has", ", e sposta il promemoria"),
+            (
+                "quotes or reports someone else",
+                ", e la nota dice: \"ricordami\"",
+            ),
+            ("sets the hour in the past", ", alle 08:00 era già passata"),
+            (
+                "states that he is the one who reminds",
+                ", I will remind you at 09:00",
+            ),
+        ];
+        // The pairs that arm, with the row each exemption is pinned on.
+        const EXEMPT: &[(&str, &str, &str)] = &[
+            (
+                "the explicit ask",
+                "reports something done",
+                "I fixed the build; remind me at 21:30 to take the pills (tests/agent_text.rs:192)",
+            ),
+            (
+                "the explicit ask",
+                "changes one he has",
+                "fjern mødet fra kalenderen og husk at ringe bagefter (Table A row 20)",
+            ),
+        ];
+        for (_, base) in ARMS {
+            assert!(looks_like_reminder_request(base), "{base} arms");
+        }
+        for (arm, base) in ARMS {
+            for (guard, trigger) in GUARDS {
+                let text = format!("{base}{trigger}");
+                let exempt = EXEMPT
+                    .iter()
+                    .find(|(a, g, _)| a == arm && g == guard)
+                    .map(|(_, _, row)| *row);
+                // A trigger must not be what an arm answers, so an exempt pair is only listed once its
+                // sentence still carries the arm it is exercised for.
+                match exempt {
+                    Some(row) => assert!(
+                        looks_like_reminder_request(&text),
+                        "{arm} behind {guard} is the exemption pinned on {row}: {text}"
+                    ),
+                    None => assert!(
+                        !looks_like_reminder_request(&text),
+                        "{arm} armed behind the guard that {guard}: {text}"
+                    ),
+                }
+            }
+        }
     }
 
     /// TC-C044 review 3 finding 4: a question about the reminders he has carried an hour, and the hour
