@@ -90,6 +90,11 @@ pub enum UpstreamError {
     /// A 4xx/5xx from upstream that is not worth retrying (or ran out of retries).
     #[error("upstream status {0}")]
     Status(u16),
+    /// This service's own gate would not let the request out: the backend was never asked, so this is
+    /// not an answer about the account or the caller's page (TC-C052, finding 1). A caller that asked in
+    /// order to check an account stands down on it instead of writing anything off.
+    #[error("the backend is not being asked yet")]
+    NotReady,
     #[error("upstream unreachable")]
     Network,
     #[error("upstream body too large")]
@@ -590,8 +595,10 @@ impl Upstream {
     async fn api_get_inner(&self, path_and_query: &str) -> Result<String, UpstreamError> {
         // The backend is waiting for someone else: nothing is sent and nothing is logged here — the
         // one line for the state change is the line for it, and the store answers the page (TC-C052).
+        // The refusal is this service's own, so it is never shaped like an answer from the backend:
+        // a caller that meant to check an account must not read it as one (TC-C052, finding 1).
         if !self.may_ask().await {
-            return Err(UpstreamError::Status(503));
+            return Err(UpstreamError::NotReady);
         }
         let started = Instant::now();
         let mut attempts = 0u32;

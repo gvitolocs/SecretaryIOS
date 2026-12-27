@@ -12,7 +12,7 @@ use common::*;
 use secretary_instagram::archive::Saved;
 use secretary_instagram::media::cache_key;
 use secretary_instagram::service::{Service, ServiceConfig, TickOutcome, WatchConfig};
-use secretary_instagram::upstream::BackendState;
+use secretary_instagram::upstream::{BackendState, Upstream};
 use serde_json::{json, Value};
 use wiremock::matchers::{header, method, path, path_regex};
 use wiremock::{Mock, Request as MockRequest, Respond, ResponseTemplate};
@@ -2092,5 +2092,239 @@ async fn the_warmer_makes_no_request_its_own_gate_would_refuse() {
     assert_eq!(
         requests_to(&e, "/api/v1/users/natgeo/bundle").await.len(),
         asked + 1
+    );
+}
+
+/// Waits for `want` requests to reach the mock backend under `prefix`. What follows is timed against these
+/// arrivals, so a wait that never lands says which one it was instead of hanging the run.
+async fn await_requests(e: &Env, prefix: &str, want: usize) {
+    for _ in 0..400 {
+        if requests_to(e, prefix).await.len() >= want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("fewer than {want} requests reached {prefix} within 2s");
+}
+
+async fn await_state(up: &Upstream, want: BackendState) {
+    for _ in 0..400 {
+        if up.backend_status().0 == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("the remembered state never became {want:?} within 2s");
+}
+
+/// Review 6, finding 1: the gate's question and the request the pass was told to make are still two claims
+/// on the health slot, and between them the pass holds nothing at all — it is parked in `api_get_low`'s
+/// yield behind an owner request. A page that claims the minute the pass handed back keeps it for the whole
+/// interval, and the pass is then refused by *its own* gate. That refusal is this service's, never an answer
+/// from the backend, so it must not read as one: no account written off, no schedule moved, and the interval
+/// costs two `GET /health` and no third (TC-C052, finding 1).
+#[tokio::test]
+async fn a_pass_the_gate_let_through_and_then_refused_moves_nobody_off() {
+    let o = Opts {
+        // One interval wide enough to hold a whole pass: its gate question, the minute a state route poll
+        // takes back off it, the yield behind the owner's request, and the request itself.
+        health_interval: Duration::from_millis(1_200),
+        // The pass waits out the owner's request, which is the window the finding is about.
+        yield_max: Duration::from_millis(700),
+        // No retries: the first bare `503` is one request and leaves the state `unknown`.
+        max_retries: 0,
+        watch: WatchConfig {
+            interval: Duration::from_secs(24 * 3600),
+            jitter: Duration::ZERO,
+            first_check_jitter: Duration::ZERO,
+            backend_retry: Duration::from_secs(2),
+            catch_up_gap: Duration::from_secs(30),
+            ..WatchConfig::default()
+        },
+        ..Default::default()
+    };
+    let e = env_with(o).await;
+    mount_notify(&e).await;
+    // An older backend: `/health` answers 404 and names no state, so every claim spends its minute learning
+    // nothing, and a claimant that came only to ask hands it back.
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&e.server)
+        .await;
+    // The owner's backlog, four pages through the request lane: `hold` takes the one API slot and answers
+    // 300 ms later, and the two pages queued behind it reach their gate question while the backend still
+    // answers well — so none of the three claims a health minute. `flip` answers the bare `503` that leaves
+    // the remembered state `unknown`, `slow` is still in flight when the warmer's pass starts yielding
+    // (that is what keeps the pass parked between its question and its request), and `take` is the page that
+    // taps inside that window: it claims the minute the pass handed back and, being a page, keeps it.
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/hold/stories"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(page(vec![], None))
+                .set_delay(Duration::from_millis(300)),
+        )
+        .mount(&e.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/flip/stories"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&e.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/take/stories"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&e.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/slow/stories"))
+        .respond_with(
+            ResponseTemplate::new(503)
+                .set_body_string("gone quiet")
+                .set_delay(Duration::from_millis(1_600)),
+        )
+        .mount(&e.server)
+        .await;
+    mount_json(
+        &e.server,
+        "/api/v1/users/natgeo/bundle",
+        bundle_of("natgeo"),
+    )
+    .await;
+    mount_json(
+        &e.server,
+        "/api/v1/users/natgeo/stories",
+        page(vec![], None),
+    )
+    .await;
+    mount_json(&e.server, "/api/v1/users/natgeo/highlights", json!([])).await;
+
+    let svc = e.st.service.clone();
+    let up = svc.up.clone();
+    assert_eq!(watch(&e, "natgeo", json!({})).await.status, StatusCode::OK);
+    let now = chrono::Utc::now().timestamp();
+    svc.watch.update("natgeo", |a| {
+        a.last_check = Some(now - 86_400);
+        a.next_due = now - 86_400;
+    });
+
+    let hold = {
+        let up = up.clone();
+        tokio::spawn(async move { up.api_get("/api/v1/users/hold/stories").await })
+    };
+    await_requests(&e, "/api/v1/users/hold", 1).await;
+    let flip = {
+        let up = up.clone();
+        tokio::spawn(async move { up.api_get("/api/v1/users/flip/stories").await })
+    };
+    // `flip` queues at the slot ahead of `slow`, so it is served first when `hold`'s answer frees the way.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let slow = {
+        let up = up.clone();
+        tokio::spawn(async move { up.api_get("/api/v1/users/slow/stories").await })
+    };
+    await_state(&svc.up, BackendState::Unknown).await;
+    await_requests(&e, "/api/v1/users/slow", 1).await;
+    // The state is `unknown` and the health minute has never been claimed: this pass is the interval's
+    // first claimant, so its question is answered by a hand-back and it is let through to ask for the
+    // account — and by the time its request asks again, the minute belongs to somebody else.
+    assert_eq!(
+        requests_to(&e, "/health").await.len(),
+        0,
+        "no page spent a health minute, so the pass is the first claimant"
+    );
+    let before = svc.watch.get("natgeo").unwrap();
+    let asked = requests_to(&e, "/api/v1/users/natgeo").await.len();
+    let asked_bundle = requests_to(&e, "/api/v1/users/natgeo/bundle").await.len();
+
+    let pass = {
+        let svc = svc.clone();
+        tokio::spawn(async move { svc.watch_tick().await })
+    };
+    await_requests(&e, "/health", 1).await;
+    // The pass has asked, learned nothing and handed the minute back, and holds nothing at all: it is parked
+    // in the yield behind `slow` and reaches its own gate a second time only when that yield ends, some
+    // 700 ms from here. Inside that window the owner taps another story page, and that page finds the slot
+    // free — it claims the minute for the whole interval, and a page never hands a claimed minute back.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let take = {
+        let up = up.clone();
+        tokio::spawn(async move { up.api_get("/api/v1/users/take/stories").await })
+    };
+    // Its claim is the interval's second and last `GET /health`; the pass is refused before it could ask a
+    // third time.
+    await_requests(&e, "/health", 2).await;
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), pass)
+        .await
+        .expect("the pass never ended")
+        .expect("the pass panicked");
+    assert_eq!(
+        outcome,
+        TickOutcome::Idle,
+        "a pass its own gate refused at the request checks nothing"
+    );
+    let a = svc.watch.get("natgeo").unwrap();
+    assert_eq!(a.last_check, before.last_check, "nothing was checked");
+    assert_eq!(
+        a.next_due, before.next_due,
+        "no whole interval moved for a refusal of this service's own"
+    );
+    assert_eq!(a.status, before.status, "no account was written off");
+    assert_eq!(
+        requests_to(&e, "/api/v1/users/natgeo").await.len(),
+        asked,
+        "and nothing went to the account at all"
+    );
+    assert_eq!(
+        requests_to(&e, "/health").await.len(),
+        2,
+        "the interval's two asks — the pass's question and the page that took the minute — no third"
+    );
+    // Every page was answered by the backend: none of them met this service's own refusal, which is what
+    // leaves the warmer's pass the only caller to do so.
+    assert!(
+        hold.await.unwrap().is_ok(),
+        "`hold` was answered by the backend"
+    );
+    assert!(
+        flip.await.unwrap().is_err(),
+        "`flip`'s bare 503 was the backend's answer"
+    );
+    assert!(
+        slow.await.unwrap().is_err(),
+        "`slow`'s 503 was the backend's answer"
+    );
+    assert!(
+        take.await.unwrap().is_err(),
+        "`take`'s bare 503 was the backend's answer"
+    );
+    assert_eq!(
+        requests_to(&e, "/api/v1/users/take").await.len(),
+        1,
+        "and it reached the backend with the minute it had claimed"
+    );
+
+    // Past the minute that page took, and past the owner's request the pass yielded to, the next pass
+    // reaches the backend on the ordinary schedule: standing down for a refusal of this service's own is not
+    // the outage-shaped stand-down, and it does not last past the interval either.
+    assert_eq!(
+        svc.watch_tick().await,
+        TickOutcome::Checked("natgeo".into())
+    );
+    assert_eq!(
+        requests_to(&e, "/api/v1/users/natgeo/bundle").await.len(),
+        asked_bundle + 1,
+        "one request, made when the gate was the pass's to hold"
+    );
+    assert_eq!(
+        svc.up.backend_status().0,
+        BackendState::Ok,
+        "the one attempt the interval allows cleared the state"
+    );
+    assert!(
+        svc.watch.get("natgeo").unwrap().next_due > now + 86_000,
+        "and the schedule it was given is a whole interval, not a short retry"
     );
 }

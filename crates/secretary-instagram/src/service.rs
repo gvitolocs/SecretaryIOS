@@ -177,6 +177,9 @@ impl From<UpstreamError> for ServiceError {
             UpstreamError::Status(404) => ServiceError::NotFound,
             UpstreamError::Status(400 | 422) => ServiceError::BadRequest("rejected_by_upstream"),
             UpstreamError::Forbidden => ServiceError::Forbidden,
+            // The gate's own refusal: the page is answered from the store, exactly as it was when the
+            // refusal came back as a `503` (TC-C052, finding 1).
+            UpstreamError::NotReady => ServiceError::Upstream,
             _ => ServiceError::Upstream,
         }
     }
@@ -2744,6 +2747,11 @@ impl Service {
                     .update(&user, |a| a.status = Some("rate_limited".into()));
                 self.cfg.watch.pause.as_secs() as i64 + jitter(60) as i64
             }
+            // This service's own gate refused the request: nothing left the box, so the backend said
+            // nothing about this account. Stand the pass down exactly as a refused gate question does —
+            // no `status`, no `next_due`, no gap armed — and let the next interval try again
+            // (TC-C052, finding 1).
+            Err(UpstreamError::NotReady) => return TickOutcome::Idle,
             // A check that could not be made because the backend was not ready, stood down, was
             // unreachable or answered a server error: not a check to write off with a whole interval.
             // Keep a short retry of its own, say why, and leave the last successful check untouched
@@ -2797,7 +2805,9 @@ impl Service {
                 return Ok(());
             }
             Err(e) => {
-                if !matches!(e, UpstreamError::RateLimited(_)) {
+                // A rate limit is the backend's block and this service's own gate refusal is no answer
+                // about the account at all: neither is written off (TC-C052, finding 1).
+                if !matches!(e, UpstreamError::RateLimited(_) | UpstreamError::NotReady) {
                     self.watch.update(user, |a| a.status = Some("error".into()));
                 }
                 return Err(e);
@@ -3064,10 +3074,10 @@ fn random_offset(max: i64) -> i64 {
 }
 
 /// Did this check fail because the backend could not answer, rather than because of the account?
-/// Not-ready / standing-down / a server error come back as `Status(5xx)` (a `503` refusal, and the
-/// `503` the gate returns when it will not let a request through at all); unreachable is `Network`. A
-/// `429` is its own case (the warmer's pause) and an account-level answer (`404`, private, an
-/// unparseable body) is not one of these (TC-C052, fix 5, point 1).
+/// Not-ready / standing-down / a server error come back as `Status(5xx)`. Unreachable is `Network`. A
+/// `429` is its own case (the warmer's pause), this service's own gate refusal is its own case too (it
+/// answers the pass before this is asked, `UpstreamError::NotReady`), and an account-level answer (`404`,
+/// private, an unparseable body) is not one of these (TC-C052, fix 5, point 1; finding 1).
 fn backend_caused(e: &UpstreamError) -> bool {
     match e {
         UpstreamError::Network => true,
