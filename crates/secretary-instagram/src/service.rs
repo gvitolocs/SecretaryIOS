@@ -28,8 +28,8 @@ use crate::recent::{Recent, RecentEntry};
 use crate::store::{Feed, FeedKind, ProfileDoc, Store};
 use crate::upstream::{BackendState, Upstream, UpstreamError};
 use crate::watch::{
-    apply_not_found, apply_observation, note_failed_check, Account, Change, Fault, Observation,
-    WatchStore,
+    apply_not_found, apply_observation, note_failed_check, well_since, Account, Change, Fault,
+    Observation, WatchStore,
 };
 
 /// The intervals the app offers, in hours.
@@ -2765,18 +2765,28 @@ impl Service {
             Err(UpstreamError::NotReady) => return TickOutcome::Idle,
             // A check that could not be made because the backend was not ready, stood down, was
             // unreachable or answered a server error: not a check to write off with a whole interval.
-            // Whose failure it is decides the wait (TC-C057, points 1-3). While the backend is failing
-            // in general TC-C052's rule stands exactly — a short retry of its own, the state said, and
-            // the last successful check left as the account's last good word, since `check_account` only
-            // moves it on an observation (TC-C052, fix 5, point 1). Once the backend is answering the
-            // rest, a server error on *this* name is about the name, and the name's own failures double
-            // it away: what used to cost a check every five minutes for ever costs nine in a day.
+            // Whose failure it is decides the wait (TC-C057, points 1-3). While the backend is failing in
+            // general TC-C052's rule stands exactly — a short retry of its own, the state said, and the last
+            // successful check left as the account's last good word, since `check_account` only moves it on
+            // an observation (TC-C052, fix 5, point 1). Once the backend has said it is ready again, an
+            // answer about *this* name — or none at all — is about the name, and the name's own failures
+            // double it away: what used to cost a check every five minutes for ever costs ten on its first
+            // day and four a day after that.
             Err(e) if backend_caused(e) => {
-                // Read before the store is touched: `interval` asks the schedule *through* the store's
-                // lock, which the closure below holds and which is not reentrant.
-                let well = self.up.backend_well_at();
+                // Read before the store is touched: `interval` asks the schedule *through* the store's lock,
+                // which the closures below hold and which is not reentrant.
                 let retry = self.cfg.watch.backend_retry.as_secs() as i64;
                 let interval = self.interval().as_secs() as i64;
+                let last_failure = self.watch.get(&user).and_then(|a| a.last_failure);
+                let mut well = self.up.backend_well_at();
+                // What this process has heard does not answer the question, and on a deployment it usually
+                // cannot: the answers that move the mark are the accounts' own checks, one per interval
+                // each, so a name that fails every few minutes outruns them all. Ask the backend directly,
+                // once, on the slot that keeps `GET /health` to its minute (TC-C057, round 3, F1). Nothing
+                // is asked when the mark already answers it.
+                if !well_since(well, last_failure) && self.up.asked_whether_ready().await {
+                    well = self.up.backend_well_at();
+                }
                 match self
                     .watch
                     .update(&user, |a| note_failed_check(a, well, now, retry, interval))
