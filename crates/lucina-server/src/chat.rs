@@ -4488,15 +4488,14 @@ mod tests {
             "telegram",
             None,
         );
+        // What Telegram writes into a file turn of its owner: the record of whose share it is and the
+        // rules it is told with, taken from the bridge rather than copied out of it (round 10, finding 6).
+        let (share, extra_system) = crate::telegram::file_turn_share(true);
         let origin = ChannelOrigin {
             planner_platform: "telegram",
             platform_label: "Telegram",
             user_label: USER_LABEL.to_owned(),
-            // What Telegram passes for a file: the share rules, with its own channel named.
-            extra_system: crate::share::SHARE_SYSTEM.replace(
-                "owner share from the Secretary app",
-                "owner share on Telegram",
-            ),
+            extra_system,
             peer_id: "owner".into(),
             recent: st.recent.clone(),
             recent_key: "chat-1".into(),
@@ -4508,7 +4507,7 @@ mod tests {
             reminder_source: "telegram",
             reminders_refused: None,
             owner: true,
-            share: ShareKind::OwnerShare,
+            share,
             on_job_done: None,
             channel_actions: None,
         };
@@ -4561,6 +4560,14 @@ mod tests {
                 "the server's list went into a model call beside the turn's own words"
             );
             if system.contains("owner share") {
+                // Round 10, finding 6: the rules this turn is told come from the bridge itself, so what is
+                // pinned here is that they are the channel's — a clause that stopped matching
+                // `guidance::SHARE_SYSTEM` would leave the app's sentence standing on Telegram.
+                assert!(
+                    system.contains("owner share on Telegram")
+                        && !system.contains("owner share from the Secretary app"),
+                    "a Telegram file turn was told the app's own share rules: {system}"
+                );
                 told += 1;
                 assert!(
                     system.contains(crate::share::NAMED_SOURCES_HEADING),
