@@ -5761,7 +5761,10 @@ mod tests {
 
         let mut sender = MediaTurn::default();
         container_media_turn(&mut sender, "che roba è?", named, false);
-        assert!(!sender.share, "a chat sender's file was recorded as the owner's");
+        assert!(
+            !sender.share,
+            "a chat sender's file was recorded as the owner's"
+        );
         assert_eq!(
             sender.share_note.matches(shape.as_str()).count(),
             1,
@@ -5775,7 +5778,9 @@ mod tests {
             sender.share_note
         );
         assert!(
-            !sender.user_text.contains(crate::share::NAMED_SOURCES_HEADING),
+            !sender
+                .user_text
+                .contains(crate::share::NAMED_SOURCES_HEADING),
             "the server's list went into the message a file is quoted into: {}",
             sender.user_text
         );

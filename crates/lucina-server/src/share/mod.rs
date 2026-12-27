@@ -1568,9 +1568,8 @@ fn share_message(
 ) -> String {
     let (head, tail) = message_edges(note, intent, note_head);
     let body = without_the_marker(content);
-    let left = room.saturating_sub(
-        head.chars().count() + tail.chars().count() + CUT_LINE.chars().count(),
-    );
+    let left =
+        room.saturating_sub(head.chars().count() + tail.chars().count() + CUT_LINE.chars().count());
     let shown = clip(&body, left);
     let cut = shown.chars().count() < body.chars().count();
     let message = if cut {
@@ -1600,9 +1599,7 @@ fn message_edges(note: &str, intent: &str, note_head: &str) -> (String, String) 
         head.push_str(instruction);
         head.push('\n');
     }
-    head.push_str(&format!(
-        "{note_head}: {owner}\n\n{SHARED_OPEN}\n"
-    ));
+    head.push_str(&format!("{note_head}: {owner}\n\n{SHARED_OPEN}\n"));
     (head, format!("\n{SHARED_CLOSE}"))
 }
 
@@ -1618,9 +1615,8 @@ const FILE_NOTE_HEAD: &str = "Note with the file";
 /// that part earned (round 8, finding 2).
 fn parts_room(note: &str, intent: &str) -> usize {
     let (head, tail) = message_edges(note, intent, OWNER_NOTE_HEAD);
-    TURN_TEXT_BUDGET.saturating_sub(
-        head.chars().count() + tail.chars().count() + CUT_LINE.chars().count(),
-    )
+    TURN_TEXT_BUDGET
+        .saturating_sub(head.chars().count() + tail.chars().count() + CUT_LINE.chars().count())
 }
 
 /// What the message says when its own room ran out before the parts' did: rule 3 tells her to say plainly
@@ -1982,7 +1978,8 @@ async fn process_parts(st: &AppState, dir: &Path, job: &mut Job) -> anyhow::Resu
         // the parts' budget with: what was printed part by part already fits it, so this clip is the
         // ceiling that stands behind that rule and normally takes nothing (round 8, finding 2).
         let mut room = TURN_TEXT_BUDGET;
-        let mut message = share_message(&job.note, &job.intent, OWNER_NOTE_HEAD, &content, &mut room);
+        let mut message =
+            share_message(&job.note, &job.intent, OWNER_NOTE_HEAD, &content, &mut room);
         if voice_only {
             message = voice_transcripts.remove(0);
         }
@@ -3073,13 +3070,7 @@ mod tests {
         // The same share on a message with little room left: what is printed stops at the room, and the
         // list is still drawn and bounded on its own terms, not by what the message could hold.
         let mut tight = 4_000;
-        let small = share_message(
-            "what is this",
-            "ask",
-            OWNER_NOTE_HEAD,
-            &content,
-            &mut tight,
-        );
+        let small = share_message("what is this", "ask", OWNER_NOTE_HEAD, &content, &mut tight);
         assert!(
             small.chars().count() <= 4_000,
             "the turn printed past the room it was given: {}",
