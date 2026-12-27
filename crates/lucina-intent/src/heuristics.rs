@@ -719,7 +719,9 @@ fn speaks_of_one_at_an_hour(text: &str) -> bool {
 ///   `ho finito; promemoria per domani alle 17` (`tests/agent_text.rs:192,197`), `ho bisogno di un
 ///   promemoria per le 08:30` (130-table B40). Round 4 exempted every bare noun, so a short first-person
 ///   report of the entry he has (`ho ricevuto il promemoria per le 10:00`, `ho già un promemoria alle
-///   09:00`) skipped the filter and armed anyway (2026-12-26, TC-C044 review 4 finding 2);
+///   09:00`) skipped the filter and armed anyway (2026-12-26, TC-C044 review 4 finding 2), and the
+///   exemption is his own want only, so a clause that denies it — `non ho bisogno di un promemoria alle
+///   09:00` — carries none of it (2026-12-27, TC-C044 review 5 finding 3);
 /// * the change guard for the same asks, which is the difference between
 ///   `fjern mødet fra kalenderen og husk at ringe bagefter` (Table A row 20) and
 ///   `sposta il promemoria alle 10:00` (Table B row 6), and for a note that opens with the hour it is
@@ -793,9 +795,11 @@ fn refuses_the_ask(text: &str) -> bool {
         // Review 5's finding 2: the refusal is not only the first word of a turn — "ok, non voglio un
         // promemoria alle 09:00" refuses it in its second clause. Bounded to one clause the way the
         // clause above already is: a full stop ends the veto's reach, so "l'ho eliminato, non voglio
-        // più notifiche. Promemoria alle 09:00 per la bolletta." still arms.
+        // più notifiche. Promemoria alle 09:00 per la bolletta." still arms. Finding 3 of the same
+        // review put `bisogno` beside the wanting verbs, which is the negation of the wording the
+        // exemption in `is_an_owned_reminder_ask` exists for.
         || re!(
-            r"(?<![\p{L}\p{N}_])(?:non|no|don'?t|do not|does not|never|ikke)(?![\p{L}\p{N}_])(?![^.!?\n]{0,30}?(?<![\p{L}\p{N}_])(?:forget\w*|dimentic\w*)(?![\p{L}\p{N}_]))[^.!?\n]{0,20}?(?<![\p{L}\p{N}_])(?:vogli\w*|serve|servono|need|want|har|have|behov)(?![\p{L}\p{N}_])[^.!?\n]{0,30}?(?<![\p{L}\p{N}_])(?:promemoria|reminder|påmindelse|påmindelser)(?![\p{L}\p{N}_])",
+            r"(?<![\p{L}\p{N}_])(?:non|no|don'?t|do not|does not|never|ikke)(?![\p{L}\p{N}_])(?![^.!?\n]{0,30}?(?<![\p{L}\p{N}_])(?:forget\w*|dimentic\w*)(?![\p{L}\p{N}_]))[^.!?\n]{0,20}?(?<![\p{L}\p{N}_])(?:vogli\w*|bisogno|serve|servono|need|want|har|have|behov)(?![\p{L}\p{N}_])[^.!?\n]{0,30}?(?<![\p{L}\p{N}_])(?:promemoria|reminder|påmindelse|påmindelser)(?![\p{L}\p{N}_])",
             "i"
         )
         .test(text)
@@ -944,13 +948,33 @@ fn dated_note_to_self(text: &str) -> bool {
 /// ask for the entry and keep their exemption from the report filter; `ho ricevuto …`, `ho già …` and
 /// `ho spostato …` report the one he has and are left to it (2026-12-26, TC-C044 review 4 finding 2). Only
 /// the trunk-pinned wordings — round 4 exempted every `names_one_without_a_verb` hit, which armed a short
-/// first-person report as well as the ask.
+/// first-person report as well as the ask. Denied in the clause it stands in it is no ask either, which is
+/// what review 5's finding 3 was about (2026-12-27).
 fn is_an_owned_reminder_ask(text: &str) -> bool {
-    re!(
+    let Some((at, _, _)) = re!(
         r"(?<![\p{L}\p{N}_])(?:ho|abbiamo)\s+(?:finito|bisogno)(?![\p{L}\p{N}_])",
         "i"
     )
-    .test(text)
+    .find(text) else {
+        return false;
+    };
+    // Review 5's finding 3: the exemption is for *his own* want, and a clause that denies it is not one.
+    // `non ho bisogno di un promemoria alle 09:00` loses the exemption, so the `ho` beneath it reports and
+    // the entry is refused; `ho finito; promemoria per domani alle 17` and
+    // `ho bisogno di un promemoria per le 08:30` keep theirs.
+    !a_denial_in_the_clause(&text[..at])
+}
+
+/// A negation standing in the clause that ends where `clause` does: the text is cut at the last full
+/// stop, question mark, exclamation or newline before it, because a denial in an earlier sentence is not
+/// a denial of this one.
+fn a_denial_in_the_clause(clause: &str) -> bool {
+    let from = clause.rfind(['.', '!', '?', '\n']).map_or(0, |i| i + 1);
+    re!(
+        r"(?<![\p{L}\p{N}_])(?:non|no|don'?t|do not|does not|never|ikke)(?![\p{L}\p{N}_])",
+        "i"
+    )
+    .test(&clause[from..])
 }
 
 /// A reminder, appointment or meeting the message says it already *has* — the object of a move or cancel,
@@ -1372,6 +1396,48 @@ mod tests {
         assert!(!looks_like_reminder_request(
             "non tutti i promemoria, solo quelli di oggi"
         ));
+    }
+
+    /// TC-C044 review 5 finding 3: the bare-noun arm was exempted from the report filter for a
+    /// first-person *need*, and the exemption was read whatever stood in front of it — so the negation
+    /// of the very wording it exists for armed the entry it denies.
+    #[test]
+    fn a_denied_need_loses_the_exemption_the_report_filter_gives() {
+        let denied = "non ho bisogno di un promemoria alle 09:00";
+        assert!(
+            !is_an_owned_reminder_ask(denied),
+            "a denial in the same clause is not his own ask"
+        );
+        assert!(
+            refuses_the_ask(denied),
+            "{denied}: and it is the refusal the veto reads"
+        );
+        assert!(!looks_like_reminder_request(denied), "{denied}");
+        assert_ne!(
+            crate::tier0::classify_tier0(
+                denied,
+                "",
+                &Settings {
+                    fast_chat: true,
+                    ..Settings::default()
+                }
+            )
+            .map(|c| c.intent)
+            .as_deref(),
+            Some("schedule_reminder"),
+            "{denied}: the route must see the refusal as well as the predicate"
+        );
+        // The two wordings the exemption was pinned for keep it (table row B40, `tests/agent_text.rs:197`).
+        for t in [
+            "ho bisogno di un promemoria per le 08:30",
+            "ho finito; promemoria per domani alle 17",
+        ] {
+            assert!(is_an_owned_reminder_ask(t), "{t}");
+            assert!(looks_like_reminder_request(t), "{t}");
+        }
+        // The denial reaches only its own clause: the sentence before does not speak for this one.
+        let next = "Non mi serve niente. Ho bisogno di un promemoria alle 09:00 per la bolletta";
+        assert!(is_an_owned_reminder_ask(next), "{next}");
     }
 
     /// TC-C044 review 2 N2: the reminder the arms *infer* from a noun or a calendar wording beside an
