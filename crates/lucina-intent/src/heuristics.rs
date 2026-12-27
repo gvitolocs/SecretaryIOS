@@ -902,16 +902,29 @@ fn looks_like_a_report(text: &str) -> bool {
 }
 
 /// A turn whose ask is not this one's: it stands inside a pair of quotes, or behind a verb of saying with
-/// its colon. `she said "remind me at 09:00 to stretch"` and `the note says: remind me at 09:00 to
-/// stretch` forward someone else's instruction, which is the second of the Lead's guards and the one no
-/// round had written (2026-12-27, TC-C044 review 5 finding 4).
+/// its colon, or behind one without it. `she said "remind me at 09:00 to stretch"`, `the note says: remind
+/// me at 09:00 to stretch` and `she said remind me at 09:00 to stretch` forward someone else's instruction,
+/// which is the second of the Lead's guards and the one no round had written (2026-12-27, TC-C044 review 5
+/// finding 4).
 ///
 /// Only the double quote is a quote mark here: the owner writes `l'idraulico` and `dell'auto` with an
 /// apostrophe in every second message, and `tests/agent_text.rs` pins two of them.
+///
+/// The verb list is stemmed, and the colon is read on either side of it, because the Danish past was written
+/// from the English present: `han skrev: husk at ringe tandlægen kl 09:00` carried its colon and no verb the
+/// guard knew, and `she said remind me at 09:00 to stretch` carried the ask's own wording with no colon at
+/// all, which is the third reading below — a reporting verb within ten characters of an ask the message is
+/// not making (2026-12-27, TC-C044 review 6 finding 7). A named speaker in front of a bare colon is
+/// deliberately not the signal: `luca: remind me at 09:00 to stretch` is the ask's own shape.
 fn a_turn_that_quotes_or_reports(text: &str) -> bool {
     a_turn_that_quotes_a_request(text)
         || re!(
-            r"(?<![\p{L}\p{N}_])(?:dice|diceva|dicevano|dicono|ha\s+detto|aveva\s+detto|said|says|told|writes|skriver|scrive)(?![\p{L}\p{N}_])[^.!?\n]{0,8}:",
+            r"(?<![\p{L}\p{N}_])(?:dice[\p{L}\p{N}_]*|dicono|disse|dett[\p{L}\p{N}_]*|(?:ha|aveva)\s+(?:detto|scritto)|said|says|told|writ[\p{L}\p{N}_]*|skrev|skriv[\p{L}\p{N}_]*|scriv[\p{L}\p{N}_]*)(?![\p{L}\p{N}_])[^.!?\n]{0,8}:",
+            "i"
+        )
+        .test(text)
+        || re!(
+            r"(?<![\p{L}\p{N}_])(?:said|says|told|wrote|skrev|scriv[\p{L}\p{N}_]*|dice|disse|(?:ha|aveva)\s+(?:detto|scritto))[^.!?\n]{0,10}?(?:remind me|ricordami|husk at|påmind|promemoria)(?![\p{L}\p{N}_])",
             "i"
         )
         .test(text)
@@ -2201,6 +2214,35 @@ mod tests {
                 "review 6 finding 5: {t} must arm"
             );
         }
+        // Review 6 finding 7: reported speech that carried no colon, and a Danish past that carried one and
+        // no verb the list knew. Both forward somebody else's instruction.
+        for t in [
+            "she said remind me at 09:00 to stretch",
+            "han skrev: husk at ringe tandlægen kl 09:00",
+        ] {
+            assert!(
+                a_turn_that_quotes_or_reports(t),
+                "review 6 finding 7: {t} reports the ask"
+            );
+            assert!(
+                !looks_like_reminder_request(t),
+                "review 6 finding 7: {t} must not arm"
+            );
+            assert_ne!(
+                crate::tier0::classify_tier0(t, "", &s)
+                    .map(|c| c.intent)
+                    .as_deref(),
+                Some("schedule_reminder"),
+                "review 6 finding 7: {t} must not be armed by the pattern path"
+            );
+        }
+        // What the fix is not, per the lead's reading of the same finding: a name in front of a bare colon is
+        // the ask's own shape, so the guard does not reach it and `luca: remind me at 09:00 to stretch` stays
+        // in §4's residual table instead of this list.
+        assert!(
+            !a_turn_that_quotes_or_reports("luca: remind me at 09:00 to stretch"),
+            "review 6 finding 7: a speaker's name before a colon is not a report"
+        );
         // What the same guards must not reach: an hour that has not gone by, a question the owner asks
         // about his own doing, and the ask that keeps its wording.
         for t in [
