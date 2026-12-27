@@ -1168,9 +1168,16 @@ fn a_question_that_leads_with_its_hour(text: &str) -> bool {
 
 /// The assistant reminding the owner is a statement about a future action, not the owner asking to be
 /// reminded: `I'll remind you at 09:00` names no entry to set (2026-12-26, TC-C044 review 4 finding 4).
+///
+/// The same statement in Italian and Danish was written from the English forms and so armed in the other two
+/// languages of this rule: `ti ricorderò alle 09:00 di pagare la bolletta` and `jeg minder dig om det at
+/// 09:00` (2026-12-27, TC-C044 review 6 finding 5). Only the future stems join — `ricorda|ricordo` would
+/// reach `mi ricordi alle 09:00 di firmare il foglio`, which is the ask 130-table row 42 and
+/// [`asks_to_be_reminded`] both keep armed — and the Italian stem carries the file's own Unicode tail because
+/// `\w` here is ASCII and `ricorderò` ends in an accented letter.
 fn states_he_will_remind(text: &str) -> bool {
     re!(
-        r"(?<![\p{L}\p{N}_])(?:reminds?\s+you|reminding\s+you|will\s+remind|'?ll\s+remind)(?![\p{L}\p{N}_])",
+        r"(?<![\p{L}\p{N}_])(?:reminds?\s+you|reminding\s+you|will\s+remind|'?ll\s+remind|(?:ti\s+)?ricorder[\p{L}\p{N}_]*|(?:minder|mindede|skal\s+minde|påminder)\s+dig)(?![\p{L}\p{N}_])",
         "i"
     )
     .test(text)
@@ -2157,6 +2164,43 @@ mod tests {
             !looks_like_a_report("at 09:00 the train leaves"),
             "review 6 finding 4: the fix is morphology, and `leaves` is a present tense"
         );
+        // Review 6 finding 5: the statement guard was written from the English forms, so the same sentence
+        // armed in the rule's other two languages.
+        for t in [
+            "ti ricorderò alle 09:00 di pagare la bolletta",
+            "jeg minder dig om det at 09:00",
+        ] {
+            assert!(
+                states_he_will_remind(t),
+                "review 6 finding 5: {t} states that he is the one who reminds"
+            );
+            assert!(
+                !looks_like_reminder_request(t),
+                "review 6 finding 5: {t} must not arm"
+            );
+            assert_ne!(
+                crate::tier0::classify_tier0(t, "", &s)
+                    .map(|c| c.intent)
+                    .as_deref(),
+                Some("schedule_reminder"),
+                "review 6 finding 5: {t} must not be armed by the pattern path"
+            );
+        }
+        // The present stem the fix stays out of, because there the same ending is the owner asking: 130-table
+        // row 42's shape, held by [`asks_to_be_reminded`] too.
+        for t in [
+            "mi ricordi alle 09:00 di firmare il foglio",
+            "puoi ricordarmi alle 18:00 di pagare la bolletta?",
+        ] {
+            assert!(
+                !states_he_will_remind(t),
+                "review 6 finding 5: {t} asks, it does not state"
+            );
+            assert!(
+                looks_like_reminder_request(t),
+                "review 6 finding 5: {t} must arm"
+            );
+        }
         // What the same guards must not reach: an hour that has not gone by, a question the owner asks
         // about his own doing, and the ask that keeps its wording.
         for t in [
