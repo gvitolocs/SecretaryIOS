@@ -160,6 +160,23 @@ again tomorrow, and a 429 keeps the pause. Before this, one outage pushed every 
 interval per failed pass, so a four-day backend failure left most of the list showing week-old content the
 day it came back.
 
+**A server error from a backend that answers the rest is that account's own** (2026-12-27). The short retry
+above is the backend's own failure, and the flat retry made a name the backend simply will not read cost
+three asks every five minutes for as long as the service ran — 288 a day for each of the two dead usernames
+of the live incident, forever. So the pass asks whose failure it was. Every answer that says the backend is
+well — a request it answered, or a `GET /health` that named `ok` — moves a mark (`Upstream::backend_well_at`);
+a server error on an account whose last failure predates that mark is about *the account*, and its consecutive
+failures are counted with it (`failed`, `lastFailure` in `watch.json`, both read as zero and absent in a file
+from before). Each one doubles the wait from `INSTAGRAM_WATCH_RETRY_SECS` (300, 600, 1200 …) and never past
+the watch interval, and `status` reads `error` — the word for an account that could not be read — rather than
+`backend_unavailable`, because the backend is not down. A check that answers ends the run: the count and the
+status go, and the account is back on its ordinary interval. While the backend is failing in general nothing
+has said well since any of it, so every failure stays the backend's and the paragraph above stands exactly:
+no account is backed off by an outage, nothing moves a whole interval, the warmer checks nothing while the
+gate is closed and catches up a gap at a time after it. A dead name at the shipped settings costs **nine**
+reads of a day instead of 288; a restart keeps the count, so the doubling does not start again at five
+minutes.
+
 Before a pass checks anything, the warmer asks the **same gate a page request asks**
 (`Upstream::may_ask`, applied at the top of `api_get_inner`) — it does not read the remembered state on
 its own. A backend whose `GET /health` *names* a not-ready state is therefore stood down here exactly as
