@@ -167,8 +167,11 @@ of the live incident, forever. So the pass asks whose failure it was. Every answ
 well — a request it answered, or a `GET /health` that named `ok` — moves a mark (`Upstream::backend_well_at`);
 a server error on an account whose last failure predates that mark is about *the account*, and its consecutive
 failures are counted with it (`failed`, `lastFailure` in `watch.json`, both read as zero and absent in a file
-from before). Each one doubles the wait from `INSTAGRAM_WATCH_RETRY_SECS` (300, 600, 1200 …) and never past
-the watch interval, and `status` reads `error` — the word for an account that could not be read — rather than
+from before). Both dates are whole seconds and the mark has to be in a *later* one than the failure — a
+backend that answered in the failure's own second answered inside it, which says nothing either way, and
+one second of doubt is not settled by blaming the account. Each one doubles the wait from
+`INSTAGRAM_WATCH_RETRY_SECS` (300, 600, 1200 …) and never past the watch interval, and `status` reads
+`error` — the word for an account that could not be read — rather than
 `backend_unavailable`, because the backend is not down. A check that answers ends the run: the count and the
 status go, and the account is back on its ordinary interval. While the backend is failing in general nothing
 has said well since any of it, so every failure stays the backend's and the paragraph above stands exactly:
