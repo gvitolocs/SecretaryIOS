@@ -154,11 +154,12 @@ it goes into the store and its media on the download queue, so the owner's next 
 **A check that could not be made is not a check** (2026-12-26). When a refresh fails because the backend
 was not ready, stood down, was unreachable or answered a server error, the account keeps a short retry of
 its own — `INSTAGRAM_WATCH_RETRY_SECS` (300 s, never under 60) plus a few seconds of jitter — its `status`
-says `backend_unavailable`, and `lastCheck` stays the last check that *did* answer. A reason about the
-account itself keeps the ordinary interval: a name that answers 404, or one that turned private, is tried
-again tomorrow, and a 429 keeps the pause. Before this, one outage pushed every watched account a whole
-interval per failed pass, so a four-day backend failure left most of the list showing week-old content the
-day it came back.
+says `backend_unavailable`, and `lastCheck` stays the last check that *did* answer. That is the rule while
+the backend is failing in general; a server error or a timeout from one that is otherwise answering is the
+*account's* failure, and the next paragraph is that one's rule. A reason about the account itself keeps the
+ordinary interval: a name that answers 404, or one that turned private, is tried again tomorrow, and a 429
+keeps the pause. Before this, one outage pushed every watched account a whole interval per failed pass, so a
+four-day backend failure left most of the list showing week-old content the day it came back.
 
 **A server error from a backend that answers the rest is that account's own** (2026-12-27). The short retry
 above is the backend's own failure, and the flat retry made a name the backend simply will not read cost
@@ -167,18 +168,42 @@ of the live incident, forever. So the pass asks whose failure it was. Every answ
 well — a request it answered, or a `GET /health` that named `ok` — moves a mark (`Upstream::backend_well_at`);
 a server error on an account whose last failure predates that mark is about *the account*, and its consecutive
 failures are counted with it (`failed`, `lastFailure` in `watch.json`, both read as zero and absent in a file
-from before). Both dates are whole seconds and the mark has to be in a *later* one than the failure — a
-backend that answered in the failure's own second answered inside it, which says nothing either way, and
-one second of doubt is not settled by blaming the account. Each one doubles the wait from
-`INSTAGRAM_WATCH_RETRY_SECS` (300, 600, 1200 …) and never past the watch interval, and `status` reads
-`error` — the word for an account that could not be read — rather than
-`backend_unavailable`, because the backend is not down. A check that answers ends the run: the count and the
-status go, and the account is back on its ordinary interval. While the backend is failing in general nothing
-has said well since any of it, so every failure stays the backend's and the paragraph above stands exactly:
-no account is backed off by an outage, nothing moves a whole interval, the warmer checks nothing while the
-gate is closed and catches up a gap at a time after it. A dead name at the shipped settings costs **nine**
-reads of a day instead of 288; a restart keeps the count, so the doubling does not start again at five
-minutes.
+from before). Both dates are whole seconds and the mark has to be in a *later* one than the failure: a backend
+that answered in the failure's own second answered inside it, which says nothing either way, and one second
+of doubt is not settled by blaming the account.
+
+What this process has heard *so far* is not the whole question. The answers that move the mark are the
+accounts' own checks, one per interval each, so between two failures of one name five minutes apart the mark
+almost always cannot answer, and then the pass asks the backend directly (`Upstream::asked_whether_ready`):
+the same capped `GET /health` every other caller asks, at most one question a minute however many names are
+refusing. `ok` there settles it as the account's own and the doubling goes on; any other state, or a health
+this service cannot read, leaves it the backend's, exactly as before. Nothing is asked when the mark already
+answers, so a healthy neighbour's read costs the run no extra call. A timeout and a refused connection are
+errors of the same kind as a `500` and are settled the same way, by that answer and no other.
+
+Each failure of the account's own doubles the wait from `INSTAGRAM_WATCH_RETRY_SECS` (300, 600, 1200 …),
+stopping at the shorter of six hours (`BACKOFF_MAX_SECS`) and `INSTAGRAM_WATCH_INTERVAL_H`, and `status`
+reads `error` — the word for an account that could not be read — rather than `backend_unavailable`, because
+the backend is not down. The two settings are what scale this: `INSTAGRAM_WATCH_RETRY_SECS` is both the
+backend's short retry *and* the first term of the doubling, so lowering it brings every step down with it
+(60 s floor, no ceiling — past six hours it is the ceiling that decides the first wait), and
+`INSTAGRAM_WATCH_INTERVAL_H` is the ordinary spacing *and* the second ceiling, so a 6 h list writes a dead
+name off 6 h rather than six. Note the ceiling is the raw interval while a healthy account's next check is
+interval ± jitter, so a name can be tried slightly before the schedule it was written off to.
+
+An answer that describes the account instead of failing to reach it leaves the count alone: a 404 keeps the
+ordinary interval and reads `not_found`, and a `200` whose body will not parse keeps it and reads `error`;
+neither clears a run nor grows one. Only a check that came back and parsed ends it — `failed` and `status`
+go, and the account is back on its ordinary interval. A dead name at the shipped settings costs **ten** reads
+its first day and **four** a day after that instead of 288, and a restart keeps the count, so the doubling
+does not start again at five minutes.
+
+While the backend is failing in general — a failure whose `GET /health` never says `ok` — nothing has said
+well since any of it, so every failure stays the backend's and the paragraph above stands exactly: no account
+is backed off by an outage, nothing moves a whole interval, the warmer checks nothing while the gate is closed
+and catches up a gap at a time after it. An outage whose health *does* keep saying `ok` while its data fails
+is not that: those answers are about the accounts, and the list does back off — which is why the doubling
+stops at six hours rather than at the interval.
 
 Before a pass checks anything, the warmer asks the **same gate a page request asks**
 (`Upstream::may_ask`, applied at the top of `api_get_inner`) — it does not read the remembered state on
