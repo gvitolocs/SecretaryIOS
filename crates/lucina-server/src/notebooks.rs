@@ -430,6 +430,8 @@ impl Extractor for LucinaExtractor {
                 let ocr = crate::share::extract::pdf(
                     &self.st,
                     path,
+                    "",
+                    false,
                     self.model.as_ref(),
                     crate::share::vision::Route::ThisMachine,
                 )
@@ -1951,6 +1953,8 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
                 crate::share::extract::pdf(
                     &st,
                     &path,
+                    "",
+                    false,
                     model.as_ref(),
                     crate::share::vision::Route::ThisMachine,
                 )

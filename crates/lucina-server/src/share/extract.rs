@@ -366,6 +366,17 @@ async fn lease_back_for_route(st: &AppState, route: super::vision::Route) {
     }
 }
 
+/// The reading, folded: whoever read the picture, the text the share stores and the agent sees has this
+/// one shape.
+fn fold(x: &mut Extracted, description: &str, close: Option<String>, text: &str) {
+    x.text = match close {
+        Some(c) => {
+            format!("Vision: {description}\nClose reading of the text:\n{c}\nOCR text:\n{text}")
+        }
+        None => format!("Vision: {description}\nOCR text:\n{text}"),
+    };
+}
+
 /// The close reading (only when vision answered) folded into the extracted text. A close reading that
 /// could not run for want of a server is reported in `x.warnings`, not only in the log.
 async fn image_close(
@@ -391,17 +402,13 @@ async fn image_close(
         }
         read
     };
-    x.text = match close {
-        Some(c) => {
-            format!("Vision: {description}\nClose reading of the text:\n{c}\nOCR text:\n{text}")
-        }
-        None => format!("Vision: {description}\nOCR text:\n{text}"),
-    };
+    fold(x, description, close, text);
 }
 
 /// This much OCR text (a screenshot, a page) is worth answering from at once when the GPU is taken.
-const ENOUGH_OCR_CHARS: usize = 80;
-/// A ≤1536 px JPEG copy for vision and OCR.
+pub(super) const ENOUGH_OCR_CHARS: usize = 80;
+/// A ≤1536 px JPEG copy for vision and OCR. The copy carries no metadata of the original: no profile,
+/// no EXIF — what the cloud reader may receive is the picture, nothing beside it.
 async fn vision_jpeg(path: &Path) -> anyhow::Result<std::path::PathBuf> {
     let jpg = path.with_extension("vision.jpg");
     let input = path.to_str().context("invalid image path")?;
@@ -417,6 +424,8 @@ async fn vision_jpeg(path: &Path) -> anyhow::Result<std::path::PathBuf> {
             "white",
             "-alpha",
             "remove",
+            "+profile",
+            "*",
             "-quality",
             "85",
             output,
@@ -436,6 +445,8 @@ async fn vision_jpeg(path: &Path) -> anyhow::Result<std::path::PathBuf> {
                 "scale=w='min(1536,iw)':h='min(1536,ih)':force_original_aspect_ratio=decrease",
                 "-frames:v",
                 "1",
+                "-map_metadata",
+                "-1",
                 output,
             ],
         )
@@ -443,20 +454,33 @@ async fn vision_jpeg(path: &Path) -> anyhow::Result<std::path::PathBuf> {
     }
     Ok(jpg)
 }
-/// Vision description (with the model's category) plus OCR text.
+/// Vision description (with the model's category) plus OCR text, offered to the picture reader the
+/// choice names first and to this machine's model otherwise.
 ///
 /// `text_model` is the model this read may ask for the fields it extracts, and the caller names it: a share
 /// asks the model her turns run on, a notebook asks the model its own route has (`notebooks.rs`, TC-C038
 /// finding 1). `route` is the same argument for the picture itself, and it is not the same answer: the
 /// owner's picture endpoint is written for shares, so a notebook's look stays on this machine and fails
 /// there rather than leaving it (TC-C038, finding 2).
+///
+/// `source`, when this machine has the owner's own copy, is where it stands: the secret keeper's trees are
+/// asked of that, not of a work copy. `note`, `name` and `from_owner_share` are the owner's words beside
+/// this share, its name, and whether the owner handed the picture over in the turn being answered — the
+/// inputs that decide whether the free Qoder model reads it in one call or this machine's model does
+/// (`vision::read_picture`).
+#[allow(clippy::too_many_arguments)]
 async fn image(
     st: &AppState,
     path: &Path,
+    source: Option<&Path>,
+    note: &str,
+    name: &str,
+    from_owner_share: bool,
     timing: &ShareTiming,
     text_model: &dyn lucina_llm::ChatModel,
     route: super::vision::Route,
 ) -> anyhow::Result<Extracted> {
+    let source = source.unwrap_or(path);
     let thumbnail = timing.begin("thumbnail", true);
     let jpg = vision_jpeg(path).await;
     let made = Outcome::of(&jpg);
@@ -469,80 +493,94 @@ async fn image(
     // OCR first, it takes seconds: a busy GPU (a cold vision start, the lease) must not cost the
     // text. Vision has its own budget inside the read's limit, so a slow one only loses itself.
     let ocr_phase = timing.begin("ocr", true);
-    let text = match ocr(&jpg).await {
+    let (text, ocr_ok) = match ocr(&jpg).await {
         Ok(s) => {
             let text = s.trim().to_owned();
             ocr_phase.finish(Outcome::Ok, Sizes::chars(text.chars().count()));
-            text
+            (text, true)
         }
         Err(e) => {
             ocr_phase.finish(Outcome::Error, Sizes::NONE);
             x.warnings.push(format!("OCR failed: {e}"));
-            String::new()
+            (String::new(), false)
         }
     };
-    // The GPU lease, the server coming up and its answer: the line where this wait begins is written
-    // before it starts, so a share that never gets an answer is not silence.
-    // The whole look holds a use, from the description through the close reading, so another task's lease
-    // release cannot take the server in the gap between the two.
-    let vision_use = super::vision::hold_use(st);
-    let vision = timing.begin("vision", true);
-    let description = match tokio::time::timeout(
-        st.cfg.share.vision_budget,
-        super::vision::describe(
-            st,
-            &jpg,
-            text.chars().count() < ENOUGH_OCR_CHARS,
-            timing,
-            route,
-        ),
-    )
-    .await
-    {
-        Ok(Ok(s)) => {
-            let chars = s.chars().count();
-            let (category, description) = super::vision::split_category(&s);
-            x.subtype = category;
-            vision.finish(Outcome::Ok, Sizes::chars(chars));
-            description
-        }
-        Ok(Err(e)) => {
-            vision.finish(Outcome::Error, Sizes::NONE);
-            if route.fails_without_it() {
-                // The look belongs to a notebook: it has no other picture model, and its documents are not
-                // the share's to send. The read fails here, before a word of them is asked about, and says
-                // the sentence the notebook's text route says when this machine has nothing to answer with.
+    if route.fails_without_it() {
+        // A notebook's picture is this machine's model and no other. It never reaches the free Qoder reader
+        // (that one reads a picture the owner handed over in the turn), and it never sends the page to the
+        // owner's share endpoint: it looks here, under the GPU lease, the description and the close reading
+        // held in one use. A look that cannot answer fails the read with the sentence the notebook's text
+        // route says (TC-C038, finding 2), rather than going on from the OCR words the way a share does.
+        let vision_use = super::vision::hold_use(st);
+        let vision = timing.begin("vision", true);
+        let description = match tokio::time::timeout(
+            st.cfg.share.vision_budget,
+            super::vision::describe(
+                st,
+                &jpg,
+                text.chars().count() < ENOUGH_OCR_CHARS,
+                timing,
+                route,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(s)) => {
+                let chars = s.chars().count();
+                let (category, description) = super::vision::split_category(&s);
+                x.subtype = category;
+                vision.finish(Outcome::Ok, Sizes::chars(chars));
+                description
+            }
+            Ok(Err(e)) => {
+                vision.finish(Outcome::Error, Sizes::NONE);
                 tracing::warn!(error = %e, "notebooks: this machine did not read the picture");
                 return Err(lucina_llm::LlmError::NoLocalModel.into());
             }
-            x.warnings
-                .push(format!("vision could not read the image: {e}"));
-            String::new()
-        }
-        Err(_) => {
-            vision.finish(Outcome::Timeout, Sizes::NONE);
-            if route.fails_without_it() {
-                // Slow is the same as silent to the owner: the look never happened. A notebook has no other
-                // picture model, and a source called ready on the OCR words alone answers questions from
-                // tesseract while citing the page as read (TC-C038, round 6, finding 3).
+            Err(_) => {
+                vision.finish(Outcome::Timeout, Sizes::NONE);
                 tracing::warn!(
                     seconds = st.cfg.share.vision_budget.as_secs(),
                     "notebooks: this machine did not read the picture in time"
                 );
                 return Err(lucina_llm::LlmError::NoLocalModel.into());
             }
-            tracing::warn!(
-                seconds = st.cfg.share.vision_budget.as_secs(),
-                "vision took too long; going on with the OCR text"
-            );
-            x.warnings
-                .push("vision took too long, so only the OCR text was read".into());
-            String::new()
+        };
+        // Only when vision answered: the server is up, so this costs seconds.
+        image_close(st, &mut x, &description, &text, &jpg, timing, route).await;
+        drop(vision_use);
+    } else {
+        // One decision, made before any reader starts (see `vision::read_picture`): only a picture the owner
+        // handed over, that nothing marks private and whose text could be read, is Qoder's to read in one call.
+        let picture = super::vision::read_picture(
+            st,
+            &jpg,
+            source,
+            note,
+            name,
+            &text,
+            from_owner_share,
+            ocr_ok,
+            timing,
+        )
+        .await;
+        x.reader = Some(picture.reader.label().to_owned());
+        x.subtype = picture.category;
+        if let Some(w) = picture.warning {
+            x.warnings.push(w);
         }
-    };
-    // Only when vision answered: the server is up, so this costs seconds.
-    image_close(st, &mut x, &description, &text, &jpg, timing, route).await;
-    drop(vision_use);
+        match picture.reader {
+            // Both questions were answered by the one call: no second look, no server, no lease.
+            super::vision::Reader::Qoder => {
+                fold(&mut x, &picture.description, picture.close, &text)
+            }
+            // The local reader's careful look is the second half of its use, so it runs before that ends.
+            super::vision::Reader::Local => {
+                image_close(st, &mut x, &picture.description, &text, &jpg, timing, route).await;
+            }
+        }
+        drop(picture.vision_use);
+    }
     // The lease the vision server holds goes back only right before the text model is asked (it is local,
     // and 503s while the GPU is busy): the next picture of the share finds the server up, not cold.
     match x.subtype.as_deref() {
@@ -588,10 +626,13 @@ async fn image(
 }
 /// The words of a PDF: its text layer, plus a page read of the first page when the file is a scan. The model
 /// that turns those words into invoice fields is the caller's, and so is the route its pages are looked at
-/// through — for the same reason: [`image`].
+/// through — for the same reason: [`image`]. `note`, `name` and `from_owner_share` ride to that first-page
+/// read, so a scanned page is offered the same reader the share's own pictures are (`vision::read_picture`).
 pub(crate) async fn pdf(
     st: &AppState,
     path: &Path,
+    note: &str,
+    from_owner_share: bool,
     text_model: &dyn lucina_llm::ChatModel,
     route: super::vision::Route,
 ) -> anyhow::Result<Extracted> {
@@ -669,13 +710,29 @@ pub(crate) async fn pdf(
         tokio::fs::write(&img, bytes).await?;
         let page = if i == 0 {
             // The page read of a PDF is not an image share: it writes no timing lines of its own,
-            // the read of the whole file does.
-            match image(st, &img, ShareTiming::silent(), text_model, route).await {
-                Ok(p) => Ok(p.text),
-                // A share goes on with the words it has and says what it lost; a notebook has no other
-                // picture model, and its read stops where this machine's did (TC-C038, finding 2). It stops
-                // holding the card with it: the release below is the share's own way out, and a notebook
-                // returned before it ever got there (round 6, finding 2).
+            // the read of the whole file does. The owner's words and where the file came from ride
+            // along with the page, and the reader that read it is the file's reader. A share goes on with
+            // the words it has and says what it lost; a notebook has no other picture model, and its read
+            // stops where this machine's did (TC-C038, finding 2) — stopping holding the card with it,
+            // since the release below is the share's own way out and a notebook returns before it gets
+            // there (round 6, finding 2).
+            match image(
+                st,
+                &img,
+                Some(path),
+                note,
+                &path.file_name().unwrap_or_default().to_string_lossy(),
+                from_owner_share,
+                ShareTiming::silent(),
+                text_model,
+                route,
+            )
+            .await
+            {
+                Ok(p) => {
+                    x.reader = p.reader;
+                    Ok(p.text)
+                }
                 Err(e) => {
                     if route.fails_without_it() {
                         lease.release().await;
@@ -1048,6 +1105,19 @@ pub(super) struct Reading<'a> {
     /// `false` skips the long-document summary: a chat turn reading a Drive file has no time for
     /// it, and gets the passages it needs instead.
     pub summarize: bool,
+    /// The owner's own words beside this share (`job.note`, the turn's question, "" when there are
+    /// none): one of the rules that mark a picture private reads them.
+    pub note: &'a str,
+    /// Where the file stands when this machine has the owner's own copy (a library read, a local file).
+    /// A share's upload has no such path, and a work copy in the share directory says nothing about the
+    /// trees the secret keeper owns: `None` leaves the path this read works on.
+    pub source: Option<&'a Path>,
+    /// The origin fact (findings 1, 2 and 3): whether the owner himself handed this file's picture over
+    /// in the turn being answered. `true` only for a share from the owner's own app or chat (`process_parts`).
+    /// A picture read from the library, a drive file, a messaging bridge, a scanned page of a document
+    /// that is not itself such a share, or a notebook is `false`, and its bytes stay on this machine.
+    /// There is no default that means "handed over": a caller that does not set it stays local.
+    pub from_owner_share: bool,
     /// The collector of the share this read belongs to, or [`ShareTiming::silent`] for one that
     /// belongs to none.
     pub timing: &'a ShareTiming,
@@ -1066,6 +1136,9 @@ pub(super) async fn read(
         on_device,
         lang,
         summarize,
+        note,
+        source,
+        from_owner_share,
         timing,
     } = *reading;
     if let Some(text) = &part.text {
@@ -1156,13 +1229,27 @@ pub(super) async fn read(
             image(
                 st,
                 &path,
+                source,
+                note,
+                &name,
+                from_owner_share,
                 timing,
                 st.model.as_ref(),
                 super::vision::Route::Share,
             )
             .await?
         }
-        "pdf" => pdf(st, &path, st.model.as_ref(), super::vision::Route::Share).await?,
+        "pdf" => {
+            pdf(
+                st,
+                &path,
+                note,
+                from_owner_share,
+                st.model.as_ref(),
+                super::vision::Route::Share,
+            )
+            .await?
+        }
         "document" | "slides" => {
             let p = path.clone();
             let mut x = Extracted::new(routed);
@@ -1270,7 +1357,9 @@ mod tests {
     #[test]
     fn a_picture_is_turned_only_on_a_sure_reading() {
         let osd = |r: u32, c: f64| {
-            format!("Page number: 0\nOrientation in degrees: {r}\nRotate: {r}\nOrientation confidence: {c}\nScript: Latin\n")
+            format!(
+                "Page number: 0\nOrientation in degrees: {r}\nRotate: {r}\nOrientation confidence: {c}\nScript: Latin\n"
+            )
         };
         assert_eq!(osd_rotation(&osd(180, 10.15)), Some(180));
         assert_eq!(osd_rotation(&osd(90, 10.66)), Some(90));
@@ -1367,7 +1456,9 @@ mod tests {
     }
     #[test]
     fn readable_html() {
-        let (title, text) = html_text("<html><head><title>Test &amp; page</title><meta name='description' content='A description'><meta property='og:title' content='Social title'><style>hide me</style></head><body><nav>nav garbage</nav><main><h1>Hello</h1><p>World &amp; friends</p></main><script>bad code</script><footer>footer garbage</footer></body></html>");
+        let (title, text) = html_text(
+            "<html><head><title>Test &amp; page</title><meta name='description' content='A description'><meta property='og:title' content='Social title'><style>hide me</style></head><body><nav>nav garbage</nav><main><h1>Hello</h1><p>World &amp; friends</p></main><script>bad code</script><footer>footer garbage</footer></body></html>",
+        );
         assert_eq!(title, "Test & page");
         assert!(
             text.contains("A description")
@@ -1469,6 +1560,8 @@ mod tests {
         let x = pdf(
             &st,
             &path,
+            "",
+            false,
             st.model.as_ref(),
             crate::share::vision::Route::Share,
         )
@@ -1549,6 +1642,9 @@ mod tests {
                 on_device: None,
                 lang: "en",
                 summarize: true,
+                note: "",
+                source: None,
+                from_owner_share: false,
                 timing: ShareTiming::silent(),
             },
         )
@@ -1613,6 +1709,10 @@ mod tests {
         let first = image(
             &st,
             &pictures[0],
+            None,
+            "",
+            "one.png",
+            false,
             ShareTiming::silent(),
             st.model.as_ref(),
             crate::share::vision::Route::Share,
@@ -1627,6 +1727,10 @@ mod tests {
         let second = image(
             &st,
             &pictures[1],
+            None,
+            "",
+            "two.png",
+            false,
             ShareTiming::silent(),
             st.model.as_ref(),
             crate::share::vision::Route::Share,
@@ -1678,5 +1782,336 @@ mod tests {
         assert!(made.status.success());
         assert!(transcribe(&st, &clip, false).await.is_err());
         assert!(!test_support::alive(pid), "the lease was kept for Whisper");
+    }
+
+    /// A picture big enough that the whole read runs (a small one is described by its own short path).
+    fn drawn(dir: &Path, name: &str) -> std::path::PathBuf {
+        let file = dir.join(name);
+        let made = std::process::Command::new("convert")
+            .args(["-size", "900x600", "xc:white"])
+            .args(["-fill", "red", "-draw", "rectangle 100,100 400,400"])
+            .args([
+                "-fill",
+                "black",
+                "-pointsize",
+                "72",
+                "-annotate",
+                "+80+520",
+                "TOTAL",
+            ])
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(made.success(), "the test picture was not made");
+        file
+    }
+
+    /// Wanted behaviour 4: whoever read the picture, the stored reading has this one shape and the record
+    /// says who read it.
+    #[tokio::test]
+    async fn the_reading_has_the_same_shape_whichever_reader_read_it() {
+        use crate::share::vision::test_support;
+        let dir = tempfile::tempdir().unwrap();
+        let local = test_support::local_reader().await;
+        let cli = test_support::fake_cli(dir.path(), "reads", &test_support::marker_line("0"));
+        let picture = drawn(dir.path(), "qoder-read.png");
+        let st = test_support::app_with_qoder(&dir, &cli.0, &local.uri(), true, 20);
+        let read = image(
+            &st,
+            &picture,
+            None,
+            "",
+            "receipt-photo.png",
+            true,
+            ShareTiming::silent(),
+            st.model.as_ref(),
+            crate::share::vision::Route::Share,
+        )
+        .await
+        .unwrap();
+        assert_eq!(read.reader.as_deref(), Some("qoder"));
+        assert_eq!(read.kind, "image");
+        assert!(
+            read.text
+                .starts_with("Vision: A red rectangle with the word TOTAL beside it."),
+            "{}",
+            read.text
+        );
+        assert!(
+            read.text
+                .contains("Close reading of the text:\nTOTAL 12.50\nOCR text:\n"),
+            "{}",
+            read.text
+        );
+        assert_eq!(
+            local.received_requests().await.unwrap().len(),
+            0,
+            "the card stayed asleep"
+        );
+        assert_eq!(test_support::kept(&dir.path().join("vision-qoder")), 0);
+
+        let local_picture = drawn(dir.path(), "local-read.png");
+        let st = test_support::app_with_qoder(&dir, &cli.0, &local.uri(), false, 20);
+        let kept = image(
+            &st,
+            &local_picture,
+            None,
+            "",
+            "receipt-photo.png",
+            true,
+            ShareTiming::silent(),
+            st.model.as_ref(),
+            crate::share::vision::Route::Share,
+        )
+        .await
+        .unwrap();
+        assert_eq!(kept.reader.as_deref(), Some("local"));
+        assert_eq!(kept.kind, "image");
+        assert!(
+            kept.text
+                .starts_with("Vision: A red rectangle on a white ground."),
+            "{}",
+            kept.text
+        );
+        assert!(kept.text.contains("\nOCR text:\n"), "{}", kept.text);
+        assert!(
+            !local.received_requests().await.unwrap().is_empty(),
+            "the off setting reads the picture here"
+        );
+        let both = |text: &str| {
+            let head = text.split_once("\nOCR text:\n").unwrap().0;
+            let mut lines = head.lines();
+            lines.next().unwrap().starts_with("Vision: ")
+                && match lines.next() {
+                    None => true,
+                    Some(second) => second == "Close reading of the text:",
+                }
+        };
+        assert!(both(&read.text), "{}", read.text);
+        assert!(both(&kept.text), "{}", kept.text);
+    }
+
+    /// Wanted behaviour 1 at the level the record is made: a private picture is read here, and the fake
+    /// Qoder of the test is never run.
+    #[tokio::test]
+    async fn a_picture_the_owner_marked_private_is_read_here_from_the_extract_too() {
+        use crate::share::vision::test_support;
+        let dir = tempfile::tempdir().unwrap();
+        let local = test_support::local_reader().await;
+        let cli = test_support::fake_cli(
+            dir.path(),
+            "never-runs",
+            &test_support::cli_line("CATEGORY: photo\nNothing.", "0"),
+        );
+        let st = test_support::app_with_qoder(&dir, &cli.0, &local.uri(), true, 20);
+        let picture = drawn(dir.path(), "private.png");
+        let read = image(
+            &st,
+            &picture,
+            None,
+            "keep this private",
+            "holiday-photo.png",
+            true,
+            ShareTiming::silent(),
+            st.model.as_ref(),
+            crate::share::vision::Route::Share,
+        )
+        .await
+        .unwrap();
+        assert_eq!(read.reader.as_deref(), Some("local"));
+        assert!(
+            !cli.1.exists(),
+            "the fake qodercli was not run for a private picture"
+        );
+        assert_eq!(test_support::kept(&dir.path().join("vision-qoder")), 0);
+        assert!(read.text.starts_with("Vision: "), "{}", read.text);
+    }
+
+    /// A PDF whose only page is one JPEG: no text layer, so its read goes through the page-image path.
+    fn scanned_pdf(path: &Path, jpeg: &Path) {
+        use lopdf::{dictionary, Object, Stream};
+        let bytes = std::fs::read(jpeg).unwrap();
+        let mut doc = lopdf::Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let image = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image", "Filter" => "DCTDecode",
+                "Width" => 900, "Height" => 600, "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+            },
+            bytes,
+        ));
+        let xobjects = doc.add_object(dictionary! { "Im1" => image });
+        let resources = doc.add_object(dictionary! { "XObject" => xobjects });
+        let contents = doc.add_object(Stream::new(dictionary! {}, Vec::new()));
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id, "Contents" => contents,
+            "Resources" => resources,
+            "MediaBox" => vec![0.into(), 0.into(), 900.into(), 600.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1,
+            }),
+        );
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog);
+        doc.save(path).unwrap();
+    }
+
+    /// Finding 3: the owner's words and the origin of the file ride along into a scanned page, and the
+    /// reader that read it is the record's.
+    #[tokio::test]
+    async fn a_scanned_page_keeps_the_owners_words_the_origin_and_the_reader() {
+        use crate::share::vision::test_support;
+        let dir = tempfile::tempdir().unwrap();
+        let local = test_support::local_reader().await;
+        let page = drawn(dir.path(), "page.jpg");
+
+        // His own share, and his own words about it: the page is read here, and says so.
+        let (cli, log) = test_support::fake_cli(
+            dir.path(),
+            "private",
+            &test_support::cli_line(test_support::QODER_ANSWER, "0"),
+        );
+        let st = test_support::app_with_qoder(&dir, &cli, &local.uri(), true, 20);
+        let file = dir.path().join("holiday.pdf");
+        scanned_pdf(&file, &page);
+        let x = pdf(
+            &st,
+            &file,
+            "keep this private",
+            true,
+            st.model.as_ref(),
+            crate::share::vision::Route::Share,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            x.reader.as_deref(),
+            Some("local"),
+            "the page read threw the reader away"
+        );
+        assert!(!log.exists(), "the owner's words never reached the page");
+
+        // The same page of the same kind of share, with nothing to say about it: Qoder reads it.
+        let (cli, log) = test_support::fake_cli(
+            dir.path(),
+            "plain",
+            &test_support::cli_line(test_support::QODER_ANSWER, "0"),
+        );
+        let st = test_support::app_with_qoder(&dir, &cli, &local.uri(), true, 20);
+        let file = dir.path().join("holiday2.pdf");
+        scanned_pdf(&file, &page);
+        let x = pdf(
+            &st,
+            &file,
+            "what did I spend",
+            true,
+            st.model.as_ref(),
+            crate::share::vision::Route::Share,
+        )
+        .await
+        .unwrap();
+        assert_eq!(x.reader.as_deref(), Some("qoder"));
+        assert!(log.exists(), "a page of his own share was not offered");
+
+        // A page of a file that was not handed over — a notebook, a library document — stays home even
+        // with the very same words beside it.
+        let (cli, log) = test_support::fake_cli(
+            dir.path(),
+            "never",
+            &test_support::cli_line(test_support::QODER_ANSWER, "0"),
+        );
+        let st = test_support::app_with_qoder(&dir, &cli, &local.uri(), true, 20);
+        let file = dir.path().join("holiday3.pdf");
+        scanned_pdf(&file, &page);
+        let x = pdf(
+            &st,
+            &file,
+            "keep this private",
+            false,
+            st.model.as_ref(),
+            crate::share::vision::Route::Share,
+        )
+        .await
+        .unwrap();
+        assert_eq!(x.reader.as_deref(), Some("local"));
+        assert!(!log.exists(), "a page nobody handed over reached the cloud");
+    }
+
+    /// Finding 9: the copy that leaves carries the pixels and nothing else. A picture with a GPS block,
+    /// a device and a capture time is handed over with none of them.
+    #[tokio::test]
+    async fn the_copy_handed_to_the_cloud_carries_no_metadata() {
+        use crate::share::vision::test_support;
+        let dir = tempfile::tempdir().unwrap();
+        let local = test_support::local_reader().await;
+        let exif = dir.path().join("exif-report");
+        // The fake CLI is asked to write what the picture it received says about itself, out to a file
+        // of the test's, because the copy it reads is gone the moment the call ends.
+        let body = format!(
+            r#"if [ -n "$att" ] && [ -f "$att" ]; then exiftool -G1 -a -s "$att" > "{exif}" 2>&1; fi
+{line}"#,
+            exif = exif.display(),
+            line = test_support::cli_line(test_support::QODER_ANSWER, "0")
+        );
+        let (cli, _) = test_support::fake_cli(dir.path(), "qodercli", &body);
+        let st = test_support::app_with_qoder(&dir, &cli, &local.uri(), true, 20);
+        let picture = drawn(dir.path(), "holiday.jpg");
+        let tagged = std::process::Command::new("exiftool")
+            .args([
+                "-overwrite_original",
+                "-GPSLatitude=55.6761",
+                "-GPSLongitude=12.5683",
+                "-GPSLatitudeRef=N",
+                "-GPSLongitudeRef=E",
+                "-Make=Nikon",
+                "-Model=D850",
+                "-DateTimeOriginal=2026:07:11 14:03:22",
+            ])
+            .arg(&picture)
+            .status()
+            .unwrap();
+        assert!(tagged.success(), "the test picture was not tagged");
+        let original = String::from_utf8_lossy(
+            &std::process::Command::new("exiftool")
+                .arg(&picture)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .into_owned();
+        assert!(
+            original.contains("GPS Latitude"),
+            "the picture the test made has no location to lose: {original}"
+        );
+
+        let x = image(
+            &st,
+            &picture,
+            None,
+            "",
+            "holiday.jpg",
+            true,
+            ShareTiming::silent(),
+            st.model.as_ref(),
+            crate::share::vision::Route::Share,
+        )
+        .await
+        .unwrap();
+        assert_eq!(x.reader.as_deref(), Some("qoder"), "the cloud never saw it");
+        let sent = std::fs::read_to_string(&exif).unwrap();
+        for word in [
+            "GPS",
+            "Latitude",
+            "Longitude",
+            "Make",
+            "Model",
+            "DateTimeOriginal",
+        ] {
+            assert!(!sent.contains(word), "{word} rode along: {sent}");
+        }
     }
 }

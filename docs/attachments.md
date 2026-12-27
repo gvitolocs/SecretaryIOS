@@ -105,8 +105,13 @@ Handler kinds are in backticks; `share/guidance.rs` holds the exact guidance tex
   an optional caption in `note`, and `meta.files[i]` with `index`, `voice: true`, optional
   `transcript`, `durationMs`, and `waveform` (standard base64 of up to 64 levels, 0–255,
   oldest first; at most 88 characters). Only audio accepts the voice flag.
-- Images: OCR runs first, then vision within `LUCINA_VISION_BUDGET_SECS` (default 360: lease wait, a
-  cold model load and the answer). Slow vision costs only the description; the OCR text still arrives.
+- Images: OCR runs first, then a reader is chosen for the picture (see [share.md](share.md), "Who reads a
+  picture"): Qoder reads it in one call only when the owner handed that picture over in the turn being
+  answered, `LUCINA_VISION_QODER` is switched on (it is off unless a setting says otherwise) and nothing
+  marks the picture private; a picture from anywhere else — a library, drive, notebook or bridge file — a
+  private picture, and every picture when the setting is off, goes to the local vision model within
+  `LUCINA_VISION_BUDGET_SECS` (default 360: lease wait, a cold model load and the answer). Slow vision costs
+  only the description; the OCR text still arrives. The record's `reader` says `qoder` or `local`, never why.
 - Voice notes use handler `audio`, subtype `voice`, timeline kind `voice`. A non-empty
   on-device transcript is used first; otherwise Whisper reads the first ten minutes.
   Voice notes skip long-document summaries. The transcript remains searchable in attachment memory.
