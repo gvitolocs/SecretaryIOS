@@ -701,10 +701,35 @@ mod tests {
             "the scope sets no properties for the prose to be checked against: {scope:?}"
         );
         let caps_block = &src[caps_at..struct_at];
+        // The other file the fence lives in, read as text: the oracle below takes the supervisor's
+        // interval out of it, and finding 4 takes the entry point's own sentence out of it.
+        let sandbox_src = std::fs::read_to_string(manifest.join("src/sandbox.rs"))
+            .expect("the sandbox this file documents is in the tree");
+        // Review 6's finding 4: `run_with_caps` is the entry a caller of a locked run reads, and its
+        // bullet named three of the scope's five properties — the round that shipped the fourth left
+        // the list three deep, and the clock had been missing from it before that. Read out of the
+        // argv the product builds, so the sentence cannot go stale on a property unnoticed.
+        let entry_doc = sandbox_src
+            .split("pub async fn run_with_caps(")
+            .next()
+            .unwrap_or_default()
+            .lines()
+            .rev()
+            .take_while(|l| {
+                let l = l.trim();
+                !l.is_empty() && (l.starts_with("///") || l.starts_with("#["))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            entry_doc.contains("Locked"),
+            "run_with_caps carries no doc block for this oracle to read: {entry_doc:?}"
+        );
         for name in &held {
             for (where_, text) in [
                 ("the Locked block", doc),
                 ("the caps block", caps_block),
+                ("the locked entry point's doc", entry_doc.as_str()),
                 ("the shipped example", example.as_str()),
             ] {
                 if !text.contains(name) {
@@ -718,8 +743,6 @@ mod tests {
         // The supervisor's interval and the stop bound, as the code has them: prose that quotes a
         // number is the claim a refactor breaks, so the number is taken from the source and the
         // shipped example has to carry it.
-        let sandbox_src = std::fs::read_to_string(manifest.join("src/sandbox.rs"))
-            .expect("the sandbox this file documents is in the tree");
         let poll = sandbox_src
             .split_once("const WRITE_POLL: Duration = Duration::from_millis(")
             .map(|(_, rest)| rest)

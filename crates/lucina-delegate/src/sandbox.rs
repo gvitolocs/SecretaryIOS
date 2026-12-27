@@ -1368,8 +1368,12 @@ pub const PILOT_PROBE_PROGRAM: &str = "/bin/sh";
 pub const PILOT_PROBE_ARGS: &str = "exit 0";
 
 /// How long the host-acceptance probe may take before it is answered as a failure. The scope's own
-/// clock is what ends the process; this is the backstop for the delegate that asked, which would
-/// otherwise hold every locked run of its life behind one static.
+/// clock is what ends the process; this is the backstop for the delegate that asked. It bounds one
+/// **asking**, not one process: [`pilot_fence_answer_once`] keeps no refusal, so a host that refused
+/// is asked again by the next locked run and each of those askers waits on this — the old wording,
+/// one static holding every locked run of its life, described a memo that no longer keeps one. That
+/// wait is on the thread that asked, which review 6's finding 1 counts against the async path; the
+/// lead left that for the change that adds the first production caller of [`run_with_caps`].
 pub const PILOT_PROBE_LIMIT: Duration = Duration::from_secs(45);
 
 /// Why this host does **not** accept the locked fence, in the tool's own words, or `None` when it
@@ -1628,19 +1632,23 @@ pub async fn run(
 /// `Locked` is the pinned pilot run of a stranger's code, and it is *only* ever
 /// the locked kind when the caller supplies caps:
 ///
-/// - `systemd-run --user --scope --quiet -p MemoryMax -p TasksMax -p CPUQuota` puts the
-///   whole tree in its own transient scope, so memory, process count and CPU are
-///   enforced on the run **as a group** (findings 5/6). If the user manager is not
-///   reachable the run is refused: a locked run never starts uncapped.
+/// - `systemd-run --user --scope --quiet -p MemoryMax -p TasksMax -p CPUQuota -p RuntimeMaxSec
+///   -p TimeoutStopSec` puts the whole tree in its own transient scope: memory, process count and CPU
+///   are enforced on the run **as a group** (findings 5/6), and the scope holds its own wall clock and
+///   its own bound on dying, so neither is left to the delegate's patience or to the manager's 90 s
+///   default (round 5's finding 3). If the user manager is not reachable the run is refused: a locked
+///   run never starts uncapped.
 /// - inside it, `bwrap` with [`pilot_bwrap_args`] (network off, size-capped tmpfs,
 ///   no agent state directories, a cleared environment), and
 /// - `prlimit --fsize` for the one per-process cap that stays an rlimit
 ///   (the largest single file).
 /// - while it runs, the job directory is policed against
 ///   [`PilotCaps::scratch_total_mib`]: past that cap the run is stopped and its
-///   job directory removed, and this returns `Err` (finding 4). The overshoot is
-///   bounded by the poll interval, not by a filesystem quota — see
-///   [`dir_size_bytes`].
+///   job directory removed, and this returns `Err` (finding 4). This bound is
+///   **measured after the fact**, not enforced: there is no filesystem quota under it, what a run
+///   writes between two polls gets counted, and the walk that counts it has no budget of its own
+///   (see [`dir_size_bytes`]), so the cap, the child's exit and this function's own deadline are all
+///   observed only once a walk returns.
 ///
 /// A locked run given extra mounts is refused: it binds none of the agents' own
 /// state directories, so there is nothing legitimate to pass (finding 1).
