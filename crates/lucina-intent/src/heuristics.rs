@@ -805,7 +805,9 @@ fn the_clauses(text: &str) -> Vec<&str> {
         let breaks = match bytes[at] {
             b'.' | b';' | b'!' | b'?' => true,
             b':' => {
-                !(at > 0 && at + 1 < bytes.len() && bytes[at - 1].is_ascii_digit()
+                !(at > 0
+                    && at + 1 < bytes.len()
+                    && bytes[at - 1].is_ascii_digit()
                     && bytes[at + 1].is_ascii_digit())
             }
             b',' => !joins_the_clause(&text[at + 1..]),
@@ -822,7 +824,11 @@ fn the_clauses(text: &str) -> Vec<&str> {
 
 /// A comma's successor is a clause joiner when it is one of the coordinating words, whole.
 fn joins_the_clause(after: &str) -> bool {
-    re!(r"^\s*(?:and|but|or|e|ed|ma|men|og|eller)(?![\p{L}\p{N}_])", "i").test(after)
+    re!(
+        r"^\s*(?:and|but|or|e|ed|ma|men|og|eller)(?![\p{L}\p{N}_])",
+        "i"
+    )
+    .test(after)
 }
 
 /// The report guard read where review 6's finding 4 asked for it to be read: on the clause that carries
@@ -2786,7 +2792,10 @@ mod tests {
             "ha spedito il pacco alle 09:00",
             "alle 09:00 ho già controllato",
         ] {
-            assert!(a_report_in_the_hour_clause(t), "{t}: the report carries the hour");
+            assert!(
+                a_report_in_the_hour_clause(t),
+                "{t}: the report carries the hour"
+            );
             assert!(!looks_like_reminder_request(t), "{t}");
         }
         // A message with no clock is read whole, which is what the dated note and the duration need.
@@ -2823,7 +2832,10 @@ mod tests {
             "put the version change in my calendar at 09:00",
             "add the wrong-number report to my calendar at 09:00",
         ] {
-            assert!(names_a_reminder_change(t), "{t}: the bare noun is in the list");
+            assert!(
+                names_a_reminder_change(t),
+                "{t}: the bare noun is in the list"
+            );
             assert!(names_a_calendar_add(t), "{t}: and it is an add");
             assert!(
                 !names_an_existing_entry(t),
@@ -2875,7 +2887,10 @@ mod tests {
                 !a_turn_that_quotes_or_reports(t),
                 "review 7 finding 5: {t}: it is his own ask, not a report"
             );
-            assert!(!sets_the_entry_in_the_past(t), "{t}: the hour is not behind him");
+            assert!(
+                !sets_the_entry_in_the_past(t),
+                "{t}: the hour is not behind him"
+            );
             assert!(
                 looks_like_reminder_request(t),
                 "review 7 finding 5: {t} must arm"
@@ -2944,6 +2959,156 @@ mod tests {
         assert!(!looks_like_reminder_request(
             "mi ricorderai alle 09:00 di firmare il foglio?"
         ));
+    }
+
+    /// TC-C044 review 7, read as a table: the fourteen explicit requests of its §4(a) and the five Danish
+    /// asks §4(a) lists beside them arm, and every must-not-arm sentence the review prints in full stays
+    /// refused — finding 1's four reports of a finished thing, the refusals §5 holds open for findings 3
+    /// to 6, and the three rows §4(a) itself says are not lost requests. A row the review names without
+    /// printing its text (`x{eighty}`, its §4(d) set of 65) is left out rather than invented.
+    #[test]
+    fn review_sevens_rows_keep_the_answer_the_review_records() {
+        // §4(a), the rows whose loss the review calls blocking, plus §4(a)'s five Danish asks: the arming
+        // direction the change earns its keep in.
+        for t in [
+            "remind me tomorrow at 09:00 to call the dentist and then at 18:00 to take the pills",
+            "remind me at 09:00 to call the bank and then at 18:00 to take the pills to the pharmacy",
+            "remind me to call the dentist at 09:00 and then to take the pills to the pharmacy at 18:00 tonight please",
+            "promemoria alle 09:00 per la bolletta, Luca ha chiamato",
+            "promemoria alle 09:00: ho fretta",
+            "add a reminder at 09:00, the plumber called",
+            "ho appuntamento dal dentista, promemoria alle 09:00",
+            "reminder at 09:00 to take the pills, I said thanks",
+            r#"put "oil change" in my calendar at 09:00"#,
+            "as said, remind me at 09:00 to stretch",
+            "like I said, remind me at 09:00 to stretch",
+            "you already told me: remind me at 09:00 to stretch",
+            "mi ricorderai alle 09:00 di firmare il foglio",
+            "you will remind me at 09:00 to take the pills, right?",
+            "husk at ringe tandlægen kl 09:00",
+            "påmind mig om at ringe kl 09:00",
+            "fjern mødet fra kalenderen og husk at ringe bagefter",
+            "husk at jeg skal have møde kl 10:00",
+            "kan du huske at hente pakker i morgen kl 15:00?",
+        ] {
+            assert!(
+                looks_like_reminder_request(t),
+                "review 7: {t:?} must arm"
+            );
+        }
+        // Each refused row carries the reason the review gives it.
+        for (t, why) in [
+            (
+                "abbiamo finito alle 09:00",
+                "finding 1: a report of what he finished, naming no entry",
+            ),
+            (
+                "ho finito alle 09:00",
+                "finding 1: a report of what he finished, naming no entry",
+            ),
+            (
+                "abbiamo finito il lavoro alle 09:00",
+                "finding 1: a report of what he finished, naming no entry",
+            ),
+            (
+                "ho finito di pranzare alle 09:00",
+                "finding 1: a report of what he finished, naming no entry",
+            ),
+            (
+                "I called the bank at 09:00",
+                "finding 3: the report stands in the clause that carries the hour",
+            ),
+            (
+                "it shipped at 09:00 without me",
+                "finding 3: the report stands in the clause that carries the hour",
+            ),
+            (
+                "he arrived at 22:00 but left again",
+                "finding 3: the report stands in the clause that carries the hour",
+            ),
+            (
+                "the build failed at 04:00 last night",
+                "finding 3: the report stands in the clause that carries the hour",
+            ),
+            (
+                "sposta il promemoria alle 10:00",
+                "finding 4: the entry he has is named, so it is the move it is for",
+            ),
+            (
+                "delete the reminder at 09:00",
+                "finding 4: the entry he has is named, so it is the move it is for",
+            ),
+            (
+                "the reminder you sent at 09:00 was wrong",
+                "finding 4: the entry he has is named, so it is the move it is for",
+            ),
+            (
+                r#"she said "remind me at 09:00 to stretch""#,
+                "finding 5: another's instruction, inside its quotes",
+            ),
+            (
+                "she said remind me at 09:00 to stretch",
+                "finding 5: another's instruction, with no colon",
+            ),
+            (
+                "the note says: remind me at 09:00 to stretch",
+                "finding 5: another's instruction, with its colon",
+            ),
+            (
+                "luca wrote: remind me at 09:00 to stretch",
+                "finding 5: a named reporter with its colon",
+            ),
+            (
+                "luca ha scritto: promemoria alle 09:00",
+                "finding 5: a named reporter with its colon",
+            ),
+            (
+                "mia madre ha detto: ricordami alle 09:00",
+                "finding 5: the reporter is named in the clause in front",
+            ),
+            (
+                "han skrev: husk at ringe tandlægen kl 09:00",
+                "finding 5 and §4(c): refused here and on trunk",
+            ),
+            (
+                r#"la nota dice: "ricordami alle 09:00""#,
+                "finding 5: the note reports someone else's wording",
+            ),
+            (
+                "ti ricorderò alle 09:00 di pagare la bolletta",
+                "finding 6: the statement of his own future, first person",
+            ),
+            (
+                "jeg minder dig om det at 09:00",
+                "finding 6: the statement of his own future, Danish",
+            ),
+            (
+                "I'll remind you at 09:00",
+                "finding 6: the assistant's own promise",
+            ),
+            (
+                "at 09:00 I'll remind you to stretch",
+                "finding 6: the assistant's own promise, hour first",
+            ),
+            (
+                "mi ricorderai alle 09:00 di firmare il foglio?",
+                "finding 6: the `?` form, which no ask wording reaches",
+            ),
+            (
+                "he said remind me at 09:00 to stretch tomorrow",
+                "§4(a): a third party's instruction, which the lead ordered the guard to read",
+            ),
+            (
+                "promemoria alle 09:00 per la bolletta che ho pagato ieri",
+                "§4(a): the report sits in the same clause as the hour, where the guard cannot tell",
+            ),
+            (
+                "add a reminder at 09:00 to pay what I paid",
+                "§4(a): the report sits in the same clause as the hour, where the guard cannot tell",
+            ),
+        ] {
+            assert!(!looks_like_reminder_request(t), "{t:?}: {why}");
+        }
     }
     /// TC-C044 review 2 N4: the review's two tables — its 53 messages and its 77 more — as one table
     /// of 130 rows carrying the decision each row must get: `looks_like_reminder_request`, the switch
