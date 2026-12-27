@@ -286,6 +286,11 @@ describe("chat", () => {
     expect(post.headers.accept).toContain("text/event-stream");
     await waitFor(() => expect(chatCol.getAllByRole("button", { name: "Citation 1: RM Class 2.pdf" })).toHaveLength(2));
     expect((box as HTMLTextAreaElement).value).toBe("");
+    // The badge under each reply is the name the answering route reported for itself, which the server stored
+    // with it — not a label guessed from the word the request carried (TC-C038, round 6, finding 5). The chat
+    // already held one reply with that name, so both are badged with it.
+    await waitFor(() => expect(chatCol.getAllByText("deepseek-flash")).toHaveLength(2));
+    expect(chatCol.queryByText("DeepSeek")).toBeNull();
   });
 
   it("sends on Enter while Shift+Enter does not, on the notebook's own route", async () => {
@@ -304,32 +309,44 @@ describe("chat", () => {
     expect(calls.find((c) => c.method === "POST")!.body).toEqual({ text: "Q", model: "" });
   });
 
-  // The refusal is the server's, for a word the owner's provider setting did not name
-  // (`crates/lucina-notebooks/src/api.rs`); the stand-in answers it here the same way, so a page that still
-  // sent that word on the default route would fail this test (TC-C038, round 5, finding 1).
-  it("answers a question sent without touching the model choice", async () => {
+  // The picker says what each row sends: the notebook's own route, whatever the owner's setting makes it, and
+  // this machine's gateway by its own word. A row labelled "Local (Qwen)" that did not pin the answer to the
+  // machine was finding 4; the row that means this machine was missing from the page (TC-C038, round 6).
+  it("offers the notebook's own route and this machine, and sends the word picked", async () => {
     stubWide();
     const exchange = {
       user: message({ id: "mu", role: "user", text: "And validity?" }),
       reply: message({ id: "mr", text: "Validity is meaning", model: "qwen3.8:27b-128k" }),
     };
-    serve({
+    const { calls } = serve({
       extra: (c) =>
-        c.method === "POST" && c.path.endsWith("/messages")
-          ? c.body?.model === "deepseek"
-            ? { status: 400, body: { error: { code: "bad_request", message: "this Lucina does not answer with the paid DeepSeek" } } }
-            : { body: exchange }
-          : undefined,
+        c.method === "POST" && c.path.endsWith("/messages") ? { body: exchange } : undefined,
     });
     await open();
     const chatCol = within(col("Chat"));
     await chatCol.findByText("What is reliability?");
     const picker = chatCol.getByLabelText("Model");
-    expect(within(picker).getAllByRole("option").map((o) => o.textContent)).toEqual(["Local (Qwen)"]);
-    fireEvent.input(chatCol.getByLabelText("Ask about your sources"), { target: { value: "And validity?" } });
-    fireEvent.click(chatCol.getByRole("button", { name: "Send" }));
+    expect(within(picker).getAllByRole("option").map((o) => o.textContent)).toEqual([
+      "This server's own model",
+      "Local (Qwen)",
+    ]);
+    const ask = (text: string) => {
+      fireEvent.input(chatCol.getByLabelText("Ask about your sources"), { target: { value: text } });
+      fireEvent.click(chatCol.getByRole("button", { name: "Send" }));
+    };
+    const posts = () => calls.filter((c) => c.method === "POST");
+    // The first row is the default and sends no word of its own.
+    ask("And validity?");
     expect(await chatCol.findByText("Validity is meaning")).toBeInTheDocument();
     expect(chatCol.queryByRole("alert")).toBeNull();
+    expect(posts()[0].body).toEqual({ text: "And validity?", model: "" });
+    // The row for this machine sends `qwen`, the word the server takes for its gateway.
+    fireEvent.change(picker, { target: { value: "qwen" } });
+    ask("And the citations?");
+    await waitFor(() => expect(posts().length).toBe(2));
+    expect(posts()[1].body).toEqual({ text: "And the citations?", model: "qwen" });
+    // And the answer's badge is the route the server said it came from (finding 5), under both replies.
+    await waitFor(() => expect(chatCol.getAllByText("qwen3.8:27b-128k")).toHaveLength(2));
   });
 
   it("starts a chat on the first question when the notebook has none", async () => {

@@ -159,7 +159,10 @@ with the matching HTTP status.
   a request body selects the paid provider or any other route off this machine — that is
   `LUCINA_MODEL_PROVIDER` and `LUCINA_NOTEBOOKS_MODEL` alone. A word that names no route of this server is refused.
   A reply is labelled with the name the answering route reports for itself, never with the word the request
-  carried (TC-C038, round 6). `qwen` fails with the sentence above when no gateway is configured.
+  carried (TC-C038, round 6). `qwen` fails with the sentence above when no gateway is configured. The browser's
+  picker offers exactly those two rows and names the first one the server's own model rather than a local model,
+  since which route it is is the setting's answer; the row for this machine's gateway is there whenever the server
+  holds that route (TC-C038, round 6, finding 4).
 - Chat, transformations and podcast scripts on a notebook the owner sent off the machine: the model his turns run
   on, under `LUCINA_MODEL_PROVIDER`. The paid DeepSeek answers a notebook only when he names it as the provider;
   nothing here reaches for his key on its own.
