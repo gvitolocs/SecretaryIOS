@@ -186,8 +186,10 @@ through `not_run`, and its account/list/read answers stay as they were.
 `Turn::may` and `Turn::may_grocery` — the one funnel every planner action and grocery intent passes —
 read the same `Asker`, so a planner action is no way round the table: for another sender on a channel
 `may` is true only for `reply` and `may_grocery` for no intent at all, and such an action is answered
-by the refusal a not-allowed action already got. The other five kinds are answered by the lists they
-always were.
+by the refusal a not-allowed action already got — except where the channel carries its own
+sentence for refusing reminders (`ChannelOrigin::reminders_refused`), which is said before that
+refusal and changes nothing about what may run. The other five kinds are answered by the lists
+they always were.
 
 The formal models and Verus proofs cover the shopping op-log sync kernel
 carried over from `lucina_shoppinglist` (idempotent apply, dedup gate,
