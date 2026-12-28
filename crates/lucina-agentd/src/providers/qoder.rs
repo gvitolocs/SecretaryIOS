@@ -66,20 +66,30 @@ fn lagent_binary() -> Option<PathBuf> {
 }
 
 /// The active free model: the lane file's, trimmed, or [`FREE_MODEL`] when it is absent,
-/// empty, or not a free one. A paid value in the lane file is ignored, never run (B1).
+/// empty, or not on the free list. A paid value in the lane file is ignored, never run (B1), and so is
+/// a name nothing says is free (TC-C038 fix 3, N5).
 pub fn active_model() -> String {
-    active_model_at(std::env::var_os("HOME").as_deref())
+    active_model_on(
+        std::env::var_os("HOME").as_deref(),
+        &lucina_llm::listed_free_models(),
+    )
 }
 
-/// [`active_model`] for a given home: the lane file's trimmed value when it is free,
-/// else [`FREE_MODEL`].
-fn active_model_at(home: Option<&std::ffi::OsStr>) -> String {
+/// [`active_model`] for a given home and lane list: the file's trimmed value when the free list holds
+/// it, else [`FREE_MODEL`].
+fn active_model_on(home: Option<&std::ffi::OsStr>, free: &[String]) -> String {
     if let Some(home) = home {
         let p = PathBuf::from(home).join(MODEL_FILE);
         if let Ok(s) = std::fs::read_to_string(&p) {
             let t = s.trim();
-            if !t.is_empty() && !paid_only(t) {
+            if !t.is_empty() && lucina_llm::free_qoder_model_on(t, free) {
                 return t.to_string();
+            }
+            if !t.is_empty() && lucina_llm::qoder_lane_refused(t, "the daemon's lane file") {
+                tracing::warn!(
+                    lane = %t,
+                    "this Qoder lane is not on the free list: the daemon runs the free model"
+                );
             }
         }
     }
@@ -114,13 +124,11 @@ pub fn cli_mode(mode: &str) -> String {
     }
 }
 
-/// Whether `m` names a Qoder model that costs credits (`ultimate`, `performance`, `auto`).
+/// Whether `m` names a Qoder model that costs credits (`ultimate`, `performance`, `auto`): the same
+/// list the server's Qoder client filters with, so the two cannot disagree (TC-C038, finding 14).
 /// `auto-free` and [`FREE_MODEL`] are the free ones ([`crate::hosts::qoder_model`]).
 pub fn paid_only(m: &str) -> bool {
-    matches!(
-        m.trim().to_ascii_lowercase().as_str(),
-        "ultimate" | "performance" | "auto"
-    )
+    lucina_llm::paid_qoder_model(m)
 }
 
 /// The model of a call: the active free model, or the asked (or lane) model when it is a free
@@ -901,6 +909,35 @@ mod tests {
             Some(h) => std::env::set_var("HOME", h),
             None => std::env::remove_var("HOME"),
         }
+    }
+
+    /// A lane file naming a lane nothing says is free: the daemon runs the free model, and only the
+    /// owner's list changes that answer (TC-C038 fix 3, N5 — the same rule the server's client holds, in
+    /// the one function that says what is free).
+    #[test]
+    fn a_lane_file_naming_an_unlisted_lane_is_not_a_lane() {
+        let dir = tempfile::tempdir().unwrap();
+        let lane = dir.path().join(".config/qoder-lane");
+        std::fs::create_dir_all(&lane).unwrap();
+        let file = lane.join("model");
+        std::fs::write(&file, "quantum-9000\n").unwrap();
+        let home = std::ffi::OsStr::new(dir.path());
+        assert_eq!(
+            active_model_on(Some(home), &[]),
+            FREE_MODEL,
+            "an unlisted lane file named the model the daemon runs"
+        );
+        assert_eq!(
+            active_model_on(Some(home), &["quantum-9000".to_owned()]),
+            "quantum-9000",
+            "the owner's list is the only thing that lets a new lane through"
+        );
+        // A name on the paid list stays refused even there.
+        std::fs::write(&file, "ultimate\n").unwrap();
+        assert_eq!(
+            active_model_on(Some(home), &["ultimate".to_owned()]),
+            FREE_MODEL
+        );
     }
 
     #[test]

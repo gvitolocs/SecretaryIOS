@@ -239,6 +239,70 @@ pub fn brief(message: &str, device_channel: &str) -> String {
     out
 }
 
+/// The pilot run's brief (TC-C043 §3-f/§4.6). A single clean clone of one external
+/// repository at a pinned commit, under [`lucina_delegate::config::Isolation::Locked`],
+/// that runs only what the author ships and writes `report.md`. Unlike [`brief`] this is
+/// not a device request and names no machine: it is the one fenced test the evaluation may
+/// start on its own.
+///
+/// The text says what the fence really is, in the words `sandbox::pilot_command` builds it
+/// with: a filesystem built for the run (only the read-only program and library tree and a
+/// closed configuration allowlist; nothing of the owner's mounted in, no host mount or
+/// system-information tree or
+/// server environment), no network, no GPU device, an empty start environment but
+/// PATH/LANG/HOME, memory/PIDs/CPU **and a wall clock** capped for the run as a *group* on
+/// its systemd scope (`MemoryMax`/`TasksMax`/`CPUQuota`/`RuntimeMaxSec`/`TimeoutStopSec`), a
+/// per-file size limit, and a total-bytes supervisor that stops the run and deletes its
+/// directory. Nothing
+/// is claimed that is not enforced (findings 4, 6, 11) — in particular `report.md` is the
+/// run's only artifact, and the run's lifetime belongs to its scope: it is ended by
+/// `RuntimeMaxSec` even if it `setsid`s out of its process group, and the time that stop may
+/// take is its scope's own `TimeoutStopSec` rather than the manager's default. The fence is
+/// proven by a run of the real sandbox under `LUCINA_REQUIRE_FENCE=1`, not by skipping
+/// (findings 2, 3).
+///
+/// The stop-and-report rule mirrors §3-f's brief ("do not install anything; if you need
+/// money, credentials or a network egress that is not a package fetch, stop and report") —
+/// under `Locked` even a package fetch has no network, so the honest instruction is to stop
+/// rather than try to route around the fence.
+pub fn pilot_brief(task: &str, url: &str, sha: &str) -> String {
+    let mut out = String::new();
+    out.push_str(
+        "You are an agent Lucina started to test whether one claim about an external project is true. \
+         This is a pilot run: a single clean clone at a fixed commit in a scratch directory, behind a \
+         fence. There is no network at all and no GPU device. You see a filesystem built for this run \
+         alone: only the system's program and library directories read-only and a short allowlist of \
+         public configuration — nothing of the owner's is mounted in, so the only part of the host's \
+         paths that exists here is the empty chain of directories leading to the job; no host mount or \
+         system-information tree, and no \
+         variable from the server's environment apart from PATH, LANG and HOME. The run is capped as a \
+         whole in memory, process count and CPU and given a hard time limit. It may write in two places: its \
+         working directory, which is measured against a byte budget and whose files cannot grow past a size \
+         limit, and its own size-capped temporary filesystems `/tmp` and `/dev/shm`; nothing else in its \
+         filesystem can hold a file — its `/dev` is read-only apart from the device nodes a program opens, \
+         which store nothing. If the run writes past its total byte budget it is \
+         stopped and its directory deleted.\n\n",
+    );
+    out.push_str("The claim to test:\n");
+    out.push_str(task.trim());
+    out.push_str(&format!(
+        "\n\nThe source is already cloned for you from `{url}` at commit `{sha}`, checked out detached \
+         with no remote — read it, and run only what the author ships as a test or demo. Never assume the \
+         clone is newer than `{sha}`; the commit you were given is the thing under test.\n\n"
+    ));
+    out.push_str(
+        "Hard rules (what the fence actually holds you to: no network, no GPU, a build-for-the-run \
+         filesystem with nothing of the owner's mounted in it, capped memory, processes, CPU, time \
+         and bytes written):\n",
+    );
+    out.push_str("- Write your findings to `report.md` in the working directory; that file is the run's only artifact.\n");
+    out.push_str("- Do not install anything (no pip, npm, apt or other host packages) and change nothing outside the working directory.\n");
+    out.push_str("- If you need money, a credential or a password, a network egress, or a host install to continue, STOP: write what blocked you and what would unblock it into `report.md`. Do not try to get around the fence.\n");
+    out.push_str("- Never write into one of the owner's repositories (there is no remote here, and none should be added).\n");
+    out.push_str("- Kill nothing you did not start yourself.\n");
+    out
+}
+
 /// Start the agent, wait for it, and word what it did. `word` turns the agent's final message into
 /// the reply the owner reads. The agent is stopped when it overruns `timing.cap`.
 /// `Ok((reply, raw))`: the reply and the agent's own final message.
@@ -708,5 +772,82 @@ mod tests {
         assert!(b.contains("Kill nothing you did not start"));
         let mac = brief("apri Safari", "mac");
         assert!(mac.contains("Mac") && mac.contains("connected") && !mac.contains("dsi.sh"));
+    }
+
+    #[test]
+    fn pilot_brief_names_the_pin_the_fence_and_the_report_artifact() {
+        let b = pilot_brief(
+            "KV-cache is O(1) at 27 MB on a 35B model, under MIT-NC",
+            "https://github.com/Symbolia-Assured/x",
+            "deadbeefcafe0001",
+        );
+        assert!(b.contains("27 MB"), "the claim verbatim");
+        assert!(
+            b.contains("https://github.com/Symbolia-Assured/x"),
+            "the url"
+        );
+        assert!(b.contains("deadbeefcafe0001"), "the pinned commit");
+        assert!(b.contains("no remote"), "nothing to push back to");
+        assert!(b.contains("report.md"), "the artifact");
+        assert!(b.contains("no network"), "the fence");
+        // Finding 4: the brief says what the fence enforces, in those words. Not a
+        // "disk" limit, which nothing applies as such.
+        assert!(b.contains("no GPU"), "no card in the fence (finding 8)");
+        assert!(
+            b.contains("memory, process count and CPU")
+                && b.contains("size limit")
+                && b.contains("total byte budget"),
+            "{b}"
+        );
+        assert!(!b.contains("capped memory, disk"), "no invented disk cap");
+        assert!(b.contains("Do not install"), "no installs");
+        assert!(b.contains("STOP"), "stop and report on a boundary");
+        assert!(b.contains("Kill nothing you did not start"));
+        // Findings 6/11: the brief names the caps the fence now really carries — a wall
+        // clock on the scope, and a filesystem built for the run rather than the host's
+        // with pieces hidden. Before this fix the brief claimed neither (and claimed host
+        // files merely "not visible").
+        assert!(
+            b.contains("hard time limit"),
+            "the wall clock is a cap (finding 6)"
+        );
+        assert!(
+            b.contains("filesystem built for this run"),
+            "the fence builds the run its own filesystem (finding 11)"
+        );
+        assert!(
+            !b.contains("no host configuration is visible"),
+            "no longer claims host files are merely hidden (finding 11)"
+        );
+        // Finding 1: what it says about the run's filesystem is what the fence gives — nothing of
+        // the owner's mounted in, and the empty ancestor chain of the job path named as the
+        // disclosure, instead of a flat promise that no home directory is visible.
+        assert!(
+            b.contains("nothing of the owner's is mounted in")
+                && b.contains("the empty chain of directories leading to the job"),
+            "the disclosure the brief states is the real one: {b}"
+        );
+        assert!(
+            !b.contains("no home directory"),
+            "no claim broader than what is built: {b}"
+        );
+        // Finding N1: the writable set the brief names is the set the argv mounts — two places, each
+        // bounded, and a `/dev` that holds no file without pretending a program cannot open its nodes.
+        assert!(
+            b.contains("write in two places")
+                && b.contains("/tmp")
+                && b.contains("/dev/shm")
+                && b.contains("size-capped")
+                && b.contains("device nodes"),
+            "the brief does not name the run's writable set: {b}"
+        );
+        assert!(
+            !b.contains("takes a write, its `/dev` included"),
+            "the brief still claims `/dev` takes no write at all, which `>/dev/null` contradicts: {b}"
+        );
+        assert!(
+            !b.contains("lucina_decide") && !b.contains("He sent it from"),
+            "a pilot run is not a device request and does not go through the decisions tool"
+        );
     }
 }

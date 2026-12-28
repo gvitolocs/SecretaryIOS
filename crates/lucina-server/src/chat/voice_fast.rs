@@ -161,7 +161,11 @@ async fn ask(jev: &Jev, state: Value, cap: Duration) -> (Outcome, SharedIntent) 
     }
     let questions = crate::jev_route::intent_questions();
     let started = Instant::now();
-    let answer = tokio::time::timeout(cap, jev.decide("voice", state, &questions)).await;
+    let answer = tokio::time::timeout(
+        cap,
+        jev.decide_optional("voice", state, &questions, &["difficulty"]),
+    )
+    .await;
     let ms = started.elapsed().as_millis() as u64;
     match answer {
         Err(_) => failed("timeout", ms),

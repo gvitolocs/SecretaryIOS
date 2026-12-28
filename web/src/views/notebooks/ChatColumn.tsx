@@ -7,11 +7,6 @@ import { Button, Card, EmptyState, LoadingState } from "../../components/page";
 import { t } from "../../i18n";
 import { citationRefs, parseMarkdown } from "../../lib/markdown";
 
-function modelLabel(model: string | null | undefined): string {
-  if (!model) return "";
-  return /qwen/i.test(model) ? t("notebooks.modelQwen") : t("notebooks.modelDeepseek");
-}
-
 /** The citations a reply uses, in the order its chips are numbered. */
 export function citedIn(m: Message): Citation[] {
   const refs = citationRefs(parseMarkdown(m.text));
@@ -39,7 +34,10 @@ export function ChatColumn(props: {
   const [loading, setLoading] = createSignal(false);
   const [pending, setPending] = createSignal<{ user: string; reply: string } | null>(null);
   const [draft, setDraft] = createSignal("");
-  const [model, setModel] = createSignal<ChatModel>("deepseek");
+  /** The word a question is sent with: empty is the notebook's own route, which is this machine unless
+   * `LUCINA_NOTEBOOKS_MODEL` named a route off it. `qwen` pins the answer to this machine's gateway. No wire
+   * word chooses a cloud route: that is the owner's setting alone. */
+  const [model, setModel] = createSignal("");
   const [error, setError] = createSignal<string | null>(null);
   const [saved, setSaved] = createSignal<Record<string, string>>({});
   let log: HTMLOListElement | undefined;
@@ -99,7 +97,7 @@ export function ChatColumn(props: {
         setActiveId(chat.id);
         id = chat.id;
       }
-      const exchange = await notebooksApi.sendMessage(id, { text, model: model() }, (piece) => {
+      const exchange = await notebooksApi.sendMessage(id, { text, model: model() as ChatModel }, (piece) => {
         setPending((p) => (p ? { ...p, reply: p.reply + piece } : p));
         toBottom();
       });
@@ -234,7 +232,10 @@ export function ChatColumn(props: {
                   </Show>
                   <div class="nb-msg-foot">
                     <Show when={m.model}>
-                      <span class="pg-muted">{modelLabel(m.model)}</span>
+                      {/* The name the answering route reported for itself, which the server stored with the
+                       * reply: never a label guessed from what the request asked for (TC-C038, round 6,
+                       * finding 5). */}
+                      <span class="pg-muted">{m.model}</span>
                     </Show>
                     <Show
                       when={saved()[m.id]}
@@ -295,8 +296,11 @@ export function ChatColumn(props: {
           }}
         />
         <div class="nb-compose-row">
-          <select class="pg-input nb-model" aria-label={t("notebooks.model")} onChange={(e) => setModel(e.currentTarget.value as ChatModel)}>
-            <option value="deepseek" selected={model() === "deepseek"}>{t("notebooks.modelDeepseek")}</option>
+          <select class="pg-input nb-model" aria-label={t("notebooks.model")} onChange={(e) => setModel(e.currentTarget.value)}>
+            {/* The first row is the notebook's own route, named as such and not as a model: which route that is
+             * belongs to the owner's setting. The second asks this machine's gateway by name, which is a route
+             * the server holds whatever the setting says (TC-C038, round 6, finding 4). */}
+            <option value="" selected={model() === ""}>{t("notebooks.modelServer")}</option>
             <option value="qwen" selected={model() === "qwen"}>{t("notebooks.modelQwen")}</option>
           </select>
           <Button type="submit" disabled={!draft().trim() || sending()}>

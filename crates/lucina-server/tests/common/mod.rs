@@ -63,6 +63,10 @@ pub async fn harness_with(
     cfg.recovery_companion_path = Some(dir.path().join("none.md"));
     cfg.operator_brief_path = Some(dir.path().join("none.md"));
     cfg.timeline_ping = Duration::from_millis(300);
+    // TC-C038: her turns now run on the free Qoder model unless the owner names a provider, and this
+    // harness has no CLI to run — it wires a fake DeepSeek, so it names that one. A test of the free
+    // default builds its own config.
+    cfg.model_provider = lucina_server::ModelProvider::DeepSeek;
     cfg.deepseek = DeepSeekConfig {
         base_url: fake.base_url.clone(),
         key: KeySource::Inline("fake-key".into()),
