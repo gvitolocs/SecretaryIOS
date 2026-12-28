@@ -13,11 +13,15 @@ protocol NotificationScheduling: AnyObject, Sendable {
     func removeDelivered(_ identifiers: [String]) async
     /// The identifiers of delivered notifications (local or APNs) about these approval ids.
     func deliveredApprovals(_ ids: Set<String>) async -> [String]
+    /// The ids of everything already on the lock screen or in Notification Center (the inbox id, under
+    /// either key: the app's own `notificationId`, a server push's `id`).
+    func deliveredNotificationIds() async -> Set<String>
 }
 
 extension NotificationScheduling {
     func removeDelivered(_ identifiers: [String]) async {}
     func deliveredApprovals(_ ids: Set<String>) async -> [String] { [] }
+    func deliveredNotificationIds() async -> Set<String> { [] }
 }
 
 final class SystemNotificationCenter: NotificationScheduling, @unchecked Sendable {
@@ -48,6 +52,16 @@ final class SystemNotificationCenter: NotificationScheduling, @unchecked Sendabl
             guard let id = n.request.content.userInfo[ApprovalNotifier.idKey] as? String, ids.contains(id) else { return nil }
             return n.request.identifier
         }
+    }
+
+    func deliveredNotificationIds() async -> Set<String> {
+        var ids: Set<String> = []
+        for n in await center.deliveredNotifications() {
+            let info = n.request.content.userInfo
+            if let id = info[LocalNotifier.idKey] as? String { ids.insert(id) }
+            if let id = info["id"] as? String { ids.insert(id) }
+        }
+        return ids
     }
 }
 
@@ -95,6 +109,9 @@ final class LocalNotifier {
             await DecisionNotifier.post(id: id, title: n.displayTitle, body: n.body, options: n.decisionOptions, previews: previews)
             return
         }
+        // The server's push of the same inbox entry got there first (or this is its own notification
+        // re-posted): a second copy of one message is what the owner must never see.
+        if await center.deliveredNotificationIds().contains(n.id) { return }
         let body = previews ? n.body : String(localized: "Open Secretary to read it.")
         let request = UNNotificationRequest(identifier: "inbox.\(n.id)",
                                             content: content(title: n.displayTitle, body: body, category: n.category, route: n.route, id: n.id),
@@ -173,10 +190,21 @@ final class LocalNotifier {
         if !stale.isEmpty { center.removePending(stale) }
     }
 
+    /// The `reminder.*` and `calendar.*` requests waiting to fire.
+    private func scheduledIdentifiers() async -> [String] {
+        await center.pendingIdentifiers().filter { $0.hasPrefix("reminder.") || $0.hasPrefix("calendar.") }
+    }
+
+    /// Takes the scheduled reminders and calendar events off: the server pushes them over APNs, so a
+    /// local trigger would fire the same alert twice. The badge stays (it is the inbox's unread count).
+    func removeScheduled() async {
+        let mine = await scheduledIdentifiers()
+        if !mine.isEmpty { center.removePending(mine) }
+    }
+
     /// Everything scheduled by this app (sign-out).
     func removeAll() async {
-        let mine = await center.pendingIdentifiers().filter { $0.hasPrefix("reminder.") || $0.hasPrefix("calendar.") }
-        center.removePending(mine)
+        center.removePending(await scheduledIdentifiers())
         await center.setBadge(0)
     }
 }

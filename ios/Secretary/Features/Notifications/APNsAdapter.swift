@@ -120,13 +120,25 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             let app = AppModel.shared
             guard app.phase == .signedIn else { return }
             let report = APNsAdapter.settingsReport(await UNUserNotificationCenter.current().notificationSettings())
-            try? await NotificationsClient(client: app.client).registerAPNs(token: token, lang: AppLanguage.effectiveCode, notifications: report)
+            do {
+                try await NotificationsClient(client: app.client).registerAPNs(token: token, lang: AppLanguage.effectiveCode, notifications: report)
+                // The server can reach this iPhone: the local engine stands down (one banner per message),
+                // and what it scheduled before the token arrived is taken back.
+                app.notifications.setAPNsRegistered(true)
+                await app.notifications.reschedule()
+                DebugEvents.record("apns.register", ["ok": true])
+            } catch {
+                // A token the server never took: the local notifications stay on. An earlier launch's
+                // registration still counts, so a failure that is only offline leaves it as it was.
+                DebugEvents.record("apns.register", ["ok": false, "error": error])
+            }
         }
     }
 
     func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
         DebugEvents.record("apns.register", ["ok": false, "error": error])
-        // Local notifications keep working.
+        // No remote push for this install: the local notifications carry everything.
+        Task { @MainActor in AppModel.shared.notifications.setAPNsRegistered(false) }
     }
 
     /// An approval push woke the app (`content-available`): refresh the approvals and the widget. The push's own
@@ -167,6 +179,18 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         if let id = notification.request.content.userInfo[ApprovalNotifier.idKey] as? String {
             let card = await MainActor.run { ApprovalActivities.shared.hasCard(id) }
             return card && !notification.request.identifier.hasPrefix("approval.failed.") ? [] : [.list]
+        }
+        // A decision push's silent replacement (the labelled one, with its option buttons): the push's own banner is
+        // what the owner sees. A second one here would show the same decision twice.
+        if notification.request.identifier.hasPrefix("decision.") && notification.request.content.sound == nil {
+            return [.list]
+        }
+        // Lucina's message while he has the chat open: it is already on his screen.
+        let info = notification.request.content.userInfo
+        if NotificationCenterStore.notificationId(in: info) != nil,
+           notification.request.content.categoryIdentifier == NotificationCategory.lucinaMessage.rawValue,
+           await MainActor.run({ AppModel.shared.isForeground && AppModel.shared.selectedTab == .chat }) {
+            return [.list]
         }
         return [.banner, .list, .sound]
     }
@@ -236,7 +260,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             return
         }
         let route = info[LocalNotifier.routeKey] as? String
-        let id = info[LocalNotifier.idKey] as? String
+        // An APNs push names its inbox entry `id`, the app's own notifications `notificationId`.
+        let id = NotificationCenterStore.notificationId(in: info)
         await MainActor.run {
             var payload: [AnyHashable: Any] = [:]
             if let route { payload[LocalNotifier.routeKey] = route }

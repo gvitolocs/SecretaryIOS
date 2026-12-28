@@ -35,7 +35,9 @@ struct NotificationSettingsScreen: View {
             } header: {
                 Text("This iPhone")
             } footer: {
-                Text("Reminders and calendar events are scheduled on the iPhone, so they arrive even when Secretary is closed. Other notifications arrive when the app is open or refreshes in the background.")
+                Text(apnsOn
+                    ? "Notifications arrive through Apple Push Notification service, so they reach this iPhone even when Secretary is closed, including reminders and calendar events."
+                    : "Reminders and calendar events are scheduled on the iPhone, so they arrive even when Secretary is closed. Other notifications arrive when the app is open or refreshes in the background.")
             }
 
             if let settings = store.state?.settings {
@@ -101,11 +103,15 @@ struct NotificationSettingsScreen: View {
 
             Section {
                 LabeledContent("Remote push (APNs)") {
-                    Text(APNsAdapter.isEnabled && store.state?.apns?.enabled == true ? "On" : "Off")
+                    Text(apnsOn ? "On" : "Off")
                         .foregroundStyle(.secondary)
                 }
             } footer: {
-                Text("Remote push needs a paid Apple Developer account. Until then: add the Secretary website to the Home Screen and enable notifications there to get pushes when this app is closed.")
+                Text(apnsOn
+                    ? "This iPhone gets its notifications from Apple Push Notification service: they arrive with Secretary closed, and Lucina's reminders and calendar events come from the server instead of being scheduled on the iPhone."
+                    : APNsAdapter.isEnabled
+                        ? "The server has no APNs key yet, so pushes don't reach this iPhone. Notifications come from the app itself: in the foreground, or from a background refresh."
+                        : "Remote push needs a paid Apple Developer account. Until then: add the Secretary website to the Home Screen and enable notifications there to get pushes when this app is closed.")
             }
 
             if let error {
@@ -117,6 +123,12 @@ struct NotificationSettingsScreen: View {
             await store.refreshAuthorization()
             await store.loadSettings()
         }
+    }
+
+    /// Apple delivers this iPhone's notifications: the server pushes over APNs and this install has its token
+    /// (or the registration is on its way). The local engine stands down when it is on.
+    private var apnsOn: Bool {
+        store.apnsActive || (APNsAdapter.isEnabled && store.state?.apns?.enabled == true)
     }
 
     private func save(_ change: @escaping (inout NotificationSettings) -> Void) {

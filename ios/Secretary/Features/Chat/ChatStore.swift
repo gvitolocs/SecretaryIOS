@@ -468,7 +468,9 @@ final class ChatStore {
             try? await Task.sleep(for: wait)
         }
         isLive = false
-        streamTask = nil
+        // A cancelled stream is `stopStream()`'s own doing, and it already cleared the handle: taking it back here
+        // would let the next `startStream()` open a second connection, and every event would arrive twice.
+        if !Task.isCancelled { streamTask = nil }
     }
 
     /// Reads SSE lines off the byte stream (not `bytes.lines`, which drops the blank lines

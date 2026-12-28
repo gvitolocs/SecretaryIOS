@@ -247,7 +247,8 @@ final class AppModel {
             ApprovalsStore(api: { client.accessKey?.isEmpty == false ? ApprovalsAPI(client: client) : nil },
                            signer: SecureEnclaveApprovalSigner(), unlockSigner: UnlockApprovalSigner(), notifier: approvalNotifier,
                            previews: { notificationStore.rules.settings.previews },
-                           deviceLabel: { UIDevice.current.name })
+                           deviceLabel: { UIDevice.current.name },
+                           suppressLocalNotifications: { notificationStore.apnsActive })
         }
         decisions = DecisionsStore(api: { DecisionsAPI(client: client) }, send: { text in
             let request = ChatRequest(message: text, sessionId: chat.sessionId, clientMessageId: UUID().uuidString)
@@ -504,6 +505,9 @@ final class AppModel {
             chat.setDeviceId(session.deviceId)
             signedOutReason = nil
             phase = .signedIn
+            // This iPhone's APNs token belongs to the account that is now signed in: send it again,
+            // or remote push stays off for it (and the local engine, cleared at sign-out, would alert twice).
+            APNsAdapter.registerIfEnabled()
             device.syncCredentials()
             await health.refresh()
             await chat.refresh()
