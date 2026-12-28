@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreMedia
+import SwiftUI
 import UIKit
 
 // The picture and the touch, with no web view anywhere: H.264 goes from the rcdp.v2 socket straight into an
@@ -8,10 +9,10 @@ import UIKit
 // mode, a codec that will not start — the same view shows the backend's last PNG, so it is never a black
 // rectangle.
 //
-// Two clocks matter. The display layer is given no timebase and is never told to play: its control time is set
-// to each sample's own timestamp as it is enqueued, so a frame is on the screen the moment it arrives and a
-// stall can never leave a queue of frames to catch up on. The input clock is the session's sequence counter,
-// which the sandbox checks; a gap there is the session's to repair, not this view's.
+// Two clocks matter. The display layer is given no timebase and is never told to play: every sample carries the
+// CoreMedia attachment that puts it on the screen the moment it arrives, so a stall can never leave a queue of
+// frames to catch up on. The input clock is the session's sequence counter, which the sandbox checks; a gap
+// there is the session's to repair, not this view's.
 //
 // The keyboard is the other half of the contract. The hidden responder under this view becomes first responder
 // only when the owner asked for the keyboard — a tap on her screen is a click, never a text field.
@@ -41,7 +42,7 @@ final class RemoteKeyBar: UIInputView {
     private var latches: [String: UIButton] = [:]
 
     init(phone: Bool, owner: RemoteKeyboardInputView) {
-        super.init(frame: .zero, style: .default)
+        super.init(frame: .zero, inputViewStyle: .keyboard)
         allowsSelfSizing = true
 
         scroller.showsHorizontalScrollIndicator = false
@@ -70,26 +71,28 @@ final class RemoteKeyBar: UIInputView {
             row.heightAnchor.constraint(equalTo: scroller.frameLayoutGuide.heightAnchor),
         ])
 
+        // Weak: the bar is the responder's accessory view, and a closure that held the responder would keep
+        // the two of them alive with nothing left to show.
         if phone {
             // Waydroid has no keyboard of its own; these three are how you get out of anything.
-            add(symbol: "chevron.backward", name: "Back") { owner.command(.nav(.back)) }
-            add(symbol: "house", name: "Home") { owner.command(.nav(.home)) }
-            add(symbol: "square.on.square", name: "Recents") { owner.command(.nav(.recents)) }
-            add(title: "Esc") { owner.tap("escape") }
-            add(title: "Enter") { owner.tap("return") }
+            add(symbol: "chevron.backward", name: "Back") { [weak owner] in owner?.command(.nav(.back)) }
+            add(symbol: "house", name: "Home") { [weak owner] in owner?.command(.nav(.home)) }
+            add(symbol: "square.on.square", name: "Recents") { [weak owner] in owner?.command(.nav(.recents)) }
+            add(title: "Esc") { [weak owner] in owner?.tap("escape") }
+            add(title: "Enter") { [weak owner] in owner?.tap("return") }
         } else {
-            add(title: "Esc") { owner.tap("escape") }
-            add(title: "Tab") { owner.tap("tab") }
-            add(title: "Ctrl", latch: "ctrl") { owner.latch("ctrl") }
-            add(title: "Cmd", latch: "super") { owner.latch("super") }
-            add(symbol: "arrow.left", name: "Left arrow") { owner.tap("left") }
-            add(symbol: "arrow.up", name: "Up arrow") { owner.tap("up") }
-            add(symbol: "arrow.down", name: "Down arrow") { owner.tap("down") }
-            add(symbol: "arrow.right", name: "Right arrow") { owner.tap("right") }
+            add(title: "Esc") { [weak owner] in owner?.tap("escape") }
+            add(title: "Tab") { [weak owner] in owner?.tap("tab") }
+            add(title: "Ctrl", latch: "ctrl") { [weak owner] in owner?.latch("ctrl") }
+            add(title: "Cmd", latch: "super") { [weak owner] in owner?.latch("super") }
+            add(symbol: "arrow.left", name: "Left arrow") { [weak owner] in owner?.tap("left") }
+            add(symbol: "arrow.up", name: "Up arrow") { [weak owner] in owner?.tap("up") }
+            add(symbol: "arrow.down", name: "Down arrow") { [weak owner] in owner?.tap("down") }
+            add(symbol: "arrow.right", name: "Right arrow") { [weak owner] in owner?.tap("right") }
         }
-        add(title: "Paste") { owner.command(.paste) }
-        add(title: "Copy") { owner.command(.copy) }
-        add(title: "Done") { owner.command(.done) }
+        add(title: "Paste") { [weak owner] in owner?.command(.paste) }
+        add(title: "Copy") { [weak owner] in owner?.command(.copy) }
+        add(title: "Done") { [weak owner] in owner?.command(.done) }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
@@ -131,10 +134,16 @@ final class RemoteKeyBar: UIInputView {
         var config = UIButton.Configuration.bordered()
         config.title = title
         config.image = image
-        config.cornerStyle = 6
+        config.cornerStyle = .fixed
+        config.background.cornerRadius = 6
         config.contentInsets = NSDirectionalEdgeInsets(top: 7, leading: 10, bottom: 7, trailing: 10)
-        config.minimumSize = CGSize(width: 40, height: 32)
-        return UIButton(configuration: config)
+        let button = UIButton(configuration: config)
+        // A configuration has no minimum size, and a key a thumb has to find is never smaller than the
+        // touch target Apple asks for.
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.widthAnchor.constraint(greaterThanOrEqualToConstant: 40).isActive = true
+        button.heightAnchor.constraint(greaterThanOrEqualToConstant: 32).isActive = true
+        return button
     }
 
     @objc private func pressed(_ sender: UIButton) {
@@ -232,21 +241,20 @@ final class RemoteKeyboardInputView: UIView, UIKeyInput {
 
     /// The names Cua reads. Anything else (letters, digits, punctuation) belongs to `insertText`.
     static func keyName(for key: UIKey) -> String? {
-        guard let special = key.specialKey else { return nil }
-        switch special {
-        case .escape: return "escape"
-        case .tab: return "tab"
-        case .return: return "return"
-        case .delete: return "backspace"
-        case .deleteForward: return "forwarddelete"
-        case .leftArrow: return "left"
-        case .rightArrow: return "right"
-        case .upArrow: return "up"
-        case .downArrow: return "down"
-        case .home: return "home"
-        case .end: return "end"
-        case .pageUp: return "pageup"
-        case .pageDown: return "pagedown"
+        switch key.keyCode {
+        case .keyboardEscape: return "escape"
+        case .keyboardTab: return "tab"
+        case .keyboardReturnOrEnter: return "return"
+        case .keyboardDeleteOrBackspace: return "backspace"
+        case .keyboardDeleteForward: return "forwarddelete"
+        case .keyboardLeftArrow: return "left"
+        case .keyboardRightArrow: return "right"
+        case .keyboardUpArrow: return "up"
+        case .keyboardDownArrow: return "down"
+        case .keyboardHome: return "home"
+        case .keyboardEnd: return "end"
+        case .keyboardPageUp: return "pageup"
+        case .keyboardPageDown: return "pagedown"
         default: return nil
         }
     }
@@ -277,6 +285,14 @@ final class RemoteKeyboardInputView: UIView, UIKeyInput {
         onLatched?(latched)
     }
 
+    /// The keyboard is going away: a chord left half-pressed must not follow it into the next screen.
+    func releaseLatches() {
+        guard !latched.isEmpty else { return }
+        latched = []
+        bar?.refresh(latched: latched)
+        onLatched?(latched)
+    }
+
     func command(_ command: RemoteKeyCommand) { onCommand?(command) }
 }
 
@@ -284,7 +300,8 @@ final class RemoteKeyboardInputView: UIView, UIKeyInput {
 
 @MainActor
 final class RemoteScreenView: UIView, UIGestureRecognizerDelegate {
-    /// One microsecond per tick: the layer is driven by hand, so the numbers only have to keep rising.
+    /// One microsecond per tick: nothing is paced on this clock (every sample asks to be shown at once), so
+    /// the numbers only have to keep rising for CoreMedia to accept them in order.
     private static let timescale: Int32 = 1_000_000
     private static let maxZoom: CGFloat = 4.0
     private static let fittedLimit: CGFloat = 1.001
@@ -361,18 +378,25 @@ final class RemoteScreenView: UIView, UIGestureRecognizerDelegate {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
     /// The session and this view belong to each other: her pictures come in here, taps and keys go out there.
+    /// The sink is stamped with this view's identity, because a replacement can be installed before the view
+    /// it replaces is dismantled.
     func attach(_ session: RcdpSession) {
         self.session = session
         keys.phone = phone
         session.onPicture = { [weak self] picture in self?.present(picture) }
+        session.onPictureOwner = ObjectIdentifier(self)
         keys.onCommit = { [weak self] text in self?.session?.text(text) }
         keys.onKey = { [weak self] name, down, modifiers in self?.session?.key(name, down: down, modifiers: modifiers) }
         keys.onCommand = { [weak self] command in self?.run(command) }
     }
 
-    /// Going away: the session keeps no reference to a view that will never draw again.
+    /// Going away: the session keeps no reference to a view that will never draw again — but only its own sink,
+    /// which a newer view may already have taken over.
     func detach() {
-        session?.onPicture = nil
+        if session?.onPictureOwner == ObjectIdentifier(self) {
+            session?.onPicture = nil
+            session?.onPictureOwner = nil
+        }
         if keys.isFirstResponder { keys.resignFirstResponder() }
         session = nil
     }
@@ -405,17 +429,26 @@ final class RemoteScreenView: UIView, UIGestureRecognizerDelegate {
 
     private func present(video frame: RcdpVideoFrame) {
         guard frame.codec == "h264" else { return }
-        if display.status == .failed { recover() }
+        let renderer = display.sampleBufferRenderer
+        if renderer.status == .failed { recover() }
 
         let sets = RcdpH264.parameterSets(frame.payload)
         if let sps = sets.sps, let pps = sets.pps, sps != self.sps || pps != self.pps {
             store(sps: sps, pps: pps)
         }
-        if frame.keyframe, format != nil { awaitingKeyframe = false }
+        if frame.keyframe {
+            if format == nil {
+                // A keyframe whose parameter sets the decoder will not take: her next one is the only way
+                // back to a picture, and the wait below would otherwise be forever.
+                askForKeyframe(force: true)
+            } else {
+                awaitingKeyframe = false
+            }
+        }
         guard !awaitingKeyframe, let format else { return }
 
         let avcc = RcdpH264.avcc(annexB: frame.payload)
-        guard avcc.count > 4, display.isReadyForMoreMediaData else {
+        guard avcc.count > 4, renderer.isReadyForMoreMediaData else {
             // The layer is full: dropping frames is the only sane move, and a fresh keyframe follows.
             if !avcc.isEmpty { askForKeyframe() }
             return
@@ -423,9 +456,7 @@ final class RemoteScreenView: UIView, UIGestureRecognizerDelegate {
         renderTick += 1
         let at = CMTime(value: renderTick, timescale: Self.timescale)
         guard let sample = Self.sample(avcc: avcc, format: format, at: at) else { return }
-
-        display.setControlTime(at, sync: false)
-        display.enqueue([sample])
+        renderer.enqueue(sample)
 
         if !videoOn {
             videoOn = true
@@ -447,7 +478,8 @@ final class RemoteScreenView: UIView, UIGestureRecognizerDelegate {
         sps = []
         pps = []
         awaitingKeyframe = true
-        display.flush()
+        // The renderer's own flush: the layer's `flush()` went the way of `enqueue(_:)` in the same release.
+        display.sampleBufferRenderer.flush()
     }
 
     /// The layer gave up (a broken NALU, or the system took the decoder back): clear it and ask for her next
@@ -485,8 +517,10 @@ final class RemoteScreenView: UIView, UIGestureRecognizerDelegate {
         keys.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
     }
 
-    /// Zoom and pan, clamped so the picture never uncovers the black behind it.
+    /// Zoom and pan, clamped so the picture never uncovers the black behind it. The screen is only told when
+    /// the number actually moved: her chrome would otherwise be asked to change state during its own update.
     private func applyZoom(_ scale: CGFloat, shift: CGSize) {
+        let was = (zoomScale, zoomShift)
         let fitted = RcdpGeometry.fitted(content: contentSize, in: bounds)
         zoomScale = min(max(scale, 1), Self.maxZoom)
         if zoomScale <= Self.fittedLimit {
@@ -497,6 +531,7 @@ final class RemoteScreenView: UIView, UIGestureRecognizerDelegate {
             zoomShift = CGSize(width: min(max(shift.width, -slack.width), slack.width),
                                height: min(max(shift.height, -slack.height), slack.height))
         }
+        guard zoomScale != was.0 || zoomShift != was.1 else { return }
         setNeedsLayout()
         layoutIfNeeded()
         onZoom?(zoomScale)
@@ -582,7 +617,7 @@ final class RemoteScreenView: UIView, UIGestureRecognizerDelegate {
         let here = gesture.location(in: self)
         switch gesture.state {
         case .began:
-            twoFingers = gesture.numberOfTouches(in: self) >= 2
+            twoFingers = gesture.numberOfTouches >= 2
             lastTranslation = .zero
             guard !twoFingers, let point = content(here) else { return }
             dragging = true
@@ -639,7 +674,7 @@ final class RemoteScreenView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         // Holding still mid-drag is a drag, not a right click.
         if gestureRecognizer is UILongPressGestureRecognizer { return !dragging }
         return true
@@ -657,8 +692,10 @@ final class RemoteScreenView: UIView, UIGestureRecognizerDelegate {
     private func applyKeyboard() {
         if keyboardOpen {
             if !keys.isFirstResponder { keys.becomeFirstResponder() }
-        } else if keys.isFirstResponder {
-            keys.resignFirstResponder()
+        } else {
+            if keys.isFirstResponder { keys.resignFirstResponder() }
+            // A modifier left latched with the keyboard gone would silently change every key after it.
+            keys.releaseLatches()
         }
     }
 
@@ -703,13 +740,14 @@ final class RemoteScreenView: UIView, UIGestureRecognizerDelegate {
     static func formatDescription(sps: [UInt8], pps: [UInt8]) -> CMFormatDescription? {
         guard !sps.isEmpty, !pps.isEmpty else { return nil }
         var description: CMFormatDescription?
-        sps.withUnsafeBytes { spsRaw in
-            pps.withUnsafeBytes { ppsRaw in
+        sps.withUnsafeBufferPointer { spsRaw in
+            pps.withUnsafeBufferPointer { ppsRaw in
                 guard let spsStart = spsRaw.baseAddress, let ppsStart = ppsRaw.baseAddress else { return }
+                // The call reads a C array of pointers to the two sets, not the bytes themselves.
                 let sets = [spsStart, ppsStart]
                 let sizes = [sps.count, pps.count]
                 let status = CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                    allocator: kCFAllocatorDefault, parameterSetCount: 2, parameterSetPointers: sets,
+                    allocator: kCFAllocatorDefault, parameterSetCount: sets.count, parameterSetPointers: sets,
                     parameterSetSizes: sizes, nalUnitHeaderLength: 4, formatDescriptionOut: &description)
                 if status != noErr { description = nil }
             }
@@ -717,8 +755,8 @@ final class RemoteScreenView: UIView, UIGestureRecognizerDelegate {
         return description
     }
 
-    /// One access unit in a block buffer. CoreMedia owns the memory the moment it takes the buffer, so it is
-    /// freed here only when it does not.
+    /// One access unit in a block buffer, stamped to be shown as it lands. CoreMedia owns the memory the moment
+    /// it takes the buffer, so it is freed here only when it does not.
     static func sample(avcc: [UInt8], format: CMFormatDescription, at time: CMTime) -> CMSampleBuffer? {
         guard avcc.count > 4 else { return nil }
         guard let memory = malloc(avcc.count) else { return nil }
@@ -727,20 +765,31 @@ final class RemoteScreenView: UIView, UIGestureRecognizerDelegate {
         }
         var block: CMBlockBuffer?
         let blockStatus = CMBlockBufferCreateWithMemoryBlock(
-            allocator: kCFAllocatorDefault, memoryBlock: memory, blockLength: CMBlockBufferLength(avcc.count),
+            allocator: kCFAllocatorDefault, memoryBlock: memory, blockLength: avcc.count,
             blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0,
-            dataLength: CMBlockBufferLength(avcc.count), flags: 0, blockBufferOut: &block)
+            dataLength: avcc.count, flags: 0, blockBufferOut: &block)
         guard blockStatus == kCMBlockBufferNoErr, let block else {
             free(memory)
             return nil
         }
         var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: time, decodeTimeStamp: .invalid)
+        var sampleSize = avcc.count
         var sample: CMSampleBuffer?
         let status = CMSampleBufferCreateReady(
-            allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: format, numSamples: 1,
-            numSampleTimingEntries: 1, sampleTimingArray: &timing, numSampleSizeArrayEntries: 0,
-            sampleSizeArray: nil, sampleBufferOut: &sample)
-        return status == noErr ? sample : nil
+            allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: format, sampleCount: 1,
+            sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleSizeEntryCount: 1,
+            sampleSizeArray: &sampleSize, sampleBufferOut: &sample)
+        guard status == noErr, let sample else { return nil }
+        showAtOnce(sample)
+        return sample
+    }
+
+    /// The layer is given no timebase and is never told to play: this attachment is what puts a sample on the
+    /// screen the moment it arrives, so a stall leaves no queue of frames to catch up on.
+    private static func showAtOnce(_ sample: CMSampleBuffer) {
+        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true) as? [NSMutableDictionary],
+              let flags = attachments.first else { return }
+        flags[kCMSampleAttachmentKey_DisplayImmediately as NSString] = true
     }
 }
 
@@ -748,6 +797,9 @@ final class RemoteScreenView: UIView, UIGestureRecognizerDelegate {
 
 /// Her live screen. What the chrome around it needs (the zoom for the reset chip, the keyboard flag when the
 /// bar's Done is tapped) comes back as a callback; nothing else of the stream is the screen's business.
+/// Main actor because every part of it is: the session, the representable's own methods and the coordinator all
+/// live where UIKit does.
+@MainActor
 struct H264RemoteView: UIViewRepresentable {
     let session: RcdpSession
     var phone: Bool

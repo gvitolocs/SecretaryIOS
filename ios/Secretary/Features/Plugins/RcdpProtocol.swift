@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 // The wire formats of Lucina's live screen, with no dependency on UIKit, URLSession or a protobuf

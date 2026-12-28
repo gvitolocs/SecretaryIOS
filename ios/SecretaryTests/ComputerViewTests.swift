@@ -224,6 +224,18 @@ final class ComputerViewTests: XCTestCase {
         checkEqual(RcdpOpenMediaResponse(bytes: bare)?.socketPath(fallbackTicket: ""), "/media", "and nothing is appended to nothing")
     }
 
+    /// The path the client actually opens is the view's own `/media` whenever the answer names something else
+    /// (a proxy will not serve some of the paths Cua writes) — and the ticket of the answer it replaced rides
+    /// along, or the socket opens unauthenticated.
+    func testTheFallbackMediaPathKeepsTheQuery() {
+        checkEqual(RcdpSession.mediaPath("/media?ticket=sub-99"), "/media?ticket=sub-99", "the path that works is left alone")
+        checkEqual(RcdpSession.mediaPath("/media"), "/media", "and so is one with no ticket")
+        checkEqual(RcdpSession.mediaPath("/v1/computer/view/abc/media?ticket=sub-99"), "/media?ticket=sub-99",
+                   "a path the proxy will not serve keeps the ticket it came with")
+        checkEqual(RcdpSession.mediaPath("/spaces/7/stream"), "/media", "a path with no query gets no query")
+        checkEqual(RcdpSession.mediaPath(""), "/media", "and an empty answer falls back too")
+    }
+
     func testTheTargetListGivesOpenMediaItsDisplay() {
         var target: [UInt8] = []
         var display: [UInt8] = []
@@ -443,6 +455,38 @@ final class ComputerViewTests: XCTestCase {
         checkEqual(RcdpH264.avcc(annexB: annexB), RcdpH264.avcc(nalus), "the convenience path is the same bytes")
     }
 
+    // MARK: - The picture path
+
+    /// A stream that opens mid-picture starts a wait for the next keyframe, and the keyframe that ends that
+    /// wait has to be delivered with it: clearing the flag after the guard would leave the session waiting
+    /// for a frame it just threw away, in an epoch it is already inside.
+    func testAKeyframeEndsTheWaitInTheSameFrame() {
+        let session = RcdpSession()
+        var pictures: [String] = []
+        session.onPicture = { picture in
+            switch picture {
+            case .reset: pictures.append("reset")
+            case let .video(frame): pictures.append("video:\(frame.sequence)")
+            case .still: pictures.append("still")
+            }
+        }
+
+        session.handleBinary(videoFrame(sequence: 1, keyframe: false, epoch: 3))
+        checkEqual(pictures, ["reset"], "a new epoch resets the decoder and waits for its keyframe")
+        session.handleBinary(videoFrame(sequence: 2, keyframe: false, epoch: 3))
+        checkEqual(pictures, ["reset"], "the next delta carries nothing to start from, and is not a new epoch")
+        session.handleBinary(videoFrame(sequence: 3, keyframe: true, epoch: 3))
+        checkEqual(pictures, ["reset", "video:3"], "the keyframe itself gets through, in the frame that ends the wait")
+        session.handleBinary(videoFrame(sequence: 4, keyframe: false, epoch: 3))
+        checkEqual(pictures, ["reset", "video:3", "video:4"], "and the deltas after it ride on it")
+
+        session.handleBinary(videoFrame(sequence: 5, keyframe: false, epoch: 4))
+        checkEqual(pictures, ["reset", "video:3", "video:4", "reset"], "another epoch is another wait")
+        session.handleBinary(videoFrame(sequence: 6, keyframe: true, epoch: 4))
+        checkEqual(pictures, ["reset", "video:3", "video:4", "reset", "video:6"],
+                   "and it ends the same way: with the keyframe that rescues it")
+    }
+
     // MARK: - Input sequence, ticket, geometry
 
     func testInputBatchesAreNumberedUpToTheGap() {
@@ -546,6 +590,16 @@ private func wire(header: String, payload: [UInt8]) -> [UInt8] {
     out.append(contentsOf: headerBytes)
     out.append(contentsOf: payload)
     return out
+}
+
+/// One h264 video frame of one codec epoch, as the sandbox writes it. The payload is an IDR without its
+/// parameter sets: the session routes on the header, and the decoder is another test's business.
+private func videoFrame(sequence: Int, keyframe: Bool, epoch: Int, mediaSession: String = "") -> Data {
+    let header = RcdpJSON.write(["direction": .string("video"), "message": .object([
+        "session_id": .string(mediaSession), "sequence": .int(sequence), "codec": .string("h264"),
+        "keyframe": .bool(keyframe), "codec_epoch": .int(epoch),
+    ])])
+    return Data(wire(header: header, payload: hex("00 00 00 01 65 aa bb")))
 }
 
 /// `RAD2`, 24 bytes of header, then the PCM.

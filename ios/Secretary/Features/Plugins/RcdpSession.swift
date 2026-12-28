@@ -172,6 +172,9 @@ final class RcdpSession {
     nonisolated static let stallTimeout: TimeInterval = 12
     /// A view ticket is renewed this long before it expires.
     nonisolated static let ticketEarlySecs = 60
+    /// How many input batches may wait for the HTTP route before a new one is dropped: a route that is not
+    /// answering must not grow the queue without bound.
+    nonisolated static let maxInputBatches = 32
 
     private(set) var phase: Phase = .idle
     /// Her screen's size in pixels: what the stream reports, not what we asked for.
@@ -188,6 +191,9 @@ final class RcdpSession {
 
     /// The viewer's picture sink, while it is on screen.
     @ObservationIgnored var onPicture: (@MainActor (RcdpPicture) -> Void)?
+    /// Which view that sink belongs to: SwiftUI can install the replacement before it dismantles the one it
+    /// replaces, so only the owner may take the sink away. Closures cannot be compared; an identity can.
+    @ObservationIgnored var onPictureOwner: ObjectIdentifier?
 
     @ObservationIgnored private var api: SecretaryAPI?
     @ObservationIgnored private var sandbox = ""
@@ -215,6 +221,10 @@ final class RcdpSession {
     @ObservationIgnored private var retryJob: Task<Void, Never>?
     @ObservationIgnored private var renewJob: Task<Void, Never>?
     @ObservationIgnored private var pumpJob: Task<Void, Never>?
+    /// The `/v1/computer/input` batches waiting their turn, and the one task that sends them in order: a
+    /// `down` must never overtake the `up` that belongs to it.
+    @ObservationIgnored private var pendingInput: [(sandbox: String, events: [RcdpJSON.Object])] = []
+    @ObservationIgnored private var inputJob: Task<Void, Never>?
     @ObservationIgnored private var audio: RcdpAudioPlayer?
 
     /// The screen is ours to touch: `OpenMedia` asked for the activation policy, so the input goes out.
@@ -262,6 +272,9 @@ final class RcdpSession {
     /// The screen went away: socket down, media session closed, nothing left scheduled.
     func stop() {
         guard !sandbox.isEmpty else { return }
+        // Past any `mine == generation` check, so a call already in flight (`mintView`, `ListTargets`,
+        // `OpenMedia`) lands nowhere and no socket of this attempt is opened behind the screen's back.
+        generation &+= 1
         phase = .idle
         attempt = 0
         fps = 0
@@ -269,6 +282,9 @@ final class RcdpSession {
         cancelJobs()
         retryJob?.cancel()
         retryJob = nil
+        inputJob?.cancel()
+        inputJob = nil
+        pendingInput = []
         stopMedia()
         audio = nil
     }
@@ -284,7 +300,7 @@ final class RcdpSession {
         cancelJobs()
         stopMedia()
         closeSocket()
-        generation += 1
+        generation &+= 1
         let mine = generation
         let mint = fresh || viewId == nil || envTicket.isEmpty
         openedAt = Date()
@@ -320,7 +336,14 @@ final class RcdpSession {
 
     private func mintView() async throws {
         guard let api else { throw RcdpFailure.ended }
-        let ticket = try await api.computerView(sandbox, mode: mode)
+        let ticket: ComputerViewTicket
+        do {
+            ticket = try await api.computerView(sandbox, mode: mode)
+        } catch let error as APIError {
+            // The same map renewView uses: a 404 or a refused lease is a verdict, not a network hiccup, and
+            // the ladder must not run five times over it.
+            throw RcdpFailure(error)
+        }
         guard let secret = ComputerViewTicket.extractTicket(from: ticket.viewUrl) else { throw RcdpFailure.ended }
         viewId = ticket.viewId
         envTicket = secret
@@ -392,10 +415,17 @@ final class RcdpSession {
         return components.url
     }
 
+    /// Some builds answer a path the proxy will not serve; the view's own `/media` always works — with the
+    /// query the answer carried, since that is where the media ticket rides.
+    nonisolated static func mediaPath(_ path: String) -> String {
+        guard !path.hasPrefix("/media") else { return path }
+        guard let split = path.firstIndex(of: "?") else { return "/media" }
+        return "/media" + path[split...]
+    }
+
     private func connectSocket(_ mine: Int) {
         guard let api, let viewId else { return }
-        // Some builds answer a path the proxy will not serve; the view's own `/media` always works.
-        let path = socketPath.hasPrefix("/media") ? socketPath : "/media"
+        let path = Self.mediaPath(socketPath)
         guard let url = Self.socketURL(base: api.client.baseURL, viewId: viewId, path: path) else {
             failed(reason: "the media URL of this view is not usable", ended: false)
             return
@@ -429,7 +459,9 @@ final class RcdpSession {
 
     // MARK: The picture and the sound
 
-    private func handleBinary(_ data: Data) {
+    /// One binary frame off the socket. `ComputerViewTests` drives the picture path through here, since only
+    /// the receive loop used to reach it.
+    func handleBinary(_ data: Data) {
         switch RcdpFrames.parse(data) {
         case let .video(frame): routeVideo(frame)
         case let .audio(packet): routeAudio(packet)
@@ -465,9 +497,10 @@ final class RcdpSession {
         }
         switch frame.codec {
         case "h264":
-            // Mid-epoch a frame before the next keyframe would only break the picture.
-            guard !awaitingKeyframe else { return }
+            // Mid-epoch a frame before the next keyframe would only break the picture — and the keyframe ends
+            // that wait before the guard can refuse the very frame that rescues the stream.
             if frame.keyframe { awaitingKeyframe = false }
+            guard !awaitingKeyframe else { return }
             onPicture?(.video(frame))
         case "png", "bgra":
             awaitingKeyframe = false
@@ -647,15 +680,28 @@ final class RcdpSession {
         socket?.send(.string(text)) { _ in }
     }
 
-    /// The socket is not up while the lease is ours: the web plugin's route takes the same events.
+    /// The socket is not up while the lease is ours: the web plugin's route takes the same events — one batch
+    /// at a time, so a `down` can never overtake the `up` that belongs to it.
     private func fallback(_ events: [RcdpJSON.Object]) {
-        guard let api, driving else { return }
+        guard driving, api != nil else { return }
         let translated = events.compactMap(Self.httpEvent)
         guard !translated.isEmpty else { return }
-        let sandbox = self.sandbox
-        Task {
-            await api.computerInput(sandbox, events: translated)
+        guard pendingInput.count < Self.maxInputBatches else {
+            Self.log.notice("rcdp: too much input waits for the HTTP route; this batch is dropped")
+            return
         }
+        pendingInput.append((sandbox, translated))
+        guard inputJob == nil else { return }
+        inputJob = Task { [weak self] in await self?.drainInput() }
+    }
+
+    private func drainInput() async {
+        while !Task.isCancelled, let batch = pendingInput.first {
+            pendingInput.removeFirst()
+            if let api { await api.computerInput(batch.sandbox, events: batch.events) }
+        }
+        // A cancelled run stops at the next check: its handle belongs to whoever took the queue over.
+        if !Task.isCancelled { inputJob = nil }
     }
 
     /// One `rcdp.v2` event → the fallback route's shape: 0…10000 pixels, the modifiers' other names, and
@@ -789,7 +835,7 @@ final class RcdpSession {
             viewId = nil
             envTicket = ""
         }
-        generation += 1
+        generation &+= 1
         closeSocket()
         attempt += 1
         guard attempt <= Self.delays.count else {
@@ -845,9 +891,14 @@ final class RcdpSession {
     private func fetchStill() {
         guard let api, !sandbox.isEmpty, phase != .live else { return }
         let sandbox = self.sandbox
+        let mine = generation
         Task { [weak self] in
             guard let image = await api.computerScreenshot(sandbox) else { return }
-            self?.still = image
+            // She may have started streaming (or this attempt may be gone) while the screenshot was in flight:
+            // only a screen with no live picture of its own takes the poster, and it has to actually reach it.
+            guard let self, mine == self.generation, self.phase != .live else { return }
+            self.still = image
+            self.onPicture?(.still(image))
         }
     }
 
