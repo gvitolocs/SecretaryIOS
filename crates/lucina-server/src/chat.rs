@@ -3076,6 +3076,15 @@ async fn json_turn_planner(
         }
     }
 
+    // The channel's own sentence about reminders is said before the general refusal below: what the
+    // guard decides is what may run, not which words answer it. Nothing is listed or stored on either
+    // answer (`TC-C063`, TURN-50).
+    if action == "list_reminders" || action == "schedule_reminder" {
+        if let Some(refused) = t.reminders_refused() {
+            return Finish::reply(refused, &action);
+        }
+    }
+
     if !t.may(&action) {
         tracing::warn!(session_id = %t.session, blocked = %action, "secretary mcp turn refused");
         return not_run(t, memory, &action).await;
@@ -3159,11 +3168,6 @@ async fn json_turn_planner(
     let tz = st.cfg.time_zone;
     if action == "calendar_event" {
         return calendar_event_turn(t, &plan, memory).await;
-    }
-    if action == "list_reminders" || action == "schedule_reminder" {
-        if let Some(refused) = t.reminders_refused() {
-            return Finish::reply(refused, &action);
-        }
     }
     if action == "list_reminders" && st.cfg.reminders_enabled {
         let scope = plan["scope"]
