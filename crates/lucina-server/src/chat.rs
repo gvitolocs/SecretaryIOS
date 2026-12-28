@@ -4318,6 +4318,14 @@ async fn tools_turn(
                     Some(Ok(text)) => text,
                 };
                 let mut f = effects_to_finish(&ctx.effects(), reply);
+                // Rule 5, on this loop too (review 8, finding 4): the fixed line says nothing happened,
+                // and the calls above it did. Where this arm has only that line, the same rule the sub
+                // turns ask names what ran, and names it only when the clock was what stopped the loop.
+                if f.reply == NO_TEXT_REPLY {
+                    if let Some(said) = cut_loop_answer(&registry, &out) {
+                        f.reply = said;
+                    }
+                }
                 loop_clock(&mut f, &out, began, deadline);
                 f
             }
@@ -6140,6 +6148,83 @@ mod composer_clock_tests {
         assert!(
             about_turn::try_turn(&t, "").await.is_none(),
             "a loop that stopped on its round limit is told to the owner as one the clock cut"
+        );
+    }
+
+    /// The tools-mode path, as the caller runs it: an owner turn from the web channel, started now, and
+    /// the reply the turn gave. `tools_turn` is the plan loop these tests are about — the path the JSON
+    /// planner falls back to, with its own loop and its own fall-through line.
+    async fn plan_turn_reply(st: &AppState, message: &str) -> String {
+        let surface = crate::surface::chat_surface(
+            &st.cfg,
+            Some(crate::surface::BearerVerified::checked()),
+            "web",
+            None,
+        );
+        let out = tools_turn(
+            st.clone(),
+            message.to_owned(),
+            "secretary_app".into(),
+            None,
+            "web".into(),
+            surface,
+            false,
+            false,
+            None,
+            None,
+            Meta::default(),
+            Instant::now(),
+        )
+        .await
+        .expect("the tools turn answers");
+        out["reply"]
+            .as_str()
+            .expect("a tools turn carries its reply")
+            .to_owned()
+    }
+
+    /// Review 8, finding 4, driven on the tools-mode plan loop itself (rule 5): the loop wrote his note,
+    /// the clock cut it before it had a sentence, and what this arm had for him was the turn's fixed
+    /// line — a sentence that says nothing happened, over a note that is in his Notes. It now says which
+    /// note, and nothing else.
+    #[tokio::test]
+    async fn a_cut_plan_loop_says_the_note_it_wrote() {
+        let m = OneCallThen::silence(
+            "notes",
+            json!({"action": "create", "title": "Carving depths", "content": "The slides list them."}),
+        );
+        // The composer would rewrite the sentence with a model of its own, and these tests are about
+        // what the loop hands it.
+        let (st, _d) = cut_state_with(m, |cfg, _| cfg.rich_replies = false);
+        let v = plan_turn_reply(&st, "keep the carving depths of these slides as a note").await;
+        assert!(
+            v.contains("notes create Carving depths"),
+            "the plan loop hides the note it wrote: {v}"
+        );
+        assert_ne!(v, NO_TEXT_REPLY, "the fixed line still stands over a note");
+        let ran_out = plan_ran_out_text();
+        assert!(
+            !v.contains(ran_out) && !v.contains("couldn't produce a reply"),
+            "the cut plan loop answers with a line that claims it did nothing: {v}"
+        );
+        assert!(
+            std::fs::read_dir(_d.path().join("notes"))
+                .map(|d| d.filter_map(|x| x.ok()).count())
+                .unwrap_or(0)
+                > 0,
+            "the loop reports a note the store does not have"
+        );
+    }
+
+    /// The mirror, same arm: a loop that called nothing has no write to name, so the turn's fixed line is
+    /// true and stands.
+    #[tokio::test]
+    async fn a_plan_loop_that_called_nothing_keeps_the_fixed_line() {
+        let (st, _d) = cut_state_with(Arc::<NoCall>::default(), |cfg, _| cfg.rich_replies = false);
+        let v = plan_turn_reply(&st, "what shall we do about the balcony plants").await;
+        assert_eq!(
+            v, NO_TEXT_REPLY,
+            "a loop that did nothing is told as one that did: {v}"
         );
     }
 
