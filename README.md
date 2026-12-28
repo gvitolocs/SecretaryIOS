@@ -161,7 +161,7 @@ turn falls through to the planner, which is guarded the same way it always was.
 | `YesNo` | Y | Y | . | . | . | . |
 | `Meshy3d` | Y | Y | . | Y | Y | . |
 | `Juno` | Y | Y | . | Y | . | . |
-| `Drive` | Y | Y | Y | Y | Y | Y |
+| `Drive` | Y | Y | . | Y | Y | Y |
 | `OwnerPlugins` | Y | . | . | . | . | . |
 | `AvatarOutfit` | Y | Y | . | Y | . | . |
 | `Delegation` | Y | Y | . | Y | Y | Y |
@@ -169,17 +169,25 @@ turn falls through to the planner, which is guarded the same way it always was.
 | `Notes` | Y | Y | . | Y | Y | Y |
 | `Tasks` | Y | Y | . | Y | Y | Y |
 | `Calendar` | Y | Y | . | Y | Y | Y |
-| `VoiceMemos` | Y | Y | Y | Y | Y | Y |
-| `PhotoLibrary` | Y | Y | Y | Y | Y | Y |
+| `VoiceMemos` | Y | Y | . | Y | Y | Y |
+| `PhotoLibrary` | Y | Y | . | Y | Y | Y |
 | `Grocery` | Y | Y | . | Y | Y | Y |
 
-The `OtherSender` column is `.` everywhere but the four rows whose own code answers a non-owner with
-a read-only or refused turn: the file he sent (`SharedContent`), and the three routes that read his
-attachments back to him (`Drive`, `VoiceMemos`, `PhotoLibrary`). The four kinds after it are the MCP
+The `OtherSender` column is `.` everywhere but one row: the file the server wrapped into a container
+for him (`SharedContent`), which is answered from that content alone, with no tools. The three routes
+that run a short tool loop over the owner's own Drive, voice memos and photo library are not
+exceptions to this: the guarded tool set is still a loop over his data, and another sender gets none
+of it. The four kinds after it are the MCP
 kinds and the owner's own channel: an owner channel turn acts as the owner's app does, a trusted
 relay as he would, a guarded MCP caller is held to `mcp::ALLOWED_ACTIONS`, and an agent's consult
 turn answers only. `Mail` sends nothing for the last two: a whole letter in such a turn is refused
 through `not_run`, and its account/list/read answers stay as they were.
+
+`Turn::may` and `Turn::may_grocery` — the one funnel every planner action and grocery intent passes —
+read the same `Asker`, so a planner action is no way round the table: for another sender on a channel
+`may` is true only for `reply` and `may_grocery` for no intent at all, and such an action is answered
+by the refusal a not-allowed action already got. The other five kinds are answered by the lists they
+always were.
 
 The formal models and Verus proofs cover the shopping op-log sync kernel
 carried over from `lucina_shoppinglist` (idempotent apply, dedup gate,
