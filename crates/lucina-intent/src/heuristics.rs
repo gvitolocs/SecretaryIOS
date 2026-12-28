@@ -892,15 +892,21 @@ fn changes_one_he_has(text: &str) -> bool {
 /// armed (2026-12-26, TC-C044 review 3 finding 5), and a refusal that closes with a dismissal —
 /// `do not remind me at 09:00, forget it`, `non mi ricordare alle 09:00, dimentica` — is still the refusal
 /// (2026-12-27, TC-C044 review 6 finding 2).
+///
+/// The gap of each reading is a clause: `,` joins the characters a negation may not cross, because the idiom
+/// that *closes* an ask — `don't forget, remind me at 09:00 to send the invoice to the accountant` — pairs a
+/// `don't` with the ask's own verb over the comma, and the `forget to` exemption cannot reach it since the
+/// comma and the ask stand between `forget` and its `to` (2026-12-28, TC-C044 review 8 finding 3). Every
+/// refusal above is a negation and its verb inside one clause, so every one of them keeps its veto.
 fn refuses_the_ask(text: &str) -> bool {
     let text = text.trim();
     re!(
-        r"(?<![\p{L}\p{N}_])(?:non|don'?t|do not|does not|never|ikke)(?![\p{L}\p{N}_])(?![^.!?\n]{0,4}?(?:forget|dimentic)\w*\s+(?:to|di|a|che|om|at)\b)[^.!?\n]{0,30}?(?<![\p{L}\p{N}_])(?:aggiung\w*|mett\w*|inser\w*|remind\w*|ricord\w*|avvis\w*|add\w*|put\w*|place\w*|husk\w*|påmind\w*|tilføj|føj)(?![\p{L}\p{N}_])",
+        r"(?<![\p{L}\p{N}_])(?:non|don'?t|do not|does not|never|ikke)(?![\p{L}\p{N}_])(?![^.!?\n]{0,4}?(?:forget|dimentic)\w*\s+(?:to|di|a|che|om|at)\b)[^.!?,\n]{0,30}?(?<![\p{L}\p{N}_])(?:aggiung\w*|mett\w*|inser\w*|remind\w*|ricord\w*|avvis\w*|add\w*|put\w*|place\w*|husk\w*|påmind\w*|tilføj|føj)(?![\p{L}\p{N}_])",
         "i"
     )
     .test(text)
         || re!(
-            r"(?<![\p{L}\p{N}_])(?:non|not|no|never|don'?t|ikke)(?![\p{L}\p{N}_])[^.!?]{0,24}(?<![\p{L}\p{N}_])(?:niente|nulla|nothing|anything|noget)(?![\p{L}\p{N}_])",
+            r"(?<![\p{L}\p{N}_])(?:non|not|no|never|don'?t|ikke)(?![\p{L}\p{N}_])[^.!?,]{0,24}(?<![\p{L}\p{N}_])(?:niente|nulla|nothing|anything|noget)(?![\p{L}\p{N}_])",
             "i"
         )
         .test(text)
@@ -911,7 +917,7 @@ fn refuses_the_ask(text: &str) -> bool {
         // review put `bisogno` beside the wanting verbs, which is the negation of the wording the
         // exemption in `is_an_owned_reminder_ask` exists for.
         || re!(
-            r"(?<![\p{L}\p{N}_])(?:non|no|don'?t|do not|does not|never|ikke)(?![\p{L}\p{N}_])(?![^.!?\n]{0,4}?(?:forget|dimentic)\w*\s+(?:to|di|a|che|om|at)\b)[^.!?\n]{0,20}?(?<![\p{L}\p{N}_])(?:vogli\w*|bisogno|serve|servono|need|want|har|have|behov)(?![\p{L}\p{N}_])[^.!?\n]{0,30}?(?<![\p{L}\p{N}_])(?:promemoria|reminder|påmindelse|påmindelser)(?![\p{L}\p{N}_])",
+            r"(?<![\p{L}\p{N}_])(?:non|no|don'?t|do not|does not|never|ikke)(?![\p{L}\p{N}_])(?![^.!?\n]{0,4}?(?:forget|dimentic)\w*\s+(?:to|di|a|che|om|at)\b)[^.!?,\n]{0,20}?(?<![\p{L}\p{N}_])(?:vogli\w*|bisogno|serve|servono|need|want|har|have|behov)(?![\p{L}\p{N}_])[^.!?\n]{0,30}?(?<![\p{L}\p{N}_])(?:promemoria|reminder|påmindelse|påmindelser)(?![\p{L}\p{N}_])",
             "i"
         )
         .test(text)
@@ -3047,6 +3053,18 @@ mod tests {
             assert!(
                 looks_like_reminder_request(t),
                 "review 8 finding 2: {t:?} must arm"
+            );
+        }
+        // Review 8 §5 finding 3: the idiom that closes an ask, which the veto joined to its own negation
+        // across the comma. Both of its rows arm; the second is past the cap and needs finding 1's waiver
+        // with this one.
+        for t in [
+            "don't forget, remind me at 09:00 to send the invoice to the accountant",
+            "don't forget, remind me at 09:00 to send the invoice to the accountant before the deadline on Friday",
+        ] {
+            assert!(
+                looks_like_reminder_request(t),
+                "review 8 finding 3: {t:?} must arm"
             );
         }
         // Each refused row carries the reason the review gives it.
