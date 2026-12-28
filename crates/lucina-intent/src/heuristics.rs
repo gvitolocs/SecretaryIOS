@@ -1022,18 +1022,22 @@ fn looks_like_a_report(text: &str) -> bool {
 /// object — `luca wrote:` and `the note says:` keep their refusals because their teller is a third party
 /// (2026-12-28, TC-C044 review 8 finding 2).
 ///
-/// The quoted-ask reading needs its saying verb outside the marks: `ricordami alle 09:00 di leggere
-/// "Ricordami" di Camilleri` quotes the *title* of what to read, which is the thing the entry is about and
-/// not someone's instruction, while `she said "remind me at 09:00 to stretch"` quotes an ask and the telling
-/// stands outside it (2026-12-28, TC-C044 review 8 finding 5). The test is read here and not inside
-/// [`a_turn_that_quotes_a_request`], whose own test pins it as the reading of the marks alone — true for
-/// `she said "remind me at 09:00 to stretch"`, which this guard must still refuse.
+/// The quoted-ask reading needs the message to be reporting: either a saying verb outside the marks —
+/// `she said "remind me at 09:00 to stretch"` quotes an ask and the telling stands outside it — or no ask
+/// wording of its own out there, because then the marks carry the whole of it:
+/// `la canzone "Ricordarmi di te" chiude il disco di un gruppo danese` (2026-12-28, TC-C044 review 9
+/// finding 2). A title quoted *inside* a message that asks keeps its arm, since neither reading fires:
+/// `ricordami alle 09:00 di leggere "Ricordami" di Camilleri` quotes the title of what to read, which is the
+/// thing the entry is about and not someone's instruction (2026-12-28, TC-C044 review 8 finding 5). The test
+/// is read here and not inside [`a_turn_that_quotes_a_request`], whose own test pins it as the reading of the
+/// marks alone — true for `she said "remind me at 09:00 to stretch"`, which this guard must still refuse.
 fn a_turn_that_quotes_or_reports(text: &str) -> bool {
     // the owner quoting his own note is the note, not a report of someone's
     if re!(r"(?<![\p{L}\p{N}_])(?:i|io|noi|we|jeg|vi)(?:\s+\w+){0,2}\s+(?:said|says|say|told|wrote|writ[\p{L}\p{N}_]*|scriv[\p{L}\p{N}_]*|dic[\p{L}\p{N}_]*|har\s+skrevet|ha\s+scritto|ho\s+scritto|ho\s+detto)(?![\p{L}\p{N}_])", "i").test(text) {
         return a_turn_that_quotes_a_request(text);
     }
-    (a_turn_that_quotes_a_request(text) && a_saying_verb_outside_the_marks(text))
+    (a_turn_that_quotes_a_request(text)
+        && (a_saying_verb_outside_the_marks(text) || !asks_outside_the_marks(text)))
         || re!(
             r"(?<![\p{L}\p{N}_])(?:dice[\p{L}\p{N}_]*|dicono|disse|dett[\p{L}\p{N}_]*|(?:ha|aveva)\s+(?:detto|scritto)|said|says|told|wrote|writ[\p{L}\p{N}_]*|skrev|skriv[\p{L}\p{N}_]*|scriv[\p{L}\p{N}_]*)(?![\p{L}\p{N}_])(?!\s+me\b)[^.!?\n,]{0,8}:",
             "i"
@@ -1054,8 +1058,8 @@ fn a_turn_that_quotes_or_reports(text: &str) -> bool {
 /// trunk, and a guard that read the pair wherever it stood took the entry from them
 /// (2026-12-27, TC-C044 review 6 finding 6). The quoted refusals stay: `remind me` is inside the marks in
 /// `she said "remind me at 09:00 to stretch"` and `ricordami` in the structural test's
-/// `, e la nota dice: "ricordami"`, and [`a_saying_verb_outside_the_marks`] is what the guard pairs this
-/// reading with.
+/// `, e la nota dice: "ricordami"`, and the guard pairs this reading with
+/// [`a_saying_verb_outside_the_marks`] or [`asks_outside_the_marks`].
 fn a_turn_that_quotes_a_request(text: &str) -> bool {
     let Some(caps) = re!(r#"["“”«»]([^"“”«»\n]{1,160})["“”«»]"#).exec(text)
     else {
@@ -1065,20 +1069,34 @@ fn a_turn_that_quotes_a_request(text: &str) -> bool {
     asks_to_be_reminded(quoted) || names_an_entry_noun(quoted)
 }
 
+/// The message with every quoted run blanked to a space, on the same pair of marks
+/// [`a_turn_that_quotes_a_request`] reads, so the two readings of what stands *outside* them cannot
+/// disagree about what stands outside them.
+fn the_text_without_the_marks(text: &str) -> String {
+    re!(r#"["“”«»][^"“”«»\n]{1,160}["“”«»]"#).replace_all(text, " ")
+}
+
 /// The telling of a quoted ask, read with every quoted run taken out of the message: the reporting verbs of
 /// this guard's colon list, asked of what is left. A title between the marks leaves no teller standing
 /// outside it — `ricordami alle 09:00 di leggere "Ricordami" di Camilleri` names the book to read, not
 /// someone's instruction — and a turn that says who told him does: `she said "remind me at 09:00 to
 /// stretch"` (2026-12-28, TC-C044 review 8 finding 5).
 fn a_saying_verb_outside_the_marks(text: &str) -> bool {
-    // The same pair of marks [`a_turn_that_quotes_a_request`] reads, so the two cannot disagree about
-    // what stands between them.
-    let unquoted = re!(r#"["“”«»][^"“”«»\n]{1,160}["“”«»]"#).replace_all(text, " ");
     re!(
         r"(?<![\p{L}\p{N}_])(?:dice[\p{L}\p{N}_]*|dicono|disse|dett[\p{L}\p{N}_]*|(?:ha|aveva)\s+(?:detto|scritto)|said|says|told|wrote|writ[\p{L}\p{N}_]*|skrev|skriv[\p{L}\p{N}_]*|scriv[\p{L}\p{N}_]*)(?![\p{L}\p{N}_])",
         "i"
     )
-    .test(&unquoted)
+    .test(&the_text_without_the_marks(text))
+}
+
+/// Whether the message asks in its own words once its quoted runs are taken out. The teller is not the only
+/// signal that a quoted ask wording is someone else's: `la canzone "Ricordarmi di te" chiude il disco di un
+/// gruppo danese` names a track and says who sings it, carries no reporting verb, and has no ask of its own
+/// outside the marks either — its only ask wording is the title (2026-12-28, TC-C044 review 9 finding 2).
+/// A message that does ask outside them is the owner's own: `remind me at 18:00 to read "The Reminder" by
+/// Leigh` keeps its arm.
+fn asks_outside_the_marks(text: &str) -> bool {
+    asks_to_be_reminded(&the_text_without_the_marks(text))
 }
 
 /// The hour the message names has gone by: a past marker in the clause that carries the clock time —
@@ -3019,8 +3037,10 @@ mod tests {
     /// to 6, and the three rows §4(a) itself says are not lost requests. Review 8's rows join it on the
     /// same rule: the asks its five findings restore arm, the rows its fixes leave refused carry its
     /// reason, its §7 residuals are tabled at the arm they give today, and its §4(b) hundred are tabled
-    /// with trunk's answer beside this branch's. A row either review names without printing its text
-    /// (`x{eighty}`, its §4(d) set of 65, review 8's §4(a) ids) is left out rather than invented.
+    /// with trunk's answer beside this branch's. Review 9's two findings add their rows the same way: the
+    /// sentences its waivers over-reach refuse, and the Danish ask its narrowing leaves armed. A row either
+    /// review names without printing its text (`x{eighty}`, its §4(d) set of 65, review 8's §4(a) ids) is
+    /// left out rather than invented.
     #[test]
     fn review_sevens_rows_keep_the_answer_the_review_records() {
         // §4(a), the rows whose loss the review calls blocking, plus §4(a)'s five Danish asks: the arming
@@ -3289,6 +3309,10 @@ mod tests {
             (
                 "mi ricorda sempre i promemoria di oggi che ho segnato sul quaderno vicino al telefono quando preparo la spesa",
                 "review 9 finding 1: a habit that brings his entries back to him, which asked for nothing to be set",
+            ),
+            (
+                r#"la canzone "Ricordarmi di te" chiude il disco di un gruppo danese"#,
+                "review 9 finding 2: the ask wording is the track title, and the message asks nothing outside it",
             ),
         ] {
             assert!(!looks_like_reminder_request(t), "{t:?}: {why}");
