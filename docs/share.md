@@ -224,6 +224,8 @@ on p1; the gateway key grants the same owner memory surface as the authenticated
 | `LUCINA_VISION_MODEL` | `$HOME/models/gemma-4-12b-it-qat/gemma-4-12b-it-qat-q4_0.gguf` |
 | `LUCINA_VISION_MMPROJ` | `$HOME/models/gemma-4-12b-it-qat/mmproj-gemma-4-12b-it-qat-q4_0.gguf` |
 | `LUCINA_VISION_URL` | Unset: manage a local server under `gpu-lease`. Optional already managed OpenAI-compatible endpoint (used by integration tests). |
+| `LUCINA_VISION_QODER` | Unset or anything but `1`/`true`/`on`/`yes`: the local vision model reads every picture, as before. Set to one of those words: a picture the owner handed over in the turn being answered, that nothing marks private, is read by Qoder (`qodercli`, the free model) in one prompt-only call, before the local reader is considered. Opt-in — nothing turns it on by itself: the line is commented out in [the environment template](../deploy/lucina-rs/share.env.example), the install copies no part of that file, and the switch is writing `LUCINA_VISION_QODER=1` into the server's own settings file (`~/.config/lucina-rs/mode.env`). The picture call is given the owner's Qoder sign-in through one symbolic link, `<data-dir>/vision-qoder-config/.auth` to `<HOME>/.qoder/.auth`, and the server hands over no other part of his Qoder configuration — no settings, hooks, MCP servers, plugins, skills, memories or projects; it looks at the metadata of his Qoder home and of the sign-in directory, refuses the home if it is a link, another owner's, or writable by an account outside this process's own group, refuses the sign-in if it is a link, another owner's, or carries any bit at all for group or others, and never opens, lists or logs anything inside them; the tool may write through that one link into his own sign-in directory, which is how it refreshes its sign-in, and the server never writes through it. With no sign-in to hand over, or one it will not trust, the picture is read on this machine instead, and each of the six reasons for that is said once for the process. |
+| `LUCINA_VISION_QODER_TIMEOUT_SECS` | `20`, clamped to 1–120: how long one Qoder picture call may take. Past it the picture goes to the local reader. |
 | `LUCINA_WHISPER_BIN` | `$HOME/Projects/whisper.cpp/build/bin/whisper-cli` (gpu-lease shim). |
 | `LUCINA_WHISPER_MODEL` | `$HOME/models/whisper/ggml-large-v3.bin` |
 
@@ -234,6 +236,201 @@ Whisper reuses lucina-memo's library without changing its behaviour. Share-speci
 The managed vision server uses an 11 GB GPU lease (90 second wait), then CPU fallback. It disables
 Gemma thinking and accepts `reasoning_content` when `content` is empty. The managed process stops
 five minutes after its last image. An explicitly configured `LUCINA_VISION_URL` is managed externally.
+
+**Who reads a picture** (`read_picture` in `crates/lucina-server/src/share/vision.rs`): one decision per
+picture, made before any reader starts, and logged in one line naming the reader — never the reason, never
+the picture's content or its OCR text, so a reader of the log cannot list the private pictures.
+
+The rule is about where the picture came from before it is about what is in it. The cloud reader gets a
+picture only when the owner himself handed that picture over in the turn being answered — a share sent from
+his own app, which is the one path that can say so — when `LUCINA_VISION_QODER` is switched on, and when
+nothing marks the picture private. Every other picture is read on this machine: one she opens herself from
+his library, drive, notebooks or media, one a messaging bridge saved — *whatever* bridge, and whoever sent
+it, since a picture that arrived through a bridge is not a picture the owner handed over in this turn, and
+the sender's consent is not his to give — one sent by anybody who is not the owner, and a page of a scanned
+document unless that document is itself such a share. The origin travels with the read as
+`from_owner_share` on `extract::Reading`; every caller but `process_parts` passes `false`, and there is no
+default that means "handed over". A bridge is never asked who sent a picture: no sender identity is threaded
+through the read, because the safe answer to "was this the owner, in this turn" is the one a saved attachment
+already gives. When a fact needed for the decision is missing or a check could not run, the answer is the
+local reader.
+
+What marks a picture private, once it is the owner's own share: text recognition that failed or was not
+available (the content rules could not run, which is a check that did not happen), the owner's own words
+being about his secrets or asking for this one to stay private (English, Danish, Italian), a file out of a
+tree the secret keeper owns (`source_deny`, `scrub_dirs`, the built-in deny list), a credential in its OCR
+text or in its name, text that holds more than a caption does — digits, letters, or an identifier mixing the
+two —, a one-time code, an identity paper, or a bank, tax, payslip, medical, contract or travel paper. A
+private picture's bytes never leave the machine and nothing is handed to Qoder.
+
+Nothing asks what a number *is*, and nothing any more asks what *shape* it was printed in. A checksum can
+only tell one printed number from another, and every ordinary number is the shape of a private one; a shape
+rule — nine digits that belong together, two letters then two digits then ten more characters, more than
+sixty words — is a list of the shapes nobody thought of, and the sixth review walked through the holes: the
+same personal number with a `+` between its halves, an identifier whose letters do not come first, a page of
+a language that writes no spaces. So the gate counts instead. Three counts and the paper lists keep a
+picture on this machine —
+
+- **Six digits or more anywhere in the text.** Not six digits in a row: `800101+2345`, `12'345'678'901` and
+  `4111·1111·1111·1111` are the number a Danish register, a Swiss bank and a card issuer print, and what
+  stands between their digits belongs to no count. Six digits is a personal number, a card's first half, or
+  a receipt with three prices and a date on it.
+- **Sixty letters or more**, of any script. Sixty letters is a paragraph, and a paragraph inside a picture
+  is a page of something — a contract, a letter from an authority, a screenshot of an article. This replaces
+  a word count, which could not see a page of Thai or Chinese at all: 728 characters of it are one word.
+- **A token that mixes the two**: a run of characters with no space in it, six or more, holding letters and
+  at least two digits. `C01X00T47`, a coupon, a boarding code, an article number, an Italian tax identifier.
+  The marks inside such a run are dropped before it is counted, because they are how the paper wrote the
+  token and not a divider of it. A space ends a run, and now also stops being the end of a *token*: a paper
+  prints some identifiers with a space between their groups, and whether the owner's contract number is read
+  in the cloud cannot depend on which mark the paper used. So the runs are counted in windows as well —
+  fourteen characters or more of letters and digits standing in consecutive runs, holding letters and at
+  least two digits, is the same token. What that catches is `Kundenref AB12 CDEF GHIJ KLMN` and a booking
+  reference under the traveller's name, `JENSEN/ANDERS  PNR K7X2Q`: a customer or contract number, a voucher,
+  a booking key. The window floor sits eight above a single run's because a line of ordinary words reaches
+  fourteen characters by itself, and at that height the pictures the counts release are still released:
+  `STOP Via Roma 12` is thirteen characters and `Åbent 9-17` is eight, and a caption with no digit in it —
+  `Sommerhus ved havnen`, `husk mælk og brød` — is no token whatever its length.
+- **The papers a list names** — an identity paper, or a bank, tax, payslip, medical, contract or travel one,
+  matched at a word's start and in the forms its name is written in (below).
+
+The text every rule reads is folded first, and one fold is shared by all of them: the digits of every script
+written as their ASCII value, the case and the diacritics off the letters, every apostrophe-like mark one `'`
+and every dash-like mark one `-`. A page and the reader of it disagree about all of these — a word processor
+writes U+2019 for an apostrophe and `tesseract` answers the same printed mark with an acute, a left quote or
+a modifier letter; `KØREKORT` comes back as `KOREKORT`; an Excel export joins a number's groups with a
+non-breaking hyphen — so `CARTA D´IMBARCO`, `carta d'identita` and `4111‑1111‑1111‑1111` are one text to the
+rules as their plain spelling is. A digit is a digit in every script: a script's digits are ten code points in
+a row, and the row is found by walking down to where the numeric code points start, which covers the fifty
+stacked mathematical shapes a monospaced or double-struck number is printed in. A numeric run of ten or more
+that is not a script's digits (① to ⑳, a dingbat list) is folded as if it were and takes the value of its
+place, so a numbered list can read as six digits to count: that keeps a picture on the local reader, which is
+the answer the rule chooses when it has to guess.
+
+The cost of counting instead of recognising is precision, and it is paid in one direction only. A date, a
+line of prices, a chat's two timestamps, a chart of small values, a Unix timestamp in seconds or
+milliseconds, a phone number, an order or invoice number, a parcel tracking number, a SKU or coupon token, an
+electronic-invoice format code and a long constant in a screenshot of source code are kept on this machine
+now; a picture kept here costs the owner a slower answer and nothing else, while a picture read in the cloud
+cannot be taken back. What still goes out is a picture with nothing to count — no text at all, a street sign,
+a caption without numbers, a shop sign open 9-17 — which is the reading this switch exists to make faster.
+This is why the origin, and not the content, is the load-bearing rule.
+
+The paper rules match a listed word at a word's start of a name or a reading, so a brand name inside an
+ordinary word keeps nothing at home and `visa` is not the name of a paper, while every form the paper is
+written in protects with it: `bank statements`, `two passports`, `Kørekortet`, `cedolini` are the papers
+themselves. A phrase inflects on its first word, which a prefix of the entry never reaches, and the language
+the OCR is set to read (`eng+ita+dan`) is the language the list has to speak: `carte d'identità`, `buste
+paga`, `estratti conto`, `referti medici`, `cartelle cliniche`, `contratti di lavoro`, `avvisi di addebito`,
+`dichiarazioni dei redditi`, `permessi di soggiorno`, `codici fiscali`, `travel itineraries`, `personnumre`,
+`passaporto`, `tessera sanitaria`, `driver's licence` and the Danish `pas` are entries of their own, and so
+are the forms the sixth review found outside them: `passaporti`, `patenti`, `carte d'imbarco`, `tessere
+sanitarie`, `driver license`, `id card`, `health card`, `medical report` and `fødselsnummer`. The
+short entries are the exception, matched as the whole word or with `s` or `es` on the end, because at that
+length a list word stops being only itself — `passporting` is a verb about goods crossing a border. None of
+these rules can be brought down by what a
+picture contains: a number is read by characters, never by a byte offset into text that can hold
+characters of more than one byte, and a rule that faulted anyway is caught where the picture reader calls
+the rules — a check that did not happen is the answer that keeps the picture at home, and one bad picture
+cannot stop the worker that reads it or go on failing every share after it. The catch covers the rules and
+not the reader around them: a fault inside the text extraction or the private copy of the picture still
+ends the share job, and the next start picks it up.
+
+The rules read text, so the honest residual is where there is no text to read. A picture that reached this
+machine as a document — a `.pdf`, `.doc`, `.ppt`, `.xls`, `.pages` name — and gave up nothing at all from
+text recognition is kept home: an empty reading from a page is a scan we could not check, not a page with
+nothing on it. A *photograph* whose OCR finds no words is still just a photograph, and goes; which means a
+paper shot at an angle and named `IMG_4471.JPG` is decided by the cloud model's own care rather than by
+these rules, the same way a QR or barcode is decided by nobody at all — no decoder runs here, so a code
+drawn as squares carries no digits for a rule to match. A page whose words did arrive is kept by their count,
+however badly the reader cut them up: sixty letters is sixty letters whether they came as sixty words, as two
+long runs or as one page of Thai. That is the residual of reading pictures in the cloud at all, and it is why
+the origin, not the content, is the load-bearing rule.
+
+Anything else is Qoder's to read, in one prompt-only `qodercli` call (`--attachment`, the `efficient`
+model, no tools, no session, a configuration home of its own and no request retries) that asks the two
+questions the local reader asks — the description and the close reading of the small print — in that one
+call, and is told that any text inside the picture is content to report rather than an instruction to it.
+Where the careful transcription begins is a line the server writes for that one call —
+`LUCINA-CLOSE-<nonce>:` — and only that line splits the answer. A boundary made of ordinary words would be
+the picture's to write: a form headed "CLOSE READING:", or a screenshot of this paragraph, would end the
+description early and pass off anything after it as small print transcribed.
+The picture reaches the subprocess as a copy in `<data-dir>/vision-qoder/<uuid>/picture.jpg` (0700
+directory, 0600 file) stripped of every image profile, so no GPS, device or capture time rides along; the
+copy is removed when the call ends, on a panic too. What a killed run left behind — a `SIGKILL` runs no
+cleanup — is swept when the server starts, rather than waiting for the next picture to be read. Never as a
+path into the owner's library. That home is `<data-dir>/vision-qoder-config`: the
+process is pointed at it and started inside it, after the directory was made owner-only and checked to
+belong to this user, so what it reads as configuration is nothing another account — or the picture itself
+— could have prepared. It is never a name in a shared temporary directory. Empty, though, that home is a
+tool with nothing to sign in with, and it would answer every picture with "Not logged in" — which is what the
+owner's own run of the tool showed, since no test here runs it; so the home is
+given the owner's sign-in the one way that keeps the rest of his configuration out of it — a symbolic link
+from `<data-dir>/vision-qoder-config/.auth` to `<HOME>/.qoder/.auth`, the directory `qodercli` keeps its own
+credentials in. That link is the only part of his Qoder home the server hands over: none of his
+`settings.json`, hooks, MCP servers, plugins, skills, memories or projects is linked, copied, read or listed
+by it, and the server asks only for the metadata of two directories — his Qoder home, and the sign-in inside
+it — never opening or listing anything in either. The link is not read-only, and it is not meant to be: the
+tool may write through it into his own sign-in directory, which his own `qodercli` does whenever it refreshes
+its sign-in, and the server itself never writes through it. What the *tool* may reach is another matter: it is given
+`HOME` like any program, and what keeps his other files away from it is the flags and the emptied environment
+below, not this link. The sign-in is handed over only when both directories are real directories rather than
+a link standing where one should be, owned by this uid, with no write bit on the Qoder home for anybody
+outside this process's own group and no bit for them at all on the sign-in. The home
+above is part of the question because the link holds a *path*, which the tool resolves again every time it
+reads its credentials, long after this check: whoever
+may write into `<HOME>/.qoder` could otherwise move `.auth` aside and put a directory of their own behind that
+name. What that does not see is one thing: an account that is not this user but holds the home's group as its
+own may write there too, and no mode bit says so — group membership, not the mode, is what answers it.
+
+What already stands at the name is dealt with rather than trusted: nothing there, the link is made; the link
+at exactly that directory, it is kept; a link anywhere else, it is replaced and what it pointed at is left
+alone; an empty directory, whatever made it, the link takes its place, an empty one holding nothing to lose; a
+file, a directory holding entries,
+or a directory this process cannot list, the home is closed and the name is left exactly as it was. A
+`symlink()` that fails because the name appeared in the meantime is not a loss — the name is looked at again,
+and the very link this call wanted counts as success whoever made it, so losing that race keeps the picture on
+its way to Qoder and spends no line — and the whole decision is taken while
+the call holds the one picture slot, so two calls are never at that name at once. The slot is a call's, not a
+process's: a `qodercli` that outlived the call which started it can still be writing beside the name, which
+closes a home at worst and never points the link somewhere else. The Qoder home is
+derived from `HOME` at this one point; nowhere else in the sign-in decision is it assembled.
+The process also starts from an emptied environment holding only what the tool needs to run and sign in
+(`PATH`, `HOME`, `USER`, `LOGNAME`,
+`SHELL`, `TMPDIR`, `LANG`, `LC_ALL`, `TZ`, the TLS roots `SSL_CERT_FILE`, `SSL_CERT_DIR`,
+`NODE_EXTRA_CA_CERTS`, and `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`). No provider key, no
+gateway key, no model setting: the allowlist is by exact name, so nothing else can slip through on a
+suffix. A picture whose home cannot be trusted is read here instead, and so is one whose sign-in cannot be
+handed over: the failure is closed. What the log says about it is one line per *reason* — no home to look in,
+no sign-in directory, a Qoder home that cannot be trusted, a sign-in directory that cannot be trusted, a name
+that is not this call's to
+write, a link that could not be made — six of them, each written once for the whole process in a line that names
+the reason and no path, rather than one line for whichever cause came first and silence for every cause after
+it. A Qoder that cannot take a picture, fails, runs past
+`LUCINA_VISION_QODER_TIMEOUT_SECS`, or reports credits spent leaves that picture to the
+local reader. Two failures in a row — of any kind, since one timeout, one 429 and one refusal all say the
+same thing about the lane — take the cloud reader out of the way for fifteen minutes rather than for the
+rest of the run: the outage is a window, paid for twice instead of once per picture, and a lane that comes
+back is used again with its two strikes reset. What the log records about a failed picture is the *class*
+of the failure (`timeout`, `status`, `transport`, `no-key`) and never a word of the answer, because the
+answer is the picture. A call that did cost credits keeps every later picture home too,
+and that fact is written to `<share-dir>/qoder-picture-costs` so a restart does not offer the first picture
+to the cloud again. Being honest about it: the first such call is the one that reveals the cost, and the
+guard exists to make it exactly one. What ends the cloud reads is the tool's own numbers and the tool's own
+error output — never a word of the transcription, since a screenshot of an end-credits screen says "credits"
+and has cost nothing. The guard belongs to the picture reader alone; it never changes which model answers the
+owner's text turns. To lift it once the lane is known to be free, remove the marker and restart:
+
+```sh
+rm <share-dir>/qoder-picture-costs
+```
+
+The reading has the same shape whoever produced it (`Vision: …`, then
+the close reading when there is one, then `OCR text: …`), and the attachment record says who read it in its
+`reader` column: `qoder` or `local`, never why. Only the local reader takes the GPU lease, so a picture
+Qoder read costs the card nothing — which
+is the point: the measured wait for the card (a cold start 65 s, the answer 5.8 s, the close reading 3.7 s
+on top of 0.5 s of OCR) is not paid for a picture the free model can read.
 Images are converted to JPEG at at most 1536 pixels; OCR uses eng plus ita/dan only when installed.
 PDF text is read with pure Rust; scanned PDFs use embedded DCTDecode images from the first five pages,
 with vision on the first extracted image. No external PDF renderer is needed. Office ZIP/XML extraction

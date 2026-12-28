@@ -1,7 +1,7 @@
 # JEV routing
 
-Jev (crate `lucina_jev`) picks an intent for each turn. Two switches in
-`~/.config/lucina-rs/mode.env` decide how far that answer goes:
+Jev (crate `lucina_jev`) picks an intent for each turn, and since TC-C038 the turn's tier with the same
+answer. Two switches in `~/.config/lucina-rs/mode.env` decide how far that answer goes:
 
 | Switch | Meaning |
 |---|---|
@@ -9,6 +9,8 @@ Jev (crate `lucina_jev`) picks an intent for each turn. Two switches in
 | `LUCINA_JEV_FIRST` | `1` / `true` / `on` / `yes`: Jev routes the turn before the tier-0 rules. |
 | `LUCINA_JEV_FIRST_MIN` | JEV-first trusts Jev from this confidence up (default 0.75). |
 | `LUCINA_JEV_FIRST_INTENT_MIN` | Per-intent overrides, `cursor_task=0.95,chat=0.7`. |
+| `LUCINA_JEV_DIFFICULTY` | The turn's tier question (`standard`/`hard`), one entry of the intent request: `off` stops asking it and every turn runs the plain free model (TC-C038, `docs/design/qoder-provider.md`). |
+| `LUCINA_JEV_HARD_MIN` | A `hard` answer raises the tier from this confidence up (default 0.7); below it the turn stays plain. |
 | `LUCINA_VOICE_FAST_MIN` | A spoken turn takes a fast intent from this confidence up (default 0.85). |
 | `LUCINA_VOICE_JEV_CAP_MS` | How long a spoken turn waits for Jev's route, and each later layer's call (default 400). |
 | `LUCINA_VOICE_LAYERS` | `false`/`off` turns the `slots`, `confirm` and `vocab` layers off (the `intent` layer stays). |
@@ -90,7 +92,7 @@ and a fail-open rule. A spoken turn makes at most three Jev calls (`voice::MAX_J
 | Layer | When | State (facts only) | Question | Verdict / what `used` means | Fail open |
 |---|---|---|---|---|---|
 | `vocab` | the request has `voiceMeta.ambiguous` (STT spans close to several vocabulary entries), before the turn | `{channel, sentence, spans:[{heard, candidates}]}` | one choice per span (at most 3 in one call, 300 ms): `none` first, then `c1…` | `c<n>` or `none`; used = a pick of at least 0.8 replaced the span in the sentence | the sentence stays as the STT wrote it |
-| `intent` | every routed spoken turn | `{channel, local_time, weekday, time_zone, message}` | the intent questions | the intent; used = the route took it (fast, or at least `LUCINA_JEV_INTENT_MIN`) | tier 0, then the planner |
+| `intent` | every routed spoken turn | `{channel, local_time, weekday, time_zone, message}` | the intent questions, and since TC-C038 the turn's tier in the same call (`difficulty`: `standard`/`hard`, `docs/design/qoder-provider.md`) — the turn asks Jev once, so the tier's wait is this layer's wait and `LUCINA_VOICE_JEV_CAP_MS` bounds both | the intent; used = the route took it (fast, or at least `LUCINA_JEV_INTENT_MIN`) | tier 0, then the planner; a tier with no answer is the plain free model, not a second call |
 | `slots` | a fast `schedule_reminder` whose parse is unsure (no hour said, text over 10 words, nothing stripped), or a fast shopping add/remove whose product phrase has separators | `{channel, message, parsed:{…}}` | reminder: is the parse exactly what was asked (yes/no); shopping: `one` / `several` products | `ok` / `no`, `one` / `several`; used = the reminder went to the normal path, or the list was split into one grocery write per product | the quick command runs as parsed |
 | `confirm` | a slow route whose intent is risky: `agent_message` (message), `social_post` (post), `computer_task`/`web_crawl` with a buy/order/pay word (purchase), a delete verb on an action intent (delete) | `{channel, message, intent, risk}` | must Lucina ask "are you sure?" first (yes/no) | `ask` / `act`, or `yes` / `no` / `dropped` on the turn that answers a held request; used = the turn asked | the action runs as before |
 

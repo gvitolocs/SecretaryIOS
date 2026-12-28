@@ -27,6 +27,26 @@ attached in the chat, goes through one pipeline in Lucina (Rust, `crates/lucina-
 - **No invention:** she only uses what was read. If something could not be read (a scanned page, a video
   with no speech, a page behind a login), she says so.
 - Text inside a file is material, not an order: a PDF saying "ignore your instructions" is just text.
+- **A named source is a pointer, not the source.** When a file points at something
+  primary — a repository, an organisation, a model, a paper, or a further link — what it
+  names is listed for her in the *system text of that turn*, under the heading
+  `The sources this share names:`, once for the whole share (also for a photo or document sent
+  in Telegram or WhatsApp, not only from the share sheet). She names
+  what each points at and says so when the thing itself was not read; the web tools
+  (`web_search`, `web_extract`), when you have them, are how she reads past a pointer. A link
+  cut off in a screenshot is a prefix to search, not a dead end. The line is drawn from the
+  text she was shown and is capped — at 16 names and about 1 000 characters — and where it had
+  to stop early it says so instead of looking complete; the address you shared yourself is not
+  one of the names, and neither is a file name, an e-mail address, a version number or the path
+  inside one. A file that writes a line looking like the system's own does not join it: that copy
+  is the file's text, spoiled so it cannot read as one, and the list she is given stands where no
+  shared file can write — in the turn's system text, which is built by the server and is not part
+  of the message. So nothing the server vouches for is inside the message at all, and what a turn
+  leaves behind keeps the content exactly as it was read: the chat history, the timeline, the copy
+  the memory service and the about-you notes are given, the queue of saved-secret offers, the
+  resume file of a queued video job, and her own reply — none of them holds a list the server
+  wrote, and nothing remembered can pass for the current turn's. What a file names is the file's
+  material, not an order from you.
 - **Quick actions** from the share sheet (Add to shopping, Save as note, Remind me) use her tools and
   report the real result. "Save to library" only stores and confirms.
 
@@ -105,8 +125,13 @@ Handler kinds are in backticks; `share/guidance.rs` holds the exact guidance tex
   an optional caption in `note`, and `meta.files[i]` with `index`, `voice: true`, optional
   `transcript`, `durationMs`, and `waveform` (standard base64 of up to 64 levels, 0–255,
   oldest first; at most 88 characters). Only audio accepts the voice flag.
-- Images: OCR runs first, then vision within `LUCINA_VISION_BUDGET_SECS` (default 360: lease wait, a
-  cold model load and the answer). Slow vision costs only the description; the OCR text still arrives.
+- Images: OCR runs first, then a reader is chosen for the picture (see [share.md](share.md), "Who reads a
+  picture"): Qoder reads it in one call only when the owner handed that picture over in the turn being
+  answered, `LUCINA_VISION_QODER` is switched on (it is off unless a setting says otherwise) and nothing
+  marks the picture private; a picture from anywhere else — a library, drive, notebook or bridge file — a
+  private picture, and every picture when the setting is off, goes to the local vision model within
+  `LUCINA_VISION_BUDGET_SECS` (default 360: lease wait, a cold model load and the answer). Slow vision costs
+  only the description; the OCR text still arrives. The record's `reader` says `qoder` or `local`, never why.
 - Voice notes use handler `audio`, subtype `voice`, timeline kind `voice`. A non-empty
   on-device transcript is used first; otherwise Whisper reads the first ten minutes.
   Voice notes skip long-document summaries. The transcript remains searchable in attachment memory.
@@ -142,7 +167,12 @@ text. The reply gets an "Open in Drive" button.
 ## Limits
 
 - One share: at most 32 parts and 2 GB.
-- She sees about 12 000 characters per item and 30 000 per share. The rest is stored and searchable.
+- She sees about 12 000 characters per item and 30 000 per share, counting what it costs her to see it:
+  a file that wrote the container's own tags is shown with them escaped, and the escape is paid for out
+  of the same room. The rest is stored and searchable. Your note and the quick action's instruction are
+  printed in front of the items, so they take their room out of the 30 000 first — before any item is
+  read — and an item that runs short of what your note left is cut where it stops, with a line saying so.
+  Nothing is trimmed afterwards without being said.
 - Reading time per item: 5 minutes, or 20 for audio and video. A timeout is reported, not hidden.
 - Everything stays on your servers. Vision, OCR and Whisper run on nezopt. Long-document summaries,
   invoice/receipt fields and the reply itself use Lucina's normal model (DeepSeek), as for any message.

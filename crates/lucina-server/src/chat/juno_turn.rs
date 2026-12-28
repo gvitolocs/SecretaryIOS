@@ -252,7 +252,7 @@ fn loop_for(asker: &Asker) -> Option<LoopSet> {
 
 fn asker_of(t: &Turn<'_>) -> Asker {
     asker_for(
-        t.share,
+        t.share.is_container(),
         t.mcp.as_ref().map(|m| m.allows(BROWSER)),
         t.guarded,
         t.consult,
@@ -556,7 +556,7 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
         Prompts::user_block(&t.user_label, memory, &t.message),
     );
     let opening = msgs.len();
-    let cfg = loop_config(st.cfg.turn_deadline);
+    let cfg = loop_config(st.turn_deadline());
     let calls = Mutex::new(Vec::new());
     let on_tool = |r: &ToolRecord| {
         calls

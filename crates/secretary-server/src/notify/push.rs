@@ -377,10 +377,16 @@ impl PushOpts {
 
     /// [`Self::for_category`], plus a per-key topic for categories whose
     /// `dedupKey` names a replaceable slot ([`Category::replaces_by_key`]).
+    ///
+    /// A notification with no topic at all stacks a second banner on the phone for every retry
+    /// (429/5xx redelivered with the same body), so it collapses onto its own id: a device sees one
+    /// copy per inbox entry, and an escalation to a device that already has it replaces it there.
     pub fn for_notification(n: &super::Notification) -> Self {
         let mut opts = Self::for_category(n.category);
         if let Some(k) = replace_key(n) {
             opts.topic = Some(key_topic(k));
+        } else if opts.topic.is_none() {
+            opts.topic = Some(key_topic(&format!("n:{}", n.id)));
         }
         opts
     }
@@ -818,10 +824,16 @@ pub fn apns_body(payload: &Payload) -> Value {
             "thread-id": payload.category,
             "category": aps_category,
         },
-        "id": payload.id,
         "route": payload.route,
         "category": payload.category,
     });
+    // The inbox entry a tap marks read: an APNs push names it `id`, the app's own local notifications
+    // `notificationId` (`LocalNotifier.idKey`). Only when there is an entry to name — a digest or a test push has
+    // none, and a null id would only make the tap look up nothing.
+    if let Some(id) = &payload.id {
+        body["id"] = json!(id);
+        body["notificationId"] = json!(id);
+    }
     if let Some(id) = &payload.approval_id {
         let sensitive = payload.sensitive.unwrap_or(false);
         body["approvalId"] = json!(id);
@@ -981,6 +993,83 @@ mod tests {
         let mut no_hash = approval_payload(true, Some("ls".into()));
         no_hash.payload_hash = None;
         assert!(apns_body(&no_hash).get("payloadHash").is_none());
+    }
+
+    #[test]
+    fn apns_body_names_the_inbox_entry_under_both_keys() {
+        // The app's local notifications key their id `notificationId`; a tapped push must find the
+        // inbox entry under the same key, or the tap marks nothing read.
+        let b = apns_body(&approval_payload(false, Some("ls".into())));
+        assert_eq!(b["id"], "n_1");
+        assert_eq!(b["notificationId"], "n_1");
+        // No entry to name (a digest, a test push): the keys are absent, not null.
+        let mut p = approval_payload(false, None);
+        p.id = None;
+        let b = apns_body(&p);
+        assert!(b.get("id").is_none() && b.get("notificationId").is_none());
+    }
+
+    fn stored(
+        category: Category,
+        id: &str,
+        dedup_key: Option<&str>,
+    ) -> crate::notify::Notification {
+        crate::notify::Notification {
+            id: id.into(),
+            ts: 0,
+            category,
+            title: None,
+            body: "b".into(),
+            route: "/".into(),
+            channel: None,
+            timeline_id: None,
+            dedup_key: dedup_key.map(str::to_owned),
+            data: None,
+            read: false,
+            read_at: None,
+            deferred: false,
+        }
+    }
+
+    #[test]
+    fn a_push_with_no_category_topic_collapses_on_the_notification() {
+        // An approval, a reminder, a decision: no category collapse key, so the retry of one that a
+        // push service refused at first would otherwise leave two banners of the same request.
+        let one = PushOpts::for_notification(&stored(Category::Approval, "n_1", None));
+        let topic = one.topic.clone().expect("a push collapses somewhere");
+        assert_eq!(topic, key_topic("n:n_1"));
+        assert_eq!(topic.chars().count(), 32, "base64url of 24 bytes");
+        // Fits RFC 8030's 32-character `Topic` ceiling, and APNs' far larger 256-byte `apns-collapse-id`.
+        assert!(topic.len() <= 32, "RFC 8030 Topic allows at most 32 chars");
+        assert_eq!(
+            topic,
+            PushOpts::for_notification(&stored(Category::Approval, "n_1", None))
+                .topic
+                .unwrap(),
+            "deterministic: a redelivery of the same entry replaces it"
+        );
+        assert_ne!(
+            topic,
+            PushOpts::for_notification(&stored(Category::Approval, "n_2", None))
+                .topic
+                .unwrap(),
+            "two requests are two banners"
+        );
+        // A burst of Lucina messages still shares the one slot, and a replaceable slot its key.
+        assert_eq!(
+            PushOpts::for_notification(&stored(Category::LucinaMessage, "n_3", None))
+                .topic
+                .as_deref(),
+            Some("lucina")
+        );
+        assert_eq!(
+            PushOpts::for_notification(&stored(Category::System, "n_4", Some("nezopt:cpu")))
+                .topic
+                .as_deref(),
+            Some(key_topic("nezopt:cpu").as_str())
+        );
+        // The digest and the test push name no entry: they keep their own topic, or none.
+        assert_eq!(tag_for(&stored(Category::Approval, "n_1", None)), "n_1");
     }
 
     #[test]

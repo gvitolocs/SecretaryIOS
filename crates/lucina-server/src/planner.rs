@@ -198,11 +198,17 @@ pub fn model_refusal_text(err: &LlmError, lang: &str) -> Option<&'static str> {
             "I can't reach my model right now. Try again in a little while.",
             "Jeg kan ikke nå min model lige nu. Prøv igen om lidt.",
         ),
+        LlmError::NoModel => (
+            "No free model is set up here, so I can't answer: qodercli is not available (LUCINA_QODER_BIN, LUCINA_QODER_FALLBACK) and no Mistral key is set (MISTRAL_KEY_FILE).",
+            "Der er ingen gratis model sat op her, så jeg kan ikke svare: qodercli er ikke tilgængelig (LUCINA_QODER_BIN, LUCINA_QODER_FALLBACK) og der er ingen Mistral-nøgle (MISTRAL_KEY_FILE).",
+        ),
         LlmError::NoKey => (
             "I have no model key set up, so I can't answer.",
             "Jeg har ingen modelnøgle sat op, så jeg kan ikke svare.",
         ),
-        LlmError::Decode(_) | LlmError::Status { .. } => return None,
+        // `NoLocalModel` is a notebook's own failure and never answers a turn: the notebook route says it
+        // in the crate's words (TC-C038, finding 1).
+        LlmError::Decode(_) | LlmError::Status { .. } | LlmError::NoLocalModel => return None,
     };
     Some(if lang.starts_with("Reply language: Danish") {
         da
@@ -1457,6 +1463,34 @@ mod tests {
                 model_error_text_with(&LlmError::NoKey, &en, card),
                 "I have no model key set up, so I can't answer."
             );
+            // Nothing free is configured: the owner is sent to the free remedy, and no paid provider's
+            // variables are named at him (TC-C038 review, finding 7).
+            for line in [
+                model_error_text_with(&LlmError::NoModel, &en, card),
+                model_error_text_with(&LlmError::NoModel, &da, card),
+            ] {
+                assert!(line.contains("qodercli"), "{line}");
+                assert!(line.contains("MISTRAL_KEY_FILE"), "{line}");
+                assert!(!line.contains("DEEPSEEK"), "{line}");
+                assert!(!line.contains("key set up"), "{line}");
+            }
+            // Nothing free is configured: the sentence names the two switches that decide it, and never
+            // diagnoses which one of them the owner got wrong (TC-C038, finding N15).
+            assert_eq!(
+                model_error_text_with(&LlmError::NoModel, &en, card),
+                "No free model is set up here, so I can't answer: qodercli is not available (LUCINA_QODER_BIN, LUCINA_QODER_FALLBACK) and no Mistral key is set (MISTRAL_KEY_FILE)."
+            );
+            assert_eq!(
+                model_error_text_with(&LlmError::NoModel, &da, card),
+                "Der er ingen gratis model sat op her, så jeg kan ikke svare: qodercli er ikke tilgængelig (LUCINA_QODER_BIN, LUCINA_QODER_FALLBACK) og der er ingen Mistral-nøgle (MISTRAL_KEY_FILE)."
+            );
+            for line in [
+                model_error_text_with(&LlmError::NoModel, &en, card),
+                model_error_text_with(&LlmError::NoModel, &da, card),
+            ] {
+                assert!(!line.contains("not installed"), "{line}");
+                assert!(!line.contains("installeret"), "{line}");
+            }
             assert_eq!(
                 model_error_text_with(&LlmError::Timeout, &da, card),
                 reach_da

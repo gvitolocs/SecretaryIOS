@@ -1,7 +1,7 @@
 import { A, useNavigate, useParams } from "@solidjs/router";
 import { createEffect, createMemo, createResource, createSignal, For, getOwner, on, onCleanup, onMount, Show, type Accessor } from "solid-js";
 import { ApiError } from "../api/client";
-import { instagramApi, type IgHighlight, type IgItem, type IgPage, type IgRecent, type IgWatch } from "../api/instagram";
+import { instagramApi, type IgBackendState, type IgHighlight, type IgItem, type IgPage, type IgRecent, type IgWatch } from "../api/instagram";
 import {
   instagramWatched,
   instagramWatchSettings,
@@ -11,6 +11,7 @@ import {
   setInstagramBadges,
   setInstagramWatchSettings,
 } from "../state/instagramBadge";
+import { instagramBackend, noteInstagramBackend, startInstagramBackend } from "../state/instagramBackend";
 import { BackIcon, BellIcon, CheckIcon, ExternalIcon, LockIcon, PasteIcon, SearchIcon } from "../components/Icons";
 import {
   Card,
@@ -25,7 +26,7 @@ import {
 import { IgImage } from "../components/IgImage";
 import InstagramOpened from "../components/InstagramOpened";
 import { PhotoViewer } from "../components/PhotoViewer";
-import { locale, t } from "../i18n";
+import { locale, t, type MessageKey } from "../i18n";
 import { relativeTime } from "../lib/relativeTime";
 import { formatCount, nextCheckText, parseTyped, slideIndexOf, slidesOf } from "../lib/instagram";
 import { keepSigned } from "../lib/instagramImages";
@@ -111,6 +112,7 @@ export function createFeed(fetchPage: (cursor: string | null) => Promise<IgPage>
   }
   function absorb(page: IgPage) {
     feedSeq += 1;
+    noteInstagramBackend(page.backend);
     if (loaded()) setItems((old) => mergeFirstPage(old, keepSigned(old, page.items)));
     else {
       setItems(page.items);
@@ -180,6 +182,7 @@ export function createFeed(fetchPage: (cursor: string | null) => Promise<IgPage>
     try {
       if (!current()) return;
       if ("failure" in result) throw result.failure;
+      noteInstagramBackend(result.page.backend);
       if (refreshing) absorb(result.page);
       else {
         const page = result.page;
@@ -574,6 +577,7 @@ function ProfilePage(props: { username: string; open: (o: Opened) => void }) {
   createEffect(
     on(bundle, (b) => {
       if (!b) return;
+      noteInstagramBackend(b.backend);
       if (b.highlights.length) {
         trayFresh = true;
         setHighlights(b.highlights);
@@ -917,6 +921,32 @@ function ProfilePage(props: { username: string; open: (o: Opened) => void }) {
   );
 }
 
+/** One sentence per state the backend can report about itself (TC-C052). */
+function backendSentence(state: IgBackendState): MessageKey {
+  if (state === "needs_account_check") return "instagram.backendNeedsAccount";
+  if (state === "session_expired") return "instagram.backendSessionExpired";
+  if (state === "throttled") return "instagram.backendThrottled";
+  if (state === "no_session") return "instagram.backendNoSession";
+  return "instagram.backendUnknown";
+}
+
+/**
+ * Why nothing here is fresh: what the backend said about itself, since when, and that the pages shown are the saved
+ * ones (TC-C052). Quiet, in the page's own notice style, and it goes away on its own when the backend is `ok` again.
+ */
+function BackendBanner(props: { cls: string }) {
+  const line = createMemo(() => {
+    const b = instagramBackend();
+    if (!b || b.state === "ok") return "";
+    return `${t(backendSentence(b.state))} ${t("instagram.backendSince", { when: relativeTime(b.since) })} ${t("instagram.backendSaved")}`;
+  });
+  return (
+    <Show when={line()}>
+      <p class={props.cls} role="status">{line()}</p>
+    </Show>
+  );
+}
+
 export default function InstagramView() {
   const measured = useWide();
   const wide = measured.wide;
@@ -926,7 +956,11 @@ export default function InstagramView() {
   const [problem, setProblem] = createSignal("");
   const [busy, setBusy] = createSignal(false);
   const [opened, setOpened] = createSignal<Opened | null>(null);
-  onMount(() => void refreshInstagramWatched());
+  onMount(() => {
+    void refreshInstagramWatched();
+    // What the backend said about itself, for the banner: asked on arrival and every minute meanwhile.
+    onCleanup(startInstagramBackend());
+  });
   const [recent] = createResource(() => (params.username ? null : true), () => instagramApi.recent().catch(() => []));
 
   async function openTyped(e?: Event, raw = text(), profileFirst = false) {
@@ -1072,6 +1106,7 @@ export default function InstagramView() {
                 {problem()}
               </p>
             </Show>
+            <BackendBanner cls="ig-note" />
 
             <Show
               keyed
@@ -1114,6 +1149,7 @@ export default function InstagramView() {
               {problem()}
             </p>
           </Show>
+          <BackendBanner cls="pg-notice" />
           <Show
             keyed
             when={params.username}

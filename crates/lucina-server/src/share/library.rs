@@ -52,6 +52,7 @@ fn from_record(r: memory::Record) -> Extracted {
         summary: r.summary,
         structured: r.structured,
         warnings: Vec::new(),
+        reader: r.reader,
     }
 }
 
@@ -132,6 +133,10 @@ impl DocumentReader for LibraryReader {
                 on_device: None,
                 lang: "en",
                 summarize: false,
+                note: req.question.unwrap_or(""),
+                source: Some(req.path),
+                // A file of his library the model opened: not handed over in this turn, so read here.
+                from_owner_share: false,
                 timing: crate::share::ShareTiming::silent(),
             },
         )
@@ -151,6 +156,7 @@ impl DocumentReader for LibraryReader {
             text: x.text.clone(),
             summary: x.summary.clone(),
             structured: x.structured.clone(),
+            reader: x.reader.clone(),
         };
         if saw_nothing(x.kind, &x.text) {
             return Ok(render(&part, &x, req.question));
@@ -328,5 +334,68 @@ mod tests {
             !crate::share::vision::test_support::alive(pid),
             "the lease was kept"
         );
+    }
+
+    /// Finding 1: a picture the `media` tool opened out of the owner's own library was never handed over
+    /// in the turn being answered, so its bytes stay on this machine — and the question the model wrote
+    /// is not read as if the owner had written it.
+    #[tokio::test]
+    async fn a_library_picture_is_read_here_and_never_sent() {
+        use crate::share::vision::test_support;
+        let dir = tempfile::tempdir().unwrap();
+        let local = test_support::local_reader().await;
+        let (cli, log) = test_support::fake_cli(
+            dir.path(),
+            "qodercli",
+            &test_support::cli_line(test_support::QODER_ANSWER, "0"),
+        );
+        let st = test_support::app_with_qoder(&dir, &cli, &local.uri(), true, 20);
+        let file = dir.path().join("IMG_0411.jpg");
+        let made = std::process::Command::new("convert")
+            .args(["-size", "900x600", "xc:white"])
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let doc = LibraryReader(st.clone())
+            .read(DocumentRequest {
+                item_id: "itm_photo",
+                path: &file,
+                name: "IMG_0411.jpg",
+                mime: "image/jpeg",
+                modified: None,
+                // Words the model wrote, not the owner: nothing here marks the picture private, so it is
+                // the origin alone that keeps it home.
+                question: Some("what does this private clinic charge"),
+            })
+            .await
+            .unwrap();
+        assert_eq!(doc.kind, "image");
+        assert!(
+            doc.content.contains("A red rectangle on a white ground."),
+            "{}",
+            doc.content
+        );
+        assert!(
+            !doc.content.contains("with the word TOTAL beside it"),
+            "the library picture was read in the cloud: {}",
+            doc.content
+        );
+        assert!(
+            !log.exists(),
+            "the fake qodercli was run for a library picture"
+        );
+        assert_eq!(test_support::kept(&dir.path().join("vision-qoder")), 0);
+        // What is remembered says who read it, which is the only fact the store keeps (written in the
+        // background, so it takes a moment).
+        let mut stored = None;
+        for _ in 0..50 {
+            stored = st.share.memory.get("drive-itm_photo").unwrap();
+            if stored.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(stored.expect("remembered").reader.as_deref(), Some("local"));
     }
 }

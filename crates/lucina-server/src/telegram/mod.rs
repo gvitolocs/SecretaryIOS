@@ -732,7 +732,7 @@ impl Bot {
             user_text.to_owned(),
             timeline_text,
             attachments,
-            false,
+            crate::chat::ShareKind::NotShare,
             String::new(),
         )
         .await;
@@ -759,7 +759,7 @@ impl Bot {
         message: String,
         timeline_text: Option<String>,
         attachments: Vec<Attachment>,
-        share: bool,
+        share: crate::chat::ShareKind,
         extra_system: String,
     ) {
         let id = self.identity(m);
@@ -1023,7 +1023,8 @@ impl Bot {
                 .download(&file_id, MAX_FILE_BYTES, dir.path(), &name)
                 .await?;
             let (section, _) =
-                crate::share::read_local_file(&self.st, dir.path(), &path, &name, &mime).await;
+                crate::share::read_local_file(&self.st, dir.path(), &path, &name, &mime, &caption)
+                    .await;
             drop(dir);
             anyhow::Ok(section)
         }
@@ -1033,11 +1034,12 @@ impl Bot {
         match read {
             Ok(section) => {
                 let message = crate::share::turn_message(&caption, &m.language, &section);
-                let extra = crate::share::SHARE_SYSTEM.replace(
-                    "owner share from the Secretary app",
-                    "owner share on Telegram",
-                );
-                self.run_turn(m, message, Some(caption), vec![attachment], true, extra)
+                // Whose the file is is the person who sent it, not the chat it arrived in: his own
+                // document in a group she allows is still his share (round 10, finding 2). What the chat
+                // is stays `run_turn`'s own question, and it is what keeps her tools away from a turn
+                // that is not his.
+                let (share, extra) = file_turn_share(self.is_owner_update(m));
+                self.run_turn(m, message, Some(caption), vec![attachment], share, extra)
                     .await;
             }
             Err(e) => {
@@ -1056,6 +1058,34 @@ impl Bot {
             }
         }
     }
+}
+
+/// What a file that arrived on Telegram is recorded as, and the share rules it is told with: both belong
+/// to whoever sent it (round 9, finding 1). The owner's file is his share — the turn's record says so,
+/// which is what `chat::run_turn_scoped` draws the list of named sources from — and it is told the share
+/// rules under the channel's own name, as it has always been. A chat sender's file is a share of its own
+/// kind: he is told the share rules with no list in them, because the server writes no list for a file that
+/// is not the owner's share (round 10, finding 5), and the rules say who sent it, the way
+/// `whatsapp::container_media_turn` says it for the other bridge.
+///
+/// A function of the sender rather than two lines at the call site, because the turn it decides is driven
+/// from the chat tests: what Telegram records is what that turn is told.
+pub(crate) fn file_turn_share(sender_is_owner: bool) -> (crate::chat::ShareKind, String) {
+    if sender_is_owner {
+        return (
+            crate::chat::ShareKind::OwnerShare,
+            crate::share::SHARE_SYSTEM.replace(
+                "owner share from the Secretary app",
+                "owner share on Telegram",
+            ),
+        );
+    }
+    (
+        crate::chat::ShareKind::SenderShare,
+        crate::share::guidance::sender_share_rules(
+            "a Telegram share from a chat sender: someone in the chat sent you files",
+        ),
+    )
 }
 
 struct TypingGuard(tokio::task::JoinHandle<()>);

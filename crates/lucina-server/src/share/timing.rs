@@ -292,6 +292,17 @@ impl ShareTiming {
         }
     }
 
+    /// The names of the phases this share ran, in order: a test asks it whether a picture started the
+    /// local reader's wait for the card.
+    #[cfg(test)]
+    pub(crate) fn phases(&self) -> Vec<String> {
+        self.inner
+            .entries()
+            .into_iter()
+            .map(|(name, _, _)| name)
+            .collect()
+    }
+
     /// Begins a phase, and returns the handle that ends it.
     ///
     /// `waiting`: the phase waits on something the share does not control (the single worker, the ingest

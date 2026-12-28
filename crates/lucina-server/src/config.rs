@@ -12,14 +12,33 @@ use lucina_tools::{Endpoints, Location, ToolSelection};
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:8790";
 
-/// Who answers her turns (`LUCINA_MODEL_PROVIDER`). DeepSeek unless the owner chooses otherwise.
+/// Who answers her turns (`LUCINA_MODEL_PROVIDER`). Qoder's free lane unless the owner names a
+/// provider that costs: a turn never reaches DeepSeek on its own (TC-C038).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ModelProvider {
+    /// The free Qoder CLI first, the other free models behind it (`lucina_llm::FreeChain`).
     #[default]
+    Qoder,
+    /// The paid DeepSeek, chosen by name; the free models stand behind it.
     DeepSeek,
     Mistral,
-    /// The tailnet llama-server: reached by name (`crate::model_try`) only; it never answers her turns.
+    /// The tailnet llama-server: a leg of the free chain when it has a key, so it answers a turn behind
+    /// Qoder and Mistral, and reached by name through `crate::model_try`. Named as `LUCINA_MODEL_PROVIDER`
+    /// it does not become the turn's model — DeepSeek is the primary, and the start-up line says so
+    /// (`AppState::build`; TC-C038, `docs/design/qoder-provider.md`).
     Raffy,
+}
+
+impl ModelProvider {
+    /// The word the log and the health route use for it (`LUCINA_MODEL_PROVIDER`'s value).
+    pub fn label(self) -> &'static str {
+        match self {
+            ModelProvider::Qoder => "qoder",
+            ModelProvider::DeepSeek => "deepseek",
+            ModelProvider::Mistral => "mistral",
+            ModelProvider::Raffy => "raffy",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -439,12 +458,14 @@ fn first_csv(v: &str) -> Option<String> {
 }
 
 impl Config {
-    /// The config of the model that answers turns (`LUCINA_MODEL_PROVIDER`).
+    /// The config of the model that answers turns over HTTP (`LUCINA_MODEL_PROVIDER`). With the free
+    /// chain the Qoder CLI answers and has no URL, so DeepSeek's config labels such a turn, as it
+    /// did before the chain existed.
     pub fn active_model(&self) -> &lucina_llm::DeepSeekConfig {
         match self.model_provider {
             ModelProvider::Mistral => &self.mistral,
             ModelProvider::Raffy => &self.raffy,
-            ModelProvider::DeepSeek => &self.deepseek,
+            ModelProvider::DeepSeek | ModelProvider::Qoder => &self.deepseek,
         }
     }
 
@@ -700,10 +721,25 @@ impl Config {
             mistral: DeepSeekConfig::mistral_from_lookup(&get),
             raffy: DeepSeekConfig::raffy_from_lookup(&get),
             qoder: lucina_llm::QoderConfig::from_lookup(&get),
-            model_provider: match get("LUCINA_MODEL_PROVIDER").as_deref().map(str::trim) {
+            model_provider: match get("LUCINA_MODEL_PROVIDER")
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+                .filter(|v| !v.is_empty())
+            {
+                Some("deepseek") => ModelProvider::DeepSeek,
                 Some("mistral") => ModelProvider::Mistral,
                 Some("raffy") => ModelProvider::Raffy,
-                _ => ModelProvider::DeepSeek,
+                Some("qoder") | None => ModelProvider::Qoder,
+                Some(other) => {
+                    // A name nobody knows never becomes a paid call by accident.
+                    tracing::warn!(
+                        value = %other,
+                        "LUCINA_MODEL_PROVIDER is not one of qoder|deepseek|mistral|raffy: the free Qoder model answers"
+                    );
+                    ModelProvider::Qoder
+                }
             },
             planner: match get("LUCINA_PLANNER").as_deref().map(str::trim) {
                 Some("tools") => PlannerMode::Tools,
@@ -856,6 +892,33 @@ impl Config {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    /// TC-C038: the free Qoder model answers unless the owner names a provider that costs, and a name
+    /// nobody knows is not permission to pay.
+    #[test]
+    fn qoder_is_the_default_provider_and_only_a_named_value_is_paid() {
+        let provider = |v: Option<&str>| {
+            Config::from_lookup(|k| match k {
+                "LUCINA_DATA_DIR" => Some("/d".into()),
+                "LUCINA_MODEL_PROVIDER" => v.map(str::to_owned),
+                _ => None,
+            })
+            .unwrap()
+            .model_provider
+        };
+        assert_eq!(ModelProvider::default(), ModelProvider::Qoder);
+        for v in [None, Some(""), Some("  "), Some("qoder"), Some("QODER")] {
+            assert_eq!(provider(v), ModelProvider::Qoder, "{v:?}");
+        }
+        assert_eq!(provider(Some(" deepseek ")), ModelProvider::DeepSeek);
+        assert_eq!(provider(Some("Mistral")), ModelProvider::Mistral);
+        assert_eq!(provider(Some("raffy")), ModelProvider::Raffy);
+        for v in ["openai", "claude", "deep-seek", "none"] {
+            assert_eq!(provider(Some(v)), ModelProvider::Qoder, "{v}");
+        }
+        // A test config never spawns the real CLI, so its chain has no leg: hermetic by default.
+        assert!(!Config::for_data_dir(Path::new("/d")).qoder.enabled);
+    }
 
     /// P1: the live cutover.env set SECRETARY_JOBS_PATH to Node's file.
     #[test]

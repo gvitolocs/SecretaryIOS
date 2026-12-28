@@ -188,7 +188,7 @@ struct PluginPaneWebView: UIViewRepresentable {
 }
 
 /// The user content controller holds its handler for the life of the web view, so this keeps the coordinator
-/// weakly (the shape `ComputerWebView` uses too).
+/// weakly.
 final class PluginBridgeMessageHandler: NSObject, WKScriptMessageHandler {
     weak var coordinator: PluginPaneWebView.Coordinator?
 

@@ -468,7 +468,7 @@ impl Bot {
             reminders_refused: (!owner)
                 .then(|| format!("{persona}: on Discord, reminders are only for my owner.")),
             owner: surface.is_owner(),
-            share: false,
+            share: crate::chat::ShareKind::NotShare,
             on_job_done: Some(self.job_sink(m.channel_id)),
             channel_actions: Some(self.channel_actions(m)),
         };
