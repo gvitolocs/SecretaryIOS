@@ -126,8 +126,45 @@ with the matching HTTP status.
 
 ## Models
 
-- Chat, transformations and podcast scripts: DeepSeek with Lucina's own key (`DEEPSEEK_API_KEY_LUCINA`, the
-  lucina-llm client lucina-rs already uses), or the local Qwen 3.8 27B (`model: "qwen"`) through the gateway
-  (`127.0.0.1:11436`, under the GPU lease). Never a free or anonymous route: these are the owner's documents.
+- **Where the bytes go, not what they cost.** A notebook holds the owner's documents, so with nothing set every
+  model a notebook asks — the ingest of a source, an ask, a transformation, a podcast script — goes to the local
+  model gateway on this machine (`LUCINA_NOTEBOOKS_QWEN_URL`, `127.0.0.1:11436` unless he says otherwise, under
+  the GPU lease) and to nothing else. Whether the gateway is there is decided by asking it and never by whether a
+  key file exists: a keyless gateway is the normal case. When it does not answer, the notebook's call fails with
+  the plain sentence that the local model is not available; it does not fall back to the model Lucina's turns run
+  on, to Qoder, to Mistral, or to any other cloud route by itself (TC-C038, finding 1).
+- **That covers a source that has no words of its own.** Reading one is the extractor's work, not the models
+  above: a notebook is opened with `LucinaExtractor`, the same reader her shares use, and it is handed the
+  notebook's own route (`notebooks.rs`, `build`) instead of the app's. So the text work of a read — the invoice
+  and receipt fields `share::extract::pdf`/`image` pull out of the words they have read — asks the model the
+  caller names, which is `st.model` for a share and the notebook's client for a notebook
+  (`crates/lucina-server/src/share/extract.rs`). What a read does without a chat model is on this machine in
+  both cases: tesseract for the words, this machine's picture model under the GPU lease for the look, local
+  Whisper for a recording. The picture route is named by the caller as well: a notebook's page images and
+  pictures go to this machine's model and nowhere else, never through the address the owner wrote for his
+  shares (`LUCINA_VISION_URL`), whatever it holds. A notebook picture this machine cannot read fails that
+  source with the same plain sentence as the text route, and nothing has left the machine (TC-C038, round 5).
+  The only way a notebook's pictures could reach a cloud route is a notebooks setting of their own, and there
+  is none.
+- `LUCINA_NOTEBOOKS_MODEL` is the one setting that sends a notebook's documents off this machine, and only these
+  words do it: `turn` (the model her own turns run on — the free chain today: Qoder, then Mistral, then the
+  tailnet model, `docs/design/qoder-provider.md`), and the named routes `free`, `qoder`, `mistral`, `deepseek`,
+  `paid`. It is empty by default. A setting that says nothing of the kind keeps the notebook local. The Qoder
+  leg of the chain is chosen because it costs no credits; it carries no retention promise
+  (`docs/design/message-delete.md` lists it as UNKNOWN), which is why reaching it is a word the owner has to say
+  and never something a notebook works out on its own.
+- The wire words a chat may carry are `qwen` (or `local`) for this machine's gateway and empty for the notebook's
+  own route, which is the row the picker shows first. The word `deepseek` is what the apps already installed on a
+  phone send as their default, and it means that default here: the notebook's own route answers it, and no word in
+  a request body selects the paid provider or any other route off this machine — that is
+  `LUCINA_MODEL_PROVIDER` and `LUCINA_NOTEBOOKS_MODEL` alone. A word that names no route of this server is refused.
+  A reply is labelled with the name the answering route reports for itself, never with the word the request
+  carried (TC-C038, round 6). `qwen` fails with the sentence above when no gateway is configured. The browser's
+  picker offers exactly those two rows and names the first one the server's own model rather than a local model,
+  since which route it is is the setting's answer; the row for this machine's gateway is there whenever the server
+  holds that route (TC-C038, round 6, finding 4).
+- Chat, transformations and podcast scripts on a notebook the owner sent off the machine: the model his turns run
+  on, under `LUCINA_MODEL_PROVIDER`. The paid DeepSeek answers a notebook only when he names it as the provider;
+  nothing here reaches for his key on its own.
 - Embeddings: the local embedding model (see `crates/lucina-notebooks/README.md`).
 - Speech: kokoro on nezopt.

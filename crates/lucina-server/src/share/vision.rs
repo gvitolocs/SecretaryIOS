@@ -218,6 +218,14 @@ const START_WAIT: Duration = Duration::from_secs(GPU_READY_SECS + 30);
 
 /// A vision server outlives a restart of lucina-rs: it runs in its own scope (`scoped-llama-server`) and its
 /// `Drop` never ran. It then holds VRAM the lease no longer accounts for. Stop any left over at startup.
+///
+/// Two things say which process that may be. The owner's `LUCINA_VISION_URL` says *none of them*: an endpoint
+/// he manages himself serves the same weights, so it carries the same `--mmproj` and a name ending in
+/// `llama-server`, and `docs/share.md` and `deploy/lucina-rs/share.env.example` both make it his to manage
+/// (TC-C038, round 7, finding 1). What the address does not answer, the record does: `note_lease` writes one
+/// line per start of this machine's own server, and only a process standing in one of those groups is
+/// signalled. The command line on its own is the discriminator it is not — it is the one field a second
+/// endpoint on the same model shares.
 pub fn stop_orphans(cfg: &super::ShareConfig) {
     if cfg.vision_url.is_some() {
         return;
@@ -226,6 +234,7 @@ pub fn stop_orphans(cfg: &super::ShareConfig) {
         return;
     };
     let mmproj = cfg.vision_mmproj.to_string_lossy();
+    let ours = our_lease_groups(&cfg.dir);
     for pid in dir
         .flatten()
         .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
@@ -237,12 +246,17 @@ pub fn stop_orphans(cfg: &super::ShareConfig) {
             .split(|b| *b == 0)
             .map(String::from_utf8_lossy)
             .collect();
-        if is_vision_server(&args, &mmproj) {
-            tracing::info!(pid, "stopping a vision server left by an earlier lucina-rs");
-            // SAFETY: a signal to the process whose command line was just read as ours.
-            unsafe {
-                libc::kill(pid, libc::SIGTERM);
-            }
+        if !is_vision_server(&args, &mmproj) {
+            continue;
+        }
+        if !ours.iter().any(|&group| process_group(pid) == Some(group)) {
+            tracing::info!(pid, "leaving a vision server this lucina-rs did not start");
+            continue;
+        }
+        tracing::info!(pid, "stopping a vision server left by an earlier lucina-rs");
+        // SAFETY: a signal to the process standing in the group of a server this code started.
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
         }
     }
 }
@@ -253,6 +267,89 @@ fn is_vision_server(args: &[std::borrow::Cow<'_, str>], mmproj: &str) -> bool {
         && args
             .windows(2)
             .any(|w| w[0] == "--mmproj" && w[1] == mmproj)
+}
+
+/// Where this machine's own picture servers are written down, one start per line.
+fn lease_file(dir: &Path) -> std::path::PathBuf {
+    dir.join("vision-lease.pid")
+}
+
+/// `/proc/<pid>/stat`, the fields after the parenthesised command name (which may itself hold spaces and
+/// parentheses): field `n` of `stat` is the `n - 3`rd of them. `None` for a process that is gone.
+fn stat_field(pid: i32, n: usize) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    Some(
+        stat.rsplit_once(')')?
+            .1
+            .split_whitespace()
+            .nth(n.checked_sub(3)?)?
+            .to_owned(),
+    )
+}
+
+/// The process group a process stands in — field 5, the one the sweep aims by.
+fn process_group(pid: i32) -> Option<i32> {
+    stat_field(pid, 5)?.parse().ok()
+}
+
+/// When the kernel started it, in clock ticks (field 22): stable for the process's whole life, so a pid the
+/// kernel recycled can be seen for the different process it is.
+fn start_ticks(pid: i32) -> Option<String> {
+    stat_field(pid, 22)
+}
+
+/// Write down the group this start made, so the next start of this machine knows which server it leased. Its
+/// payload stays in that group: a scope is a new cgroup, not a new process group (`confirm_gone` below). The
+/// newest line comes first and at most four are kept — the sweep runs before anything of this process's own is
+/// started, and an orphan older than that holds the card against the lease's own accounting anyway.
+fn note_lease(dir: &Path, pid: u32) {
+    let record = format!(
+        "{pid} {pid} {}\n",
+        start_ticks(pid as i32).unwrap_or_default()
+    );
+    let kept = earlier_leases(dir);
+    let text: String = std::iter::once(record).chain(kept).collect();
+    let written = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(lease_file(dir), text));
+    if let Err(e) = written {
+        // Nothing is signalled without a line here, so a write that fails leaves an orphan standing until
+        // the idle stop or the next machine takes it. The read itself does not depend on it.
+        tracing::warn!(error = %e, "vision: could not write down this lease for the start-up sweep");
+    }
+}
+
+/// The lines the record file held before this start, newest first.
+fn earlier_leases(dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(lease_file(dir))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .take(4)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The process groups this machine started a picture server in. A record whose leader id is alive again as
+/// another process (different start ticks) is dropped: that group is the new leader's own, and a server of
+/// someone else standing in it is nobody this machine leased.
+fn our_lease_groups(dir: &Path) -> Vec<i32> {
+    let Ok(text) = std::fs::read_to_string(lease_file(dir)) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|l| {
+            let mut fields = l.split_whitespace();
+            let pid = fields.next()?.parse::<i32>().ok()?;
+            let group = fields.next()?.parse::<i32>().ok()?;
+            let ticks = fields.next().unwrap_or_default();
+            if group <= 1 {
+                return None;
+            }
+            if !ticks.is_empty() && start_ticks(pid).is_some_and(|now| now.as_str() != ticks) {
+                return None;
+            }
+            Some(group)
+        })
+        .collect()
 }
 
 async fn start(st: &AppState, gpu: bool) -> anyhow::Result<Server> {
@@ -317,6 +414,11 @@ async fn start(st: &AppState, gpu: bool) -> anyhow::Result<Server> {
         .stderr(out)
         .kill_on_drop(true)
         .spawn()?;
+    // Written down for the start-up sweep of the next lucina-rs: this group is ours to stop, and no other one
+    // is (TC-C038, round 7, finding 1).
+    if let Some(pid) = child.id() {
+        note_lease(&cfg.dir, pid);
+    }
     Ok(Server {
         process_group: child.id().map(|id| id as i32),
         child: Some(child),
@@ -534,14 +636,44 @@ async fn server_url(st: &AppState, cpu_too: bool, timing: &ShareTiming) -> anyho
     Ok(url)
 }
 
+/// Whose picture model a read may ask, and what it means when that model does not answer. Named by the
+/// caller, the way the text model of the same read is (`share::extract::image`), because the owner's picture
+/// address for shares is not a route a notebook was ever given (TC-C038, finding 2).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Route {
+    /// A share: the endpoint the owner named in `LUCINA_VISION_URL` when he wrote one, else this
+    /// machine's server under the GPU lease. A picture that stays unread is a warning; the words OCR found
+    /// still answer.
+    Share,
+    /// A notebook: this machine's picture model and no other, whatever the share's setting holds. A model
+    /// that does not answer fails the read, with the same sentence the notebook's text route says.
+    ThisMachine,
+}
+
+impl Route {
+    /// The endpoint this route reads from without starting a server: the share's own, when the route is the
+    /// share's and the owner named one.
+    pub(crate) fn endpoint(self, st: &AppState) -> Option<&str> {
+        (self == Route::Share)
+            .then_some(st.cfg.share.vision_url.as_deref())
+            .flatten()
+    }
+
+    /// Whether a picture this machine cannot read is the read's own failure rather than a warning.
+    pub(crate) fn fails_without_it(self) -> bool {
+        self == Route::ThisMachine
+    }
+}
+
 /// `cpu_too`: fall back to the CPU (minutes) when the GPU is taken. Not worth it once OCR has the text.
 pub(crate) async fn describe(
     st: &AppState,
     path: &Path,
     cpu_too: bool,
     timing: &ShareTiming,
+    route: Route,
 ) -> anyhow::Result<String> {
-    if let Some(url) = &st.cfg.share.vision_url {
+    if let Some(url) = route.endpoint(st) {
         return completion_timed(url, path, PROMPT, timing).await;
     }
     // The whole look holds a use, so a lease release waits for it (never stops a server in use).
@@ -558,8 +690,9 @@ pub(crate) async fn read_text(
     st: &AppState,
     path: &Path,
     timing: &ShareTiming,
+    route: Route,
 ) -> anyhow::Result<String> {
-    if let Some(url) = &st.cfg.share.vision_url {
+    if let Some(url) = route.endpoint(st) {
         return completion_timed(url, path, READ_TEXT_PROMPT, timing).await;
     }
     let _use = st.share.vision_use.acquire(st);
@@ -1760,8 +1893,11 @@ async fn qoder_look(st: &AppState, jpg: &Path, timing: &ShareTiming) -> Option<P
         // Cannot take a picture in this mode, not available, no key, or a spawn that failed.
         Err(lucina_llm::LlmError::Transport(_)) => picture_failure(st, "transport"),
         Err(lucina_llm::LlmError::NoKey) => picture_failure(st, "no-key"),
-        // A non-JSON or empty body: this picture is the local reader's, but the next may still go out.
-        Err(lucina_llm::LlmError::Decode(_)) => {}
+        // A non-JSON or empty body, or a lane that names no model for this call: the picture is the local
+        // reader's, but the next may still go out (nothing here says the cloud reader is persistently down).
+        Err(lucina_llm::LlmError::Decode(_))
+        | Err(lucina_llm::LlmError::NoModel)
+        | Err(lucina_llm::LlmError::NoLocalModel) => {}
         Ok(_) => st.share.qoder_picture_failures.store(0, Ordering::Relaxed),
     }
     // An answer with nothing described is no answer: the reading would be empty words.
@@ -1810,7 +1946,11 @@ async fn local_look(st: &AppState, jpg: &Path, ocr: &str, timing: &ShareTiming) 
     let cpu_too = ocr.chars().count() < super::extract::ENOUGH_OCR_CHARS;
     let described = tokio::time::timeout(
         st.cfg.share.vision_budget,
-        describe(st, jpg, cpu_too, timing),
+        // The share's own route: `read_picture` is reached only from a share, where `describe` reads the
+        // owner's endpoint if he named one and this machine's server otherwise (the words `describe` took
+        // before `route` arrived). A notebook's picture never comes here — `extract::image` looks it up on
+        // this machine directly, under `Route::ThisMachine`, and does not offer it to Qoder (TC-C038, finding 2).
+        describe(st, jpg, cpu_too, timing, Route::Share),
     )
     .await;
     let (category, description, warning) = match described {
@@ -1965,11 +2105,11 @@ fn text_model_is_local(st: &AppState) -> bool {
 /// through `gpu-lease` and is still alive in the slot, or one this code ended and has not yet confirmed
 /// gone (LA-C066, TURN-15). A look only — it never waits for the slot, never takes a vision use, signals
 /// nothing and reaps nothing — so the turn that is about to answer a failure can ask it.
+///
+/// The answer is the bookkeeping and not the owner's `LUCINA_VISION_URL`: a notebook's picture read starts and
+/// leases this server even when that address is set, and the card is held whoever pointed the read elsewhere
+/// (TC-C038 round 6, finding 2).
 pub(crate) fn picture_holds_card(st: &AppState) -> bool {
-    // An endpoint another service manages: reading a picture from it never took this machine's lease.
-    if st.cfg.share.vision_url.is_some() {
-        return false;
-    }
     // An ended leased server holds the card until its group is confirmed gone, and that list needs no
     // lock of the async kind.
     if st.share.ending.has_leased() {
@@ -2055,16 +2195,40 @@ impl Reaping {
 }
 
 /// Give the text model its GPU back before asking it: stop the leased vision server and return only once
-/// its process group is gone. Does nothing unless it would free something the turn's text model needs (no
-/// external vision URL is set, and the text model is local); then it returns Ok only when nothing leased is
-/// left — no server in the slot, and every leased server this code ended (idle stop, a start dropped by
-/// cancellation, a leader found dead, this release's own take) confirmed gone. Every point where the share
-/// asks the text model calls this after its close reading. An `Err` is "still in use" or "signalled, not
-/// confirmed gone"; callers go on regardless, so it is never fatal.
+/// its process group is gone. Does nothing unless it would free something the turn's text model needs (the
+/// text model is local); then it returns Ok only when nothing leased is left — no server in the slot, and every
+/// leased server this code ended (idle stop, a start dropped by cancellation, a leader found dead, this release's
+/// own take) confirmed gone. Every point where the share asks the text model calls this after its close reading.
+/// An `Err` is "still in use" or "signalled, not confirmed gone"; callers go on regardless, so it is never fatal.
+///
+/// The owner's `LUCINA_VISION_URL` is not one of the conditions: a notebook's picture read takes the lease and
+/// starts this server with that address set too, and the lease it took is the lease this call gives back
+/// (TC-C038 round 6, finding 2). A read that does not end in the share's own text ask is released by
+/// [`release_for_reader`] instead.
 pub(crate) async fn release_for_text(st: &AppState) -> anyhow::Result<()> {
-    if st.cfg.share.vision_url.is_some() || !text_model_is_local(st) {
+    if !text_model_is_local(st) {
         return Ok(());
     }
+    release_lease(st).await
+}
+
+/// Give the card back to whoever reads next on this machine, whether or not the turn's model runs here.
+///
+/// The gate of [`release_for_text`] is the share's question — *will the model I am about to ask need the GPU* —
+/// and it is the wrong one for a notebook's picture read. A notebook's pages are read by this machine, and the
+/// reader that wants the card back is the notebook's own route (`notebooks.rs`), which on the default deployment
+/// (`ModelProvider::Qoder`, the free chain) is not the model her turns run on: `model_is_local` is false there,
+/// so nothing was ever given back and the leased server held 11 GB for the whole idle limit
+/// (TC-C038, round 7, finding 3).
+pub(crate) async fn release_for_reader(st: &AppState) -> anyhow::Result<()> {
+    release_lease(st).await
+}
+
+/// Stop the leased vision server and return only once its process group is gone. Returns Ok only when nothing
+/// leased is left — no server in the slot, and every leased server this code ended (idle stop, a start dropped
+/// by cancellation, a leader found dead, this release's own take) confirmed gone. An `Err` is "still in use" or
+/// "signalled, not confirmed gone"; callers go on regardless, so it is never fatal.
+async fn release_lease(st: &AppState) -> anyhow::Result<()> {
     // Nothing leased in the slot and nothing leased dying: there is nothing to give back, and a vision use
     // of another share is no reason to wait (it used to cost the whole RELEASE_WAIT and end in "still in use").
     {
@@ -2111,6 +2275,56 @@ pub(crate) async fn release_for_text(st: &AppState) -> anyhow::Result<()> {
                 .await?;
         }
         // Something may have ended meanwhile: look again until nothing leased is left.
+    }
+}
+
+/// The lease a picture read of this machine took, claimed back on the way out of the read however that way
+/// out happens — including a read whose request went away and never reached one of the caller's exits
+/// (TC-C038, round 7, findings 2 and 3).
+///
+/// Arming it releases nothing. Each exit of the read calls [`ReadLease::release`], which awaits
+/// [`release_for_reader`] once and never twice; a `Drop` cannot await, so a read that reached no exit at all
+/// hands the same release to the runtime instead.
+pub(crate) struct ReadLease {
+    st: Option<AppState>,
+}
+
+impl ReadLease {
+    /// Only a notebook's read carries its own lease back. A share's release stays timed to the text ask that
+    /// follows it, which is what keeps one share's next page off a cold start.
+    pub(crate) fn arm(st: &AppState, route: Route) -> Self {
+        ReadLease {
+            st: route.fails_without_it().then(|| st.clone()),
+        }
+    }
+
+    /// Give the lease back now, on the read's way out. Idle for a share's route, and for a read whose lease an
+    /// earlier exit of the same read already returned.
+    pub(crate) async fn release(&mut self) {
+        let Some(st) = self.st.take() else { return };
+        if let Err(e) = release_for_reader(&st).await {
+            tracing::warn!(error = %e, "vision: the read could not give its lease back");
+        }
+    }
+}
+
+impl Drop for ReadLease {
+    fn drop(&mut self) {
+        let Some(st) = self.st.take() else { return };
+        // A `Drop` runs before the rest of the dropped read's state, so a release attempted here would be
+        // waiting behind a vision use this very read still holds. The runtime runs it a moment later, once the
+        // whole read is gone; nothing is signalled that the read did not lease for itself.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        handle.spawn(async move {
+            if let Err(e) = release_for_reader(&st).await {
+                tracing::warn!(
+                    error = %e,
+                    "vision: a picture read that never finished did not give the lease back"
+                );
+            }
+        });
     }
 }
 
@@ -2417,6 +2631,126 @@ mod tests {
             &cow(&["/bin/llama-server", "--mmproj", "other"]),
             m
         ));
+    }
+
+    /// The arguments a process stands under, as the sweep reads them.
+    fn cmdline(pid: u32) -> Option<Vec<std::borrow::Cow<'static, str>>> {
+        let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        Some(
+            raw.split(|b| *b == 0)
+                .map(|s| std::borrow::Cow::Owned(String::from_utf8_lossy(s).into_owned()))
+                .collect(),
+        )
+    }
+
+    /// A process that looks exactly like this machine's picture server to a walk of `/proc`: `argv[0]` ending
+    /// in `llama-server` (the shipped wrapper `scoped-llama-server` does), our `--mmproj` among its arguments,
+    /// a group of its own, and alive. Started by the calling test, which is the only thing allowed to signal it.
+    fn lookalike(mmproj: &Path) -> (Child, u32) {
+        let argv0 = mmproj
+            .parent()
+            .unwrap()
+            .join("scoped-llama-server")
+            .to_string_lossy()
+            .into_owned();
+        let child = Command::new("/bin/bash")
+            .arg("-c")
+            .arg(r#"exec -a "$0" /bin/bash -c 'sleep 40 & wait' "$0" "$1" "$2""#)
+            .arg(argv0)
+            .arg("--mmproj")
+            .arg(mmproj)
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        (child, pid)
+    }
+
+    /// Until the process really stands under the arguments it was given: `exec` is not instant, and a sweep run
+    /// in the meantime would see the shell that is about to become the server.
+    async fn standing(mmproj: &Path, pid: u32) -> bool {
+        let mmproj = mmproj.to_string_lossy();
+        for _ in 0..250 {
+            if cmdline(pid).is_some_and(|args| is_vision_server(&args, &mmproj)) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    /// A start of this server never stops the picture endpoint the owner runs himself. His endpoint is the
+    /// shape the shipped deployment documents (`deploy/lucina-rs/share.env.example`, `docs/share.md`: an
+    /// explicitly configured `LUCINA_VISION_URL` is managed externally), and it serves the same weights, so
+    /// every field the sweep used to decide on — the name, the `--mmproj` — it shares with ours. The record is
+    /// deliberately written for it here as well, so nothing but his own address says hands off: that is the
+    /// guard round 6 removed, and the one thing this test is about
+    /// (TC-C038, round 7, finding 1).
+    #[tokio::test]
+    async fn a_start_never_stops_the_picture_endpoint_the_owner_runs_himself() {
+        let dir = tempfile::tempdir().unwrap();
+        let mmproj = dir.path().join("mmproj-gemma-4.gguf");
+        let mut cfg = crate::Config::for_data_dir(dir.path()).share;
+        // Read from the tree, not from the machine running the tests: the record file and the address are both
+        // things the owner's own environment can set.
+        cfg.dir = dir.path().join("share");
+        cfg.vision_mmproj = mmproj.clone();
+        cfg.vision_url = Some("http://127.0.0.1:18830".into());
+        let (mut child, pid) = lookalike(&mmproj);
+        assert!(
+            standing(&mmproj, pid).await,
+            "the test's process is not the shape the sweep matches"
+        );
+        std::fs::create_dir_all(&cfg.dir).unwrap();
+        note_lease(&cfg.dir, pid);
+        stop_orphans(&cfg);
+        // Not gone, and not merely unread: a signal that reached it would have ended it well inside this wait.
+        let died = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+        assert!(
+            died.is_err(),
+            "a start of the server stopped the picture endpoint the owner manages himself"
+        );
+    }
+
+    /// The same sweep with no address of the owner's: it reaches the server this machine started, which is the
+    /// one it wrote down at the start, and no other. This is what keeps the orphan of a crashed lucina-rs from
+    /// holding the card across the next start, which is the gap the guard alone would open again.
+    #[tokio::test]
+    async fn the_start_up_sweep_stops_the_lease_this_machine_started_and_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let mmproj = dir.path().join("mmproj-gemma-4.gguf");
+        let mut cfg = crate::Config::for_data_dir(dir.path()).share;
+        cfg.dir = dir.path().join("share");
+        cfg.vision_mmproj = mmproj.clone();
+        cfg.vision_url = None;
+        let (mut ours, our_pid) = lookalike(&mmproj);
+        let (mut other, other_pid) = lookalike(&mmproj);
+        assert!(
+            standing(&mmproj, our_pid).await && standing(&mmproj, other_pid).await,
+            "the test's processes are not the shape the sweep matches"
+        );
+        // What `start` leaves behind for the next start of this machine, for the server it leased.
+        std::fs::create_dir_all(&cfg.dir).unwrap();
+        note_lease(&cfg.dir, our_pid);
+        assert_eq!(
+            our_lease_groups(&cfg.dir),
+            vec![our_pid as i32],
+            "the record does not name the group this machine started"
+        );
+        stop_orphans(&cfg);
+        // The signal is confirmed rather than guessed at: a process sent one is not gone the instant `kill`
+        // returns, and waiting for the child that was started is the honest way to say it died.
+        let died = tokio::time::timeout(Duration::from_secs(5), ours.wait()).await;
+        assert!(
+            matches!(died, Ok(Ok(_))),
+            "the vision server this machine leased was left holding the card: {died:?}"
+        );
+        assert!(
+            alive(other_pid),
+            "the sweep reached a matching server this machine never started"
+        );
+        let _ = other.start_kill();
     }
 
     #[test]
@@ -2794,8 +3128,11 @@ mod tests {
         assert!(running(&st).await.is_some(), "and it stays in the slot");
     }
 
+    /// A managed endpoint is not ours to stop, and that is still true while nothing of ours holds the lease. What
+    /// changed with round 5 is that a *notebook* read can be the one that took it — and a lease this machine took
+    /// is a lease this machine gives back, whatever the owner's URL says (TC-C038 round 6, finding 2).
     #[tokio::test]
-    async fn no_lease_is_given_back_for_a_cpu_server_or_a_configured_url() {
+    async fn no_lease_is_given_back_for_a_cpu_server_and_one_is_for_a_configured_url() {
         // A CPU start holds no lease: nothing to give back.
         let dir = tempfile::tempdir().unwrap();
         let st = app(&dir, "http://127.0.0.1:1/v1", None, None);
@@ -2804,21 +3141,24 @@ mod tests {
         release_for_text(&st).await.unwrap();
         assert!(alive(pid), "a CPU server is not stopped");
 
-        // An already-managed vision endpoint is not ours to stop, even for a local text model.
+        // A URL of the owner's and a leased server of ours in the slot: the release gives it back, because the
+        // bookkeeping says this machine holds the card — which is the fact the operator needs.
         let dir2 = tempfile::tempdir().unwrap();
         let st2 = app(
             &dir2,
             "http://127.0.0.1:1/v1",
-            Some("http://127.0.0.1:1/v1"),
+            Some("http://127.0.0.1:9/v1"),
             None,
         );
         let (child2, pid2) = server_child();
         put_leased_server(&st2, child2, Some(pid2 as i32), true).await;
+        assert!(alive(pid2), "the leased server is up before the release");
         release_for_text(&st2).await.unwrap();
         assert!(
-            alive(pid2),
-            "a configured vision URL means the release does nothing"
+            !alive(pid2),
+            "a leased server was left holding the card behind a configured vision URL"
         );
+        assert!(running(&st2).await.is_none(), "and it stayed in the slot");
     }
 
     // The text model of the incident: 503 while the vision process is alive, an answer once it is gone.
@@ -2954,10 +3294,11 @@ mod tests {
         assert!(picture_holds_card(&st));
     }
 
-    /// An endpoint another service manages never took this machine's lease, so it is never the reader
-    /// that holds the card.
+    /// A managed endpoint took no lease of itself, so nothing of ours holds the card. A lease this machine took
+    /// while that address was set does hold it — a notebook's picture read is how — and the turn that wants the
+    /// card is told so rather than being sent at a server that is busy (TC-C038 round 6, finding 2).
     #[tokio::test]
-    async fn a_managed_vision_endpoint_holds_no_card() {
+    async fn a_managed_vision_endpoint_holds_no_card_until_this_machine_leases_one() {
         let dir = tempfile::tempdir().unwrap();
         let st = app(
             &dir,
@@ -2965,11 +3306,16 @@ mod tests {
             Some("http://127.0.0.1:9/v1"),
             None,
         );
+        assert!(
+            !picture_holds_card(&st),
+            "the owner's URL is not itself a lease of ours"
+        );
+
         let (child, pid) = server_child();
         put_leased_server(&st, child, Some(pid as i32), true).await;
         assert!(
-            !picture_holds_card(&st),
-            "with a vision URL there is no lease of ours"
+            picture_holds_card(&st),
+            "this machine leased the card for a picture read and says it did not"
         );
     }
 

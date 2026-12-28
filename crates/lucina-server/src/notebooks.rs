@@ -7,7 +7,9 @@
 //!   Whisper; never Gemini or ZCode for a notebook), audio and video files through Whisper,
 //!   Office files and OCR from `share::extract`, files on Lucina's computer (copied from
 //!   the container with `docker cp`, or over ssh from another computer of hers);
-//! - models: DeepSeek with Lucina's key (`cfg.deepseek`) and the local Qwen gateway;
+//! - models: the local Qwen gateway, which is where a notebook's documents stay unless
+//!   `LUCINA_NOTEBOOKS_MODEL` names a route off this machine (`primary_client`, TC-C038 finding 1); the
+//!   model her turns run on is such a route, and is reached only by that setting;
 //! - embeddings: `lucina-notebooks-embed.service` (EmbeddingGemma 2 on the CPU, :8897);
 //! - notes: secretary-server's Keep store (`LUCINA_SECRETARY_SERVER_URL`, service token);
 //! - speech: kokoro (:18880).
@@ -18,7 +20,9 @@
 //! `LUCINA_NOTEBOOKS_SANDBOX` (container, default `lucina-workspace`), and for a computer of
 //! hers that is not a container (`Computer` below): `LUCINA_NOTEBOOKS_SSH` (`user@host`, such
 //! as `tetris@tetris` for her desktop on the phone) and `LUCINA_NOTEBOOKS_HOME` (her home
-//! there, default `/home/cua/`).
+//! there, default `/home/cua/`). `LUCINA_NOTEBOOKS_MODEL` is the one setting that sends a
+//! notebook's documents off this machine, and only these words do: `turn`, `free`, `qoder`,
+//! `mistral`, `deepseek`, `paid` (`keeps_documents_local`).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -51,17 +55,139 @@ fn env(k: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// The local Qwen gateway's bearer: a key file, or `QWEN_OPENAI_API_KEY` in `~/.config/qwen-openai.env`.
-fn qwen_key() -> Option<String> {
-    if let Some(f) = env("LUCINA_NOTEBOOKS_QWEN_KEY_FILE") {
+/// The gateway's address when the owner has not named one: this machine, where the model runs under the
+/// GPU lease (`docs/local-models.md`).
+const QWEN_URL: &str = "http://127.0.0.1:11436/v1";
+
+/// The local Qwen gateway's bearer: the file `LUCINA_NOTEBOOKS_QWEN_KEY_FILE` names, or
+/// `QWEN_OPENAI_API_KEY` in `~/.config/qwen-openai.env` under `home`.
+///
+/// Whether a gateway is *there* is not this question, and never was: the usual shape of one (`llama-server`,
+/// `ollama`) has no key at all, so a missing file says nothing about the model on this machine. What a key says
+/// is whether the gateway will take the call once it is made (TC-C038, finding 1).
+fn qwen_key_on(look: &dyn Fn(&str) -> Option<String>, home: Option<&Path>) -> Option<String> {
+    if let Some(f) = look("LUCINA_NOTEBOOKS_QWEN_KEY_FILE") {
         return std::fs::read_to_string(f).ok().map(|s| s.trim().to_owned());
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let home = home?;
     let text = std::fs::read_to_string(home.join(".config/qwen-openai.env")).ok()?;
     text.lines()
         .find_map(|l| l.strip_prefix("QWEN_OPENAI_API_KEY="))
         .map(|v| v.trim().trim_matches('"').to_owned())
         .filter(|v| !v.is_empty())
+}
+
+/// The local gateway as a model, from the owner's settings: its address, its name, and its key when he has
+/// one. A function of a lookup and not of the process environment so a test can stand a gateway of its own at
+/// the address (`Computer::from_lookup` below is the same shape), and a keyless gateway is built exactly like a
+/// keyed one.
+fn local_client_on(
+    look: &dyn Fn(&str) -> Option<String>,
+    home: Option<&Path>,
+) -> Option<Arc<dyn lucina_llm::ChatModel>> {
+    let gateway = DeepSeek::new(DeepSeekConfig {
+        base_url: look("LUCINA_NOTEBOOKS_QWEN_URL").unwrap_or_else(|| QWEN_URL.into()),
+        model: look("LUCINA_NOTEBOOKS_QWEN_MODEL").unwrap_or_else(|| "qwen3.8:27b-128k".into()),
+        key: match qwen_key_on(look, home) {
+            Some(k) => KeySource::Inline(k),
+            None => KeySource::None,
+        },
+        // A cold start loads the model first.
+        timeout: Duration::from_secs(600),
+        ..DeepSeekConfig::default()
+    })
+    // The gateway is asked whether or not the owner wrote a key down: an endpoint on this machine usually
+    // takes none, so a key file cannot be what decides whether the model is there (finding 1).
+    .map(lucina_llm::DeepSeek::key_optional)
+    .ok()?;
+    Some(Arc::new(LocalOnly {
+        gateway: Arc::new(gateway),
+    }))
+}
+
+/// The gateway of this machine's own settings.
+fn local_client() -> Option<Arc<dyn lucina_llm::ChatModel>> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    local_client_on(&env, home.as_deref())
+}
+
+/// A model that is only ever this machine: the gateway's own failure to answer becomes the sentence, because
+/// "could not connect to 127.0.0.1:11436" is not what the owner needs to read to learn that his notebook did
+/// not run (TC-C038, finding 1).
+struct LocalOnly {
+    gateway: Arc<dyn lucina_llm::ChatModel>,
+}
+
+#[async_trait::async_trait]
+impl lucina_llm::ChatModel for LocalOnly {
+    async fn complete(
+        &self,
+        request: lucina_llm::ChatRequest,
+    ) -> Result<lucina_llm::ChatResponse, lucina_llm::LlmError> {
+        self.gateway.complete(request).await.map_err(|e| match e {
+            lucina_llm::LlmError::Transport(_) | lucina_llm::LlmError::Timeout => {
+                lucina_llm::LlmError::NoLocalModel
+            }
+            other => other,
+        })
+    }
+}
+
+/// Which route the owner asked his notebooks to take (`LUCINA_NOTEBOOKS_MODEL`, TC-C038 finding 1): the
+/// documents stay on this machine unless the setting *names* a route off it, so the default of nothing set is
+/// the local gateway and not the model her turns run on. The names it accepts for leaving are the routes this
+/// server holds: `turn`, `free` and `qoder` for the chain the turns use, and `deepseek` for the paid host —
+/// which that chain reaches only when `LUCINA_MODEL_PROVIDER` put it there. A word that is none of these keeps
+/// the notebook on the machine: a typo is not permission to send his documents out.
+pub(crate) fn keeps_documents_local(want: Option<&str>) -> bool {
+    !matches!(
+        want.map(str::trim)
+            .filter(|w| !w.is_empty())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("turn" | "free" | "qoder" | "mistral" | "deepseek" | "paid")
+    )
+}
+
+/// The model a notebook's own calls run on — an ask, a transformation, a podcast script, and the source words
+/// that arrive already written (TC-C038, finding 1): the local gateway, which is where they stay, unless
+/// `LUCINA_NOTEBOOKS_MODEL` names a route off this machine. Reading a source that has no words of its own is the
+/// extractor's work, and `build` hands it this same client: a read that has to ask a model asks the notebook's,
+/// never the one her turns run on.
+///
+/// This is not about money, whatever the cost of the answer is. The free lane was picked for a notebook because
+/// it spends no credits, and it carries no promise about how long a service keeps the text it was sent
+/// (`docs/design/message-delete.md` has that as UNKNOWN); what a notebook sends to a model is the owner's own
+/// text, so the default is the model on his machine and the paid one is only what
+/// `LUCINA_MODEL_PROVIDER` named. With a setting that asks for a cloud route her turns' model answers, which is
+/// what the owner asked for and says so in the same words as a turn.
+///
+/// `want` is that setting and `local` the gateway, which `build` reads and a test hands directly. Nobody at that
+/// address takes the failure personally: the call says the local model is not available, and no cloud route is
+/// reached for want of a gateway — that fallback is the whole thing this finding is about.
+pub(crate) fn primary_client(
+    st: &AppState,
+    want: Option<&str>,
+    local: Option<Arc<dyn lucina_llm::ChatModel>>,
+) -> Arc<dyn lucina_llm::ChatModel> {
+    if keeps_documents_local(want) {
+        return local.unwrap_or_else(|| Arc::new(NothingHere));
+    }
+    st.model.clone()
+}
+
+/// The setting asked for the machine and there is no client for it at all — an address too broken to build.
+/// Failing here is the promise; falling through to a cloud model would be the finding.
+struct NothingHere;
+
+#[async_trait::async_trait]
+impl lucina_llm::ChatModel for NothingHere {
+    async fn complete(
+        &self,
+        _: lucina_llm::ChatRequest,
+    ) -> Result<lucina_llm::ChatResponse, lucina_llm::LlmError> {
+        Err(lucina_llm::LlmError::NoLocalModel)
+    }
 }
 
 fn build(st: &AppState) -> anyhow::Result<Option<Notebooks>> {
@@ -73,30 +199,27 @@ fn build(st: &AppState) -> anyhow::Result<Option<Notebooks>> {
         .unwrap_or_else(|| st.cfg.data_dir.join("notebooks"));
     let mut cfg = NbConfig::new(dir);
     cfg.ffmpeg = st.cfg.video.ffmpeg.clone();
-    let deepseek = DeepSeek::new(st.cfg.deepseek.clone())?;
-    let qwen = match qwen_key() {
-        Some(key) => Some(DeepSeek::new(DeepSeekConfig {
-            base_url: env("LUCINA_NOTEBOOKS_QWEN_URL")
-                .unwrap_or_else(|| "http://127.0.0.1:11436/v1".into()),
-            model: env("LUCINA_NOTEBOOKS_QWEN_MODEL").unwrap_or_else(|| "qwen3.8:27b-128k".into()),
-            key: KeySource::Inline(key),
-            // A cold start loads the model first.
-            timeout: Duration::from_secs(600),
-            ..DeepSeekConfig::default()
-        })?),
-        None => None,
-    };
+    let qwen: Option<Arc<dyn lucina_llm::ChatModel>> = local_client();
+    // The route once, for both halves of the pipeline: the model a notebook asks, and the model its reading
+    // asks. They are the same client because they answer the same question, and a source that arrives without
+    // words is not a licence to reach her turns' model (TC-C038, finding 1).
+    let primary = primary_client(st, env("LUCINA_NOTEBOOKS_MODEL").as_deref(), qwen.clone());
     let keep_url =
         env("LUCINA_SECRETARY_SERVER_URL").unwrap_or_else(|| "https://getsecretary.tech".into());
     let keep_token = env("LUCINA_SECRETARY_SERVICE_TOKEN_FILE").unwrap_or_default();
     let deps = Deps {
-        extractor: Arc::new(LucinaExtractor { st: st.clone() }),
+        extractor: Arc::new(LucinaExtractor {
+            st: st.clone(),
+            model: primary.clone(),
+        }),
+        // The embedding service is not part of this question: a notebook searches by word without
+        // it, which is how `ask` finds its passages (`lucina_notebooks::search`).
         embedder: Some(Arc::new(HttpEmbedder::new(
             env("LUCINA_NOTEBOOKS_EMBED_URL")
                 .unwrap_or_else(|| "http://127.0.0.1:8897/v1/embeddings".into()),
             "embeddinggemma-2",
         ))),
-        llm: Arc::new(Clients { deepseek, qwen }),
+        llm: Arc::new(Clients { primary, qwen }),
         keep: Arc::new(HttpKeep::new(keep_url, keep_token)),
         tts: Arc::new(Kokoro::new(
             env("LUCINA_NOTEBOOKS_TTS_URL").unwrap_or_else(|| "http://127.0.0.1:18880".into()),
@@ -160,6 +283,10 @@ pub async fn route(
 
 struct LucinaExtractor {
     st: AppState,
+    /// The model this notebook may ask when a source has no words of its own: the notebook's own route, which
+    /// is this machine unless `LUCINA_NOTEBOOKS_MODEL` named one off it — never the model her turns run on
+    /// (TC-C038, finding 1).
+    model: Arc<dyn lucina_llm::ChatModel>,
 }
 
 const AV_EXT: [&str; 12] = [
@@ -296,9 +423,19 @@ impl Extractor for LucinaExtractor {
 
     async fn file(&self, path: &Path, name: &str, work: &Path) -> anyhow::Result<Extracted> {
         if let Some(mut x) = ingest::basic_file(path, name).await? {
-            // A scanned PDF has no text layer: OCR what the share pipeline can.
+            // A scanned PDF has no text layer: OCR what the share pipeline can. The look at the page is this
+            // machine's own — the share's picture endpoint is the owner's setting for shares, and a notebook
+            // was never given that route (TC-C038, finding 2).
             if x.kind.as_deref() == Some("pdf") && x.text().chars().count() < 200 {
-                let ocr = crate::share::extract::pdf(&self.st, path, "", false).await?;
+                let ocr = crate::share::extract::pdf(
+                    &self.st,
+                    path,
+                    "",
+                    false,
+                    self.model.as_ref(),
+                    crate::share::vision::Route::ThisMachine,
+                )
+                .await?;
                 if ocr.text.trim().chars().count() > x.text().chars().count() {
                     x.parts = vec![Part {
                         text: ocr.text,
@@ -577,6 +714,1290 @@ mod computer_tests {
         assert_eq!(
             said,
             ["exec", "box", "stat", "-c", "%s %F", "it's"].map(String::from)
+        );
+    }
+}
+
+/// Where a notebook's documents go (TC-C038, finding 1). These tests run the pipeline itself — a document
+/// ingested and a question asked, through the crate's own router — against fake servers standing for each
+/// route, and read which of them was reached. The property is about where the owner's bytes go, not about
+/// what an answer costs.
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+    use crate::config::Config;
+    use axum::http::{Request, StatusCode};
+    use lucina_notebooks::keep::HttpKeep;
+    use lucina_notebooks::podcast::Kokoro;
+    use lucina_notebooks::{Config as NbConfig, Deps, Notebooks};
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    /// A model that answers every request with words of its own: the answer names the route that reached it,
+    /// and its `requests` are the witness that a call was made.
+    async fn server(words: &str) -> crate::fake::Fake {
+        let script: crate::fake::Script =
+            serde_json::from_value(json!({ "default": { "content": words } })).unwrap();
+        crate::fake::spawn("127.0.0.1:0".parse().unwrap(), script, None)
+            .await
+            .unwrap()
+    }
+
+    /// [`server`], reporting `name` for itself: the name an endpoint says about itself is what a reply is
+    /// labelled with, so a test can read which route answered (TC-C038, round 6, finding 5).
+    async fn named_server(words: &str, name: &str) -> crate::fake::Fake {
+        let script: crate::fake::Script = serde_json::from_value(json!({
+            "default": { "content": words, "model": name }
+        }))
+        .unwrap();
+        crate::fake::spawn("127.0.0.1:0".parse().unwrap(), script, None)
+            .await
+            .unwrap()
+    }
+
+    /// [`server`], holding its answer back for `delay_ms` milliseconds: a picture model that is up and never
+    /// gets to the line within the read's budget (TC-C038, round 6, finding 3).
+    async fn slow_server(words: &str, delay_ms: u64) -> crate::fake::Fake {
+        let script: crate::fake::Script = serde_json::from_value(json!({
+            "default": { "content": words, "delayMs": delay_ms }
+        }))
+        .unwrap();
+        crate::fake::spawn("127.0.0.1:0".parse().unwrap(), script, None)
+            .await
+            .unwrap()
+    }
+
+    /// The free `qodercli`, noting in `log` every time it was run. A notebook that reached it reached a
+    /// service whose retention the repo marks UNKNOWN, which is the thing finding 1 refuses.
+    fn watched_cli(dir: &Path, log: &Path) -> PathBuf {
+        let bin = dir.join("qodercli");
+        crate::fake::write_exec(
+            &bin,
+            &r#"#!/bin/sh
+cat >/dev/null
+echo asked >> '@LOG@'
+printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
+"#
+            .replace("@LOG@", &log.display().to_string()),
+        );
+        bin
+    }
+
+    /// A machine with every route configured and no route chosen: the free chain her turns run on, Mistral,
+    /// and the paid host, each with its own fake.
+    fn state(dir: &Path, cli: &Path, mistral: &str, paid: &str) -> AppState {
+        state_on(dir, cli, mistral, paid, None)
+    }
+
+    /// [`state`], with the owner's picture endpoint for *shares* (`LUCINA_VISION_URL`) written down as
+    /// `share_vision`: the route a notebook's own pages are never read through (TC-C038, finding 2).
+    fn state_on(
+        dir: &Path,
+        cli: &Path,
+        mistral: &str,
+        paid: &str,
+        share_vision: Option<&str>,
+    ) -> AppState {
+        AppState::build(config_of(dir, cli, mistral, paid, share_vision), None).unwrap()
+    }
+
+    /// Every route configured and none chosen, as the owner's settings would hold it. `share_vision` is
+    /// `LUCINA_VISION_URL`, the picture endpoint of the *shares*.
+    fn config_of(
+        dir: &Path,
+        cli: &Path,
+        mistral: &str,
+        paid: &str,
+        share_vision: Option<&str>,
+    ) -> Config {
+        let mut cfg = Config::for_data_dir(dir);
+        cfg.share.vision_url = share_vision.map(str::to_owned);
+        cfg.qoder.enabled = true;
+        cfg.qoder.bin = cli.to_path_buf();
+        cfg.qoder.cwd = dir.to_path_buf();
+        for field in [&mut cfg.mistral, &mut cfg.raffy] {
+            *field = DeepSeekConfig {
+                base_url: mistral.to_owned(),
+                key: KeySource::Inline("test-key".into()),
+                max_retries: 0,
+                ..DeepSeekConfig::default()
+            };
+        }
+        cfg.deepseek = DeepSeekConfig {
+            base_url: paid.to_owned(),
+            key: KeySource::Inline("test-key".into()),
+            max_retries: 0,
+            ..DeepSeekConfig::default()
+        };
+        cfg
+    }
+
+    /// The pipeline open on a folder of its own, with the models the server hands it.
+    fn pipeline(st: &AppState, clients: Clients) -> Notebooks {
+        let dir = st.cfg.data_dir.join("nb");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = NbConfig::new(dir.clone());
+        cfg.ffmpeg = st.cfg.video.ffmpeg.clone();
+        for d in ["files", "podcasts", "work"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        Notebooks::open(
+            cfg,
+            Deps {
+                extractor: Arc::new(LucinaExtractor {
+                    st: st.clone(),
+                    model: clients.primary.clone(),
+                }),
+                // The embedding service is not part of this question: a notebook searches by word without
+                // it, which is how `ask` finds its passages (`lucina_notebooks::search`).
+                embedder: None,
+                llm: Arc::new(clients),
+                keep: Arc::new(HttpKeep::new("http://127.0.0.1:1", "")),
+                tts: Arc::new(Kokoro::new("http://127.0.0.1:1")),
+            },
+        )
+        .unwrap()
+    }
+
+    async fn call(
+        nb: &Notebooks,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(path);
+        let body = match body {
+            Some(v) => {
+                req = req.header(axum::http::header::CONTENT_TYPE, "application/json");
+                Body::from(v.to_string())
+            }
+            None => Body::empty(),
+        };
+        let resp = lucina_notebooks::api::router(nb.clone())
+            .oneshot(req.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// A document in and a question asked, with the ids the store has for them and the status the answer
+    /// came back with — which is the thing two of these tests read.
+    async fn ingest_and_ask(nb: &Notebooks) -> (String, StatusCode, Value) {
+        let (_, v) = call(nb, "POST", "/", Some(json!({ "name": "papers" }))).await;
+        let id = v["id"].as_str().unwrap().to_owned();
+        let (s, v) = call(
+            nb,
+            "POST",
+            &format!("/{id}/sources"),
+            Some(json!({
+                "kind": "text",
+                "title": "passport",
+                "text": "Passport scan of the owner. Document number E1234567. Date of birth 1980-03-01, \
+                         issued by the state, valid to 2031. The machine-readable line repeats the number \
+                         and the surname."
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+        let src = v["id"].as_str().unwrap().to_owned();
+        nb.drain().await;
+        let (s, chat) = call(nb, "POST", &format!("/{id}/chats"), Some(json!({}))).await;
+        assert_eq!(s, StatusCode::CREATED, "{chat}");
+        let c = chat["id"].as_str().unwrap().to_owned();
+        let (s, reply) = call(
+            nb,
+            "POST",
+            &format!("/chats/{c}/messages"),
+            Some(json!({ "text": "what number is on this document?" })),
+        )
+        .await;
+        (src, s, reply)
+    }
+
+    /// A chat of its own and one message sent with the model word a client carries — the request the apps
+    /// already installed on a phone send, whose default is the word `deepseek`.
+    async fn ask_with_word(nb: &Notebooks, word: &str) -> (StatusCode, Value) {
+        let (_, v) = call(nb, "POST", "/", Some(json!({ "name": "papers" }))).await;
+        let id = v["id"].as_str().unwrap().to_owned();
+        let (_, chat) = call(nb, "POST", &format!("/{id}/chats"), Some(json!({}))).await;
+        let c = chat["id"].as_str().unwrap().to_owned();
+        call(
+            nb,
+            "POST",
+            &format!("/chats/{c}/messages"),
+            Some(json!({ "text": "what is in here?", "model": word })),
+        )
+        .await
+    }
+
+    /// Nothing set: the local gateway answers the ingest of a text source and the ask, and the routes off this
+    /// machine — the chain her turns run on, Mistral, the paid host — are not reached at all (TC-C038, finding 1).
+    /// A source that has to be *read* is the same property and its own test,
+    /// `a_notebook_that_has_to_be_read_is_read_on_this_machine`.
+    #[tokio::test]
+    async fn a_notebook_of_its_own_stays_on_this_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = server("the local gateway answered").await;
+        let mistral = server("mistral answered").await;
+        let paid = server("the paid host answered").await;
+        let log = dir.path().join("qoder-was-run");
+        let st = state(
+            dir.path(),
+            &watched_cli(dir.path(), &log),
+            &mistral.base_url,
+            &paid.base_url,
+        );
+        let gateway = local_client_on(
+            &|k| (k == "LUCINA_NOTEBOOKS_QWEN_URL").then(|| local.base_url.clone()),
+            None,
+        );
+        let nb = pipeline(
+            &st,
+            Clients {
+                primary: primary_client(&st, None, gateway.clone()),
+                qwen: gateway,
+            },
+        );
+
+        let (src, s, reply) = ingest_and_ask(&nb).await;
+        assert_eq!(s, StatusCode::OK, "a notebook could not be asked: {reply}");
+        assert!(
+            reply["reply"]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("the local gateway answered"),
+            "a notebook did not run on its own machine: {reply}"
+        );
+        let (_, source) = call(&nb, "GET", &format!("/sources/{src}"), None).await;
+        assert_eq!(
+            source["status"], "ready",
+            "the ingest did not run: {source}"
+        );
+
+        assert!(
+            !local.requests().is_empty(),
+            "the local gateway was never asked"
+        );
+        assert!(mistral.requests().is_empty(), "a notebook reached Mistral");
+        assert!(
+            paid.requests().is_empty(),
+            "a notebook reached the paid host"
+        );
+        assert!(
+            !log.exists(),
+            "a notebook ran the free CLI, which is a route off this machine"
+        );
+    }
+
+    /// The gateway is not there: everything a notebook asks it for fails with the sentence about the local
+    /// model — the transformation of the source and the question both — and nothing else at all is called.
+    /// A notebook does not go looking for a cloud route for want of a local one (TC-C038, finding 1).
+    #[tokio::test]
+    async fn a_notebook_without_its_gateway_says_so_and_reaches_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        // A gateway that is not running: an address that was free a moment ago, which is the shape of a
+        // machine whose model service is stopped.
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let mistral = server("mistral answered").await;
+        let paid = server("the paid host answered").await;
+        let log = dir.path().join("qoder-was-run");
+        let st = state(
+            dir.path(),
+            &watched_cli(dir.path(), &log),
+            &mistral.base_url,
+            &paid.base_url,
+        );
+        let url = format!("http://{dead}/v1");
+        let gateway = local_client_on(
+            &|k| (k == "LUCINA_NOTEBOOKS_QWEN_URL").then(|| url.clone()),
+            None,
+        );
+        let nb = pipeline(
+            &st,
+            Clients {
+                primary: primary_client(&st, None, gateway.clone()),
+                qwen: gateway,
+            },
+        );
+
+        let (src, s, reply) = ingest_and_ask(&nb).await;
+        assert_ne!(
+            s,
+            StatusCode::OK,
+            "a notebook answered with no gateway to answer with"
+        );
+        let message = reply["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("the local model is not available"),
+            "a notebook without its gateway did not say why: {reply}"
+        );
+
+        // The words of a text source need no model, so the source is ready; what the gateway is for is the
+        // transformation every source is asked for, and that fails here with the same sentence. The read is
+        // the model's work too — `a_notebook_that_has_to_be_read_is_read_on_this_machine` and the two tests
+        // after it are that leg.
+        let (_, source) = call(&nb, "GET", &format!("/sources/{src}"), None).await;
+        assert_eq!(source["status"], "ready", "{source}");
+        let (_, insights) = call(&nb, "GET", &format!("/sources/{src}/insights"), None).await;
+        let insight = insights["insights"]
+            .as_array()
+            .and_then(|v| v.first())
+            .cloned()
+            .unwrap_or(Value::Null);
+        assert_eq!(
+            insight["status"], "failed",
+            "a transformation ran with no model: {insights}"
+        );
+        assert!(
+            insight["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("the local model is not available"),
+            "the transformation failed for another reason: {insight}"
+        );
+
+        assert!(mistral.requests().is_empty(), "a notebook reached Mistral");
+        assert!(
+            paid.requests().is_empty(),
+            "a notebook reached the paid host"
+        );
+        assert!(
+            !log.exists(),
+            "a notebook ran the free CLI for want of a gateway"
+        );
+    }
+
+    /// The setting that names a route off the machine is the owner's, and a word in a request body is not a
+    /// selector of anything. The word `deepseek` is what the apps already installed on a phone send as their
+    /// default, and round 4 made the server refuse it — which left those apps unable to ask. It means the
+    /// default here, the notebook's own route answers it, and the reply is labelled with the route that
+    /// answered (TC-C038, round 6, finding 1).
+    #[tokio::test]
+    async fn the_paid_word_of_an_installed_app_is_answered_on_the_notebook_s_own_route() {
+        use lucina_notebooks::llm::Model;
+        // The words, as the crate's router reads them: the apps' default word is the default, and a word that
+        // names no route of this server is still refused.
+        assert_eq!(
+            Model::parse(Some("deepseek")),
+            Some(Model::Deepseek),
+            "the word the shipped apps send as their default was refused"
+        );
+        assert_eq!(
+            Model::parse(Some("deepseek")),
+            Model::parse(None),
+            "the apps' default word no longer means the default"
+        );
+        for word in [
+            None,
+            Some(""),
+            Some("default"),
+            Some("deepseek"),
+            Some("qwen"),
+            Some("local"),
+        ] {
+            assert!(
+                Model::parse(word).is_some(),
+                "{word:?} is a word an app sends and this server has a route for"
+            );
+        }
+        assert_eq!(
+            Model::parse(Some("gpt")),
+            None,
+            "a word for no route of this server was taken"
+        );
+        // Which words the owner's own setting takes for a route off the machine.
+        assert!(!keeps_documents_local(Some("turn")));
+        assert!(!keeps_documents_local(Some("DEEPSEEK ")));
+        assert!(keeps_documents_local(None));
+        assert!(keeps_documents_local(Some("")));
+        assert!(
+            keeps_documents_local(Some("local")),
+            "the word for this machine stopped meaning this machine"
+        );
+        assert!(
+            keeps_documents_local(Some("deepsekk")),
+            "a misspelling is not permission to send a notebook out"
+        );
+
+        // And through the route: the request an app on a phone sends, to a server whose provider setting is the
+        // default. The two stand-ins name themselves differently, so the label on the answer says which of
+        // them answered it (finding 5).
+        let dir = tempfile::tempdir().unwrap();
+        let local = named_server("the local gateway answered", "qwen3.8:27b-128k").await;
+        let mistral = server("mistral answered").await;
+        let paid = named_server("the paid host answered", "deepseek-chat").await;
+        let log = dir.path().join("qoder-was-run");
+        let st = state(
+            dir.path(),
+            &watched_cli(dir.path(), &log),
+            &mistral.base_url,
+            &paid.base_url,
+        );
+        let gateway = local_client_on(
+            &|k| (k == "LUCINA_NOTEBOOKS_QWEN_URL").then(|| local.base_url.clone()),
+            None,
+        );
+        let nb = pipeline(
+            &st,
+            Clients {
+                primary: primary_client(&st, None, gateway.clone()),
+                qwen: gateway,
+            },
+        );
+        let (s, v) = ask_with_word(&nb, "deepseek").await;
+        assert_eq!(
+            s,
+            StatusCode::OK,
+            "the default word of an installed app was refused: {v}"
+        );
+        assert!(
+            v["reply"]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("the local gateway answered"),
+            "the apps' word did not answer on the notebook's own route: {v}"
+        );
+        assert_eq!(
+            v["reply"]["model"], "qwen3.8:27b-128k",
+            "an answer of this machine is badged with another route's name: {v}"
+        );
+        assert!(!local.requests().is_empty(), "the gateway was never asked");
+        assert!(mistral.requests().is_empty(), "a notebook reached Mistral");
+        assert!(
+            paid.requests().is_empty(),
+            "the apps' default word reached the paid host"
+        );
+        assert!(
+            !log.exists(),
+            "the apps' default word ran the free CLI, which is a route off this machine"
+        );
+    }
+
+    /// The same request with the local gateway down: the plain sentence about the local model, and no route off
+    /// this machine hears the question (TC-C038, round 6, finding 1).
+    #[tokio::test]
+    async fn the_apps_word_with_the_gateway_down_says_so_and_reaches_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let mistral = server("mistral answered").await;
+        let paid = named_server("the paid host answered", "deepseek-chat").await;
+        let log = dir.path().join("qoder-was-run");
+        let st = state(
+            dir.path(),
+            &watched_cli(dir.path(), &log),
+            &mistral.base_url,
+            &paid.base_url,
+        );
+        let url = format!("http://{dead}/v1");
+        let gateway = local_client_on(
+            &|k| (k == "LUCINA_NOTEBOOKS_QWEN_URL").then(|| url.clone()),
+            None,
+        );
+        let nb = pipeline(
+            &st,
+            Clients {
+                primary: primary_client(&st, None, gateway.clone()),
+                qwen: gateway,
+            },
+        );
+        let (s, v) = ask_with_word(&nb, "deepseek").await;
+        assert_ne!(
+            s,
+            StatusCode::OK,
+            "an app asked with no gateway to answer it: {v}"
+        );
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("the local model is not available"),
+            "the failure does not say the plain sentence: {v}"
+        );
+        assert!(mistral.requests().is_empty(), "a notebook reached Mistral");
+        assert!(
+            paid.requests().is_empty(),
+            "a notebook reached the paid host for want of a gateway"
+        );
+        assert!(
+            !log.exists(),
+            "a notebook ran the free CLI for want of a gateway"
+        );
+    }
+
+    /// A one-page PDF whose only words are a short invoice: under the 200 characters that send
+    /// `LucinaExtractor::file` to the share pipeline for the page, and holding two of the words
+    /// `structured::looks_like_invoice` counts. Both halves of a read are in the fixture — the page is read,
+    /// and the read has a text model to ask for its fields.
+    fn invoice_pdf(path: &Path) {
+        use lopdf::content::{Content, Operation};
+        use lopdf::{dictionary, Object, Stream};
+        let mut doc = lopdf::Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font = doc.add_object(
+            dictionary! {"Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"},
+        );
+        let resources = doc.add_object(dictionary! {"Font" => dictionary! {"F1" => font}});
+        let content = Content {
+            operations: vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                Operation::new("Td", vec![20.into(), 100.into()]),
+                Operation::new(
+                    "Tj",
+                    vec![Object::string_literal(
+                        "Fattura 2026/14 - totale da pagare EUR 84,30",
+                    )],
+                ),
+                Operation::new("ET", vec![]),
+            ],
+        };
+        let content = doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id, "Contents" => content, "Resources" => resources,
+            "MediaBox" => vec![0.into(), 0.into(), 300.into(), 300.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(
+                dictionary! {"Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1},
+            ),
+        );
+        let catalog = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages_id});
+        doc.trailer.set("Root", catalog);
+        doc.save(path).unwrap();
+    }
+
+    /// The reviewer's input, one step past a text source: a document that has to be *read*. With nothing set
+    /// the reading runs on this machine too — the extractor a notebook is opened with asks the notebook's own
+    /// model for the text work of the read, and never the model her turns run on, nor Mistral, nor the paid
+    /// host (TC-C038, finding 1; this is the route round 3 left open and `54964517` wrote into the docs).
+    #[tokio::test]
+    async fn a_notebook_that_has_to_be_read_is_read_on_this_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = server("the local gateway answered").await;
+        let mistral = server("mistral answered").await;
+        let paid = server("the paid host answered").await;
+        let log = dir.path().join("qoder-was-run");
+        let st = state(
+            dir.path(),
+            &watched_cli(dir.path(), &log),
+            &mistral.base_url,
+            &paid.base_url,
+        );
+        let gateway = local_client_on(
+            &|k| (k == "LUCINA_NOTEBOOKS_QWEN_URL").then(|| local.base_url.clone()),
+            None,
+        );
+        let nb = pipeline(
+            &st,
+            Clients {
+                primary: primary_client(&st, None, gateway.clone()),
+                qwen: gateway,
+            },
+        );
+        let (_, v) = call(&nb, "POST", "/", Some(json!({ "name": "papers" }))).await;
+        let id = v["id"].as_str().unwrap().to_owned();
+        // The upload route's own shape, form aside: the file under the source's directory and the row
+        // `upload_source` writes for a PDF (`lucina-notebooks/src/api.rs:323-325`). The id is of the shape the
+        // route accepts (`ids.rs:29`: `s` and ten hex digits), or the read below is answered with `not_found`.
+        let sid = "s5ead000001";
+        let files = nb.files_dir(sid);
+        std::fs::create_dir_all(&files).unwrap();
+        invoice_pdf(&files.join("passport.pdf"));
+        nb.store()
+            .create_source(
+                sid,
+                "pdf",
+                "passport",
+                "upload:passport.pdf",
+                "queued",
+                "",
+                Some("passport.pdf"),
+                &[],
+            )
+            .unwrap();
+        nb.store().link_source(&id, sid).unwrap();
+        nb.drain().await;
+
+        let (_, source) = call(&nb, "GET", &format!("/sources/{sid}"), None).await;
+        assert_eq!(source["status"], "ready", "the read did not run: {source}");
+        assert!(
+            !local.requests().is_empty(),
+            "the notebook's own model never read the document"
+        );
+        assert!(
+            !log.exists(),
+            "a notebook's read ran qodercli, which is a route off this machine"
+        );
+        assert!(
+            mistral.requests().is_empty(),
+            "a notebook's read reached Mistral"
+        );
+        assert!(
+            paid.requests().is_empty(),
+            "a notebook's read reached the paid host"
+        );
+    }
+
+    /// A fake's address as a picture server is addressed: the root, since the client adds `/v1` itself.
+    fn at_root(fake: &crate::fake::Fake) -> String {
+        fake.base_url.trim_end_matches("/v1").to_owned()
+    }
+
+    /// A page of a scan: a PDF with no text layer of its own and one JPEG in its page's XObjects — the
+    /// reviewer's passport-scan shape. The picture is the one `convert` makes, so the read's own thumbnail
+    /// step works on it and the file really does have to be *looked at* (`share::extract::pdf`).
+    fn scanned_pdf(path: &Path, work: &Path) {
+        use lopdf::content::{Content, Operation};
+        use lopdf::{dictionary, Object, Stream};
+        let jpeg = work.join("page.jpg");
+        let made = std::process::Command::new("convert")
+            .args(["-size", "64x64", "xc:white"])
+            .arg(&jpeg)
+            .status();
+        assert!(
+            made.is_ok_and(|s| s.success()),
+            "the scan needs a real JPEG to hold"
+        );
+        let mut doc = lopdf::Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let image = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => Object::Name(b"XObject".to_vec()),
+                "Subtype" => Object::Name(b"Image".to_vec()),
+                "Width" => 64,
+                "Height" => 64,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => Object::Name(b"DeviceRGB".to_vec()),
+                "Filter" => Object::Name(b"DCTDecode".to_vec()),
+            },
+            std::fs::read(&jpeg).unwrap(),
+        ));
+        let content = Content {
+            operations: vec![
+                Operation::new("q", vec![]),
+                Operation::new(
+                    "cm",
+                    vec![
+                        300.into(),
+                        0.into(),
+                        0.into(),
+                        300.into(),
+                        0.into(),
+                        0.into(),
+                    ],
+                ),
+                Operation::new("Do", vec![Object::Name(b"Im1".to_vec())]),
+                Operation::new("Q", vec![]),
+            ],
+        };
+        let content = doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+        let resources = doc.add_object(dictionary! { "XObject" => dictionary! { "Im1" => image } });
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id, "Contents" => content, "Resources" => resources,
+            "MediaBox" => vec![0.into(), 0.into(), 300.into(), 300.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(
+                dictionary! {"Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1},
+            ),
+        );
+        let catalog = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages_id});
+        doc.trailer.set("Root", catalog);
+        doc.save(path).unwrap();
+    }
+
+    /// The scan above filed where `upload_source` puts it, with the row that starts the ingest.
+    async fn upload_scan(nb: &Notebooks, work: &Path) -> String {
+        let (_, v) = call(nb, "POST", "/", Some(json!({ "name": "papers" }))).await;
+        let id = v["id"].as_str().unwrap().to_owned();
+        let sid = "s5c40000001";
+        let files = nb.files_dir(sid);
+        std::fs::create_dir_all(&files).unwrap();
+        scanned_pdf(&files.join("passport.pdf"), work);
+        nb.store()
+            .create_source(
+                sid,
+                "pdf",
+                "passport",
+                "upload:passport.pdf",
+                "queued",
+                "",
+                Some("passport.pdf"),
+                &[],
+            )
+            .unwrap();
+        nb.store().link_source(&id, sid).unwrap();
+        sid.to_owned()
+    }
+
+    /// A scanned page of a notebook, with the owner's share endpoint standing at a fake of its own: the look
+    /// happens on this machine's picture model and that address never sees a byte of the page. The fake of the
+    /// machine's own server is asked, so this is the read running and not a read that never got that far
+    /// (TC-C038, finding 2).
+    #[tokio::test]
+    async fn a_notebook_s_page_is_not_read_on_the_share_s_address() {
+        use crate::share::vision::test_support;
+        let dir = tempfile::tempdir().unwrap();
+        let local = server("the local gateway answered").await;
+        let mistral = server("mistral answered").await;
+        let paid = server("the paid host answered").await;
+        let share_picture = server("CATEGORY: photo\nThe share endpoint read it.").await;
+        let own_picture = server("CATEGORY: photo\nA white square on this machine.").await;
+        let log = dir.path().join("qoder-was-run");
+        let st = state_on(
+            dir.path(),
+            &watched_cli(dir.path(), &log),
+            &mistral.base_url,
+            &paid.base_url,
+            Some(&at_root(&share_picture)),
+        );
+        let gateway = local_client_on(
+            &|k| (k == "LUCINA_NOTEBOOKS_QWEN_URL").then(|| local.base_url.clone()),
+            None,
+        );
+        let (child, pid) = test_support::server_child();
+        test_support::hold_server_at(&st, child, Some(pid as i32), false, &at_root(&own_picture))
+            .await;
+        let nb = pipeline(
+            &st,
+            Clients {
+                primary: primary_client(&st, None, gateway.clone()),
+                qwen: gateway,
+            },
+        );
+        let sid = upload_scan(&nb, dir.path()).await;
+        nb.drain().await;
+
+        let (_, source) = call(&nb, "GET", &format!("/sources/{sid}?text=1"), None).await;
+        assert_eq!(
+            source["status"], "ready",
+            "the scan did not get read: {source}"
+        );
+        assert!(
+            source["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("A white square on this machine"),
+            "the page was not read by this machine's picture model: {}",
+            source["text"]
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .take(200)
+                .collect::<String>()
+        );
+        assert!(
+            share_picture.requests().is_empty(),
+            "a notebook's page went to the endpoint the owner wrote for shares"
+        );
+        assert!(
+            mistral.requests().is_empty() && paid.requests().is_empty(),
+            "a notebook reached a cloud route"
+        );
+        assert!(
+            !log.exists(),
+            "a notebook ran the free CLI, which is a route off this machine"
+        );
+    }
+
+    /// The same scan with this machine's picture model standing but answering nothing: the source fails with
+    /// the plain sentence the text route says, and it fails before anything is asked — the share's endpoint,
+    /// the notebook's own model and the routes off this machine are all empty (TC-C038, finding 2).
+    #[tokio::test]
+    async fn a_notebook_that_cannot_read_its_picture_says_so_and_sends_nothing() {
+        use crate::share::vision::test_support;
+        let dir = tempfile::tempdir().unwrap();
+        let local = server("the local gateway answered").await;
+        let mistral = server("mistral answered").await;
+        let paid = server("the paid host answered").await;
+        let share_picture = server("CATEGORY: photo\nThe share endpoint read it.").await;
+        let log = dir.path().join("qoder-was-run");
+        let st = state_on(
+            dir.path(),
+            &watched_cli(dir.path(), &log),
+            &mistral.base_url,
+            &paid.base_url,
+            Some(&at_root(&share_picture)),
+        );
+        let gateway = local_client_on(
+            &|k| (k == "LUCINA_NOTEBOOKS_QWEN_URL").then(|| local.base_url.clone()),
+            None,
+        );
+        // The machine's picture model is there and does not answer: a port that was free a moment ago.
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let (child, pid) = test_support::server_child();
+        test_support::hold_server_at(
+            &st,
+            child,
+            Some(pid as i32),
+            false,
+            &format!("http://{dead}"),
+        )
+        .await;
+        let nb = pipeline(
+            &st,
+            Clients {
+                primary: primary_client(&st, None, gateway.clone()),
+                qwen: gateway,
+            },
+        );
+        let sid = upload_scan(&nb, dir.path()).await;
+        nb.drain().await;
+
+        let (_, source) = call(&nb, "GET", &format!("/sources/{sid}"), None).await;
+        assert_eq!(
+            source["status"], "failed",
+            "a scan was called read with no picture model: {source}"
+        );
+        assert!(
+            source["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("the local model is not available"),
+            "the read failed for another reason: {source}"
+        );
+        assert!(
+            share_picture.requests().is_empty(),
+            "a notebook's page went to the endpoint the owner wrote for shares"
+        );
+        assert!(
+            local.requests().is_empty(),
+            "a source that was never read still sent its words to a model"
+        );
+        assert!(
+            mistral.requests().is_empty() && paid.requests().is_empty(),
+            "a notebook reached a cloud route"
+        );
+        assert!(
+            !log.exists(),
+            "a notebook ran the free CLI for want of its picture model"
+        );
+    }
+
+    /// The reviewer's input for finding 2, read from the notebook on the deployment nezopt actually runs (no
+    /// provider set, so her turns answer on the free chain and no turn model is this machine's): the owner set
+    /// `LUCINA_VISION_URL` for his shares, this machine's picture server is up under the GPU lease, and a
+    /// notebook's scan cannot be read. The read fails with the plain sentence — and the lease it took comes back
+    /// to this machine on the way out, counted before the read and after it (TC-C038, round 7, finding 3).
+    #[tokio::test]
+    async fn a_notebook_s_picture_read_gives_the_gpu_lease_back_behind_a_share_url() {
+        use crate::share::vision::test_support;
+        let dir = tempfile::tempdir().unwrap();
+        let local = server("the local gateway answered").await;
+        let mistral = server("mistral answered").await;
+        let paid = server("the paid host answered").await;
+        let share_picture = server("CATEGORY: photo\nThe share endpoint read it.").await;
+        let log = dir.path().join("qoder-was-run");
+        // The machine as the owner runs it: no turn model wired in, which is the state whose text model is not
+        // this machine's. The lease a notebook read took is given back to the reader that took it, not to the
+        // turn (TC-C038, round 7, finding 3).
+        let st = state_on(
+            dir.path(),
+            &watched_cli(dir.path(), &log),
+            &mistral.base_url,
+            &paid.base_url,
+            Some(&at_root(&share_picture)),
+        );
+        let gateway = local_client_on(
+            &|k| (k == "LUCINA_NOTEBOOKS_QWEN_URL").then(|| local.base_url.clone()),
+            None,
+        );
+        // This machine's picture server: started under the lease, and answering nothing — a port that was free
+        // a moment ago, which is the read failing rather than the server being absent.
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let (child, pid) = test_support::server_child();
+        test_support::hold_server_at(
+            &st,
+            child,
+            Some(pid as i32),
+            true,
+            &format!("http://{dead}"),
+        )
+        .await;
+        assert!(
+            test_support::alive(pid),
+            "the leased server is up to begin with"
+        );
+        assert!(
+            crate::share::vision::picture_holds_card(&st),
+            "this machine holds the card before the read"
+        );
+        let nb = pipeline(
+            &st,
+            Clients {
+                primary: primary_client(&st, None, gateway.clone()),
+                qwen: gateway,
+            },
+        );
+        let sid = upload_scan(&nb, dir.path()).await;
+        nb.drain().await;
+
+        let (_, source) = call(&nb, "GET", &format!("/sources/{sid}"), None).await;
+        assert_eq!(
+            source["status"], "failed",
+            "a scan was called read with nothing to read it: {source}"
+        );
+        assert!(
+            source["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("the local model is not available"),
+            "the read failed for another reason: {source}"
+        );
+        assert!(
+            !test_support::alive(pid),
+            "a notebook's picture read left the server it leased holding the card"
+        );
+        assert!(
+            !crate::share::vision::picture_holds_card(&st),
+            "the card is still called busy after the read gave up on it"
+        );
+        assert!(
+            share_picture.requests().is_empty(),
+            "a notebook's page went to the endpoint the owner wrote for shares"
+        );
+    }
+
+    /// The reviewer's input for finding 3: this machine's picture model is up and answers later than the read's
+    /// budget. The source is not called ready — it fails with the plain sentence, before a word of the page is
+    /// asked of any model — and a retry once the model answers in time completes the same source
+    /// (TC-C038, round 6, finding 3).
+    #[tokio::test]
+    async fn a_notebook_whose_picture_read_never_finished_is_not_called_ready() {
+        use crate::share::vision::test_support;
+        let dir = tempfile::tempdir().unwrap();
+        let local = server("the local gateway answered").await;
+        let mistral = server("mistral answered").await;
+        let paid = server("the paid host answered").await;
+        let slow = slow_server(
+            "CATEGORY: photo\nA white square from a model that never got to the line.",
+            4000,
+        )
+        .await;
+        let log = dir.path().join("qoder-was-run");
+        // The reviewer's input is a picture model slower than the budget, not one that takes minutes: the
+        // budget goes to the millisecond scale of a test.
+        let mut cfg = config_of(
+            dir.path(),
+            &watched_cli(dir.path(), &log),
+            &mistral.base_url,
+            &paid.base_url,
+            None,
+        );
+        cfg.share.vision_budget = Duration::from_millis(300);
+        let st = AppState::build(cfg, None).unwrap();
+        let gateway = local_client_on(
+            &|k| (k == "LUCINA_NOTEBOOKS_QWEN_URL").then(|| local.base_url.clone()),
+            None,
+        );
+        let nb = pipeline(
+            &st,
+            Clients {
+                primary: primary_client(&st, None, gateway.clone()),
+                qwen: gateway,
+            },
+        );
+        let (child, pid) = test_support::server_child();
+        test_support::hold_server_at(&st, child, Some(pid as i32), false, &at_root(&slow)).await;
+        let sid = upload_scan(&nb, dir.path()).await;
+        nb.drain().await;
+
+        let (_, source) = call(&nb, "GET", &format!("/sources/{sid}"), None).await;
+        assert_eq!(
+            source["status"], "failed",
+            "a scan whose look never finished was called read: {source}"
+        );
+        assert!(
+            source["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("the local model is not available"),
+            "the read failed for another reason: {source}"
+        );
+        assert!(
+            local.requests().is_empty()
+                && mistral.requests().is_empty()
+                && paid.requests().is_empty(),
+            "the words of a source that was never read were asked of a model"
+        );
+        assert!(
+            !log.exists(),
+            "a notebook ran the free CLI for want of its picture model"
+        );
+
+        // The model comes back answering in time: the retry runs the same read again and it completes.
+        let quick = server("CATEGORY: photo\nA white square on this machine.").await;
+        let (child2, pid2) = test_support::server_child();
+        test_support::hold_server_at(&st, child2, Some(pid2 as i32), false, &at_root(&quick)).await;
+        let (s, _) = call(&nb, "POST", &format!("/sources/{sid}/retry"), None).await;
+        assert_eq!(
+            s,
+            StatusCode::ACCEPTED,
+            "a failed source could not be retried"
+        );
+        nb.drain().await;
+
+        let (_, done) = call(&nb, "GET", &format!("/sources/{sid}?text=1"), None).await;
+        assert_eq!(
+            done["status"], "ready",
+            "the retry of a read that timed out did not complete the source: {done}"
+        );
+        assert!(
+            done["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("A white square on this machine"),
+            "the retried page was not read by this machine's picture model: {}",
+            done["text"]
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .take(200)
+                .collect::<String>()
+        );
+    }
+
+    /// The timeout path of the same decision, on the deployment nezopt runs (no provider set, so no turn model is
+    /// this machine's): the picture server is up, leased, and answers later than `LUCINA_SHARE_VISION_BUDGET`. The
+    /// read gives up and the lease it took comes back with it, counted before the read and after
+    /// (TC-C038, round 7, findings 2 and 3).
+    #[tokio::test]
+    async fn a_notebook_whose_picture_read_never_answered_in_time_gives_the_gpu_lease_back() {
+        use crate::share::vision::test_support;
+        let dir = tempfile::tempdir().unwrap();
+        let local = server("the local gateway answered").await;
+        let mistral = server("mistral answered").await;
+        let paid = server("the paid host answered").await;
+        let slow = slow_server(
+            "CATEGORY: photo\nA page from a model that never got to the line.",
+            4000,
+        )
+        .await;
+        let log = dir.path().join("qoder-was-run");
+        let mut cfg = config_of(
+            dir.path(),
+            &watched_cli(dir.path(), &log),
+            &mistral.base_url,
+            &paid.base_url,
+            None,
+        );
+        // The reviewer's input is a model slower than the budget, not one that takes minutes: the budget goes to
+        // the millisecond scale of a test.
+        cfg.share.vision_budget = Duration::from_millis(300);
+        let st = AppState::build(cfg, None).unwrap();
+        let gateway = local_client_on(
+            &|k| (k == "LUCINA_NOTEBOOKS_QWEN_URL").then(|| local.base_url.clone()),
+            None,
+        );
+        let nb = pipeline(
+            &st,
+            Clients {
+                primary: primary_client(&st, None, gateway.clone()),
+                qwen: gateway,
+            },
+        );
+        let (child, pid) = test_support::server_child();
+        test_support::hold_server_at(&st, child, Some(pid as i32), true, &at_root(&slow)).await;
+        assert!(
+            crate::share::vision::picture_holds_card(&st),
+            "the read did not begin with this machine holding the card"
+        );
+        let sid = upload_scan(&nb, dir.path()).await;
+        nb.drain().await;
+
+        let (_, source) = call(&nb, "GET", &format!("/sources/{sid}"), None).await;
+        assert_eq!(
+            source["status"], "failed",
+            "a scan whose look never finished was called read: {source}"
+        );
+        assert!(
+            !test_support::alive(pid),
+            "a read that timed out left the server it leased standing"
+        );
+        assert!(
+            !crate::share::vision::picture_holds_card(&st),
+            "the card was still called busy after the read timed out"
+        );
+        assert!(
+            !log.exists(),
+            "a notebook ran the free CLI for want of its picture model"
+        );
+    }
+
+    /// A read that *worked* is the path nothing released: a scanned passport is neither a receipt nor an invoice,
+    /// so the server this machine leased stayed in the slot until the idle timer took it — and the notebook's next
+    /// ask is this same card. The source is ready, the card is free, counted before the read and after
+    /// (TC-C038, round 7, finding 2).
+    #[tokio::test]
+    async fn a_notebook_picture_read_that_answered_gives_the_gpu_lease_back() {
+        use crate::share::vision::test_support;
+        let dir = tempfile::tempdir().unwrap();
+        let local = server("the local gateway answered").await;
+        let mistral = server("mistral answered").await;
+        let paid = server("the paid host answered").await;
+        let share_picture = server("CATEGORY: photo\nThe share endpoint read it.").await;
+        let own_picture = server("CATEGORY: photo\nA white square on this machine.").await;
+        let log = dir.path().join("qoder-was-run");
+        // The owner's share address set, and no turn model of his own: both halves of the lead's decision.
+        let st = state_on(
+            dir.path(),
+            &watched_cli(dir.path(), &log),
+            &mistral.base_url,
+            &paid.base_url,
+            Some(&at_root(&share_picture)),
+        );
+        let gateway = local_client_on(
+            &|k| (k == "LUCINA_NOTEBOOKS_QWEN_URL").then(|| local.base_url.clone()),
+            None,
+        );
+        let nb = pipeline(
+            &st,
+            Clients {
+                primary: primary_client(&st, None, gateway.clone()),
+                qwen: gateway,
+            },
+        );
+        let (child, pid) = test_support::server_child();
+        test_support::hold_server_at(&st, child, Some(pid as i32), true, &at_root(&own_picture))
+            .await;
+        assert!(
+            crate::share::vision::picture_holds_card(&st),
+            "the read did not begin with this machine holding the card"
+        );
+        let sid = upload_scan(&nb, dir.path()).await;
+        nb.drain().await;
+
+        let (_, done) = call(&nb, "GET", &format!("/sources/{sid}?text=1"), None).await;
+        assert_eq!(
+            done["status"], "ready",
+            "a page this machine read was not called ready: {done}"
+        );
+        assert!(
+            done["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("A white square on this machine"),
+            "the page was not read by this machine's picture model"
+        );
+        assert!(
+            !test_support::alive(pid),
+            "a picture read that worked left the server it leased holding the card"
+        );
+        assert!(
+            !crate::share::vision::picture_holds_card(&st),
+            "the card was still called busy after a read that worked"
+        );
+        assert!(
+            share_picture.requests().is_empty(),
+            "a notebook's page went to the endpoint the owner wrote for shares"
+        );
+    }
+
+    /// The fourth path: the read is given up on while its look is in flight, so it reaches no exit of `pdf` at
+    /// all. The lease it took is this machine's to return, and the read's own end — however it comes — returns
+    /// it. Counted before the read and after it went away (TC-C038, round 7, findings 2 and 3).
+    #[tokio::test]
+    async fn a_notebook_picture_read_that_was_given_up_on_gives_the_gpu_lease_back() {
+        use crate::share::vision::test_support;
+        let dir = tempfile::tempdir().unwrap();
+        let local = server("the local gateway answered").await;
+        let mistral = server("mistral answered").await;
+        let paid = server("the paid host answered").await;
+        let slow = slow_server("CATEGORY: photo\nA page that never came back.", 8000).await;
+        let log = dir.path().join("qoder-was-run");
+        let st = state_on(
+            dir.path(),
+            &watched_cli(dir.path(), &log),
+            &mistral.base_url,
+            &paid.base_url,
+            None,
+        );
+        let model = local_client_on(
+            &|k| (k == "LUCINA_NOTEBOOKS_QWEN_URL").then(|| local.base_url.clone()),
+            None,
+        )
+        .unwrap();
+        let path = dir.path().join("passport.pdf");
+        scanned_pdf(&path, dir.path());
+        let (child, pid) = test_support::server_child();
+        test_support::hold_server_at(&st, child, Some(pid as i32), true, &at_root(&slow)).await;
+        assert!(
+            crate::share::vision::picture_holds_card(&st),
+            "the read did not begin with this machine holding the card"
+        );
+
+        let read = tokio::spawn({
+            let st = st.clone();
+            async move {
+                crate::share::extract::pdf(
+                    &st,
+                    &path,
+                    "",
+                    false,
+                    model.as_ref(),
+                    crate::share::vision::Route::ThisMachine,
+                )
+                .await
+            }
+        });
+        // In flight for real: the look reached this machine's server, which is holding the answer back.
+        let mut looking = false;
+        for _ in 0..250 {
+            if !slow.requests().is_empty() {
+                looking = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            looking,
+            "the read never asked this machine's picture server"
+        );
+        read.abort();
+        let gone = tokio::time::timeout(Duration::from_secs(5), read).await;
+        assert!(
+            matches!(&gone, Ok(Err(e)) if e.is_cancelled()),
+            "the read was not given up on: {gone:?}"
+        );
+
+        // The read's own end hands the release to the runtime, so it is waited for rather than assumed: stopping
+        // a leased server is a signal and a reap, well inside this bound.
+        let mut free = false;
+        for _ in 0..250 {
+            if !crate::share::vision::picture_holds_card(&st) {
+                free = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            free,
+            "a read that was given up on left the card held by the server it leased"
+        );
+        assert!(
+            !test_support::alive(pid),
+            "a read that was given up on left the server it leased standing"
         );
     }
 }

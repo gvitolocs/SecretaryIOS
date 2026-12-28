@@ -53,27 +53,45 @@ fn parses_every_answer_type() {
 fn refuses_unknown_options_missing_answers_and_bad_probabilities() {
     let mut v = answer();
     v["answers"]["intent"]["choice"] = json!("search");
-    assert!(matches!(parse_decision(&v, &questions()), Err(JevError::Malformed(_))));
+    assert!(matches!(
+        parse_decision(&v, &questions()),
+        Err(JevError::Malformed(_))
+    ));
 
     let mut v = answer();
     v["answers"].as_object_mut().unwrap().remove("greeting");
-    assert!(matches!(parse_decision(&v, &questions()), Err(JevError::Malformed(_))));
+    assert!(matches!(
+        parse_decision(&v, &questions()),
+        Err(JevError::Malformed(_))
+    ));
 
     let mut v = answer();
     v["answers"]["greeting"]["noul"] = json!(1.4);
-    assert!(matches!(parse_decision(&v, &questions()), Err(JevError::Malformed(_))));
+    assert!(matches!(
+        parse_decision(&v, &questions()),
+        Err(JevError::Malformed(_))
+    ));
 
     let mut v = answer();
     v["answers"]["intent"]["probabilities"] = json!({"reminder": 0.5, "chat": 0.2});
-    assert!(matches!(parse_decision(&v, &questions()), Err(JevError::Malformed(_))));
+    assert!(matches!(
+        parse_decision(&v, &questions()),
+        Err(JevError::Malformed(_))
+    ));
 
     let mut v = answer();
     v["answers"]["urgency"]["score"] = json!(3);
-    assert!(matches!(parse_decision(&v, &questions()), Err(JevError::Malformed(_))));
+    assert!(matches!(
+        parse_decision(&v, &questions()),
+        Err(JevError::Malformed(_))
+    ));
 
     let mut v = answer();
     v["answers"]["urgency"]["score"] = json!(2.6);
-    assert!(matches!(parse_decision(&v, &questions()), Err(JevError::Malformed(_))));
+    assert!(matches!(
+        parse_decision(&v, &questions()),
+        Err(JevError::Malformed(_))
+    ));
 }
 
 #[test]
@@ -227,13 +245,99 @@ async fn unconfigured_client_never_calls_out() {
 #[test]
 fn the_request_keeps_question_and_option_order() {
     let qs = vec![
-        ("zeta", Question::choice("Pick", [("open_app", "first"), ("back", "second \"quoted\"")])),
+        (
+            "zeta",
+            Question::choice(
+                "Pick",
+                [("open_app", "first"), ("back", "second \"quoted\"")],
+            ),
+        ),
         ("alpha", Question::noul("Done?")),
     ];
     let body = request_body("jev-1.14.0", json!({"task": "x"}), &qs);
     let v: Value = serde_json::from_str(&body).expect("valid JSON");
-    assert_eq!(v["questions"]["zeta"]["criteria"]["back"], "second \"quoted\"");
+    assert_eq!(
+        v["questions"]["zeta"]["criteria"]["back"],
+        "second \"quoted\""
+    );
     assert_eq!(v["model"], "jev-1.14.0");
     assert!(body.find("\"zeta\"").unwrap() < body.find("\"alpha\"").unwrap());
     assert!(body.find("\"open_app\"").unwrap() < body.find("\"back\"").unwrap());
+}
+
+/// TC-C038, finding 5 and fix 3 N3: a question that rides on another purpose's request can be marked
+/// optional, and optionality means *an answer this question does not offer is forgiven* — a Jev that
+/// cannot say how hard the turn is still delivers the intent it did answer. A required question that is
+/// missing, or answered wrongly, is still an error.
+#[test]
+fn an_unanswered_optional_question_costs_only_itself() {
+    let mut qs = questions();
+    qs.push((
+        "difficulty",
+        Question::choice("How much work?", [("standard", "plain"), ("hard", "much")]),
+    ));
+
+    // The verdict of a Jev that never heard of the fifth question.
+    let v = answer();
+    assert!(matches!(
+        parse_decision(&v, &qs),
+        Err(JevError::Malformed(m)) if m.contains("difficulty")
+    ));
+    let d = parse_decision_with(&v, &qs, &["difficulty"]).expect("the intent survives the tier");
+    assert_eq!(d.choice("intent"), Some(("reminder", 0.97)));
+    assert_eq!(d.yes("greeting"), Some(0.98));
+    assert_eq!(d.choice("difficulty"), None);
+
+    // An optional question answered wrongly costs only itself, the same as one left unanswered: the word
+    // is outside the choices this question offers, so it is not an answer, and the turn runs on the rest
+    // of the verdict (TC-C038 fix 3, N3 — this asserted a `Malformed` before, which threw the intent away
+    // with it and made the turn's judgement JEV's silence).
+    let mut lied = answer();
+    lied["answers"]["difficulty"] =
+        json!({"type": "choice", "choice": "impossible", "confidence": 0.9});
+    let d = parse_decision_with(&lied, &qs, &["difficulty"])
+        .expect("a wrong answer to an optional question is not a wrong verdict");
+    assert_eq!(
+        d.choice("difficulty"),
+        None,
+        "a word outside the choices was kept as an answer"
+    );
+    assert_eq!(d.choice("intent"), Some(("reminder", 0.97)));
+    assert_eq!(d.yes("greeting"), Some(0.98));
+
+    // The optional set belongs to the caller, not to the question: a required answer is still required.
+    let mut without = answer();
+    without["answers"]
+        .as_object_mut()
+        .unwrap()
+        .remove("greeting");
+    assert!(matches!(
+        parse_decision_with(&without, &qs, &["difficulty"]),
+        Err(JevError::Malformed(m)) if m.contains("greeting")
+    ));
+}
+
+/// The call that asked an optional question is not a failed call when the answer does not come: the counts
+/// say it answered, and the breaker stays shut.
+#[tokio::test]
+async fn a_jev_that_skips_an_optional_question_is_not_a_failure() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(answer()))
+        .mount(&server)
+        .await;
+    let mut qs = questions();
+    qs.push((
+        "difficulty",
+        Question::choice("How much work?", [("standard", "plain"), ("hard", "much")]),
+    ));
+    let jev = client(&server.uri());
+    let d = jev
+        .decide_optional("intent", json!({"message": "x"}), &qs, &["difficulty"])
+        .await
+        .expect("the tier question went unanswered, the intent did not");
+    assert_eq!(d.choice("intent"), Some(("reminder", 0.97)));
+    assert_eq!(d.choice("difficulty"), None);
+    assert_eq!(jev.stats()["failed"], 0, "{}", jev.stats());
+    assert!(jev.available(), "an optional absence is not a Jev failure");
 }

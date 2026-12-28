@@ -13,8 +13,12 @@ use serde_json::{json, Value};
 const MAX_TEXT: usize = 4000;
 
 fn enabled() -> bool {
-    !std::env::var("LUCINA_JEV_SAMPLES")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+    !std::env::var("LUCINA_JEV_SAMPLES").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        )
+    })
 }
 
 fn line(
@@ -23,6 +27,7 @@ fn line(
     platform: &str,
     verdict: &(Value, f64),
     rule: Option<&str>,
+    tier: &str,
 ) -> String {
     json!({
         "ts": now.to_rfc3339(),
@@ -32,6 +37,10 @@ fn line(
         "model": verdict.0["model"],
         "platform": platform,
         "tier0": rule,
+        // Which lane JEV put this turn on (TC-C038): `simple`, `standard`, `hard`, or the word of a route
+        // that did not ask. JEV's own answer rides beside it, so a row can tell the two apart (finding N14).
+        "tier": tier,
+        "difficulty": verdict.0["difficulty"],
     })
     .to_string()
 }
@@ -56,12 +65,13 @@ pub fn record(
     platform: &str,
     verdict: &(Value, f64),
     rule: Option<&str>,
+    tier: &str,
 ) {
     if !enabled() {
         return;
     }
     let now = Utc::now();
-    let line = line(now, text, platform, verdict, rule);
+    let line = line(now, text, platform, verdict, rule, tier);
     let dir = data_dir.join("jev-cal");
     tokio::task::spawn_blocking(move || {
         if let Err(e) = append(&dir, now, &line) {
@@ -80,14 +90,28 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("cal");
         let now = "2026-11-02T08:00:00Z".parse::<DateTime<Utc>>().unwrap();
-        let verdict = (json!({"intent": "chat", "model": "jev-1.14.0"}), 0.91);
+        let verdict = (
+            json!({"intent": "chat", "model": "jev-1.14.0", "difficulty": "hard"}),
+            0.91,
+        );
         for text in ["ciao", "e\ndue"] {
-            append(&dir, now, &line(now, text, "web", &verdict, Some("social_post"))).unwrap();
+            append(
+                &dir,
+                now,
+                &line(now, text, "web", &verdict, Some("social_post"), "hard"),
+            )
+            .unwrap();
         }
         let path = dir.join("samples-2026-11.jsonl");
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         let body = std::fs::read_to_string(&path).unwrap();
-        let rows: Vec<Value> = body.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let rows: Vec<Value> = body
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1]["message"], "e\ndue");
         assert_eq!(rows[1]["intent"], "chat");
@@ -95,12 +119,52 @@ mod tests {
         assert_eq!(rows[1]["model"], "jev-1.14.0");
         assert_eq!(rows[1]["platform"], "web");
         assert_eq!(rows[1]["tier0"], "social_post");
+        assert_eq!(rows[1]["tier"], "hard");
+    }
+
+    /// TC-C038, finding N14: the fast spoken route answers after asking the difficulty question, so its row
+    /// carries JEV's word and not only the lane the server drew from it. A verdict that never answered the
+    /// question keeps `null` there, which is what tells the two apart later.
+    #[test]
+    fn the_difficulty_word_jev_answered_is_kept_with_the_lane() {
+        let now = Utc::now();
+        let row: Value = serde_json::from_str(&line(
+            now,
+            "zeph granite quay",
+            "ios",
+            &(json!({"intent": "chat", "difficulty": "hard"}), 0.95),
+            None,
+            "jev_hard",
+        ))
+        .unwrap();
+        assert_eq!(row["difficulty"], "hard");
+        assert_eq!(row["tier"], "jev_hard");
+
+        let unanswered: Value = serde_json::from_str(&line(
+            now,
+            "zeph solo quay",
+            "ios",
+            &(json!({"intent": "chat"}), 0.95),
+            None,
+            "difficulty_unanswered",
+        ))
+        .unwrap();
+        assert!(unanswered["difficulty"].is_null(), "{unanswered}");
+        assert_eq!(unanswered["tier"], "difficulty_unanswered");
     }
 
     #[test]
     fn a_long_message_is_capped() {
         let now = Utc::now();
-        let row: Value = serde_json::from_str(&line(now, &"é".repeat(MAX_TEXT + 9), "web", &(json!({}), 0.5), None)).unwrap();
+        let row: Value = serde_json::from_str(&line(
+            now,
+            &"é".repeat(MAX_TEXT + 9),
+            "web",
+            &(json!({}), 0.5),
+            None,
+            "standard",
+        ))
+        .unwrap();
         assert_eq!(row["message"].as_str().unwrap().chars().count(), MAX_TEXT);
     }
 }

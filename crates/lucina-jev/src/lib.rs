@@ -185,7 +185,9 @@ impl Question {
             } => {
                 let criteria: Vec<String> = options
                     .iter()
-                    .map(|(k, v)| format!("{}:{}", Value::from(k.as_str()), Value::from(v.as_str())))
+                    .map(|(k, v)| {
+                        format!("{}:{}", Value::from(k.as_str()), Value::from(v.as_str()))
+                    })
                     .collect();
                 format!(
                     "{{\"type\":\"choice\",\"instructions\":{},\"criteria\":{{{}}}}}",
@@ -311,7 +313,11 @@ impl Config {
     /// `JEV_API_KEY`, `LUCINA_JEV` (`off`/`0`/`false` disables), `LUCINA_JEV_URL`,
     /// `LUCINA_JEV_MODEL`, `LUCINA_JEV_TIMEOUT_MS`.
     pub fn from_lookup(get: &impl Fn(&str) -> Option<String>) -> Self {
-        let val = |k: &str| get(k).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+        let val = |k: &str| {
+            get(k)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
         let enabled = !matches!(
             val("LUCINA_JEV").map(|v| v.to_ascii_lowercase()).as_deref(),
             Some("off" | "0" | "false" | "no")
@@ -404,7 +410,21 @@ impl Jev {
         state: Value,
         questions: &[(&str, Question)],
     ) -> Result<Decision, JevError> {
-        let r = self.decide_inner(purpose, state, questions).await;
+        self.decide_optional(purpose, state, questions, &[]).await
+    }
+
+    /// The same, where the questions named in `optional` may go unanswered: their absence leaves them out
+    /// of the verdict instead of failing the call. This is for a question that rides on a request made for
+    /// another purpose (TC-C038: the turn's tier joins its intent request), where a Jev that does not know
+    /// the extra question must not cost the caller the answers it does give.
+    pub async fn decide_optional(
+        &self,
+        purpose: &'static str,
+        state: Value,
+        questions: &[(&str, Question)],
+        optional: &[&str],
+    ) -> Result<Decision, JevError> {
+        let r = self.decide_inner(purpose, state, questions, optional).await;
         let mut bp = self.by_purpose.lock().unwrap();
         let e = bp.entry(purpose).or_insert([0, 0]);
         match &r {
@@ -419,6 +439,7 @@ impl Jev {
         purpose: &'static str,
         state: Value,
         questions: &[(&str, Question)],
+        optional: &[&str],
     ) -> Result<Decision, JevError> {
         let Some(key) = self.cfg.key.as_deref().filter(|_| self.cfg.enabled) else {
             self.counters.skipped.fetch_add(1, Ordering::Relaxed);
@@ -439,10 +460,12 @@ impl Jev {
         let started = Instant::now();
         let out = self.send(key, &body).await;
         let elapsed_ms = started.elapsed().as_millis() as u64;
-        let out = out.and_then(|v| parse_decision(&v, questions)).map(|mut d| {
-            d.elapsed_ms = elapsed_ms;
-            d
-        });
+        let out = out
+            .and_then(|v| parse_decision_with(&v, questions, optional))
+            .map(|mut d| {
+                d.elapsed_ms = elapsed_ms;
+                d
+            });
         match &out {
             Ok(d) => {
                 self.counters.ok.fetch_add(1, Ordering::Relaxed);
@@ -615,69 +638,100 @@ fn probabilities(v: &Value, what: &str) -> Result<BTreeMap<String, f64>, JevErro
 /// be answered with its own type, and a choice must name one of its options.
 /// A missing or wrong answer is an error, never a default.
 pub fn parse_decision(v: &Value, questions: &[(&str, Question)]) -> Result<Decision, JevError> {
+    parse_decision_with(v, questions, &[])
+}
+
+/// The same, with the names in `optional` allowed to go unanswered — or answered with something that is
+/// not one of the choices. Either way the answer is simply absent from [`Decision::answers`] rather than
+/// a `Malformed`; a verdict that says one impossible word about an optional question has still answered
+/// what the turn needs (TC-C038 fix 3, N3). See [`Jev::decide_optional`].
+pub fn parse_decision_with(
+    v: &Value,
+    questions: &[(&str, Question)],
+    optional: &[&str],
+) -> Result<Decision, JevError> {
     let answers = v["answers"]
         .as_object()
         .ok_or_else(|| JevError::Malformed("no answers object".into()))?;
     let mut out = BTreeMap::new();
     for (name, q) in questions {
-        let a = answers
-            .get(*name)
-            .ok_or_else(|| JevError::Malformed(format!("{name}: missing")))?;
-        let answer = match q {
-            Question::Choice { options, .. } => {
-                let choice = a["choice"]
-                    .as_str()
-                    .ok_or_else(|| JevError::Malformed(format!("{name}: no choice")))?;
-                if !options.iter().any(|(k, _)| k == choice) {
-                    return Err(JevError::Malformed(format!(
-                        "{name}: unknown option {choice:?}"
-                    )));
-                }
-                let probabilities = probabilities(&a["probabilities"], name)?;
-                let confidence = match a.get("confidence") {
-                    Some(c) if !c.is_null() => prob(c, name)?,
-                    _ => probabilities.get(choice).copied().unwrap_or(0.0),
-                };
-                Answer::Choice {
-                    choice: choice.to_owned(),
-                    confidence,
-                    probabilities,
-                }
+        let Some(a) = answers.get(*name) else {
+            if optional.contains(name) {
+                continue;
             }
-            Question::Noul { .. } => Answer::Noul(prob(&a["noul"], name)?),
-            Question::Score { levels, .. } => {
-                // The live API answers the expected level (`3.77`), not an integer: the nearest level.
-                let score = a["score"]
-                    .as_u64()
-                    .or_else(|| {
-                        a["score"]
-                            .as_f64()
-                            .filter(|s| s.is_finite() && *s >= 0.0)
-                            .map(|s| s.round() as u64)
-                    })
-                    .ok_or_else(|| JevError::Malformed(format!("{name}: no score")))?;
-                if score as usize >= levels.len() {
-                    return Err(JevError::Malformed(format!(
-                        "{name}: score {score} out of range"
-                    )));
-                }
-                let confidence = match a.get("confidence") {
-                    Some(c) if !c.is_null() => prob(c, name)?,
-                    _ => 0.0,
-                };
-                Answer::Score {
-                    score: score as u32,
-                    confidence,
-                }
-            }
+            return Err(JevError::Malformed(format!("{name}: missing")));
         };
-        out.insert((*name).to_owned(), answer);
+        match answer_for(name, q, a) {
+            Ok(answer) => {
+                out.insert((*name).to_owned(), answer);
+            }
+            Err(e) if optional.contains(name) => {
+                tracing::warn!(
+                    question = %name,
+                    error = %e,
+                    "an optional answer is not one this question offers: the turn runs without it"
+                );
+            }
+            Err(e) => return Err(e),
+        }
     }
     Ok(Decision {
         model: v["model"].as_str().unwrap_or_default().to_owned(),
         answers: out,
         input_tokens: v["usage"]["input_tokens"].as_u64().unwrap_or(0),
         elapsed_ms: 0,
+    })
+}
+
+/// `a` as the answer `q` asks for: its own type, and for a choice one of its options.
+fn answer_for(name: &str, q: &Question, a: &Value) -> Result<Answer, JevError> {
+    Ok(match q {
+        Question::Choice { options, .. } => {
+            let choice = a["choice"]
+                .as_str()
+                .ok_or_else(|| JevError::Malformed(format!("{name}: no choice")))?;
+            if !options.iter().any(|(k, _)| k == choice) {
+                return Err(JevError::Malformed(format!(
+                    "{name}: unknown option {choice:?}"
+                )));
+            }
+            let probabilities = probabilities(&a["probabilities"], name)?;
+            let confidence = match a.get("confidence") {
+                Some(c) if !c.is_null() => prob(c, name)?,
+                _ => probabilities.get(choice).copied().unwrap_or(0.0),
+            };
+            Answer::Choice {
+                choice: choice.to_owned(),
+                confidence,
+                probabilities,
+            }
+        }
+        Question::Noul { .. } => Answer::Noul(prob(&a["noul"], name)?),
+        Question::Score { levels, .. } => {
+            // The live API answers the expected level (`3.77`), not an integer: the nearest level.
+            let score = a["score"]
+                .as_u64()
+                .or_else(|| {
+                    a["score"]
+                        .as_f64()
+                        .filter(|s| s.is_finite() && *s >= 0.0)
+                        .map(|s| s.round() as u64)
+                })
+                .ok_or_else(|| JevError::Malformed(format!("{name}: no score")))?;
+            if score as usize >= levels.len() {
+                return Err(JevError::Malformed(format!(
+                    "{name}: score {score} out of range"
+                )));
+            }
+            let confidence = match a.get("confidence") {
+                Some(c) if !c.is_null() => prob(c, name)?,
+                _ => 0.0,
+            };
+            Answer::Score {
+                score: score as u32,
+                confidence,
+            }
+        }
     })
 }
 
