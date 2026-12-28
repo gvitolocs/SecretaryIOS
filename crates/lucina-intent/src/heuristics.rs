@@ -648,9 +648,13 @@ pub fn names_a_reminder(text: &str) -> bool {
 /// Plus`. The reviews found the cap on the second of those (2026-12-26, TC-C044 review 2 N2), and review
 /// 7's finding 2 found it eating the asks that open with their own wording: trunk's list is uncapped, and
 /// `remind me at 09:00 to call the bank and then at 18:00 to take the pills to the pharmacy` is 87 units of
-/// nothing but the request. So the cap is read unless the message opens with its ask.
+/// nothing but the request. So the cap is read unless the message asks in its own words or names the entry
+/// without a verb. Review 8's finding 1 is why the waiver reads those two readings instead of its own list
+/// of eight wordings: the copy was shorter than the arm it waived, and the long asks that ask without
+/// *opening* with the wording — `schedule a reminder at 09:00 to call the dentist and then at 18:00 to take
+/// the pills`, `one more thing, ricordami …` — fell to the classifier with no guard objecting.
 fn names_one_in_words(text: &str) -> bool {
-    (fits_the_naming_shape(text) || opens_with_an_ask(text))
+    (fits_the_naming_shape(text) || asks_to_be_reminded(text) || names_one_without_a_verb(text))
         && (looks_like_timer(text)
             || asks_to_be_reminded(text)
             || names_one_without_a_verb(text)
@@ -658,21 +662,10 @@ fn names_one_in_words(text: &str) -> bool {
 }
 
 /// The 80 units the naming shapes and the mid-sentence hour have always read. A size of the shape, not
-/// a guard: the two notes that open with what they are about are exempt, and so is a message that opens
-/// with its ask wording ([`opens_with_an_ask`]); the rows that say so are on [`names_one_in_words`].
+/// a guard: the two notes that open with what they are about are exempt, and so is a message that asks for
+/// the entry in its own words or names it without a verb; the rows that say so are on [`names_one_in_words`].
 fn fits_the_naming_shape(text: &str) -> bool {
     utf16_len(text) <= 80
-}
-
-/// The message opening with the wording that asks: [`asks_to_be_reminded`]'s imperatives in the first
-/// seat. A turn that begins `remind me …` has said what it wants before its length, and the length that
-/// follows is the ask and not an aside (2026-12-27, TC-C044 review 7 finding 2).
-fn opens_with_an_ask(text: &str) -> bool {
-    re!(
-        r"^(?:remind me|set a reminder|add a reminder|ricordami|avvisami|mandami un promemoria|husk at|påmind)(?![\p{L}\p{N}_])",
-        "i"
-    )
-    .test(text.trim_start())
 }
 
 /// The wordings that ask to be reminded in their own words, in English, Danish and Italian: the
@@ -1583,8 +1576,8 @@ mod tests {
             "{long_ask}: it opens with the ask, so the cap does not reach it"
         );
         assert!(looks_like_reminder_request(long_ask), "{long_ask}");
-        // The arm for a reminder named without a verb: the review's two inputs, refused by the list reading
-        // and by the cap.
+        // The arm for a reminder named without a verb: the review's two inputs, each matched by the arm and
+        // refused by a guard — the list reading on the first, the report reading on the second.
         for t in [
             "ci sono promemoria alle 16:00?",
             "grazie per il promemoria per le 08:00, ma quello che c'era scritto sopra era un altro lavoro e non l'ho fatto",
@@ -2725,8 +2718,10 @@ mod tests {
     /// TC-C044 review 7 finding 2: the 80-unit size term stood on the naming shapes and trunk's ask list is
     /// uncapped, so a two-part reminder — the shape the owner writes when he wants both halves in one message
     /// — armed on neither arm and reached no guard either (`guards=-`): the ask was answered as chat for
-    /// wanting room. An explicit ask that *opens* with its wording is not lost on size. The cap stays where
-    /// review 2 N2 left it, on the shapes that infer an entry from a duration or a noun beside an hour.
+    /// wanting room. An explicit ask is not lost on size; review 8's finding 1 reads the waiver off the two
+    /// ask readings of the arm itself, so the ask survives its length wherever it stands in the message. The
+    /// cap stays where review 2 N2 left it, on the shapes that infer an entry from a duration or a noun
+    /// beside an hour.
     #[test]
     fn a_long_ask_that_opens_with_its_wording_is_not_lost_on_size() {
         for t in [
@@ -2735,15 +2730,15 @@ mod tests {
             "remind me to call the dentist at 09:00 and then to take the pills to the pharmacy at 18:00 tonight please",
         ] {
             assert!(utf16_len(t) > 80, "{t}: the reviewer's row is past the cap");
-            assert!(opens_with_an_ask(t), "{t}: it opens with its ask");
             assert!(!a_guard_objects(t), "{t}: nothing objects to it");
             assert!(
                 looks_like_reminder_request(t),
                 "review 7 finding 2: {t} must arm"
             );
         }
-        // What the bypass is not: a long turn that only mentions an ask later, or names an entry beside an
-        // hour without asking for one, keeps the size the clock branch has always read.
+        // What the waiver does not reach: a long turn that carries neither reading — no wording that asks,
+        // no bare `promemoria per|domani|alle` — mentions an entry instead of naming one, and keeps the size
+        // the clock branch has always read.
         let filler = format!("{} call the bank alle 09:00", "x".repeat(60));
         for t in [
             "tra 20 minuti dimmi di spegnere il forno, poi controlla che la porta sia chiusa e che la lavatrice sia già partita",
@@ -2751,7 +2746,6 @@ mod tests {
             filler.as_str(),
         ] {
             assert!(utf16_len(t) > 80, "{t}: past the cap");
-            assert!(!opens_with_an_ask(t), "{t}: it opens with no ask");
             assert!(!looks_like_reminder_request(t), "{t}");
         }
     }
@@ -2994,6 +2988,36 @@ mod tests {
             assert!(
                 looks_like_reminder_request(t),
                 "review 7: {t:?} must arm"
+            );
+        }
+        // Review 8 §5 finding 1: the eight long asks the head-anchored waiver missed, each over the 80 units
+        // the naming shape reads and objected to by no guard (`guards=-`). They arm now that the waiver is
+        // the arm's own ask readings.
+        for t in [
+            "schedule a reminder at 09:00 to call the dentist and then at 18:00 to take the pills",
+            "promemoria per domani alle 09:00: chiamare il veterinario, pagare la bolletta e ritirare il pacco",
+            "mi ricordi alle 09:00 di firmare il foglio in segreteria prima che chiudano e poi di spegnere tutto",
+            "as we discussed last week, remind me at 09:00 to take the tablets and again at 18:00 as well please",
+            "please set a reminder for tomorrow at 09:00 to call the plumber about the leak under the sink",
+            "one more thing, ricordami alle 09:00 di pagare il bollettino delle poste prima che scada la scadenza",
+            "I need you to remind me at 09:00 to log the weight and at 21:00 to turn off the router downstairs",
+            "allora, ricordami alle 09:00 di mettere l'arrosto nel forno e alle 20:00 di abbassare il gas subito",
+        ] {
+            assert!(utf16_len(t) > 80, "{t:?}: the review's row is past the cap");
+            assert!(
+                looks_like_reminder_request(t),
+                "review 8 finding 1: {t:?} must arm"
+            );
+        }
+        // Review 8 §1, finding 1: the two asks that keep their exemption from the report filter, which the
+        // review prints as arming while its four reports of a finished thing below stay refused.
+        for t in [
+            "ho finito; promemoria per domani alle 17",
+            "ho bisogno di un promemoria per le 08:30",
+        ] {
+            assert!(
+                looks_like_reminder_request(t),
+                "review 8 §1: {t:?} must arm"
             );
         }
         // Each refused row carries the reason the review gives it.
