@@ -3012,9 +3012,9 @@ mod tests {
     /// refused — finding 1's four reports of a finished thing, the refusals §5 holds open for findings 3
     /// to 6, and the three rows §4(a) itself says are not lost requests. Review 8's rows join it on the
     /// same rule: the asks its five findings restore arm, the rows its fixes leave refused carry its
-    /// reason, and its §4(b) hundred are tabled with trunk's answer beside this branch's. A row either
-    /// review names without printing its text (`x{eighty}`, its §4(d) set of 65, review 8's §4(a) ids) is
-    /// left out rather than invented.
+    /// reason, its §7 residuals are tabled at the arm they give today, and its §4(b) hundred are tabled
+    /// with trunk's answer beside this branch's. A row either review names without printing its text
+    /// (`x{eighty}`, its §4(d) set of 65, review 8's §4(a) ids) is left out rather than invented.
     #[test]
     fn review_sevens_rows_keep_the_answer_the_review_records() {
         // §4(a), the rows whose loss the review calls blocking, plus §4(a)'s five Danish asks: the arming
@@ -3140,10 +3140,10 @@ mod tests {
                 "review 8 §3 and §4(a): {t:?} must arm"
             );
         }
-        // Review 8 §7, carrying review 7 §6: the rows both sides arm although none of them is an ask — a
-        // declination with no negation word, a plain fact, a question about the entries with no `?`, the ask's
-        // own wording carried in by a refusal. Pinned at the answer they give today, not as differences from
-        // trunk: a change that stops one of them arming has to say so.
+        // Review 8 §7, carrying review 7 §6's fifteen: the rows both sides arm although none of them is an
+        // ask — a declination with no negation word, a plain fact, a question about the entries with no `?`,
+        // the ask's own wording carried in by a refusal, the name in front of a bare colon. Pinned at the
+        // answer they give today, not as differences from trunk: a change that stops one arming says why.
         for t in [
             "not interested in a reminder at 09:00",
             "there is no reminder at 09:00 I want",
@@ -3159,6 +3159,7 @@ mod tests {
             "remind me, did I lock the door?",
             "do you remember the reminder at 09:00?",
             "promemoria alle 09:00: no, era per domani",
+            "luca: remind me at 09:00 to stretch",
         ] {
             assert!(
                 looks_like_reminder_request(t),
