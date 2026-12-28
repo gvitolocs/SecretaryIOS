@@ -851,12 +851,23 @@ fn without_a_trailing_politeness(text: &str) -> &str {
 
 /// Guard: the turn is about the entries he has — it asks for the list, asks which reminder stands at the
 /// hour, opens with a question word, or asks for a second opinion instead of an entry.
+///
+/// A message that asks in its own words is only refused here when it asks *what its entries are*:
+/// `when you get a chance, set a reminder at 09:00 for the passport office` opens with an adverbial clause,
+/// which [`opens_a_question`] does not read as a question, and the `set` twenty characters later is the
+/// ask's own verb — the guard took the entry for a question about the list (2026-12-28, TC-C044 review 8
+/// finding 5). The two readings that survive an explicit ask are the ones that ask him what he has.
 fn asks_about_the_entries_he_has(text: &str) -> bool {
-    looks_like_reminder_list(text)
-        || asks_about_the_reminders(text)
-        || opens_a_question(text)
-        || re!(r"mi ricordi\s+(cosa|quando|perch|come|se|il motivo)", "i").test(text)
+    if !asks_to_be_reminded(text) {
+        return looks_like_reminder_list(text)
+            || asks_about_the_reminders(text)
+            || opens_a_question(text)
+            || re!(r"mi ricordi\s+(cosa|quando|perch|come|se|il motivo)", "i").test(text)
+            || re!(r"remind me\s+(what|why|when|whether)\b", "i").test(text);
+    }
+    re!(r"mi ricordi\s+(cosa|quando|perch|come|se|il motivo)", "i").test(text)
         || re!(r"remind me\s+(what|why|when|whether)\b", "i").test(text)
+        || asks_about_the_reminders(text)
 }
 
 /// Guard: the turn is about an entry he already has — a move, a change or a cancel. The two exemptions are
@@ -1004,12 +1015,19 @@ fn looks_like_a_report(text: &str) -> bool {
 /// telling therefore stands the two reporting readings down, and only the quoted-ask reading is left to
 /// object — `luca wrote:` and `the note says:` keep their refusals because their teller is a third party
 /// (2026-12-28, TC-C044 review 8 finding 2).
+///
+/// The quoted-ask reading needs its saying verb outside the marks: `ricordami alle 09:00 di leggere
+/// "Ricordami" di Camilleri` quotes the *title* of what to read, which is the thing the entry is about and
+/// not someone's instruction, while `she said "remind me at 09:00 to stretch"` quotes an ask and the telling
+/// stands outside it (2026-12-28, TC-C044 review 8 finding 5). The test is read here and not inside
+/// [`a_turn_that_quotes_a_request`], whose own test pins it as the reading of the marks alone — true for
+/// `she said "remind me at 09:00 to stretch"`, which this guard must still refuse.
 fn a_turn_that_quotes_or_reports(text: &str) -> bool {
     // the owner quoting his own note is the note, not a report of someone's
     if re!(r"(?<![\p{L}\p{N}_])(?:i|io|noi|we|jeg|vi)(?:\s+\w+){0,2}\s+(?:said|says|say|told|wrote|writ[\p{L}\p{N}_]*|scriv[\p{L}\p{N}_]*|dic[\p{L}\p{N}_]*|har\s+skrevet|ha\s+scritto|ho\s+scritto|ho\s+detto)(?![\p{L}\p{N}_])", "i").test(text) {
         return a_turn_that_quotes_a_request(text);
     }
-    a_turn_that_quotes_a_request(text)
+    (a_turn_that_quotes_a_request(text) && a_saying_verb_outside_the_marks(text))
         || re!(
             r"(?<![\p{L}\p{N}_])(?:dice[\p{L}\p{N}_]*|dicono|disse|dett[\p{L}\p{N}_]*|(?:ha|aveva)\s+(?:detto|scritto)|said|says|told|wrote|writ[\p{L}\p{N}_]*|skrev|skriv[\p{L}\p{N}_]*|scriv[\p{L}\p{N}_]*)(?![\p{L}\p{N}_])(?!\s+me\b)[^.!?\n,]{0,8}:",
             "i"
@@ -1030,7 +1048,8 @@ fn a_turn_that_quotes_or_reports(text: &str) -> bool {
 /// trunk, and a guard that read the pair wherever it stood took the entry from them
 /// (2026-12-27, TC-C044 review 6 finding 6). The quoted refusals stay: `remind me` is inside the marks in
 /// `she said "remind me at 09:00 to stretch"` and `ricordami` in the structural test's
-/// `, e la nota dice: "ricordami"`.
+/// `, e la nota dice: "ricordami"`, and [`a_saying_verb_outside_the_marks`] is what the guard pairs this
+/// reading with.
 fn a_turn_that_quotes_a_request(text: &str) -> bool {
     let Some(caps) = re!(r#"["“”«»]([^"“”«»\n]{1,160})["“”«»]"#).exec(text)
     else {
@@ -1038,6 +1057,22 @@ fn a_turn_that_quotes_a_request(text: &str) -> bool {
     };
     let quoted = crate::jsre::group(&caps, 1);
     asks_to_be_reminded(quoted) || names_an_entry_noun(quoted)
+}
+
+/// The telling of a quoted ask, read with every quoted run taken out of the message: the reporting verbs of
+/// this guard's colon list, asked of what is left. A title between the marks leaves no teller standing
+/// outside it — `ricordami alle 09:00 di leggere "Ricordami" di Camilleri` names the book to read, not
+/// someone's instruction — and a turn that says who told him does: `she said "remind me at 09:00 to
+/// stretch"` (2026-12-28, TC-C044 review 8 finding 5).
+fn a_saying_verb_outside_the_marks(text: &str) -> bool {
+    // The same pair of marks [`a_turn_that_quotes_a_request`] reads, so the two cannot disagree about
+    // what stands between them.
+    let unquoted = re!(r#"["“”«»][^"“”«»\n]{1,160}["“”«»]"#).replace_all(text, " ");
+    re!(
+        r"(?<![\p{L}\p{N}_])(?:dice[\p{L}\p{N}_]*|dicono|disse|dett[\p{L}\p{N}_]*|(?:ha|aveva)\s+(?:detto|scritto)|said|says|told|wrote|writ[\p{L}\p{N}_]*|skrev|skriv[\p{L}\p{N}_]*|scriv[\p{L}\p{N}_]*)(?![\p{L}\p{N}_])",
+        "i"
+    )
+    .test(&unquoted)
 }
 
 /// The hour the message names has gone by: a past marker in the clause that carries the clock time —
@@ -3065,6 +3100,31 @@ mod tests {
             assert!(
                 looks_like_reminder_request(t),
                 "review 8 finding 3: {t:?} must arm"
+            );
+        }
+        // Review 8 §5 finding 4: an aside carried in by a contrast is set beside the hour, not a continuation
+        // of what the hour is for, so the report it opens does not object to the ask.
+        for t in [
+            "reminder at 09:00 to take the pills, but the box arrived",
+            "promemoria alle 09:00 per la bolletta, ma ho già pagato la luce",
+        ] {
+            assert!(
+                looks_like_reminder_request(t),
+                "review 8 finding 4: {t:?} must arm"
+            );
+        }
+        // Review 8 §5 finding 5: an adverbial opener is not a question about the entries he has, and a title
+        // between the marks is not someone else's ask. The 100-unit sibling of the first row needs finding 1's
+        // waiver with this one.
+        for t in [
+            "when you get a chance, set a reminder at 09:00 for the passport office",
+            "when you get a chance, set a reminder at 09:00 for the passport office and one at 15:00 for the bank",
+            r#"ricordami alle 09:00 di leggere "Ricordami" di Camilleri"#,
+            r#"remind me at 18:00 to read "The Reminder" by Leigh"#,
+        ] {
+            assert!(
+                looks_like_reminder_request(t),
+                "review 8 finding 5: {t:?} must arm"
             );
         }
         // Each refused row carries the reason the review gives it.
