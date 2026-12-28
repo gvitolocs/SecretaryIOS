@@ -1114,7 +1114,11 @@ async fn run_turn_inner(
         lucina_llm::TurnTier::new(),
         crate::planner::TURN_LANG.scope(
             line,
-            run_turn_scoped(
+            // Boxed at the one funnel every turn runs through — the app's `handle_chat`, Telegram, WhatsApp,
+            // Discord, the share pipeline, MCP — so no caller has to carry it: a debug build moves a future
+            // by value through each wrapper above, and this one is ~30 KiB, which costs hundreds of KiB of
+            // stack per level and overflows a channel test thread's 2 MiB. Boxed, it is a pointer.
+            Box::pin(run_turn_scoped(
                 st,
                 message,
                 session,
@@ -1126,7 +1130,7 @@ async fn run_turn_inner(
                 origin,
                 reply_to,
                 device_meta,
-            ),
+            )),
         ),
     )
     .await
@@ -5338,5 +5342,61 @@ mod tests {
                 "a stranger's file was told as the owner's share: {s}"
             );
         }
+    }
+
+    /// TC-C042 landing 2: the bound that was missing when the merge of trunk overflowed a Telegram test
+    /// thread. `run_turn_scoped`'s future is ~30 KiB in a debug build, and a debug build moves a future by
+    /// value through every wrapper above it, so the turn's state crosses into the heap at the `Box::pin` in
+    /// `run_turn_inner` and what a channel handler awaits stays a few KiB — measured here: 7,040 bytes
+    /// boxed, 37,160 unboxed.
+    ///
+    /// When this trips, something big rides inside the future a channel awaits again: box it where it is
+    /// created — that one place, which covers the app, Telegram, WhatsApp, Discord and MCP alike — and do
+    /// not raise the bound without writing the reason here.
+    #[tokio::test]
+    async fn the_future_a_channel_handler_awaits_stays_small() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, _model) = a_state_that_records(dir.path());
+        let surface = crate::surface::chat_surface(
+            &st.cfg,
+            Some(crate::surface::BearerVerified::checked()),
+            "telegram",
+            None,
+        );
+        let origin = ChannelOrigin {
+            planner_platform: "telegram",
+            platform_label: "Telegram",
+            user_label: USER_LABEL.to_owned(),
+            extra_system: String::new(),
+            peer_id: "someone".into(),
+            recent: st.recent.clone(),
+            recent_key: "chat-9".into(),
+            timeline: st.timeline_for("telegram_chat-9"),
+            timeline_meta: None,
+            timeline_text: None,
+            user_attachments: Vec::new(),
+            reminder_chat_id: "chat-9".into(),
+            reminder_source: "telegram",
+            reminders_refused: None,
+            owner: true,
+            share: ShareKind::NotShare,
+            on_job_done: None,
+            channel_actions: None,
+        };
+        // Built, never polled: only the size of the state machine is of interest here.
+        let turn = channel_turn(
+            st.clone(),
+            "ciao".into(),
+            "telegram_chat-9".into(),
+            "telegram".into(),
+            surface,
+            origin,
+        );
+        let size = std::mem::size_of_val(&turn);
+        assert!(
+            size <= 12 * 1024,
+            "a channel handler awaits a {size}-byte future on a test thread with 2 MiB of stack: the \
+             turn's big future is no longer boxed where it is created (see `run_turn_inner`)"
+        );
     }
 }
