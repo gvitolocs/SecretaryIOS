@@ -394,12 +394,19 @@ pub(super) async fn run(t: &Turn<'_>, memory: &str) -> Finish {
             // The model error carries the calls that ran before it (review 9, finding 9), and the one
             // rule names them ahead of the line: a share whose loop saved a note or set a reminder did
             // that, and the failure of the next request does not take it back.
+            //
+            // The `share_error` tag belongs to the nothing-ran case only, exactly as the empty-text arm
+            // above keeps it (review 8, finding 5): `share/mod.rs` turns this tag into
+            // `job.status = "error"`, so a share whose note the rule just named as kept must not be
+            // recorded as an error. The reply stays true either way; the tag is what said so.
             let named = super::loop_answer(&registry, &super::LoopEnd::failed(&e, &line));
+            let action = if named.is_some() {
+                "reply"
+            } else {
+                "share_error"
+            };
             let said = named.unwrap_or(line);
-            Finish::reply(
-                with_secret_sentence(&t.share_note, &lang, &said),
-                "share_error",
-            )
+            Finish::reply(with_secret_sentence(&t.share_note, &lang, &said), action)
         }
     }
 }

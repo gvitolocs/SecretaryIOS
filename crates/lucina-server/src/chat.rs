@@ -9030,6 +9030,20 @@ mod composer_clock_tests {
         }
     }
 
+    /// A model whose very first request fails: the loop ends on an error with no record, the true
+    /// "nothing of it ran" ending the share error arm answers for. Not retryable, so this is one error.
+    struct FailNow;
+
+    #[async_trait::async_trait]
+    impl ChatModel for FailNow {
+        async fn complete(&self, _: ChatRequest) -> Result<ChatResponse, LlmError> {
+            Err(LlmError::Status {
+                status: 400,
+                body: "the lane refused this request".into(),
+            })
+        }
+    }
+
     /// A state on a temp dir, with this test's model and a turn short enough that a loop of it is cut
     /// by the clock while the test still waits under a second.
     fn cut_state(model: Arc<dyn ChatModel>) -> (AppState, tempfile::TempDir) {
@@ -10097,6 +10111,66 @@ mod composer_clock_tests {
             f.reply.contains("couldn't produce a reply"),
             "a share that kept nothing lost its own sentence: {:?}",
             f.reply
+        );
+        assert!(
+            std::fs::read_dir(_d.path().join("notes"))
+                .map(|d| d.filter_map(|x| x.ok()).count())
+                .unwrap_or(0)
+                == 0,
+            "the error tag names a note the store does have"
+        );
+    }
+
+    /// Review 10, note 5, driven: the share loop kept his note, and the model then failed. The error arm
+    /// names the note the rule found, so the share is ledged as the one that was kept — not with the
+    /// `share_error` tag, which `share/mod.rs` turns into a job recorded as an error. The reply is true
+    /// either way; the tag is what said so.
+    #[tokio::test]
+    async fn a_share_note_kept_before_a_model_error_is_recorded_as_kept() {
+        let m = OneCallThen::failing(
+            "notes",
+            json!({"action": "create", "title": "File carving", "content": "The slides list the depths."}),
+        );
+        let (st, _d) = cut_state(m);
+        let mut t = turn_saying(&st, "keep these slides as a note");
+        t.share_note = "Keep the slides of this lecture as a note".to_owned();
+        let f = share_turn::run(&t, "").await;
+        assert!(
+            f.reply.contains("notes create File carving"),
+            "the error's answer says nothing of the note that was kept: {:?}",
+            f.reply
+        );
+        assert_eq!(
+            f.action, "reply",
+            "a share whose note was kept before the model failed is tagged as an error: {:?}",
+            f.action
+        );
+        let kept = std::fs::read_dir(_d.path().join("notes"))
+            .map(|d| {
+                d.filter_map(|x| x.ok())
+                    .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        assert!(
+            kept.iter()
+                .any(|s| s.contains("The slides list the depths.")),
+            "the answer names a note its store does not have: {kept:?}"
+        );
+    }
+
+    /// The mirror, same arm: the model failed on its very first request and nothing ran, so the rule
+    /// named nothing and both the error's own line and its `share_error` tag stay true.
+    #[tokio::test]
+    async fn a_share_error_that_named_nothing_keeps_its_error_tag() {
+        let (st, _d) = cut_state(Arc::new(FailNow));
+        let mut t = turn_saying(&st, "keep these slides as a note");
+        t.share_note = "Keep the slides of this lecture as a note".to_owned();
+        let f = share_turn::run(&t, "").await;
+        assert_eq!(
+            f.action, "share_error",
+            "a share that ran nothing lost the tag that says so: {:?}",
+            f.action
         );
         assert!(
             std::fs::read_dir(_d.path().join("notes"))
