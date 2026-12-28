@@ -36,8 +36,16 @@ impl IntoResponse for Error {
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal")
             }
         };
-        let message = if status == StatusCode::INTERNAL_SERVER_ERROR { "internal error".to_owned() } else { self.to_string() };
-        (status, Json(json!({ "error": { "code": code, "message": message } }))).into_response()
+        let message = if status == StatusCode::INTERNAL_SERVER_ERROR {
+            "internal error".to_owned()
+        } else {
+            self.to_string()
+        };
+        (
+            status,
+            Json(json!({ "error": { "code": code, "message": message } })),
+        )
+            .into_response()
     }
 }
 
@@ -63,7 +71,9 @@ fn check(id: &str, prefix: &str, what: &'static str) -> Result<(), Error> {
 
 fn text_field(v: Option<String>, what: &str, max: usize) -> Result<Option<String>, Error> {
     match v {
-        Some(s) if s.chars().count() > max => Err(Error::BadRequest(format!("{what} is too long (max {max} characters)"))),
+        Some(s) if s.chars().count() > max => Err(Error::BadRequest(format!(
+            "{what} is too long (max {max} characters)"
+        ))),
         v => Ok(v.map(|s| s.trim().to_owned())),
     }
 }
@@ -74,25 +84,48 @@ pub fn router(nb: Notebooks) -> Router {
         .route("/", get(list_notebooks).post(create_notebook))
         .route("/health", get(health))
         .route("/search", get(search_all))
-        .route("/transformations", get(list_transformations).post(create_transformation))
-        .route("/transformations/{t}", patch(update_transformation).delete(delete_transformation))
+        .route(
+            "/transformations",
+            get(list_transformations).post(create_transformation),
+        )
+        .route(
+            "/transformations/{t}",
+            patch(update_transformation).delete(delete_transformation),
+        )
         .route("/podcast-profiles", get(podcast_profiles))
         .route("/sources/{src}", get(get_source))
         .route("/sources/{src}/chunks", get(source_chunks))
         .route("/sources/{src}/file", get(source_file))
         .route("/sources/{src}/retry", post(retry_source))
-        .route("/sources/{src}/insights", get(list_insights).post(create_insight))
+        .route(
+            "/sources/{src}/insights",
+            get(list_insights).post(create_insight),
+        )
         .route("/insights/{i}", axum::routing::delete(delete_insight))
         .route("/insights/{i}/note", post(insight_note))
-        .route("/chats/{c}", get(get_chat).patch(rename_chat).delete(delete_chat))
+        .route(
+            "/chats/{c}",
+            get(get_chat).patch(rename_chat).delete(delete_chat),
+        )
         .route("/chats/{c}/messages", post(send_message))
         .route("/chats/{c}/messages/{m}/note", post(message_note))
         .route("/podcasts/{p}", get(get_podcast).delete(delete_podcast))
         .route("/podcasts/{p}/audio", get(podcast_audio))
-        .route("/{nb}", get(get_notebook).patch(update_notebook).delete(delete_notebook))
+        .route(
+            "/{nb}",
+            get(get_notebook)
+                .patch(update_notebook)
+                .delete(delete_notebook),
+        )
         .route("/{nb}/sources", post(add_source))
-        .route("/{nb}/sources/upload", post(upload_source).layer(DefaultBodyLimit::max(max + 64 * 1024)))
-        .route("/{nb}/sources/{src}", patch(set_context).delete(remove_source))
+        .route(
+            "/{nb}/sources/upload",
+            post(upload_source).layer(DefaultBodyLimit::max(max + 64 * 1024)),
+        )
+        .route(
+            "/{nb}/sources/{src}",
+            patch(set_context).delete(remove_source),
+        )
         .route("/{nb}/notes", post(add_note))
         .route("/{nb}/notes/{slug}", axum::routing::delete(remove_note))
         .route("/{nb}/search", get(search_notebook))
@@ -113,7 +146,11 @@ async fn list_notebooks(State(nb): State<Notebooks>, Query(q): Query<ListQ>) -> 
         None | Some("exclude") => Some(false),
         Some("only") => Some(true),
         Some("include") => None,
-        Some(_) => return Err(Error::BadRequest("archived is exclude, include or only".into())),
+        Some(_) => {
+            return Err(Error::BadRequest(
+                "archived is exclude, include or only".into(),
+            ))
+        }
     };
     ok(json!({ "notebooks": nb.store().notebooks(archived)? }))
 }
@@ -126,9 +163,14 @@ struct NotebookBody {
 }
 
 async fn create_notebook(State(nb): State<Notebooks>, Json(b): Json<NotebookBody>) -> ApiResult {
-    let name = text_field(b.name, "name", 200)?.filter(|n| !n.is_empty()).ok_or_else(|| Error::BadRequest("name is required".into()))?;
+    let name = text_field(b.name, "name", 200)?
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| Error::BadRequest("name is required".into()))?;
     let description = text_field(b.description, "description", 4000)?.unwrap_or_default();
-    created(nb.store().create_notebook(&new_id("nb"), &name, &description)?)
+    created(
+        nb.store()
+            .create_notebook(&new_id("nb"), &name, &description)?,
+    )
 }
 
 async fn get_notebook(State(nb): State<Notebooks>, Path(id): Path<String>) -> ApiResult {
@@ -143,14 +185,20 @@ async fn get_notebook(State(nb): State<Notebooks>, Path(id): Path<String>) -> Ap
     ok(v)
 }
 
-async fn update_notebook(State(nb): State<Notebooks>, Path(id): Path<String>, Json(b): Json<NotebookBody>) -> ApiResult {
+async fn update_notebook(
+    State(nb): State<Notebooks>,
+    Path(id): Path<String>,
+    Json(b): Json<NotebookBody>,
+) -> ApiResult {
     check(&id, "nb", "notebook")?;
     let name = text_field(b.name, "name", 200)?;
     if name.as_deref() == Some("") {
         return Err(Error::BadRequest("name can't be empty".into()));
     }
     let description = text_field(b.description, "description", 4000)?;
-    ok(nb.store().update_notebook(&id, name.as_deref(), description.as_deref(), b.archived)?)
+    ok(nb
+        .store()
+        .update_notebook(&id, name.as_deref(), description.as_deref(), b.archived)?)
 }
 
 #[derive(Deserialize)]
@@ -158,14 +206,22 @@ struct DeleteQ {
     sources: Option<String>,
 }
 
-async fn delete_notebook(State(nb): State<Notebooks>, Path(id): Path<String>, Query(q): Query<DeleteQ>) -> ApiResult {
+async fn delete_notebook(
+    State(nb): State<Notebooks>,
+    Path(id): Path<String>,
+    Query(q): Query<DeleteQ>,
+) -> ApiResult {
     check(&id, "nb", "notebook")?;
     let st = nb.store();
     st.notebook(&id)?;
     let exclusive = match q.sources.as_deref() {
         None | Some("keep") => Vec::new(),
         Some("delete-exclusive") => st.exclusive_sources(&id)?,
-        Some(_) => return Err(Error::BadRequest("sources is keep or delete-exclusive".into())),
+        Some(_) => {
+            return Err(Error::BadRequest(
+                "sources is keep or delete-exclusive".into(),
+            ))
+        }
     };
     let podcasts = st.podcasts(&id)?;
     st.delete_notebook(&id)?;
@@ -201,7 +257,11 @@ fn check_transformations(nb: &Notebooks, ts: &[String]) -> Result<(), Error> {
     Ok(())
 }
 
-async fn add_source(State(nb): State<Notebooks>, Path(id): Path<String>, Json(b): Json<SourceBody>) -> ApiResult {
+async fn add_source(
+    State(nb): State<Notebooks>,
+    Path(id): Path<String>,
+    Json(b): Json<SourceBody>,
+) -> ApiResult {
     check(&id, "nb", "notebook")?;
     let st = nb.store();
     st.notebook(&id)?;
@@ -211,27 +271,80 @@ async fn add_source(State(nb): State<Notebooks>, Path(id): Path<String>, Json(b)
     match b.kind.as_str() {
         "url" => {
             let url = b.url.as_deref().map(str::trim).unwrap_or("");
-            let parsed = reqwest::Url::parse(url).map_err(|_| Error::BadRequest("url is not a valid link".into()))?;
+            let parsed = reqwest::Url::parse(url)
+                .map_err(|_| Error::BadRequest("url is not a valid link".into()))?;
             if !["http", "https"].contains(&parsed.scheme()) {
                 return Err(Error::BadRequest("only http and https links".into()));
             }
-            let kind = if crate::ingest::youtube_id(url).is_some() { "youtube" } else { "url" };
-            st.create_source(&sid, kind, &title, url, "queued", "", None, &b.transformations)?;
+            let kind = if crate::ingest::youtube_id(url).is_some() {
+                "youtube"
+            } else {
+                "url"
+            };
+            st.create_source(
+                &sid,
+                kind,
+                &title,
+                url,
+                "queued",
+                "",
+                None,
+                &b.transformations,
+            )?;
         }
         "text" => {
-            let text = text_field(b.text, "text", 2_000_000)?.filter(|t| !t.is_empty()).ok_or_else(|| Error::BadRequest("text is required".into()))?;
-            let title = if title.is_empty() { text.lines().next().unwrap_or("Text").chars().take(80).collect() } else { title };
-            st.create_source(&sid, "text", &title, "text", "queued", &text, None, &b.transformations)?;
+            let text = text_field(b.text, "text", 2_000_000)?
+                .filter(|t| !t.is_empty())
+                .ok_or_else(|| Error::BadRequest("text is required".into()))?;
+            let title = if title.is_empty() {
+                text.lines()
+                    .next()
+                    .unwrap_or("Text")
+                    .chars()
+                    .take(80)
+                    .collect()
+            } else {
+                title
+            };
+            st.create_source(
+                &sid,
+                "text",
+                &title,
+                "text",
+                "queued",
+                &text,
+                None,
+                &b.transformations,
+            )?;
         }
         "sandbox" => {
             let path = b.path.as_deref().map(str::trim).unwrap_or("");
-            if !path.starts_with("/home/cua/") || path.split('/').any(|p| p == "..") || path.ends_with('/') {
-                return Err(Error::BadRequest("path must be a file under /home/cua/ on Lucina's computer".into()));
+            if !path.starts_with("/home/cua/")
+                || path.split('/').any(|p| p == "..")
+                || path.ends_with('/')
+            {
+                return Err(Error::BadRequest(
+                    "path must be a file under /home/cua/ on Lucina's computer".into(),
+                ));
             }
-            st.create_source(&sid, "sandbox", &title, &format!("sandbox:{path}"), "queued", "", None, &b.transformations)?;
+            st.create_source(
+                &sid,
+                "sandbox",
+                &title,
+                &format!("sandbox:{path}"),
+                "queued",
+                "",
+                None,
+                &b.transformations,
+            )?;
         }
         "note" => {
-            let s = b.slug.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| Error::BadRequest("slug is required".into()))?;
+            let s = b
+                .slug
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| Error::BadRequest("slug is required".into()))?;
             // A note is linked, not copied: it stays in Keep.
             let link = nb.link_note(&id, s).await?;
             return created(json!({ "note": link }));
@@ -243,7 +356,11 @@ async fn add_source(State(nb): State<Notebooks>, Path(id): Path<String>, Json(b)
             st.link_source(&id, existing)?;
             return ok(source_in(&nb, &id, existing)?);
         }
-        _ => return Err(Error::BadRequest("kind is url, text, sandbox, note or source".into())),
+        _ => {
+            return Err(Error::BadRequest(
+                "kind is url, text, sandbox, note or source".into(),
+            ))
+        }
     }
     st.link_source(&id, &sid)?;
     nb.wake();
@@ -264,7 +381,13 @@ fn safe_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let clean: String = base
         .chars()
-        .map(|c| if c.is_control() || c == '/' || c == '\\' { '_' } else { c })
+        .map(|c| {
+            if c.is_control() || c == '/' || c == '\\' {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect::<String>()
         .trim_start_matches('.')
         .chars()
@@ -277,7 +400,11 @@ fn safe_name(name: &str) -> String {
     }
 }
 
-async fn upload_source(State(nb): State<Notebooks>, Path(id): Path<String>, mut mp: Multipart) -> ApiResult {
+async fn upload_source(
+    State(nb): State<Notebooks>,
+    Path(id): Path<String>,
+    mut mp: Multipart,
+) -> ApiResult {
     check(&id, "nb", "notebook")?;
     nb.store().notebook(&id)?;
     let sid = new_id("s");
@@ -306,10 +433,20 @@ async fn upload_source(State(nb): State<Notebooks>, Path(id): Path<String>, mut 
                 f.flush().await?;
                 saved = Some(name);
             }
-            "title" => title = field.text().await.map_err(|e| fail(&e))?.trim().chars().take(300).collect(),
+            "title" => {
+                title = field
+                    .text()
+                    .await
+                    .map_err(|e| fail(&e))?
+                    .trim()
+                    .chars()
+                    .take(300)
+                    .collect()
+            }
             "transformations" => {
                 let t = field.text().await.map_err(|e| fail(&e))?;
-                transformations = serde_json::from_str(&t).map_err(|_| Error::BadRequest("transformations is a JSON list".into()))?;
+                transformations = serde_json::from_str(&t)
+                    .map_err(|_| Error::BadRequest("transformations is a JSON list".into()))?;
             }
             _ => {}
         }
@@ -321,8 +458,21 @@ async fn upload_source(State(nb): State<Notebooks>, Path(id): Path<String>, mut 
         let _ = tokio::fs::remove_dir_all(&dir).await;
         return Err(e);
     }
-    let kind = if crate::ingest::extension(&name) == "pdf" { "pdf" } else { "file" };
-    nb.store().create_source(&sid, kind, &title, &format!("upload:{name}"), "queued", "", Some(&name), &transformations)?;
+    let kind = if crate::ingest::extension(&name) == "pdf" {
+        "pdf"
+    } else {
+        "file"
+    };
+    nb.store().create_source(
+        &sid,
+        kind,
+        &title,
+        &format!("upload:{name}"),
+        "queued",
+        "",
+        Some(&name),
+        &transformations,
+    )?;
     nb.store().link_source(&id, &sid)?;
     nb.wake();
     accepted(source_in(&nb, &id, &sid)?)
@@ -333,7 +483,11 @@ struct ContextBody {
     context: String,
 }
 
-async fn set_context(State(nb): State<Notebooks>, Path((id, src)): Path<(String, String)>, Json(b): Json<ContextBody>) -> ApiResult {
+async fn set_context(
+    State(nb): State<Notebooks>,
+    Path((id, src)): Path<(String, String)>,
+    Json(b): Json<ContextBody>,
+) -> ApiResult {
     check(&id, "nb", "notebook")?;
     check(&src, "s", "source")?;
     if !["full", "summary", "off"].contains(&b.context.as_str()) {
@@ -343,7 +497,10 @@ async fn set_context(State(nb): State<Notebooks>, Path((id, src)): Path<(String,
     ok(source_in(&nb, &id, &src)?)
 }
 
-async fn remove_source(State(nb): State<Notebooks>, Path((id, src)): Path<(String, String)>) -> ApiResult {
+async fn remove_source(
+    State(nb): State<Notebooks>,
+    Path((id, src)): Path<(String, String)>,
+) -> ApiResult {
     check(&id, "nb", "notebook")?;
     check(&src, "s", "source")?;
     let deleted = nb.store().unlink_source(&id, &src)?;
@@ -358,7 +515,11 @@ struct SourceQ {
     text: Option<String>,
 }
 
-async fn get_source(State(nb): State<Notebooks>, Path(src): Path<String>, Query(q): Query<SourceQ>) -> ApiResult {
+async fn get_source(
+    State(nb): State<Notebooks>,
+    Path(src): Path<String>,
+    Query(q): Query<SourceQ>,
+) -> ApiResult {
     check(&src, "s", "source")?;
     let with_text = matches!(q.text.as_deref(), Some("1" | "true"));
     ok(nb.store().source(&src, with_text)?)
@@ -371,7 +532,11 @@ struct ChunksQ {
     around: Option<i64>,
 }
 
-async fn source_chunks(State(nb): State<Notebooks>, Path(src): Path<String>, Query(q): Query<ChunksQ>) -> ApiResult {
+async fn source_chunks(
+    State(nb): State<Notebooks>,
+    Path(src): Path<String>,
+    Query(q): Query<ChunksQ>,
+) -> ApiResult {
     check(&src, "s", "source")?;
     nb.store().source(&src, false)?;
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
@@ -399,7 +564,11 @@ fn content_type(name: &str) -> &'static str {
     }
 }
 
-async fn source_file(State(nb): State<Notebooks>, Path(src): Path<String>, headers: HeaderMap) -> ApiResult {
+async fn source_file(
+    State(nb): State<Notebooks>,
+    Path(src): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult {
     check(&src, "s", "source")?;
     let s = nb.store().source(&src, false)?;
     let name = s.file_name.ok_or(Error::NotFound("file"))?;
@@ -435,33 +604,58 @@ pub fn parse_range(h: &str, len: u64) -> Option<(u64, u64)> {
     (start <= end && start < len).then_some((start, end))
 }
 
-async fn serve_file(path: &std::path::Path, ctype: &str, headers: &HeaderMap, disposition: Option<String>) -> ApiResult {
-    let mut f = tokio::fs::File::open(path).await.map_err(|_| Error::NotFound("file"))?;
+async fn serve_file(
+    path: &std::path::Path,
+    ctype: &str,
+    headers: &HeaderMap,
+    disposition: Option<String>,
+) -> ApiResult {
+    let mut f = tokio::fs::File::open(path)
+        .await
+        .map_err(|_| Error::NotFound("file"))?;
     let len = f.metadata().await?.len();
     let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
     let mut resp_headers = HeaderMap::new();
-    resp_headers.insert(header::CONTENT_TYPE, HeaderValue::from_str(ctype).unwrap_or(HeaderValue::from_static("application/octet-stream")));
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(ctype)
+            .unwrap_or(HeaderValue::from_static("application/octet-stream")),
+    );
     resp_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=3600"),
+    );
     if let Some(d) = disposition.and_then(|d| HeaderValue::from_str(&d).ok()) {
         resp_headers.insert(header::CONTENT_DISPOSITION, d);
     }
     match range {
         Some(r) => {
             let Some((start, end)) = parse_range(r, len) else {
-                resp_headers.insert(header::CONTENT_RANGE, HeaderValue::from_str(&format!("bytes */{len}")).expect("ascii"));
+                resp_headers.insert(
+                    header::CONTENT_RANGE,
+                    HeaderValue::from_str(&format!("bytes */{len}")).expect("ascii"),
+                );
                 return Ok((StatusCode::RANGE_NOT_SATISFIABLE, resp_headers).into_response());
             };
             f.seek(SeekFrom::Start(start)).await?;
             let n = end - start + 1;
-            resp_headers.insert(header::CONTENT_RANGE, HeaderValue::from_str(&format!("bytes {start}-{end}/{len}")).expect("ascii"));
+            resp_headers.insert(
+                header::CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes {start}-{end}/{len}")).expect("ascii"),
+            );
             resp_headers.insert(header::CONTENT_LENGTH, HeaderValue::from(n));
             let body = Body::from_stream(tokio_util::io::ReaderStream::new(f.take(n)));
             Ok((StatusCode::PARTIAL_CONTENT, resp_headers, body).into_response())
         }
         None => {
             resp_headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
-            Ok((StatusCode::OK, resp_headers, Body::from_stream(tokio_util::io::ReaderStream::new(f))).into_response())
+            Ok((
+                StatusCode::OK,
+                resp_headers,
+                Body::from_stream(tokio_util::io::ReaderStream::new(f)),
+            )
+                .into_response())
         }
     }
 }
@@ -470,7 +664,9 @@ async fn retry_source(State(nb): State<Notebooks>, Path(src): Path<String>) -> A
     check(&src, "s", "source")?;
     let s = nb.store().source(&src, false)?;
     if s.status != "failed" {
-        return Err(Error::Conflict("only a failed source can be retried".into()));
+        return Err(Error::Conflict(
+            "only a failed source can be retried".into(),
+        ));
     }
     nb.store().reset_source_attempts(&src)?;
     nb.store().set_source_status(&src, "queued", None)?;
@@ -491,7 +687,11 @@ struct InsightBody {
     transformation_id: String,
 }
 
-async fn create_insight(State(nb): State<Notebooks>, Path(src): Path<String>, Json(b): Json<InsightBody>) -> ApiResult {
+async fn create_insight(
+    State(nb): State<Notebooks>,
+    Path(src): Path<String>,
+    Json(b): Json<InsightBody>,
+) -> ApiResult {
     check(&src, "s", "source")?;
     accepted(nb.queue_insight(&src, &b.transformation_id)?)
 }
@@ -509,7 +709,11 @@ async fn insight_note(State(nb): State<Notebooks>, Path(i): Path<String>) -> Api
         return Err(Error::Conflict("the insight is not ready yet".into()));
     }
     let src = nb.store().source(&ins.source_id, false)?;
-    let notebook = src.notebooks.first().cloned().ok_or(Error::NotFound("notebook"))?;
+    let notebook = src
+        .notebooks
+        .first()
+        .cloned()
+        .ok_or(Error::NotFound("notebook"))?;
     let title = format!("{} · {}", ins.title, src.title);
     created(nb.create_note(&notebook, &title, &ins.text).await?)
 }
@@ -523,17 +727,35 @@ struct NoteBody {
     text: Option<String>,
 }
 
-async fn add_note(State(nb): State<Notebooks>, Path(id): Path<String>, Json(b): Json<NoteBody>) -> ApiResult {
+async fn add_note(
+    State(nb): State<Notebooks>,
+    Path(id): Path<String>,
+    Json(b): Json<NoteBody>,
+) -> ApiResult {
     check(&id, "nb", "notebook")?;
     if let Some(s) = b.slug.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         return created(nb.link_note(&id, s).await?);
     }
-    let text = text_field(b.text, "text", 200_000)?.filter(|t| !t.is_empty()).ok_or_else(|| Error::BadRequest("slug, or title and text, are required".into()))?;
-    let title = text_field(b.title, "title", 300)?.filter(|t| !t.is_empty()).unwrap_or_else(|| text.lines().next().unwrap_or("Note").chars().take(80).collect());
+    let text = text_field(b.text, "text", 200_000)?
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| Error::BadRequest("slug, or title and text, are required".into()))?;
+    let title = text_field(b.title, "title", 300)?
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| {
+            text.lines()
+                .next()
+                .unwrap_or("Note")
+                .chars()
+                .take(80)
+                .collect()
+        });
     created(nb.create_note(&id, &title, &text).await?)
 }
 
-async fn remove_note(State(nb): State<Notebooks>, Path((id, s)): Path<(String, String)>) -> ApiResult {
+async fn remove_note(
+    State(nb): State<Notebooks>,
+    Path((id, s)): Path<(String, String)>,
+) -> ApiResult {
     check(&id, "nb", "notebook")?;
     nb.store().unlink_note(&id, &s)?;
     ok(json!({ "removed": true }))
@@ -547,7 +769,12 @@ struct SearchQ {
     limit: Option<usize>,
 }
 
-async fn hits_json(nb: &Notebooks, hits: Vec<crate::search::Hit>, q: &str, with_notebooks: bool) -> Result<Value, Error> {
+async fn hits_json(
+    nb: &Notebooks,
+    hits: Vec<crate::search::Hit>,
+    q: &str,
+    with_notebooks: bool,
+) -> Result<Value, Error> {
     let passages = chat::passages(nb.store(), &hits)?;
     let mut out = Vec::new();
     for (p, h) in passages.into_iter().zip(hits) {
@@ -577,16 +804,24 @@ async fn hits_json(nb: &Notebooks, hits: Vec<crate::search::Hit>, q: &str, with_
     Ok(json!({ "hits": out }))
 }
 
-async fn search_notebook(State(nb): State<Notebooks>, Path(id): Path<String>, Query(q): Query<SearchQ>) -> ApiResult {
+async fn search_notebook(
+    State(nb): State<Notebooks>,
+    Path(id): Path<String>,
+    Query(q): Query<SearchQ>,
+) -> ApiResult {
     check(&id, "nb", "notebook")?;
     let query = q.q.unwrap_or_default();
-    let hits = nb.search(Some(&id), &query, q.limit.unwrap_or(20).clamp(1, 50)).await?;
+    let hits = nb
+        .search(Some(&id), &query, q.limit.unwrap_or(20).clamp(1, 50))
+        .await?;
     ok(hits_json(&nb, hits, &query, false).await?)
 }
 
 async fn search_all(State(nb): State<Notebooks>, Query(q): Query<SearchQ>) -> ApiResult {
     let query = q.q.unwrap_or_default();
-    let hits = nb.search(None, &query, q.limit.unwrap_or(20).clamp(1, 50)).await?;
+    let hits = nb
+        .search(None, &query, q.limit.unwrap_or(20).clamp(1, 50))
+        .await?;
     ok(hits_json(&nb, hits, &query, true).await?)
 }
 
@@ -603,10 +838,16 @@ struct ChatBody {
     title: Option<String>,
 }
 
-async fn create_chat(State(nb): State<Notebooks>, Path(id): Path<String>, body: Option<Json<ChatBody>>) -> ApiResult {
+async fn create_chat(
+    State(nb): State<Notebooks>,
+    Path(id): Path<String>,
+    body: Option<Json<ChatBody>>,
+) -> ApiResult {
     check(&id, "nb", "notebook")?;
     nb.store().notebook(&id)?;
-    let title = text_field(body.and_then(|b| b.0.title), "title", 200)?.filter(|t| !t.is_empty()).unwrap_or_else(|| "New chat".into());
+    let title = text_field(body.and_then(|b| b.0.title), "title", 200)?
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| "New chat".into());
     created(nb.store().create_chat(&new_id("c"), &id, &title)?)
 }
 
@@ -618,9 +859,15 @@ async fn get_chat(State(nb): State<Notebooks>, Path(c): Path<String>) -> ApiResu
     ok(v)
 }
 
-async fn rename_chat(State(nb): State<Notebooks>, Path(c): Path<String>, Json(b): Json<ChatBody>) -> ApiResult {
+async fn rename_chat(
+    State(nb): State<Notebooks>,
+    Path(c): Path<String>,
+    Json(b): Json<ChatBody>,
+) -> ApiResult {
     check(&c, "c", "chat")?;
-    let title = text_field(b.title, "title", 200)?.filter(|t| !t.is_empty()).ok_or_else(|| Error::BadRequest("title is required".into()))?;
+    let title = text_field(b.title, "title", 200)?
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| Error::BadRequest("title is required".into()))?;
     ok(nb.store().rename_chat(&c, &title)?)
 }
 
@@ -636,9 +883,20 @@ struct MessageBody {
     model: Option<String>,
 }
 
-async fn send_message(State(nb): State<Notebooks>, Path(c): Path<String>, headers: HeaderMap, Json(b): Json<MessageBody>) -> ApiResult {
+async fn send_message(
+    State(nb): State<Notebooks>,
+    Path(c): Path<String>,
+    headers: HeaderMap,
+    Json(b): Json<MessageBody>,
+) -> ApiResult {
     check(&c, "c", "chat")?;
-    let model = Model::parse(b.model.as_deref()).ok_or_else(|| Error::BadRequest("model is deepseek or qwen".into()))?;
+    // The word `deepseek` is what the apps already installed on a phone send as their default, and it means the
+    // default here: the notebook's own route answers, and no wire word selects the paid provider or any other
+    // route off this machine — that is the owner's setting alone (`llm::Model::parse`, TC-C038 round 6,
+    // finding 1). A word that names no route of this server is refused.
+    let model = Model::parse(b.model.as_deref()).ok_or_else(|| {
+        Error::BadRequest("model is qwen, or empty for this server's own model".into())
+    })?;
     if b.text.chars().count() > 8000 {
         return Err(Error::BadRequest("the message is too long".into()));
     }
@@ -655,17 +913,27 @@ async fn send_message(State(nb): State<Notebooks>, Path(c): Path<String>, header
     tokio::spawn(async move {
         let delta_tx = tx.clone();
         let on_delta = Box::new(move |d: &str| {
-            let _ = delta_tx.send(Event::default().event("delta").data(json!({ "text": d }).to_string()));
+            let _ = delta_tx.send(
+                Event::default()
+                    .event("delta")
+                    .data(json!({ "text": d }).to_string()),
+            );
         });
         // The answer is stored even if the client went away mid-stream.
         let ev = match nb.ask(&c, &b.text, model, Some(on_delta)).await {
-            Ok((user, reply)) => Event::default().event("message").data(json!({ "user": user, "reply": reply }).to_string()),
-            Err(e) => Event::default().event("error").data(json!({ "error": { "message": e.to_string() } }).to_string()),
+            Ok((user, reply)) => Event::default()
+                .event("message")
+                .data(json!({ "user": user, "reply": reply }).to_string()),
+            Err(e) => Event::default()
+                .event("error")
+                .data(json!({ "error": { "message": e.to_string() } }).to_string()),
         };
         let _ = tx.send(ev);
     });
     let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx).map(Ok::<_, Infallible>);
-    Ok(Sse::new(stream).keep_alive(KeepAlive::default()).into_response())
+    Ok(Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response())
 }
 
 #[derive(Deserialize, Default)]
@@ -673,15 +941,23 @@ struct SaveBody {
     title: Option<String>,
 }
 
-async fn message_note(State(nb): State<Notebooks>, Path((c, m)): Path<(String, String)>, body: Option<Json<SaveBody>>) -> ApiResult {
+async fn message_note(
+    State(nb): State<Notebooks>,
+    Path((c, m)): Path<(String, String)>,
+    body: Option<Json<SaveBody>>,
+) -> ApiResult {
     check(&c, "c", "chat")?;
     check(&m, "m", "message")?;
     let chat = nb.store().chat(&c)?;
     let msg = nb.store().message(&c, &m)?;
     if msg.role != "assistant" {
-        return Err(Error::BadRequest("only answers can be saved as notes".into()));
+        return Err(Error::BadRequest(
+            "only answers can be saved as notes".into(),
+        ));
     }
-    let title = text_field(body.and_then(|b| b.0.title), "title", 300)?.filter(|t| !t.is_empty()).unwrap_or_else(|| chat.title.clone());
+    let title = text_field(body.and_then(|b| b.0.title), "title", 300)?
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| chat.title.clone());
     // Passage ids mean nothing in Keep: the note lists its sources at the end instead.
     let mut text = msg.text.clone();
     if !msg.citations.is_empty() {
@@ -692,7 +968,13 @@ async fn message_note(State(nb): State<Notebooks>, Path((c, m)): Path<(String, S
                 (_, Some(s)) => format!(", {}", chat::clock(s)),
                 _ => String::new(),
             };
-            text.push_str(&format!("{}. {}{} [{}]\n", i + 1, cit.title, at, cit.reference));
+            text.push_str(&format!(
+                "{}. {}{} [{}]\n",
+                i + 1,
+                cit.title,
+                at,
+                cit.reference
+            ));
         }
     }
     created(nb.create_note(&chat.notebook_id, &title, &text).await?)
@@ -712,31 +994,51 @@ async fn list_transformations(State(nb): State<Notebooks>) -> ApiResult {
     ok(json!({ "transformations": nb.store().transformations()? }))
 }
 
-async fn create_transformation(State(nb): State<Notebooks>, Json(b): Json<TransformationBody>) -> ApiResult {
-    let name = text_field(b.name, "name", 100)?.filter(|n| !n.is_empty()).ok_or_else(|| Error::BadRequest("name is required".into()))?;
-    let prompt = text_field(b.prompt, "prompt", 20_000)?.filter(|p| !p.is_empty()).ok_or_else(|| Error::BadRequest("prompt is required".into()))?;
+async fn create_transformation(
+    State(nb): State<Notebooks>,
+    Json(b): Json<TransformationBody>,
+) -> ApiResult {
+    let name = text_field(b.name, "name", 100)?
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| Error::BadRequest("name is required".into()))?;
+    let prompt = text_field(b.prompt, "prompt", 20_000)?
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| Error::BadRequest("prompt is required".into()))?;
     let id = format!("t-{}", slug(&name, 40));
     if id == "t-" {
         return Err(Error::BadRequest("name needs letters or digits".into()));
     }
-    created(nb.store().create_transformation(&crate::store::Transformation {
-        id,
-        name,
-        description: text_field(b.description, "description", 500)?.unwrap_or_default(),
-        prompt,
-        apply_default: b.apply_default.unwrap_or(false),
-        builtin: false,
-    })?)
+    created(
+        nb.store()
+            .create_transformation(&crate::store::Transformation {
+                id,
+                name,
+                description: text_field(b.description, "description", 500)?.unwrap_or_default(),
+                prompt,
+                apply_default: b.apply_default.unwrap_or(false),
+                builtin: false,
+            })?,
+    )
 }
 
-async fn update_transformation(State(nb): State<Notebooks>, Path(t): Path<String>, Json(b): Json<TransformationBody>) -> ApiResult {
+async fn update_transformation(
+    State(nb): State<Notebooks>,
+    Path(t): Path<String>,
+    Json(b): Json<TransformationBody>,
+) -> ApiResult {
     let name = text_field(b.name, "name", 100)?;
     let description = text_field(b.description, "description", 500)?;
     let prompt = text_field(b.prompt, "prompt", 20_000)?;
     if name.as_deref() == Some("") || prompt.as_deref() == Some("") {
         return Err(Error::BadRequest("name and prompt can't be empty".into()));
     }
-    ok(nb.store().update_transformation(&t, name.as_deref(), description.as_deref(), prompt.as_deref(), b.apply_default)?)
+    ok(nb.store().update_transformation(
+        &t,
+        name.as_deref(),
+        description.as_deref(),
+        prompt.as_deref(),
+        b.apply_default,
+    )?)
 }
 
 async fn delete_transformation(State(nb): State<Notebooks>, Path(t): Path<String>) -> ApiResult {
@@ -747,7 +1049,9 @@ async fn delete_transformation(State(nb): State<Notebooks>, Path(t): Path<String
 // ------------------------------------------------------------------ podcasts
 
 async fn podcast_profiles() -> ApiResult {
-    ok(json!({ "episode_profiles": podcast::episode_profiles(), "speaker_profiles": podcast::speaker_profiles() }))
+    ok(
+        json!({ "episode_profiles": podcast::episode_profiles(), "speaker_profiles": podcast::speaker_profiles() }),
+    )
 }
 
 async fn list_podcasts(State(nb): State<Notebooks>, Path(id): Path<String>) -> ApiResult {
@@ -764,10 +1068,20 @@ struct PodcastBody {
     minutes: Option<f64>,
 }
 
-async fn create_podcast(State(nb): State<Notebooks>, Path(id): Path<String>, Json(b): Json<PodcastBody>) -> ApiResult {
+async fn create_podcast(
+    State(nb): State<Notebooks>,
+    Path(id): Path<String>,
+    Json(b): Json<PodcastBody>,
+) -> ApiResult {
     check(&id, "nb", "notebook")?;
     let briefing = text_field(b.briefing, "briefing", 4000)?;
-    accepted(nb.queue_podcast(&id, b.episode_profile.as_deref(), b.speaker_profile.as_deref(), briefing.as_deref(), b.minutes)?)
+    accepted(nb.queue_podcast(
+        &id,
+        b.episode_profile.as_deref(),
+        b.speaker_profile.as_deref(),
+        briefing.as_deref(),
+        b.minutes,
+    )?)
 }
 
 async fn get_podcast(State(nb): State<Notebooks>, Path(p): Path<String>) -> ApiResult {
@@ -775,14 +1089,31 @@ async fn get_podcast(State(nb): State<Notebooks>, Path(p): Path<String>) -> ApiR
     ok(nb.store().podcast(&p)?)
 }
 
-async fn podcast_audio(State(nb): State<Notebooks>, Path(p): Path<String>, headers: HeaderMap) -> ApiResult {
+async fn podcast_audio(
+    State(nb): State<Notebooks>,
+    Path(p): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult {
     check(&p, "p", "podcast")?;
     let pod = nb.store().podcast(&p)?;
     if pod.status != "ready" {
         return Err(Error::Conflict("the podcast is not ready yet".into()));
     }
-    let name = format!("{}.mp3", pod.title.chars().filter(|c| c.is_alphanumeric() || *c == ' ').collect::<String>().trim());
-    serve_file(&nb.podcast_path(&p), "audio/mpeg", &headers, Some(format!("inline; filename*=UTF-8''{}", percent(&name)))).await
+    let name = format!(
+        "{}.mp3",
+        pod.title
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == ' ')
+            .collect::<String>()
+            .trim()
+    );
+    serve_file(
+        &nb.podcast_path(&p),
+        "audio/mpeg",
+        &headers,
+        Some(format!("inline; filename*=UTF-8''{}", percent(&name))),
+    )
+    .await
 }
 
 async fn delete_podcast(State(nb): State<Notebooks>, Path(p): Path<String>) -> ApiResult {

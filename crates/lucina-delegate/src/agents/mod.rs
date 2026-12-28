@@ -42,6 +42,20 @@ pub struct AgentReply {
     pub backend: String,
 }
 
+/// The API agents refuse to run under the locked kind (TC-C043 finding 1): it
+/// carries no agent state directory, no network and no credentials, so none of
+/// them could reach its model at all. It is for a pinned pilot run of a
+/// repository, which is started by the code that pins it, never by these.
+pub(crate) fn refuse_locked(who: &str, job: &AgentJob) -> Result<(), String> {
+    if job.isolation == Isolation::Locked {
+        return Err(format!(
+            "{who} is an API agent: it cannot run under the locked pilot isolation, which binds \
+             no agent state directory and has no network"
+        ));
+    }
+    Ok(())
+}
+
 #[async_trait::async_trait]
 pub trait Agent: Send + Sync {
     fn id(&self) -> AgentId;

@@ -294,6 +294,7 @@ async fn close_reading(
     st: &AppState,
     jpg: &Path,
     timing: &ShareTiming,
+    route: super::vision::Route,
 ) -> (Option<String>, Outcome, Option<String>) {
     // The whole of this reading holds a vision use. The server it checks here is the one it reads from
     // below, and a lease release must not step between the two looks: it waits for this guard instead.
@@ -304,7 +305,7 @@ async fn close_reading(
     // The second look reads with the server that just answered; it never starts one of its own. Gone
     // already (an idle stop, a lease given back for the text model) is worth a word to the owner, not
     // only a log line: without it the share silently loses its careful read of the small print.
-    if st.cfg.share.vision_url.is_none() && super::vision::running(st).await.is_none() {
+    if route.endpoint(st).is_none() && super::vision::running(st).await.is_none() {
         return (
             None,
             Outcome::Error,
@@ -336,7 +337,7 @@ async fn close_reading(
     if command("convert", &args).await.is_err() {
         return (None, Outcome::Error, None);
     }
-    let read = super::vision::read_text(st, &crop, timing).await;
+    let read = super::vision::read_text(st, &crop, timing, route).await;
     let _ = tokio::fs::remove_file(&crop).await;
     match read {
         Ok(s) => (Some(s), Outcome::Ok, None),
@@ -351,6 +352,18 @@ async fn close_reading(
 /// when it cannot confirm the server stopped; here that is never fatal, the read simply goes on.
 pub(super) async fn lease_back(st: &AppState) {
     let _ = super::vision::release_for_text(st).await;
+}
+
+/// [`lease_back`] for the route that read the picture. A notebook's next ask is this machine's own, not the
+/// share's turn, so its lease is given back to the reader that took it: on the default deployment the turn runs
+/// on the free chain, `release_for_text` returns at its gate, and a lease taken by a notebook's page was never
+/// given back at all (TC-C038, round 7, finding 3).
+async fn lease_back_for_route(st: &AppState, route: super::vision::Route) {
+    if route.fails_without_it() {
+        let _ = super::vision::release_for_reader(st).await;
+    } else {
+        lease_back(st).await;
+    }
 }
 
 /// The reading, folded: whoever read the picture, the text the share stores and the agent sees has this
@@ -373,12 +386,13 @@ async fn image_close(
     text: &str,
     jpg: &Path,
     timing: &ShareTiming,
+    route: super::vision::Route,
 ) {
     let close = if description.is_empty() {
         None
     } else {
         let close_phase = timing.begin("close_reading", false);
-        let (read, outcome, warning) = close_reading(st, jpg, timing).await;
+        let (read, outcome, warning) = close_reading(st, jpg, timing, route).await;
         close_phase.finish(
             outcome,
             Sizes::chars(read.as_ref().map_or(0, |s| s.chars().count())),
@@ -440,9 +454,21 @@ async fn vision_jpeg(path: &Path) -> anyhow::Result<std::path::PathBuf> {
     }
     Ok(jpg)
 }
-/// OCR text, then the one picture reader the choice names, folded into the same shape either way.
-/// `source`, when this machine has the owner's own copy, is where it stands: the secret keeper's trees
-/// are asked of that, not of a work copy.
+/// Vision description (with the model's category) plus OCR text, offered to the picture reader the
+/// choice names first and to this machine's model otherwise.
+///
+/// `text_model` is the model this read may ask for the fields it extracts, and the caller names it: a share
+/// asks the model her turns run on, a notebook asks the model its own route has (`notebooks.rs`, TC-C038
+/// finding 1). `route` is the same argument for the picture itself, and it is not the same answer: the
+/// owner's picture endpoint is written for shares, so a notebook's look stays on this machine and fails
+/// there rather than leaving it (TC-C038, finding 2).
+///
+/// `source`, when this machine has the owner's own copy, is where it stands: the secret keeper's trees are
+/// asked of that, not of a work copy. `note`, `name` and `from_owner_share` are the owner's words beside
+/// this share, its name, and whether the owner handed the picture over in the turn being answered — the
+/// inputs that decide whether the free Qoder model reads it in one call or this machine's model does
+/// (`vision::read_picture`).
+#[allow(clippy::too_many_arguments)]
 async fn image(
     st: &AppState,
     path: &Path,
@@ -451,6 +477,8 @@ async fn image(
     name: &str,
     from_owner_share: bool,
     timing: &ShareTiming,
+    text_model: &dyn lucina_llm::ChatModel,
+    route: super::vision::Route,
 ) -> anyhow::Result<Extracted> {
     let source = source.unwrap_or(path);
     let thumbnail = timing.begin("thumbnail", true);
@@ -477,42 +505,89 @@ async fn image(
             (String::new(), false)
         }
     };
-    // One decision, made before any reader starts (see `vision::read_picture`): only a picture the owner
-    // handed over, that nothing marks private and whose text could be read, is Qoder's to read in one call.
-    let picture = super::vision::read_picture(
-        st,
-        &jpg,
-        source,
-        note,
-        name,
-        &text,
-        from_owner_share,
-        ocr_ok,
-        timing,
-    )
-    .await;
-    x.reader = Some(picture.reader.label().to_owned());
-    x.subtype = picture.category;
-    if let Some(w) = picture.warning {
-        x.warnings.push(w);
-    }
-    match picture.reader {
-        // Both questions were answered by the one call: no second look, no server, no lease.
-        super::vision::Reader::Qoder => fold(&mut x, &picture.description, picture.close, &text),
-        // The local reader's careful look is the second half of its use, so it runs before that ends.
-        super::vision::Reader::Local => {
-            image_close(st, &mut x, &picture.description, &text, &jpg, timing).await;
+    if route.fails_without_it() {
+        // A notebook's picture is this machine's model and no other. It never reaches the free Qoder reader
+        // (that one reads a picture the owner handed over in the turn), and it never sends the page to the
+        // owner's share endpoint: it looks here, under the GPU lease, the description and the close reading
+        // held in one use. A look that cannot answer fails the read with the sentence the notebook's text
+        // route says (TC-C038, finding 2), rather than going on from the OCR words the way a share does.
+        let vision_use = super::vision::hold_use(st);
+        let vision = timing.begin("vision", true);
+        let description = match tokio::time::timeout(
+            st.cfg.share.vision_budget,
+            super::vision::describe(
+                st,
+                &jpg,
+                text.chars().count() < ENOUGH_OCR_CHARS,
+                timing,
+                route,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(s)) => {
+                let chars = s.chars().count();
+                let (category, description) = super::vision::split_category(&s);
+                x.subtype = category;
+                vision.finish(Outcome::Ok, Sizes::chars(chars));
+                description
+            }
+            Ok(Err(e)) => {
+                vision.finish(Outcome::Error, Sizes::NONE);
+                tracing::warn!(error = %e, "notebooks: this machine did not read the picture");
+                return Err(lucina_llm::LlmError::NoLocalModel.into());
+            }
+            Err(_) => {
+                vision.finish(Outcome::Timeout, Sizes::NONE);
+                tracing::warn!(
+                    seconds = st.cfg.share.vision_budget.as_secs(),
+                    "notebooks: this machine did not read the picture in time"
+                );
+                return Err(lucina_llm::LlmError::NoLocalModel.into());
+            }
+        };
+        // Only when vision answered: the server is up, so this costs seconds.
+        image_close(st, &mut x, &description, &text, &jpg, timing, route).await;
+        drop(vision_use);
+    } else {
+        // One decision, made before any reader starts (see `vision::read_picture`): only a picture the owner
+        // handed over, that nothing marks private and whose text could be read, is Qoder's to read in one call.
+        let picture = super::vision::read_picture(
+            st,
+            &jpg,
+            source,
+            note,
+            name,
+            &text,
+            from_owner_share,
+            ocr_ok,
+            timing,
+        )
+        .await;
+        x.reader = Some(picture.reader.label().to_owned());
+        x.subtype = picture.category;
+        if let Some(w) = picture.warning {
+            x.warnings.push(w);
         }
+        match picture.reader {
+            // Both questions were answered by the one call: no second look, no server, no lease.
+            super::vision::Reader::Qoder => {
+                fold(&mut x, &picture.description, picture.close, &text)
+            }
+            // The local reader's careful look is the second half of its use, so it runs before that ends.
+            super::vision::Reader::Local => {
+                image_close(st, &mut x, &picture.description, &text, &jpg, timing, route).await;
+            }
+        }
+        drop(picture.vision_use);
     }
-    drop(picture.vision_use);
     // The lease the vision server holds goes back only right before the text model is asked (it is local,
     // and 503s while the GPU is busy): the next picture of the share finds the server up, not cold.
-    let model = st.model.as_ref();
     match x.subtype.as_deref() {
         Some("receipt") => {
-            lease_back(st).await;
+            lease_back_for_route(st, route).await;
             let phase = timing.begin("structured", false);
-            let fields = super::structured::receipt(model, &x.text).await;
+            let fields = super::structured::receipt(text_model, &x.text).await;
             phase.finish(
                 Outcome::of(&fields),
                 Sizes::chars(
@@ -525,9 +600,9 @@ async fn image(
             x.structured = fields.unwrap_or(Value::Null);
         }
         Some("document_photo") if super::structured::looks_like_invoice(&text) => {
-            lease_back(st).await;
+            lease_back_for_route(st, route).await;
             let phase = timing.begin("structured", false);
-            let fields = super::structured::invoice(model, &text).await;
+            let fields = super::structured::invoice(text_model, &text).await;
             phase.finish(
                 Outcome::of(&fields),
                 Sizes::chars(
@@ -549,12 +624,21 @@ async fn image(
     }
     Ok(x)
 }
+/// The words of a PDF: its text layer, plus a page read of the first page when the file is a scan. The model
+/// that turns those words into invoice fields is the caller's, and so is the route its pages are looked at
+/// through — for the same reason: [`image`]. `note`, `name` and `from_owner_share` ride to that first-page
+/// read, so a scanned page is offered the same reader the share's own pictures are (`vision::read_picture`).
 pub(crate) async fn pdf(
     st: &AppState,
     path: &Path,
     note: &str,
     from_owner_share: bool,
+    text_model: &dyn lucina_llm::ChatModel,
+    route: super::vision::Route,
 ) -> anyhow::Result<Extracted> {
+    // A read of this machine's that ends by being given up on, rather than by an exit below, still holds the
+    // lease it took: the guard claims it back when the future goes away (TC-C038, round 7, finding 2).
+    let mut lease = super::vision::ReadLease::arm(st, route);
     let path_owned = path.to_owned();
     let (text, pages, images) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let doc = lopdf::Document::load(&path_owned)?;
@@ -627,8 +711,12 @@ pub(crate) async fn pdf(
         let page = if i == 0 {
             // The page read of a PDF is not an image share: it writes no timing lines of its own,
             // the read of the whole file does. The owner's words and where the file came from ride
-            // along with the page, and the reader that read it is the file's reader.
-            image(
+            // along with the page, and the reader that read it is the file's reader. A share goes on with
+            // the words it has and says what it lost; a notebook has no other picture model, and its read
+            // stops where this machine's did (TC-C038, finding 2) — stopping holding the card with it,
+            // since the release below is the share's own way out and a notebook returns before it gets
+            // there (round 6, finding 2).
+            match image(
                 st,
                 &img,
                 Some(path),
@@ -636,12 +724,23 @@ pub(crate) async fn pdf(
                 &path.file_name().unwrap_or_default().to_string_lossy(),
                 from_owner_share,
                 ShareTiming::silent(),
+                text_model,
+                route,
             )
             .await
-            .map(|p| {
-                x.reader = p.reader;
-                p.text
-            })
+            {
+                Ok(p) => {
+                    x.reader = p.reader;
+                    Ok(p.text)
+                }
+                Err(e) => {
+                    if route.fails_without_it() {
+                        lease.release().await;
+                        return Err(e);
+                    }
+                    Err(e)
+                }
+            }
         } else {
             ocr(&img).await
         };
@@ -653,9 +752,13 @@ pub(crate) async fn pdf(
     }
     if super::structured::looks_like_invoice(&x.text) {
         // The page reads above release on their own way out, but a failed one returns before it does, so
-        // the lease is given back here too: the fields come from the local text model.
-        lease_back(st).await;
-        let fields = super::structured::invoice(st.model.as_ref(), &x.text)
+        // the lease is given back here too: the fields come from the text model of the read's own route.
+        if route.fails_without_it() {
+            lease.release().await;
+        } else {
+            lease_back(st).await;
+        }
+        let fields = super::structured::invoice(text_model, &x.text)
             .await
             .unwrap_or(Value::Null);
         if !fields.is_null() {
@@ -663,6 +766,12 @@ pub(crate) async fn pdf(
             x.structured = fields;
         }
     }
+    // A read that worked is the way out nothing released: a scanned passport is neither a receipt nor an
+    // invoice, so the server this machine leased stayed in the slot until the idle timer took it — its idle
+    // clock reset by the look's own last call — and the notebook's next ask went to this same card, which the
+    // holder had just taken the room out of (TC-C038, round 7, finding 2). Idle for a share, whose release is
+    // timed to the text ask above.
+    lease.release().await;
     Ok(x)
 }
 /// The recording of a voice note is silent: its peak is under -60 dBFS, or no 20 ms frame is above the noise gate
@@ -923,13 +1032,16 @@ async fn video(
     // costs nothing per frame.
     let silent = ShareTiming::silent();
     for (i, frame) in frames.iter().enumerate() {
-        let described = match super::vision::describe(st, frame, true, silent).await {
-            Ok(s) => {
-                chars += s.chars().count();
-                super::vision::split_category(&s).1
-            }
-            Err(e) => format!("could not be read: {e}"),
-        };
+        let described =
+            match super::vision::describe(st, frame, true, silent, super::vision::Route::Share)
+                .await
+            {
+                Ok(s) => {
+                    chars += s.chars().count();
+                    super::vision::split_category(&s).1
+                }
+                Err(e) => format!("could not be read: {e}"),
+            };
         x.text
             .push_str(&format!("\n## Frame {}\n{described}", i + 1));
     }
@@ -1113,8 +1225,31 @@ pub(super) async fn read(
         tokio::task::spawn_blocking(move || f(&path, &arg))
     };
     let mut x = match routed {
-        "image" => image(st, &path, source, note, &name, from_owner_share, timing).await?,
-        "pdf" => pdf(st, &path, note, from_owner_share).await?,
+        "image" => {
+            image(
+                st,
+                &path,
+                source,
+                note,
+                &name,
+                from_owner_share,
+                timing,
+                st.model.as_ref(),
+                super::vision::Route::Share,
+            )
+            .await?
+        }
+        "pdf" => {
+            pdf(
+                st,
+                &path,
+                note,
+                from_owner_share,
+                st.model.as_ref(),
+                super::vision::Route::Share,
+            )
+            .await?
+        }
         "document" | "slides" => {
             let p = path.clone();
             let mut x = Extracted::new(routed);
@@ -1422,7 +1557,16 @@ mod tests {
         let path = dir.path().join("test.pdf");
         small_pdf(&path);
         let st = crate::AppState::build(crate::Config::for_data_dir(dir.path()), None).unwrap();
-        let x = pdf(&st, &path, "", false).await.unwrap();
+        let x = pdf(
+            &st,
+            &path,
+            "",
+            false,
+            st.model.as_ref(),
+            crate::share::vision::Route::Share,
+        )
+        .await
+        .unwrap();
         assert!(x.text.contains("PDF, 1 pages"), "{}", x.text);
         assert!(x.text.contains("Hello PDF document"), "{}", x.text);
         assert_eq!(x.title.as_deref(), Some("Hello PDF document"));
@@ -1444,6 +1588,7 @@ mod tests {
             "OCR",
             &jpg,
             ShareTiming::silent(),
+            crate::share::vision::Route::Share,
         )
         .await;
         assert!(
@@ -1469,6 +1614,7 @@ mod tests {
             "github.com/ggerganov/llama.cpp",
             &dir.path().join("x.vision.jpg"),
             ShareTiming::silent(),
+            crate::share::vision::Route::Share,
         )
         .await;
         assert!(
@@ -1598,6 +1744,8 @@ mod tests {
             "one.png",
             false,
             ShareTiming::silent(),
+            st.model.as_ref(),
+            crate::share::vision::Route::Share,
         )
         .await
         .unwrap();
@@ -1614,6 +1762,8 @@ mod tests {
             "two.png",
             false,
             ShareTiming::silent(),
+            st.model.as_ref(),
+            crate::share::vision::Route::Share,
         )
         .await
         .unwrap();
@@ -1704,6 +1854,8 @@ mod tests {
             "receipt-photo.png",
             true,
             ShareTiming::silent(),
+            st.model.as_ref(),
+            crate::share::vision::Route::Share,
         )
         .await
         .unwrap();
@@ -1738,6 +1890,8 @@ mod tests {
             "receipt-photo.png",
             true,
             ShareTiming::silent(),
+            st.model.as_ref(),
+            crate::share::vision::Route::Share,
         )
         .await
         .unwrap();
@@ -1789,6 +1943,8 @@ mod tests {
             "holiday-photo.png",
             true,
             ShareTiming::silent(),
+            st.model.as_ref(),
+            crate::share::vision::Route::Share,
         )
         .await
         .unwrap();
@@ -1852,7 +2008,16 @@ mod tests {
         let st = test_support::app_with_qoder(&dir, &cli, &local.uri(), true, 20);
         let file = dir.path().join("holiday.pdf");
         scanned_pdf(&file, &page);
-        let x = pdf(&st, &file, "keep this private", true).await.unwrap();
+        let x = pdf(
+            &st,
+            &file,
+            "keep this private",
+            true,
+            st.model.as_ref(),
+            crate::share::vision::Route::Share,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             x.reader.as_deref(),
             Some("local"),
@@ -1869,7 +2034,16 @@ mod tests {
         let st = test_support::app_with_qoder(&dir, &cli, &local.uri(), true, 20);
         let file = dir.path().join("holiday2.pdf");
         scanned_pdf(&file, &page);
-        let x = pdf(&st, &file, "what did I spend", true).await.unwrap();
+        let x = pdf(
+            &st,
+            &file,
+            "what did I spend",
+            true,
+            st.model.as_ref(),
+            crate::share::vision::Route::Share,
+        )
+        .await
+        .unwrap();
         assert_eq!(x.reader.as_deref(), Some("qoder"));
         assert!(log.exists(), "a page of his own share was not offered");
 
@@ -1883,7 +2057,16 @@ mod tests {
         let st = test_support::app_with_qoder(&dir, &cli, &local.uri(), true, 20);
         let file = dir.path().join("holiday3.pdf");
         scanned_pdf(&file, &page);
-        let x = pdf(&st, &file, "keep this private", false).await.unwrap();
+        let x = pdf(
+            &st,
+            &file,
+            "keep this private",
+            false,
+            st.model.as_ref(),
+            crate::share::vision::Route::Share,
+        )
+        .await
+        .unwrap();
         assert_eq!(x.reader.as_deref(), Some("local"));
         assert!(!log.exists(), "a page nobody handed over reached the cloud");
     }
@@ -1943,6 +2126,8 @@ mod tests {
             "holiday.jpg",
             true,
             ShareTiming::silent(),
+            st.model.as_ref(),
+            crate::share::vision::Route::Share,
         )
         .await
         .unwrap();

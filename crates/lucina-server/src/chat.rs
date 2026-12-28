@@ -829,6 +829,19 @@ fn resolve_reminder(message: &str, plan: &Value, o: &ParseOptions) -> Option<(St
     }
 }
 
+/// The tier word a fast spoken turn's calibration sample carries (TC-C038, finding N14). This route did ask
+/// JEV — `chat/voice_fast.rs` puts the difficulty question in the same call as the intent — so the word is the
+/// one read off the answer it got, and never `not_asked`, which belongs to a turn that refused nothing.
+fn sample_tier_word(verdict: &crate::voice::SharedIntent, question_on: bool) -> &'static str {
+    crate::jev_route::tier_from_verdict(
+        verdict.as_ref(),
+        true,
+        question_on,
+        crate::jev_route::hard_min(),
+    )
+    .1
+}
+
 /// Everything a turn needs once it is past validation.
 struct Turn<'a> {
     st: &'a AppState,
@@ -956,6 +969,7 @@ impl Turn<'_> {
             text,
             self.planner_platform(),
             verdict,
+            sample_tier_word(verdict, crate::jev_route::difficulty_enabled()),
         );
     }
 
@@ -1091,8 +1105,14 @@ async fn run_turn_inner(
         Some(o) => crate::planner::reply_language_line(&o.recent, &o.recent_key, &owner_text),
         None => crate::planner::reply_language_line(&st.recent, &session, &owner_text),
     };
-    crate::planner::TURN_LANG
-        .scope(
+    // A turn starts on the plain free lane (TC-C038): the tier belongs to this turn's own cell, which
+    // `context::classify` raises when JEV says `hard`, so a turn that never asks Jev (a fast spoken
+    // route, a turn that stops before the classifier) cannot run on the one another turn was judged for.
+    // Nothing is cleared afterwards, because nothing outlives the scope (TC-C038 review, finding 3).
+    // Silent here; the classifier's line says what it decided.
+    lucina_llm::with_turn_tier(
+        lucina_llm::TurnTier::new(),
+        crate::planner::TURN_LANG.scope(
             line,
             run_turn_scoped(
                 st,
@@ -1107,8 +1127,9 @@ async fn run_turn_inner(
                 reply_to,
                 device_meta,
             ),
-        )
-        .await
+        ),
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3855,7 +3876,9 @@ async fn tools_turn(
         );
     };
     let agent_cfg = AgentConfig {
-        deadline: st.cfg.turn_deadline,
+        // The turn's own budget: longer when JEV judged it hard, so the hard lane's deadline is reachable
+        // inside the turn rather than cancelled by it (TC-C038 review, finding 4).
+        deadline: st.turn_deadline(),
         // Owner turns only: Jev's first-tool hint (TypeSafe; off without JEV_API_KEY).
         router: if mcp {
             None
@@ -4125,6 +4148,34 @@ async fn tools_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TC-C038, finding N14: the owner speaks, the fast route asks JEV `intent_questions()` — difficulty
+    /// included — answers on that route, and the sample line used to say `not_asked` about a turn that had
+    /// just been judged. A verdict that answered the question is written with the word of that answer.
+    #[test]
+    fn a_spoken_turn_that_was_judged_does_not_say_it_was_not_asked() {
+        let hard = (
+            json!({"intent": "chat", "difficulty": "hard", "difficulty_confidence": 0.95}),
+            0.9,
+        );
+        assert_eq!(sample_tier_word(&Some(hard), true), "jev_hard");
+
+        // A live verdict carries the word and its confidence together, which is what `difficulty_of` reads.
+        let standard = (
+            json!({"intent": "chat", "difficulty": "standard", "difficulty_confidence": 0.6}),
+            0.9,
+        );
+        assert_eq!(sample_tier_word(&Some(standard), true), "jev_standard");
+
+        // JEV answered the intent and not the tier: that is the third state, not an outage and not silence.
+        let no_word = (json!({"intent": "chat"}), 0.9);
+        assert_eq!(
+            sample_tier_word(&Some(no_word.clone()), true),
+            "difficulty_unanswered"
+        );
+        assert_eq!(sample_tier_word(&None, true), "jev_unavailable");
+        assert_eq!(sample_tier_word(&Some(no_word), false), "difficulty_off");
+    }
 
     #[test]
     fn an_agents_tool_lines_carry_its_mark() {

@@ -107,7 +107,9 @@ pub fn presence_block(st: &AppState, prompt: &str) -> String {
 /// whose answer the classifier consulted. Both paths that can answer a turn call this — [`classify`]
 /// from inside the turn's context building, and `chat` when a fast spoken route answers before that
 /// building gets there — and the turn's mark (`crate::voice::claim_sample`) makes the second call do
-/// nothing, so a turn keeps exactly one line (CO-C009).
+/// nothing, so a turn keeps exactly one line (CO-C009). `tier` is the word of the turn's difficulty
+/// judgement, which the same turn's one line also says (TC-C038); a route that answered without asking
+/// Jev keeps `"not_asked"`.
 pub fn record_jev_sample(
     st: &AppState,
     sample: bool,
@@ -115,6 +117,7 @@ pub fn record_jev_sample(
     user_text: &str,
     platform: &str,
     jev: &crate::voice::SharedIntent,
+    tier: &'static str,
 ) {
     if !sample {
         return;
@@ -138,6 +141,7 @@ pub fn record_jev_sample(
         platform,
         verdict,
         rule.map(|r| r.intent.as_str()),
+        tier,
     );
 }
 
@@ -210,7 +214,9 @@ pub async fn classify(
     // One Jev call per turn, shared by JEV-first, the tier-0 double-check and tier 1.
     let wants_jev = first || rule.as_ref().is_none_or(crate::jev_route::checks_tier0);
     // A spoken turn already asked Jev its intent questions at the start of the turn (`chat::voice_fast`):
-    // that verdict is used, not a second call.
+    // that verdict is used, not a second call. The difficulty question is one of those questions
+    // (`jev_route::intent_questions`), so the turn's tier comes off the verdict this turn already made —
+    // one request per turn, and the spoken path's cap is the tier's cap too (TC-C038, finding 5).
     let jev = if wants_jev {
         match crate::voice::shared_intent().await {
             Some(verdict) => verdict,
@@ -219,7 +225,25 @@ pub async fn classify(
     } else {
         None
     };
-    record_jev_sample(st, sample, rule.as_ref(), user_text, platform, &jev);
+    // The turn's tier, said once (`jev_route`'s one line): what Jev answered, the model it chose, and why it
+    // did not when there was no tier. Which kind of "no tier" it was is `tier_from_verdict`'s to tell, so a
+    // JEV that answered the intent and skipped the question is not logged as an outage (finding 9).
+    let (tier, why, confidence) = crate::jev_route::tier_from_verdict(
+        jev.as_ref(),
+        wants_jev,
+        crate::jev_route::difficulty_enabled(),
+        crate::jev_route::hard_min(),
+    );
+    st.set_turn_tier(tier, why, confidence);
+    record_jev_sample(
+        st,
+        sample,
+        rule.as_ref(),
+        user_text,
+        platform,
+        &jev,
+        tier.name(),
+    );
     let chat = |confidence: f64| {
         tier0::from_model_json(
             &serde_json::json!({"intent": "chat", "confidence": confidence,
@@ -593,6 +617,27 @@ pub async fn prepare_keyed(
     let (classification, policy, reason) = if tools_mode {
         let c = tier0::classify_tier0(intent_text, &recent_context, &st.cfg.intent)
             .unwrap_or_else(Classification::fallback);
+        // What is skipped here is the routing decision, not the tier (TC-C038, finding N7): Jev's difficulty
+        // word is what puts a hard turn on its hard lane and gives it the extra deadline, and a tools-mode
+        // turn that never asked kept the plain budget while every other surface could grow.
+        let t = TurnInput {
+            user_text: intent_text,
+            memory: &recent_context,
+            user_label,
+            platform,
+            device: keys.device,
+        };
+        let jev = match crate::voice::shared_intent().await {
+            Some(verdict) => verdict,
+            None => crate::jev_route::classify_intent(lucina_jev::shared(), &t).await,
+        };
+        let (tier, why, confidence) = crate::jev_route::tier_from_verdict(
+            jev.as_ref(),
+            true,
+            crate::jev_route::difficulty_enabled(),
+            crate::jev_route::hard_min(),
+        );
+        st.set_turn_tier(tier, why, confidence);
         (c, Policy::ProjectContext, "tools_mode".to_owned())
     } else {
         let c = classify(
