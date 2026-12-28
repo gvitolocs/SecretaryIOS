@@ -3365,14 +3365,13 @@ mod tests {
         ] {
             assert!(!looks_like_reminder_request(t), "{t:?}: {why}");
         }
-        for (t, why) in [
-            (
-                "det er vigtigt at huske at ringe til banken når de åbner, fordi overførslen skal være godkendt inden fredag",
-                "review 9 finding 1: the lead holds `husk(e)? at` as an ask wording at any length",
+        // The difference that runs the other way: this branch arms, trunk refuses.
+        assert!(
+            looks_like_reminder_request(
+                "det er vigtigt at huske at ringe til banken når de åbner, fordi overførslen skal være godkendt inden fredag"
             ),
-        ] {
-            assert!(looks_like_reminder_request(t), "{t:?}: {why}");
-        }
+            "review 9 finding 1: the lead holds `husk(e)? at` as an ask wording at any length"
+        );
         // Review 8 §4(b): its hundred rows — fifty explicit requests and fifty must-not-arm sentences — as
         // this branch answers them, with trunk's answer beside each as a column the message reads for the
         // failure text and the table does not assert. `A15` is the row finding 1 restores; every other row
