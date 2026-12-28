@@ -786,10 +786,11 @@ fn reports_something_done(text: &str) -> bool {
 }
 
 /// The clauses a message is cut into for the report read: at `[.;,!?]`, and at a colon that is not inside
-/// a number (`alle 09:00` is one hour, not two clauses). A comma in front of a joining word — `and`, `but`,
-/// `or` and their Italian and Danish forms — does not open a new clause: `promemoria alle 18:30 per la
-/// bolletta, and the fix deployed` reports the hour the way a same-sentence aside does, and trunk, which
-/// reads its report words over the whole message, refuses it (2026-12-27, TC-C044 review 7 finding 3).
+/// a number (`alle 09:00` is one hour, not two clauses). A comma in front of the additive word — `and`, `e`
+/// — does not open a new clause: `promemoria alle 18:30 per la bolletta, and the fix deployed` reports the
+/// hour the way a same-sentence aside does, and trunk, which reads its report words over the whole message,
+/// refuses it (2026-12-27, TC-C044 review 7 finding 3). Every other comma cuts
+/// (2026-12-28, TC-C044 review 8 finding 4).
 fn the_clauses(text: &str) -> Vec<&str> {
     let bytes = text.as_bytes();
     let mut clauses = Vec::new();
@@ -815,13 +816,12 @@ fn the_clauses(text: &str) -> Vec<&str> {
     clauses
 }
 
-/// A comma's successor is a clause joiner when it is one of the coordinating words, whole.
+/// A comma's successor is a clause joiner when it is the additive word, whole: `and`, `e`. A contrast —
+/// `but`, `ma`, `men` — or a disjunction — `or`, `eller` — opens a thing set beside the hour, not a
+/// continuation of what the hour is for, and it stands in its own clause for the report read
+/// (2026-12-28, TC-C044 review 8 finding 4).
 fn joins_the_clause(after: &str) -> bool {
-    re!(
-        r"^\s*(?:and|but|or|e|ed|ma|men|og|eller)(?![\p{L}\p{N}_])",
-        "i"
-    )
-    .test(after)
+    re!(r"^\s*(?:and|e)(?![\p{L}\p{N}_])", "i").test(after)
 }
 
 /// The report guard read where review 6's finding 4 asked for it to be read: on the clause that carries
@@ -3176,6 +3176,33 @@ mod tests {
             (
                 "add a reminder at 09:00 to pay what I paid",
                 "§4(a): the report sits in the same clause as the hour, where the guard cannot tell",
+            ),
+        ] {
+            assert!(!looks_like_reminder_request(t), "{t:?}: {why}");
+        }
+        // Review 8's rows that trunk arms and this branch refuses, held refused on purpose. Each carries the
+        // review's own reason, and the whole block is a known difference from trunk: a later change that
+        // makes one of them arm has to say why, and to name the pinned row it answers instead.
+        for (t, why) in [
+            (
+                "promemoria alle 09:00 per la bolletta, e Luca ha chiamato",
+                "finding 4: the additive `, e` carries the aside into the hour's clause; §6 question 1, kept",
+            ),
+            (
+                "add a reminder at 09:00 for the bill, and the plumber called",
+                "finding 4: the additive `, and` carries the aside into the hour's clause; §6 question 1, kept",
+            ),
+            (
+                "add a reminder at 09:00 for the bill, and I already paid the light one",
+                "finding 4: the additive `, and` carries the aside into the hour's clause; §6 question 1, kept",
+            ),
+            (
+                "alle 09:00 in palestra, e ho già pagato l'abbonamento",
+                "finding 4: the additive `, e` carries the aside into the hour's clause; §6 question 1, kept",
+            ),
+            (
+                r#"put "oil change" in my calendar at 09:00, and the tire arrived"#,
+                "finding 4: the additive `, and` carries the aside into the hour's clause; §6 question 1, kept",
             ),
         ] {
             assert!(!looks_like_reminder_request(t), "{t:?}: {why}");
