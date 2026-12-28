@@ -1194,11 +1194,17 @@ impl Manager {
             .and_then(|l| lanes.lanes.get(l))
             .and_then(|l| l.model.clone())
             .filter(|m| !m.is_empty());
+        // On another host the lane is `hosts::qoder_model`'s answer and the argv carries that word, so the
+        // row of the start cannot carry the file's: a lane naming `ultimate` is a run on `efficient`, and
+        // the ledger is where the owner looks to see whether a paid lane ran (TC-C038, finding 9; round 2's
+        // N12 fixed the same class of disagreement in the server's turn line). A run that stays on this
+        // machine is handed no lane by the daemon, so its row keeps the word the lane file holds.
+        let host_model = host
+            .as_ref()
+            .map(|_| crate::hosts::qoder_model(lane_model.as_deref()));
+        let run_model = host_model.clone().or_else(|| lane_model.clone());
         let by = match (&lane, &chain) {
-            (Some(l), _) => match &lane_model {
-                Some(m) => format!("{l} {m}"),
-                None => l.clone(),
-            },
+            (Some(l), _) => lane_by(l, run_model.as_deref()),
             (None, Some(c)) => format!("chain {c}"),
             (None, None) => String::new(),
         };
@@ -1231,7 +1237,7 @@ impl Manager {
                     base: facts.head.clone().unwrap_or_default(),
                     refs: vec![change.clone()],
                     lane: lane.clone(),
-                    model: lane_model.clone(),
+                    model: run_model.clone(),
                     chain: chain.clone(),
                     repo: facts.repo.clone(),
                     workspace: Some(workspace.clone()),
@@ -1285,9 +1291,7 @@ impl Manager {
             change: Some(change),
             session,
             scope,
-            model: host
-                .as_ref()
-                .map(|_| crate::hosts::qoder_model(lane_model.as_deref())),
+            model: host_model,
             host: host_name,
             wanted_host,
             note: place_note,

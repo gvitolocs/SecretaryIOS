@@ -121,12 +121,18 @@ final class ApprovalsStore {
     @ObservationIgnored private var unlockEnrollFailedGeneration: Int?
     /// The scene is active (the app tells): a register cancelled under the Face ID sheet waits for it to retry.
     @ObservationIgnored private(set) var sceneActive = true
+    /// The view has reported a scene phase at all. A launch that never shows UI (a background refresh) does not,
+    /// and its notifications are the only way the owner hears about a request.
+    @ObservationIgnored private(set) var sceneReported = false
     /// Longest wait for the scene to be active again before a cancelled register is retried.
     @ObservationIgnored var unlockRetryWait: Duration = .seconds(1)
     /// One-tap approves on their way, by request (iOS may run the action twice).
     @ObservationIgnored private var approvingInPlace: Set<String> = []
     @ObservationIgnored let notifier: ApprovalNotifying
     @ObservationIgnored private let previews: () -> Bool
+    /// Apple already delivered this request (the server pushes over APNs): a local notification of the same
+    /// one would be the owner's second banner.
+    @ObservationIgnored private let suppressLocalNotifications: () -> Bool
     @ObservationIgnored private let deviceLabel: () -> String
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let log = Logger(subsystem: "tech.getsecretary.app", category: "Approvals")
@@ -149,7 +155,7 @@ final class ApprovalsStore {
 
     init(api: @escaping () -> ApprovalsAPI?, signer: ApprovalSigning, unlockSigner: UnlockApprovalSigning = NoUnlockApprovalSigner(),
          notifier: ApprovalNotifying, previews: @escaping () -> Bool = { true }, deviceLabel: @escaping () -> String = { "iPhone" },
-         defaults: UserDefaults = .standard) {
+         defaults: UserDefaults = .standard, suppressLocalNotifications: @escaping () -> Bool = { false }) {
         self.api = api
         self.signer = signer
         self.unlockSigner = unlockSigner
@@ -157,6 +163,7 @@ final class ApprovalsStore {
         unlockKeyId = unlockSigner.keyId
         self.notifier = notifier
         self.previews = previews
+        self.suppressLocalNotifications = suppressLocalNotifications
         self.deviceLabel = deviceLabel
         self.defaults = defaults
     }
@@ -224,9 +231,13 @@ final class ApprovalsStore {
 
         var notified = notifiedIds
         let fresh = items.filter { !notified.contains($0.id) }
+        // A request the owner is already told about makes no notification of its own: Apple pushed it (and the
+        // long poll usually wins that race by a few hundred milliseconds), or the app is in front and the prompt
+        // shows it now. It is still counted as notified, so the copy that lands after it is not posted either.
+        let quiet = suppressLocalNotifications() || (sceneReported && sceneActive)
         for item in fresh {
             notified.append(item.id)
-            await notifier.post(item, previews: previews())
+            if !quiet { await notifier.post(item, previews: previews()) }
         }
         if !fresh.isEmpty {
             // Keep the pending ids and the most recent others.
@@ -342,6 +353,7 @@ final class ApprovalsStore {
     /// The scene became active or stopped being active (the Face ID sheet, the app switcher, the background).
     func sceneActiveChanged(_ active: Bool) {
         sceneActive = active
+        sceneReported = true
     }
 
     /// How a request stands on the server now (nil: unknown, offline).

@@ -9,6 +9,8 @@ final class FakeScheduler: NotificationScheduling, @unchecked Sendable {
     var removed: [String] = []
     var status: UNAuthorizationStatus = .authorized
     var badge = 0
+    /// What is already on the lock screen (an APNs push's inbox id, say).
+    var deliveredIds: Set<String> = []
 
     func add(_ request: UNNotificationRequest) async throws {
         added.append(request)
@@ -27,6 +29,8 @@ final class FakeScheduler: NotificationScheduling, @unchecked Sendable {
     func requestAuthorization() async throws -> Bool { status = .authorized; return true }
 
     func setBadge(_ count: Int) async { badge = count }
+
+    func deliveredNotificationIds() async -> Set<String> { deliveredIds }
 }
 
 final class NotificationModelTests: XCTestCase {
@@ -179,6 +183,16 @@ final class LocalNotifierTests: XCTestCase {
         XCTAssertEqual(r.content.userInfo[LocalNotifier.idKey] as? String, "n_1")
         XCTAssertNotEqual(r.content.body, "Milk", "previews off")
     }
+
+    func testInboxPostSkipsWhatIsAlreadyOnTheLockScreen() async {
+        let fake = FakeScheduler()
+        fake.deliveredIds = ["n_1"]
+        let notifier = LocalNotifier(center: fake)
+        await notifier.post(AppNotification(id: "n_1", date: now, category: .shopping, body: "Milk", route: "/shopping"), previews: true)
+        XCTAssertTrue(fake.added.isEmpty, "the server's push of the same entry got there first")
+        await notifier.post(AppNotification(id: "n_2", date: now, category: .shopping, body: "Bread", route: "/shopping"), previews: true)
+        XCTAssertEqual(fake.added.map(\.identifier), ["inbox.n_2"])
+    }
 }
 
 @MainActor
@@ -189,6 +203,12 @@ final class NotificationCenterStoreTests: XCTestCase {
         super.setUp()
         defaults = UserDefaults(suiteName: "notif-tests-\(UUID().uuidString)")
         StubURLProtocol.requests = []
+    }
+
+    override func tearDown() {
+        StubURLProtocol.handler = nil
+        defaults = nil
+        super.tearDown()
     }
 
     private func page(_ items: [(String, String, Bool)], unread: Int) throws -> NotificationPage {
@@ -277,5 +297,204 @@ final class NotificationCenterStoreTests: XCTestCase {
         XCTAssertEqual(body?["ids"], ["n_1"])
         XCTAssertEqual(sent?.value(forHTTPHeaderField: "Authorization"), "Bearer sec_test")
         XCTAssertEqual(fake.badge, 0)
+    }
+
+    func testSystemTapNamesTheEntryUnderEitherKey() async throws {
+        XCTAssertEqual(NotificationCenterStore.notificationId(in: [LocalNotifier.idKey: "n_9"]), "n_9")
+        XCTAssertEqual(NotificationCenterStore.notificationId(in: ["id": "n_8"]), "n_8", "a server push's key")
+        XCTAssertNil(NotificationCenterStore.notificationId(in: [LocalNotifier.routeKey: "/shopping"]))
+
+        StubURLProtocol.handler = { request in
+            request.url?.path == "/v1/notifications/read" ? .init(body: #"{"updated":1,"unread":0}"#) : .init(body: "{}")
+        }
+        let fake = FakeScheduler()
+        let store = NotificationCenterStore(api: { NotificationsClient(client: StubURLProtocol.makeClient()) },
+                                           notifier: LocalNotifier(center: fake), defaults: defaults, apnsBundleEnabled: { false })
+        await store.apply(try page([("n_8", "shopping", false)], unread: 1), alert: false)
+        let tab = await store.openFromSystem(userInfo: ["id": "n_8", LocalNotifier.routeKey: "/shopping"])
+        XCTAssertEqual(tab, .shopping)
+        XCTAssertTrue(store.items[0].read, "the push's banner was the owner reading it")
+        XCTAssertEqual(store.unread, 0)
+        let sent = StubURLProtocol.requests.first { $0.url?.path == "/v1/notifications/read" }
+        let body = try JSONSerialization.jsonObject(with: sent?.httpBody ?? Data()) as? [String: [String]]
+        XCTAssertEqual(body?["ids"], ["n_8"])
+    }
+
+    // MARK: - APNs live: the local engine stands down
+
+    /// A store where Apple delivers: the build carries the entitlement, this iPhone's token reached the
+    /// server, and the server says APNs is on.
+    private func remoteStore(_ fake: FakeScheduler) async -> NotificationCenterStore {
+        StubURLProtocol.handler = { request in
+            guard request.url?.path == "/v1/notifications/settings" else { return .init(body: "{}") }
+            return .init(body: #"{"settings":{},"currentDevice":{"id":"dev_1","name":"iPhone"},"apns":{"enabled":true,"environment":"development"}}"#)
+        }
+        let store = NotificationCenterStore(api: { NotificationsClient(client: StubURLProtocol.makeClient()) },
+                                           notifier: LocalNotifier(center: fake), defaults: defaults, apnsBundleEnabled: { true })
+        XCTAssertFalse(store.apnsActive, "no token at the server yet")
+        store.setAPNsRegistered(true)
+        await store.loadSettings()
+        XCTAssertTrue(store.apnsActive)
+        return store
+    }
+
+    /// A store whose token is known only from a past launch (`apnsRegistered` restored from `UserDefaults`, never
+    /// set in this run), with the settings answer stubbed to `body`. So `apnsActive` must lean on the server's own
+    /// subscription list, not on the remembered flag.
+    private func restoredStore(_ fake: FakeScheduler, settings body: String) async -> NotificationCenterStore {
+        defaults.set(true, forKey: NotificationCenterStore.apnsRegisteredKey)
+        StubURLProtocol.handler = { request in
+            guard request.url?.path == "/v1/notifications/settings" else { return .init(body: "{}") }
+            return .init(body: body)
+        }
+        let store = NotificationCenterStore(api: { NotificationsClient(client: StubURLProtocol.makeClient()) },
+                                           notifier: LocalNotifier(center: fake), defaults: defaults, apnsBundleEnabled: { true })
+        XCTAssertTrue(store.apnsRegistered, "the token's trip to the server survived the launch")
+        await store.loadSettings()
+        return store
+    }
+
+    func testAPNsLiveKeepsTheInboxWithoutPostingCopies() async throws {
+        let fake = FakeScheduler()
+        let store = await remoteStore(fake)
+        await store.apply(try page([("n_002", "lucina_message", false)], unread: 2), alert: true)
+        await store.apply(try page([("n_004", "lucina_message", false), ("n_003", "shopping", false)], unread: 3), alert: true)
+        XCTAssertTrue(fake.added.isEmpty, "Apple pushed them: a local copy is his second banner")
+        XCTAssertEqual(store.items.map(\.id), ["n_004", "n_003"])
+        XCTAssertEqual(store.unread, 3)
+        XCTAssertEqual(fake.badge, 3)
+        XCTAssertEqual(defaults.string(forKey: NotificationCenterStore.lastAlertedKey), "n_004", "the cursor still moves")
+    }
+
+    func testAPNsLiveRecordsTheStreamWithoutAlertingFromIt() async throws {
+        let fake = FakeScheduler()
+        let store = await remoteStore(fake)
+        let now = Date()
+        let lucina = TimelineItem(id: "Tn_1", ts: now, channel: .telegram, role: .lucina, text: "Ciao!")
+        await store.consider(timeline: [lucina], chatVisible: false, now: now)
+        XCTAssertTrue(fake.added.isEmpty, "the push carried this line already")
+        // Offline again for the next sync: the line is still the one Apple showed, not news twice.
+        store.setAPNsRegistered(false)
+        await store.consider(timeline: [lucina], chatVisible: false, now: now)
+        XCTAssertTrue(fake.added.isEmpty)
+    }
+
+    func testAPNsLiveClosedAppAlertsNothingFromTheStream() async throws {
+        let fake = FakeScheduler()
+        let store = await remoteStore(fake) // apnsActive, registered in this run
+        let now = Date()
+        let lucina = TimelineItem(id: "Tn_1", ts: now, channel: .telegram, role: .lucina, text: "Ciao!")
+        await store.consider(timeline: [lucina], chatVisible: false, foreground: false, now: now)
+        XCTAssertTrue(fake.added.isEmpty, "not in front: Apple pushed the line, a local one is his second banner")
+    }
+
+    func testAPNsLiveForegroundAlertsMessagesButNotReminders() async throws {
+        let fake = FakeScheduler()
+        let store = await remoteStore(fake)
+        let now = Date()
+        // In front the server's `present()` skips LucinaMessage, so the app alerts her message itself.
+        let msg = TimelineItem(id: "Tm_1", ts: now, channel: .telegram, role: .lucina, text: "Ciao!")
+        await store.consider(timeline: [msg], chatVisible: false, foreground: true, now: now)
+        XCTAssertEqual(fake.added.map(\.identifier), ["tl.Tm_1"], "present: the app shows what APNs withheld")
+        // A reminder, though, the server pushes over APNs even while present: no local copy (it would fire twice).
+        var reminderMeta = TimelineMeta()
+        reminderMeta.kind = "reminder"
+        var reminder = TimelineItem(id: "Tr_1", ts: now, channel: .telegram, role: .lucina, text: "Dentist")
+        reminder.meta = reminderMeta
+        await store.consider(timeline: [reminder], chatVisible: false, foreground: true, now: now)
+        XCTAssertEqual(fake.added.count, 1, "Apple pushes reminders too, even while present")
+    }
+
+    // MARK: - Server subscription feedback for apnsActive
+
+    func testRestoredTokenWithLiveSubscriptionStaysActive() async throws {
+        let fake = FakeScheduler()
+        let store = await restoredStore(fake, settings: #"{"settings":{},"subscriptions":[{"id":"p_1","kind":"apns","deviceId":"dev_1","label":"iPhone","service":"apns","failures":0}],"currentDevice":{"id":"dev_1","name":"iPhone"},"apns":{"enabled":true,"environment":"development"}}"#)
+        XCTAssertTrue(store.apnsActive, "the server lists a live subscription it will push to")
+    }
+
+    func testRestoredTokenWithDroppedSubscriptionFallsBackToLocal() async throws {
+        let fake = FakeScheduler()
+        // The server no longer has this device's token (a BadDeviceToken / Unregistered pruned it): a token
+        // remembered only from a past launch must not silence the local engine.
+        let empty = await restoredStore(fake, settings: #"{"settings":{},"subscriptions":[],"currentDevice":{"id":"dev_1","name":"iPhone"},"apns":{"enabled":true,"environment":"development"}}"#)
+        XCTAssertFalse(empty.apnsActive, "no live subscription: local notifications carry everything again")
+        // A subscription that is failing, or for another device, is no live one for this iPhone either.
+        let failing = await restoredStore(fake, settings: #"{"settings":{},"subscriptions":[{"id":"p_1","kind":"apns","deviceId":"dev_1","label":"iPhone","service":"apns","failures":3}],"currentDevice":{"id":"dev_1","name":"iPhone"},"apns":{"enabled":true,"environment":"development"}}"#)
+        XCTAssertFalse(failing.apnsActive, "a subscription that keeps failing is no proof Apple delivers")
+        let other = await restoredStore(fake, settings: #"{"settings":{},"subscriptions":[{"id":"p_1","kind":"apns","deviceId":"dev_9","label":"iPad","service":"apns","failures":0}],"currentDevice":{"id":"dev_1","name":"iPhone"},"apns":{"enabled":true,"environment":"development"}}"#)
+        XCTAssertFalse(other.apnsActive, "the live subscription belongs to another device")
+    }
+
+    func testRestoredTokenWithoutACurrentDeviceFallsBackToLocal() async throws {
+        let fake = FakeScheduler()
+        // The settings answer names no device: which install that live subscription belongs to is unknown,
+        // so it cannot stand down the local engine.
+        let store = await restoredStore(fake, settings: #"{"settings":{},"subscriptions":[{"id":"p_1","kind":"apns","deviceId":"dev_1","label":"iPhone","service":"apns","failures":0}],"apns":{"enabled":true,"environment":"development"}}"#)
+        XCTAssertFalse(store.apnsActive, "no currentDevice: the subscription could be another iPhone's")
+    }
+
+    func testRegistrationRefusedThisRunTakesTheLocalScheduleBack() async throws {
+        let fake = FakeScheduler()
+        let store = await remoteStore(fake)
+        XCTAssertTrue(store.apnsActive)
+        // Apple refused the token (`didFailToRegisterForRemoteNotifications...`): nothing arrives remotely,
+        // whatever the server's settings still list, so the reminders are armed locally again.
+        store.setAPNsRegistered(false)
+        XCTAssertFalse(store.apnsActive, "a refused registration ends APNs for this run")
+        let base = Date(timeIntervalSince1970: 1_792_654_200) // 2026-10-22 09:30 Rome
+        StubURLProtocol.handler = { request in
+            request.url?.path == "/v1/reminders"
+                ? .init(body: #"{"reminders":[{"id":"r9","text":"Dentist","dueAt":"2026-10-22T07:40:00Z","status":"pending"}]}"#)
+                : .init(body: "{}")
+        }
+        await store.reschedule(now: base)
+        XCTAssertEqual(fake.added.map(\.identifier), ["reminder.r9"], "the local schedule is re-armed")
+    }
+
+    func testAPNsLiveTakesTheLocalScheduleBack() async throws {
+        let fake = FakeScheduler()
+        fake.pending = ["reminder.r1", "calendar.e1.1", "other"]
+        defaults.set(["r1": Date().timeIntervalSince1970 + 600], forKey: NotificationCenterStore.scheduledKey)
+        let store = await remoteStore(fake)
+        await store.reschedule()
+        XCTAssertEqual(fake.removed, ["reminder.r1", "calendar.e1.1"], "Apple pushes these on time")
+        XCTAssertEqual(fake.pending, ["other"])
+        XCTAssertTrue(fake.added.isEmpty, "and nothing is scheduled again")
+        XCTAssertFalse(StubURLProtocol.requests.contains { $0.url?.path == "/v1/reminders" })
+        XCTAssertEqual(defaults.dictionary(forKey: NotificationCenterStore.scheduledKey)?.isEmpty, true)
+    }
+
+    func testAPNsStateSurvivesALaunchAndSigningOut() async throws {
+        let first = await remoteStore(FakeScheduler())
+        XCTAssertTrue(first.apnsActive)
+        // A relaunch: the token is known from the last run, and the settings answer has not come back yet.
+        let second = NotificationCenterStore(api: { NotificationsClient(client: StubURLProtocol.makeClient()) },
+                                            notifier: LocalNotifier(center: FakeScheduler()), defaults: defaults,
+                                            apnsBundleEnabled: { true })
+        XCTAssertTrue(second.apnsRegistered, "the token's trip to the server survived the launch")
+        XCTAssertTrue(second.apnsActive, "the cached settings still say Apple delivers")
+        second.reset()
+        XCTAssertFalse(second.apnsRegistered)
+        XCTAssertFalse(defaults.bool(forKey: NotificationCenterStore.apnsRegisteredKey))
+        XCTAssertFalse(second.apnsActive, "signed out: the local engine is ready to work again")
+    }
+
+    func testLocalEngineSkipsWhatsatsappAndMachineLines() async throws {
+        let fake = FakeScheduler()
+        let store = NotificationCenterStore(api: { NotificationsClient(client: StubURLProtocol.makeClient()) },
+                                           notifier: LocalNotifier(center: fake), defaults: defaults, apnsBundleEnabled: { false })
+        let now = Date(timeIntervalSince1970: 1_792_654_200) // 2026-10-22 09:30 Rome: outside quiet hours
+        func item(_ id: String, channel: TimelineChannel, kind: String?) -> TimelineItem {
+            var i = TimelineItem(id: id, ts: now, channel: channel, role: .lucina, text: "A line")
+            if let kind { var m = TimelineMeta(); m.kind = kind; i.meta = m }
+            return i
+        }
+        await store.consider(timeline: [item("Tw", channel: .whatsapp, kind: nil),
+                                        item("Ta", channel: .web, kind: "whatsapp_activity"),
+                                        item("Tm", channel: .web, kind: "monitor"),
+                                        item("Ts", channel: .web, kind: "secret_run"),
+                                        item("To", channel: .web, kind: "message")], chatVisible: false, now: now)
+        XCTAssertEqual(fake.added.map(\.identifier), ["tl.To"], "what the server never notifies stays quiet here too")
     }
 }

@@ -252,7 +252,7 @@ fn loop_for(asker: &Asker) -> Option<LoopSet> {
 
 fn asker_of(t: &Turn<'_>) -> Asker {
     asker_for(
-        t.share,
+        t.share.is_container(),
         t.mcp.as_ref().map(|m| m.allows(BROWSER)),
         t.guarded,
         t.consult,
@@ -561,8 +561,10 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
         Prompts::user_block(&t.user_label, memory, &t.message),
     );
     let opening = msgs.len();
-    // The turn's clock, not a fresh one (review M4).
-    let (budget, left) = t.loop_clock_at(st.cfg.turn_deadline);
+    // The turn's clock, not a fresh one (review M4) — and the turn's budget as it reads *here*: longer
+    // once JEV judged the turn hard, so this loop is bounded by the time that verdict bought rather
+    // than cancelling inside it (TC-C038 review, finding 4).
+    let (budget, left) = t.loop_clock_at(st.turn_deadline());
     let cfg = loop_config(left);
     let calls = Mutex::new(Vec::new());
     let on_tool = |r: &ToolRecord| {

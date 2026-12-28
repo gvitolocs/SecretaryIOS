@@ -278,8 +278,7 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
     ];
     // search, maybe a second search, read, answer; a read shows up to 12 000 characters.
     let media_budget = st
-        .cfg
-        .turn_deadline
+        .turn_deadline()
         .max(std::time::Duration::from_secs(MEDIA_LOOP_SECS));
     // The turn carries this loop's own budget before the loop is built (review M6): every reply the
     // turn takes from here — including the one this loop's fall-through arm drops on the floor — is

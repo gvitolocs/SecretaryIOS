@@ -427,7 +427,8 @@ mod gateway_tests {
     }
 
     /// The model that answers decides, not the configured provider: a mistral setting without a key leaves
-    /// DeepSeek (remote) answering, and a local mistral base URL must not make that count as local.
+    /// something else answering (the free chain, since TC-C038), and a local mistral base URL must not
+    /// make that count as local.
     #[tokio::test]
     async fn local_is_the_model_that_answers() {
         let dir = tempfile::tempdir().unwrap();
@@ -437,7 +438,10 @@ mod gateway_tests {
         cfg.mistral.key = lucina_llm::KeySource::None;
         cfg.deepseek.base_url = "https://api.deepseek.com".into();
         let st = crate::AppState::build(cfg, None).unwrap();
-        assert!(!st.model_is_local, "DeepSeek answers, and it is remote");
+        assert!(
+            !st.model_is_local,
+            "Mistral never answers, and nothing local does"
+        );
 
         let mut cfg = crate::Config::for_data_dir(dir.path());
         cfg.model_provider = crate::ModelProvider::Mistral;

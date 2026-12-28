@@ -99,7 +99,7 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
     ];
     // The turn's clock, not a fresh one: what the loop is given is what the turn still has, and it
     // reports against the same deadline (review M4).
-    let (budget, left) = t.loop_clock_at(st.cfg.turn_deadline);
+    let (budget, left) = t.loop_clock_at(st.turn_deadline());
     let cfg = AgentConfig {
         deadline: left,
         max_rounds: 5,

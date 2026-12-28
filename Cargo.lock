@@ -3243,6 +3243,7 @@ dependencies = [
  "futures-util",
  "lucina-agents",
  "lucina-approvals",
+ "lucina-llm",
  "portable-pty",
  "regex",
  "reqwest 0.12.28",

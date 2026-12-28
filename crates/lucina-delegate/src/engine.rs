@@ -1236,7 +1236,7 @@ impl Delegator {
         json!({
             "enabled": self.cfg.enabled,
             "maxDepth": self.cfg.max_depth.min(1),
-            "isolation": match self.cfg.isolation { Isolation::Bwrap => "bwrap", Isolation::None => "none" },
+            "isolation": match self.cfg.isolation { Isolation::Bwrap => "bwrap", Isolation::Locked => "locked", Isolation::None => "none" },
             "budget": budget,
             "agents": agents,
             "jobs": self.recent(10),

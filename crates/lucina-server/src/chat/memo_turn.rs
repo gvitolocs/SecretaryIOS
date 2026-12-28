@@ -82,7 +82,7 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
         Message::user(Prompts::user_block(&t.user_label, memory, &t.message)),
     ];
     // The turn's clock, not a fresh one (review M4).
-    let (budget, left) = t.loop_clock_at(st.cfg.turn_deadline);
+    let (budget, left) = t.loop_clock_at(st.turn_deadline());
     let cfg = AgentConfig {
         deadline: left,
         max_rounds: 5,

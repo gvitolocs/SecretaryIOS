@@ -410,6 +410,46 @@ final class ApprovalsTests: XCTestCase {
         XCTAssertEqual(notifier.previewsSeen, [false])
     }
 
+    /// A request the owner is already told about makes no notification of its own, yet is still counted, so the
+    /// copy that lands after it stays quiet too. The prompt fills in either way; only a launch that shows no UI
+    /// (a background refresh) loses nothing by being quiet.
+    func testNoLocalCopyWhileInTheForegroundOrPushedByApple() async throws {
+        let a = try Fixtures.decode(ApprovalItem.self, itemJSON(id: "apr_fore", sensitive: false))
+        store.sceneActiveChanged(true) // the prompt is on his screen
+        await store.apply([a])
+        XCTAssertEqual(store.sheetItem?.id, "apr_fore")
+        XCTAssertTrue(notifier.posted.isEmpty, "no banner over the prompt")
+        store.sceneActiveChanged(false)
+        await store.apply([a])
+        XCTAssertTrue(notifier.posted.isEmpty, "already counted as notified")
+
+        let b = try Fixtures.decode(ApprovalItem.self, itemJSON(id: "apr_away", sensitive: false))
+        await store.apply([a, b])
+        XCTAssertEqual(notifier.posted, ["apr_away"], "away: the lock screen is the alert")
+
+        // Apple delivers: even away, its push of the request is the one banner.
+        let remote = ApprovalsStore(api: { nil }, signer: signer, notifier: notifier,
+                                    defaults: UserDefaults(suiteName: "approvals-tests-\(UUID().uuidString)")!,
+                                    suppressLocalNotifications: { true })
+        remote.sceneActiveChanged(false)
+        await remote.apply([b])
+        XCTAssertEqual(remote.sheetItem?.id, "apr_away", "the prompt still fills in")
+        XCTAssertEqual(notifier.posted, ["apr_away"], "and no local copy went out")
+
+        // The request leaves the lock screen either way.
+        let gone = try Fixtures.decode(ApprovalItem.self, itemJSON(id: "apr_gone", sensitive: true))
+        await remote.apply([b, gone])
+        await remote.apply([b])
+        XCTAssertEqual(notifier.removed, ["apr_gone"])
+
+        // A background launch never reports a scene: its notification is all the owner gets.
+        let c = try Fixtures.decode(ApprovalItem.self, itemJSON(id: "apr_bg", sensitive: false))
+        let bg = ApprovalsStore(api: { nil }, signer: signer, notifier: notifier,
+                                defaults: UserDefaults(suiteName: "approvals-tests-\(UUID().uuidString)")!)
+        await bg.apply([c])
+        XCTAssertEqual(notifier.posted, ["apr_away", "apr_bg"])
+    }
+
     func testButtonsFromTheNotification() async throws {
         StubURLProtocol.handler = { request in
             request.url?.path.hasSuffix("/decide") == true ? .init(body: #"{"status":"ok"}"#) : .init(body: "{}")

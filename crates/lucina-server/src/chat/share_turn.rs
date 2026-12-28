@@ -291,11 +291,13 @@ pub(super) async fn run(t: &Turn<'_>, memory: &str) -> Finish {
         Message::user(Prompts::user_block(&t.user_label, memory, &t.message)),
     ];
     // Whichever loop this is, it runs on the turn's clock (review M4): the share's own wait when he
-    // asked something of the file, the ordinary turn's cap when the file is only read.
+    // asked something of the file, the ordinary turn's cap when the file is only read — and both are
+    // the turn's budget as it reads now, so a turn JEV judged hard is not cut at the plain value
+    // (TC-C038, finding 4).
     let (budget, left) = if asked {
-        t.loop_clock_at(t.st.cfg.turn_deadline.max(REQUEST_DEADLINE))
+        t.loop_clock_at(t.st.turn_deadline().max(REQUEST_DEADLINE))
     } else {
-        t.loop_clock_at(t.st.cfg.turn_deadline)
+        t.loop_clock_at(t.st.turn_deadline())
     };
     let cfg = if asked {
         AgentConfig {
