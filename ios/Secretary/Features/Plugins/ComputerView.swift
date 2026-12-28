@@ -89,8 +89,9 @@ struct LucinaComputerView: View {
     /// One screen for both of her computers: the card says which one it opens on.
     init(initialSandbox: String = "workspace") {
         _sandbox = State(initialValue: initialSandbox)
-        // Screenshot builds only (`-SecretaryComputerFullScreen on`): the screen opens as if the button was hit.
-        _fullScreen = State(initialValue: PluginScreenshotHooks.computerFullScreen == "on")
+        // Screenshot builds only (any non-empty `-SecretaryComputerFullScreen`, e.g. `page-twice`): the screen opens
+        // as if the button was hit.
+        _fullScreen = State(initialValue: !(PluginScreenshotHooks.computerFullScreen ?? "").isEmpty)
     }
 
     var body: some View {
