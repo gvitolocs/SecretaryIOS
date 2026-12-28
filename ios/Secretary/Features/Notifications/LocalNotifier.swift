@@ -78,8 +78,8 @@ final class LocalNotifier {
     static let maxReminders = 40
     static let maxEvents = 20
     /// Keys in `userInfo`.
-    static let routeKey = "route"
-    static let idKey = "notificationId"
+    nonisolated static let routeKey = "route"
+    nonisolated static let idKey = "notificationId"
 
     let center: NotificationScheduling
 
@@ -112,7 +112,12 @@ final class LocalNotifier {
         }
         // The server's push of the same inbox entry got there first (or this is its own notification
         // re-posted): a second copy of one message is what the owner must never see.
-        let delivered = alreadyDelivered ?? await center.deliveredNotificationIds()
+        let delivered: Set<String>
+        if let alreadyDelivered {
+            delivered = alreadyDelivered
+        } else {
+            delivered = await center.deliveredNotificationIds()
+        }
         if delivered.contains(n.id) { return }
         let body = previews ? n.body : String(localized: "Open Secretary to read it.")
         let request = UNNotificationRequest(identifier: "inbox.\(n.id)",

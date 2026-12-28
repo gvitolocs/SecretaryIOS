@@ -426,6 +426,32 @@ final class NotificationCenterStoreTests: XCTestCase {
         XCTAssertFalse(other.apnsActive, "the live subscription belongs to another device")
     }
 
+    func testRestoredTokenWithoutACurrentDeviceFallsBackToLocal() async throws {
+        let fake = FakeScheduler()
+        // The settings answer names no device: which install that live subscription belongs to is unknown,
+        // so it cannot stand down the local engine.
+        let store = await restoredStore(fake, settings: #"{"settings":{},"subscriptions":[{"id":"p_1","kind":"apns","deviceId":"dev_1","label":"iPhone","service":"apns","failures":0}],"apns":{"enabled":true,"environment":"development"}}"#)
+        XCTAssertFalse(store.apnsActive, "no currentDevice: the subscription could be another iPhone's")
+    }
+
+    func testRegistrationRefusedThisRunTakesTheLocalScheduleBack() async throws {
+        let fake = FakeScheduler()
+        let store = await remoteStore(fake)
+        XCTAssertTrue(store.apnsActive)
+        // Apple refused the token (`didFailToRegisterForRemoteNotifications...`): nothing arrives remotely,
+        // whatever the server's settings still list, so the reminders are armed locally again.
+        store.setAPNsRegistered(false)
+        XCTAssertFalse(store.apnsActive, "a refused registration ends APNs for this run")
+        let base = Date(timeIntervalSince1970: 1_792_654_200) // 2026-10-22 09:30 Rome
+        StubURLProtocol.handler = { request in
+            request.url?.path == "/v1/reminders"
+                ? .init(body: #"{"reminders":[{"id":"r9","text":"Dentist","dueAt":"2026-10-22T07:40:00Z","status":"pending"}]}"#)
+                : .init(body: "{}")
+        }
+        await store.reschedule(now: base)
+        XCTAssertEqual(fake.added.map(\.identifier), ["reminder.r9"], "the local schedule is re-armed")
+    }
+
     func testAPNsLiveTakesTheLocalScheduleBack() async throws {
         let fake = FakeScheduler()
         fake.pending = ["reminder.r1", "calendar.e1.1", "other"]

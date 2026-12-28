@@ -26,6 +26,9 @@ final class NotificationCenterStore {
     private(set) var apnsRegistered: Bool
     /// The token's trip to the server succeeded in *this* run, not a past launch's restored from defaults.
     @ObservationIgnored private var registeredThisSession = false
+    /// Apple refused this iPhone's token in *this* run: nothing is delivered remotely until a later
+    /// registration succeeds, whatever the server's (older, still-listed) subscription says.
+    @ObservationIgnored private var apnsFailedThisSession = false
     var errorMessage: String?
 
     @ObservationIgnored private let api: () -> NotificationsClient
@@ -67,12 +70,18 @@ final class NotificationCenterStore {
     /// list may not carry it yet). A token restored across launches from `UserDefaults` counts only while the
     /// server still lists a live `apns` subscription for this device — once it drops a dead one
     /// (`BadDeviceToken` / `Unregistered`), the local schedule takes the alerts back instead of going silent.
+    /// A registration refused in *this* run ends it outright, whatever the server still lists.
     var apnsActive: Bool {
+        guard !apnsFailedThisSession else { return false }
         guard apnsBundleEnabled(), (state?.apns?.enabled ?? cachedState?.apns?.enabled ?? false) else { return false }
         guard let s = state else { return apnsRegistered } // settings not back yet: trust the last delivered token
-        let liveSub = s.subscriptions.contains { t in
-            t.kind == "apns" && t.service == "apns" && t.failures == 0
-                && (s.currentDevice == nil || t.deviceId == s.currentDevice?.id)
+        // A live `apns` subscription only proves Apple reaches *this* iPhone when the server's answer names
+        // this device: with no `currentDevice` the list proves nothing, and the local engine stays on.
+        let liveSub: Bool
+        if let deviceId = s.currentDevice?.id {
+            liveSub = s.subscriptions.contains { $0.kind == "apns" && $0.service == "apns" && $0.failures == 0 && $0.deviceId == deviceId }
+        } else {
+            liveSub = false
         }
         return liveSub || (registeredThisSession && apnsRegistered)
     }
@@ -81,6 +90,7 @@ final class NotificationCenterStore {
     func setAPNsRegistered(_ registered: Bool) {
         apnsRegistered = registered
         registeredThisSession = registered
+        apnsFailedThisSession = !registered
         if registered { defaults.set(true, forKey: Self.apnsRegisteredKey) } else { defaults.removeObject(forKey: Self.apnsRegisteredKey) }
     }
 
@@ -372,6 +382,7 @@ final class NotificationCenterStore {
         errorMessage = nil
         apnsRegistered = false
         registeredThisSession = false
+        apnsFailedThisSession = false
         alertedTimeline = []
         defaults.removeObject(forKey: Self.lastAlertedKey)
         defaults.removeObject(forKey: Self.settingsCacheKey)
