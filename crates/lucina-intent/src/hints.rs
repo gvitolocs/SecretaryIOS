@@ -250,6 +250,53 @@ pub fn extract_capability_hints(reply: &str) -> (String, Vec<&'static str>, Opti
 mod tests {
     use super::*;
 
+    /// F7 (2026-12-25): the suggestion block is another reader of the single predicate. For a turn that
+    /// was no reminder request on trunk it is the block trunk gave — the same messages, read before
+    /// this fix round and after it. What the round moves is the Reminders line off a question that only
+    /// carries a clock time, and its stay on a reminder that is written as a question.
+    #[test]
+    fn an_ordinary_turn_keeps_its_suggestions() {
+        fn ids(t: &str) -> Vec<&'static str> {
+            extract_capability_hints(&append_capability_hints("x", t, true)).1
+        }
+        let cases: &[(&str, &[&str])] = &[
+            ("ciao", &[]),
+            ("which model are you using?", &[]),
+            ("riporta Qwen sulla GPU", &[]),
+            ("pubblica la news sul canale telegram", &["poko"]),
+            ("use harness to fix the CI", &["harness"]),
+            ("registra 82 kg", &["sheet"]),
+            ("fammi un grafico del patrimonio", &["graph"]),
+            ("genera un'immagine di un drago", &["image"]),
+            ("what's in the note trip-plan", &["menu"]),
+            ("quali promemoria ho oggi?", &["list-reminders"]),
+            ("cosa ho in programma oggi", &["list-reminders"]),
+            ("aggiungi il latte alla lista della spesa", &[]),
+            ("cosa c'è nella lista della spesa?", &[]),
+            ("hvad står på min indkøbsliste", &[]),
+            ("a che ora è il volo?", &[]),
+            ("ti ricordi quando abbiamo preso il pane?", &[]),
+            ("aggiungi in calendario dentista domani alle 9:30", &[]),
+            ("controlla i log di lucina", &[]),
+            ("I feel so tired", &[]),
+            ("can you send an email to Marco?", &[]),
+            ("e poi?", &[]),
+        ];
+        for (t, want) in cases {
+            assert_eq!(&ids(t), want, "{t}");
+        }
+        // The two shapes the round tells apart.
+        assert_eq!(
+            ids("puoi ricordarmi alle 18:00 di pagare la bolletta?"),
+            ["reminder"],
+            "a reminder asked as a question still offers the reminder"
+        );
+        assert!(
+            ids("is that the post you shared on iOS at 13:51 today?").is_empty(),
+            "a clock time inside a question still offers it"
+        );
+    }
+
     #[test]
     fn languages_and_hints() {
         assert_eq!(detect_language("Ciao, cosa fai oggi?"), Some("it"));
