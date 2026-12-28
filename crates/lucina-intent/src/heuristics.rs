@@ -682,9 +682,15 @@ fn fits_the_naming_shape(text: &str) -> bool {
 /// The word is one of the reminder nouns now, in [`speaks_of_one_at_an_hour`], and the six N1 rows that
 /// need it keep their reminders: `potresti ricordare alle 20:00 di spegnere tutto?` is a request as
 /// clearly as `ricordami alle 18:00 …` is, and nothing in a message that asks can be a report.
+///
+/// The same context is what `mi ricorda` needs: it is also the third person of *ricordare*, so
+/// `quel quadro mi ricorda la casa della nonna` says what a painting does and asks for nothing. Trunk reads
+/// it only beside `alle|di|che devo`, and the list is read at any length since review 8's finding 1, where
+/// a bare `mi ricorda` stopped being a wording and became the whole message (2026-12-28, TC-C044 review 9
+/// finding 1).
 fn asks_to_be_reminded(text: &str) -> bool {
     re!(
-        r"(remind me|set a reminder|schedule a reminder|ricordami|ricordarmi|avvisami|mi ricorda|mi ricordi (alle|di|che devo)|mandami un promemoria|husk(e)? at|(?<![\p{L}\p{N}_])påmind(?![\p{L}\p{N}_]))",
+        r"(remind me|set a reminder|schedule a reminder|ricordami|ricordarmi|avvisami|mi ricorda (alle|di|che devo)|mi ricordi (alle|di|che devo)|mandami un promemoria|husk(e)? at|(?<![\p{L}\p{N}_])påmind(?![\p{L}\p{N}_]))",
         "i"
     )
     .test(text)
@@ -3276,12 +3282,21 @@ mod tests {
                 "add a reminder at 09:00 to pay what I paid",
                 "§4(a): the report sits in the same clause as the hour, where the guard cannot tell",
             ),
+            (
+                "quel quadro mi ricorda la casa della nonna, con le piastrelle consumate e il gatto sul davanzale",
+                "review 9 finding 1: `mi ricorda` is the third person of *ricordare* — what a painting does, and no ask",
+            ),
+            (
+                "mi ricorda sempre i promemoria di oggi che ho segnato sul quaderno vicino al telefono quando preparo la spesa",
+                "review 9 finding 1: a habit that brings his entries back to him, which asked for nothing to be set",
+            ),
         ] {
             assert!(!looks_like_reminder_request(t), "{t:?}: {why}");
         }
-        // Review 8's rows that trunk arms and this branch refuses, held refused on purpose. Each carries the
-        // review's own reason, and the whole block is a known difference from trunk: a later change that
-        // makes one of them arm has to say why, and to name the pinned row it answers instead.
+        // The known differences from trunk, each held on purpose with the reason the review that found it
+        // gives: first the rows trunk arms and this branch refuses, then the rows this branch arms and trunk
+        // refuses. A later change that flips one has to say why, and to name the pinned row it answers
+        // instead.
         for (t, why) in [
             (
                 "promemoria alle 09:00 per la bolletta, e Luca ha chiamato",
@@ -3325,6 +3340,14 @@ mod tests {
             ),
         ] {
             assert!(!looks_like_reminder_request(t), "{t:?}: {why}");
+        }
+        for (t, why) in [
+            (
+                "det er vigtigt at huske at ringe til banken når de åbner, fordi overførslen skal være godkendt inden fredag",
+                "review 9 finding 1: the lead holds `husk(e)? at` as an ask wording at any length",
+            ),
+        ] {
+            assert!(looks_like_reminder_request(t), "{t:?}: {why}");
         }
         // Review 8 §4(b): its hundred rows — fifty explicit requests and fifty must-not-arm sentences — as
         // this branch answers them, with trunk's answer beside each as a column the message reads for the
