@@ -192,9 +192,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         }
         // Lucina's message while he has the chat open: it is already on his screen.
         let info = notification.request.content.userInfo
+        let inChat = await MainActor.run { AppModel.shared.isForeground && AppModel.shared.selectedTab == .chat }
         if NotificationCenterStore.notificationId(in: info) != nil,
            notification.request.content.categoryIdentifier == NotificationCategory.lucinaMessage.rawValue,
-           await MainActor.run({ AppModel.shared.isForeground && AppModel.shared.selectedTab == .chat }) {
+           inChat {
             return [.list]
         }
         return [.banner, .list, .sound]
