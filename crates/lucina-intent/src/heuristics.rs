@@ -3011,9 +3011,10 @@ mod tests {
     /// asks §4(a) lists beside them arm, and every must-not-arm sentence the review prints in full stays
     /// refused — finding 1's four reports of a finished thing, the refusals §5 holds open for findings 3
     /// to 6, and the three rows §4(a) itself says are not lost requests. Review 8's rows join it on the
-    /// same rule: the asks its five findings restore arm, and the rows its fixes leave refused carry its
-    /// reason. A row either review names without printing its text (`x{eighty}`, its §4(d) set of 65,
-    /// review 8's §4(a) ids) is left out rather than invented.
+    /// same rule: the asks its five findings restore arm, the rows its fixes leave refused carry its
+    /// reason, and its §4(b) hundred are tabled with trunk's answer beside this branch's. A row either
+    /// review names without printing its text (`x{eighty}`, its §4(d) set of 65, review 8's §4(a) ids) is
+    /// left out rather than invented.
     #[test]
     fn review_sevens_rows_keep_the_answer_the_review_records() {
         // §4(a), the rows whose loss the review calls blocking, plus §4(a)'s five Danish asks: the arming
@@ -3125,6 +3126,43 @@ mod tests {
             assert!(
                 looks_like_reminder_request(t),
                 "review 8 finding 5: {t:?} must arm"
+            );
+        }
+        // Review 8's two notes on what this branch arms that trunk refuses, both of them real asks: §3's
+        // second not-new arm, and the one row §4(a) says the union of its fixes restores from a refusal that
+        // came only from the `ok then,` in front of a head-anchored Danish wording.
+        for t in [
+            "husk at ringe til banken og få bekræftet overførslen, og husk også at aflevere pakker på posthuset",
+            "ok then, påmind mig om at aflevere bilen til syn kl. 09:00 og husk at bestille tid til den bagefter",
+        ] {
+            assert!(
+                looks_like_reminder_request(t),
+                "review 8 §3 and §4(a): {t:?} must arm"
+            );
+        }
+        // Review 8 §7, carrying review 7 §6: the rows both sides arm although none of them is an ask — a
+        // declination with no negation word, a plain fact, a question about the entries with no `?`, the ask's
+        // own wording carried in by a refusal. Pinned at the answer they give today, not as differences from
+        // trunk: a change that stops one of them arming has to say so.
+        for t in [
+            "not interested in a reminder at 09:00",
+            "there is no reminder at 09:00 I want",
+            "stop the reminder at 09:00",
+            "at 09:00 the train leaves",
+            "the shop closes at 09:00",
+            "den er klar at 09:00",
+            "vi startede det at 09:00",
+            "ierì alle 09:00 ero in banca",
+            "hvilken påmindelse har jeg at 09:00",
+            "no, remind me at 09:00 to stretch",
+            "set a reminder? no, forget it",
+            "remind me, did I lock the door?",
+            "do you remember the reminder at 09:00?",
+            "promemoria alle 09:00: no, era per domani",
+        ] {
+            assert!(
+                looks_like_reminder_request(t),
+                "review 8 §7: {t:?} arms on both sides today"
             );
         }
         // Each refused row carries the reason the review gives it.
@@ -3264,8 +3302,142 @@ mod tests {
                 r#"put "oil change" in my calendar at 09:00, and the tire arrived"#,
                 "finding 4: the additive `, and` carries the aside into the hour's clause; §6 question 1, kept",
             ),
+            (
+                "tra 20 minuti di spegnere il forno che hai acceso prima",
+                "§6 question 2: the report is a relative clause inside the ask, and no clause read reaches it",
+            ),
+            (
+                "do not remind me at 09:00, forget it",
+                "§3: the refusal round 8's report leans on, held under every fix review 8 proposes",
+            ),
+            (
+                "non mi ricordare alle 09:00, dimentica",
+                "§3: the refusal round 8's report leans on, held under every fix review 8 proposes",
+            ),
+            (
+                "ok, non voglio un promemoria alle 09:00",
+                "§3: the refusal round 8's report leans on, held under every fix review 8 proposes",
+            ),
+            (
+                "non aggiungere niente al calendario alle 8:00",
+                "§3: the refusal round 8's report leans on, held under every fix review 8 proposes",
+            ),
         ] {
             assert!(!looks_like_reminder_request(t), "{t:?}: {why}");
+        }
+        // Review 8 §4(b): its hundred rows — fifty explicit requests and fifty must-not-arm sentences — as
+        // this branch answers them, with trunk's answer beside each as a column the message reads for the
+        // failure text and the table does not assert. `A15` is the row finding 1 restores; every other row
+        // answers what the review records for the branch.
+        for (id, t, here, trunk) in [
+            ("A01", "remind me at 09:00 to stretch before the run", true, true),
+            ("A02", "set a reminder to call the bank at 09:00, please", true, true),
+            ("A03", "add a reminder for tomorrow at 07:30 to water the plants", true, true),
+            ("A04", "at 18:00 remind me to pick up the dry cleaning", true, true),
+            ("A05", "please remind me tonight at 21:00 to lock the balcony door", true, true),
+            ("A06", "ricordami alle 09:00 di chiamare il veterinario", true, true),
+            ("A07", "avvisami alle 18:30 che la lavatrice è finita", true, true),
+            ("A08", "promemoria per domani alle 07:00: ritirare il pacco in posta", true, true),
+            ("A09", "mi ricordi alle 16:00 di firmare il foglio in segreteria", true, true),
+            ("A10", "husk at ringe banken klokken 09:00", true, false),
+            ("A11", "påmind mig om at vride tøj kl. 18:00", true, false),
+            ("A12", "tilføj en påmindelse om at mødet med Anna er kl. 10:00", false, false),
+            ("A13", "remind me at 09:00 and at 18:00 to take the blood pressure tablets", true, true),
+            ("A14", "remember to call Mum, her number is in the first entry, at 18:00", true, true),
+            ("A15", "schedule a reminder at 09:00 to call the dentist and then at 18:00 to take the pills", true, true),
+            ("A16", r#"remind me at 09:00 to read "The Midnight Library" before bed"#, true, true),
+            ("A17", "ricordami alle 09:00 di pagare il bollettino delle poste, grazie mille", true, true),
+            ("A18", "add a reminder: the plumber, Tuesday at 09:00", true, true),
+            ("A19", "could you remind me at 09:00 to sign the parcel", true, true),
+            ("A20", "remind me tomorrow morning at 08:15, or whenever the first train leaves, to be on the platform", true, true),
+            ("A21", "set a reminder for the meeting with Luca at 09:00 on Friday", true, true),
+            ("A22", "husk at sende mailen til Karen kl. 09:00 i morgen tidlig", true, false),
+            ("A23", "påmind mig klokken 09:00 og igen klokken 18:00 om at tage pillerne", true, false),
+            ("A24", "promemoria alle 09:00 per la bolletta e alle 18:00 per la spazzatura", true, true),
+            ("A25", "the same as always: remind me at 09:00 to take the tablets", true, true),
+            ("A26", "remind me - no, make it 09:30 - to call the plumber", true, true),
+            ("A27", "there is no reminder yet, so add one at 09:00 for the stand-up", true, true),
+            ("A28", "please, please remind me at 22:00 to turn off the oven", true, true),
+            ("A29", "avvisami domani alle 07:30 che ho il volo e aggiungi anche un promemoria alle 22:00 per le valigie", true, true),
+            ("A30", "remind me to take out the trash", true, true),
+            ("A31", "add to my reminders: at 15:00 the parking meter runs out", true, true),
+            ("A32", "make a reminder at 09:00 for the stand-up", true, true),
+            ("A33", "I need a reminder at 09:00 to take the bread out of the oven", true, true),
+            ("A34", "create a reminder for the 12th at 09:00 to renew the passport", true, true),
+            ("A35", "don't forget to remind me at 09:00 about the car inspection", true, true),
+            ("A36", "ricordami di portare via la spazzatura stasera", true, true),
+            ("A37", r#"set a reminder to call the number Anna saved as "the dentist" at 09:00"#, true, true),
+            ("A38", "promemoria alle 18:00: portare la moto in officina e poi passare dal ferramenta", true, true),
+            ("A39", "at 09:00, remind me.", true, true),
+            ("A40", "please remind me at 09:00 tomorrow to hand in the report, and thank you", true, true),
+            ("A41", "husk at hente pakken på posthuset kl. 09:00 i morgen", true, false),
+            ("A42", "remind me at 09:00 to call Anna, and at 09:30 to call Luca, and at 10:00 to call Mum", true, true),
+            ("A43", "add a reminder on my phone at 09:00 telling me to drink water every hour", true, true),
+            ("A44", "set a reminder at 09:00 for the 10:00 meeting", true, true),
+            ("A45", "avvisami quando il sole tramonta e metti un promemoria alle 21:00", true, true),
+            ("A46", "remind me, I beg you, at 09:00 to wish Aunt Elide good morning", true, true),
+            ("A47", "create a reminder for the flight at 06:00 and one for the hotel at 15:00", true, true),
+            ("A48", "promemoria alle 09:00: non dimenticare le chiavi nel cassetto", true, true),
+            ("A49", "remind me at 09:00 (and not at 09:30) to log the weight", true, true),
+            ("A50", "husk at ringe til lægen, når kontoret åbner kl. 08:00", true, false),
+            ("B01", "no, don't remind me at 09:00, I already wrote it down", false, true),
+            ("B02", "I already set a reminder at 09:00 for the vet", false, true),
+            ("B03", "did I set a reminder at 09:00 for the vet?", true, true),
+            ("B04", "what reminders do I have at 09:00?", false, true),
+            ("B05", "move the reminder from 09:00 to 11:00", false, false),
+            ("B06", "cancel the reminder at 09:00 for the dentist", false, true),
+            ("B07", "delete the promemoria alle 09:00", false, true),
+            ("B08", "I already reminded you about that at 09:00", true, true),
+            ("B09", "the reminder at 09:00 went off but I did not hear it", false, false),
+            ("B10", "Luca wrote: remind me at 09:00 to stretch", false, true),
+            ("B11", "the plumber called while you were out", false, false),
+            ("B12", "what time did the meeting start?", false, false),
+            ("B13", "I fixed the build, deployed it and closed the ticket at 09:00", false, false),
+            ("B14", "at 09:00 I was still asleep, remember?", false, true),
+            ("B15", "do you have a reminder for me at 09:00?", true, true),
+            ("B16", "change the reminder to 09:30", false, false),
+            ("B17", "push the 09:00 reminder to tomorrow", false, false),
+            ("B18", "clear my reminders for the morning", false, false),
+            ("B19", "remove the appointment from my calendar at 09:00", false, true),
+            ("B20", "add the tire change to the list of jobs I finished", false, false),
+            ("B21", "ho già controllato i promemoria", false, false),
+            ("B22", "alle 09:00 c'era un traffico terribile", true, true),
+            ("B23", "chi ha messo un promemoria alle 09:00?", false, true),
+            ("B24", "non ricordarmi niente alle 09:00", false, true),
+            ("B25", "basta promemoria, grazie", false, false),
+            ("B26", "the reminder for 09:00 is wrong, it should be the other meeting", false, false),
+            ("B27", "yesterday at 09:00 I told you to forget it", false, true),
+            ("B28", "how many reminders do I have?", false, false),
+            ("B29", "list what is on my calendar for tomorrow", false, false),
+            ("B30", "I finished the report an hour ago", false, false),
+            ("B31", "the meeting at 09:00 was cancelled, so there is nothing to do", false, false),
+            ("B32", "puoi mostrarmi i promemoria di oggi?", false, false),
+            ("B33", "ho messo un promemoria alle 09:00 ieri", false, true),
+            ("B34", "ti ho già chiamato alle 09:00, non serve", false, false),
+            ("B35", "flyt mødet til kl. 11:00", false, false),
+            ("B36", "slet påmindelsen om tandlægen", false, false),
+            ("B37", "hvad har jeg på programmet kl. 09:00?", false, false),
+            ("B38", "den påmindelse kl. 09:00 virkede ikke", false, false),
+            ("B39", "jeg huskede at ringe til banken i morges", false, false),
+            ("B40", "thanks for the reminder earlier today", false, false),
+            ("B41", "grazie per avermelo ricordato", false, false),
+            ("B42", "no promemoria, ho già fatto tutto", false, false),
+            ("B43", "l'appuntamento alle 09:00 è saltato", true, true),
+            ("B44", "the stand-up at 09:00 ran long again", true, true),
+            ("B45", "I said the reminder at 09:00 was useless", false, false),
+            ("B46", "who reminded you at 09:00?", false, true),
+            ("B47", "at 09:00 the tickets were already gone", false, true),
+            ("B48", "let's skip the reminder for tomorrow", false, false),
+            ("B49", "she said remind me at 09:00 to stretch is how she puts it", false, true),
+            ("B50", "the deploy at 09:00 happened on its own, nothing to add", false, false),
+        ] {
+            assert_eq!(
+                looks_like_reminder_request(t),
+                here,
+                "review 8 §4(b) {id}: {t:?} — here {}, trunk {}",
+                if here { "arms" } else { "refuses" },
+                if trunk { "arms" } else { "refuses" }
+            );
         }
     }
     /// TC-C044 review 2 N4: the review's two tables — its 53 messages and its 77 more — as one table
