@@ -3915,22 +3915,31 @@ fn effects_to_finish(effects: &[Effect], reply: String) -> Finish {
 }
 
 /// What a sub-turn's tool loop says when the turn's clock cut it before it had an answer of its own
-/// (review 7, finding 1; review 8, finding 1): the calls that ran are the owner's whether or not a
+/// (review 7, finding 1; review 8, findings 1–2): the calls that ran are the owner's whether or not a
 /// sentence about them got written. His clock bounds *waiting* — a model call, a retry, a hand-over's
 /// wait — and never falls between a call that changed something and the line that tells him about it,
-/// so the arms this names are the only honest fall-throughs: `None` means nothing of the loop had an
-/// effect that happened.
+/// so the arms this names are the only honest fall-throughs: `None` means the loop was not cut by the
+/// clock, or nothing of it had an effect that happened.
 ///
-/// Durability is the tool's own declaration (`Tool::side_effect`: `None` reads, anything else writes),
-/// not [`Ctx::effects`], because six of these loops write through tools that report no display effect
-/// at all (`drive` move/trash, `tasks` add, `about_me` add, the reach send, `secret_tile`, the `juno_*`
-/// plays). Whether a call *did* what it was asked is the record's own answer
-/// ([`agent::ToolRecord::succeeded`]) and not its `ok`: a tool that answered with a failure is a tool
-/// that answered.
+/// Three questions, in one place, for every arm:
+/// - *was this loop cut by the clock* — `out.stop`, and not the empty text: a model that answered with
+///   nothing has its time left, and a loop that used its rounds was stopped by the round limit;
+/// - *did this call do what it was asked* ([`agent::ToolRecord::succeeded`]) and not its `ok`: a tool
+///   that answered with a failure is a tool that answered;
+/// - *does this tool's class say it changes something* (`Tool::side_effect`: `None` reads, anything
+///   else writes), rather than [`Ctx::effects`], because six of these loops write through tools that
+///   report no display effect at all (`drive` move/trash, `tasks` add, `about_me` add, the reach send,
+///   `secret_tile`, the `juno_*` plays).
 ///
 /// What a loop does report as an effect rides on the `Finish` built from this text, exactly as in the
 /// plan's own tool loop ([`effects_to_finish`]).
 pub(super) fn cut_loop_answer(reg: &Registry, out: &agent::AgentOutcome) -> Option<String> {
+    // The sentence is about the turn running out, so it is only true of a loop the clock stopped
+    // (review 8, finding 2). Another ending has its own words: `out.text` when the model found them,
+    // the arm's fall-through answer when it did not.
+    if !matches!(out.stop, agent::Stop::Deadline) {
+        return None;
+    }
     let ran: Vec<String> = out
         .records
         .iter()
@@ -5686,10 +5695,12 @@ mod composer_clock_tests {
     /// What the model of these tests does after its one tool call. `Silence` is never answered again,
     /// so the loop ends where the owner's clock ends it; `Empty` answers the next round with no text —
     /// the same empty outcome, for the one loop whose own budget (media's 420 s) is longer than a test
-    /// can wait out.
+    /// can wait out; `Rounds` keeps calling until the loop's own round limit, which is an ending the
+    /// clock had nothing to do with.
     enum After {
         Silence,
         Empty,
+        Rounds,
     }
 
     /// Round 1 is one tool call, round 2 is [`After`]. Nothing here reaches a provider: this is the
@@ -5719,19 +5730,17 @@ mod composer_clock_tests {
                 asked: AtomicUsize::new(0),
             })
         }
-    }
+        fn rounds(tool: &'static str, args: Value) -> Arc<Self> {
+            Arc::new(Self {
+                tool,
+                args,
+                after: After::Rounds,
+                asked: AtomicUsize::new(0),
+            })
+        }
 
-    #[async_trait::async_trait]
-    impl ChatModel for OneCallThen {
-        async fn complete(&self, _: ChatRequest) -> Result<ChatResponse, LlmError> {
-            let round = self.asked.fetch_add(1, Ordering::SeqCst);
-            if round > 0 {
-                return match self.after {
-                    After::Silence => std::future::pending().await,
-                    After::Empty => Ok(answer("")),
-                };
-            }
-            Ok(ChatResponse {
+        fn call(&self) -> ChatResponse {
+            ChatResponse {
                 message: Message {
                     role: Role::Assistant,
                     content: None,
@@ -5749,7 +5758,25 @@ mod composer_clock_tests {
                 finish_reason: Some("tool_calls".into()),
                 usage: None,
                 model: "one-call".into(),
-            })
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ChatModel for OneCallThen {
+        async fn complete(&self, req: ChatRequest) -> Result<ChatResponse, LlmError> {
+            let round = self.asked.fetch_add(1, Ordering::SeqCst);
+            if round == 0 {
+                return Ok(self.call());
+            }
+            match self.after {
+                After::Silence => std::future::pending().await,
+                After::Empty => Ok(answer("")),
+                // The loop's last request is the one without tools, which asks for the answer from
+                // what the calls said; answering it with nothing is the round limit with no sentence.
+                After::Rounds if req.tool_choice.as_deref() == Some("none") => Ok(answer("")),
+                After::Rounds => Ok(self.call()),
+            }
         }
     }
 
@@ -5833,7 +5860,8 @@ mod composer_clock_tests {
 
     /// The rule of the nine loops, on the shapes a loop can hand it (review 7, finding 1): a call that
     /// ran and acts is named; a read, a call that failed, a call deferred for his yes, a call of a tool
-    /// the arm never registered and no call at all are not — those arms fall through as before.
+    /// the arm never registered and no call at all are not — those arms fall through as before. Nor is
+    /// a loop that ended by itself (review 8, finding 2): only the clock's cut gets that sentence.
     #[test]
     fn the_cut_answer_names_only_a_call_that_ran_and_acted() {
         struct Fake {
@@ -5897,13 +5925,14 @@ mod composer_clock_tests {
             }),
             ms: 1,
         };
-        let ended = |records: Vec<agent::ToolRecord>| agent::AgentOutcome {
+        let stopped_at = |stop: agent::Stop, records: Vec<agent::ToolRecord>| agent::AgentOutcome {
             text: String::new(),
             rounds: 2,
             records,
-            stop: agent::Stop::Deadline,
+            stop,
             messages: Vec::new(),
         };
+        let ended = |records: Vec<agent::ToolRecord>| stopped_at(agent::Stop::Deadline, records);
 
         let said = cut_loop_answer(&reg, &ended(vec![rec("wrote", true, false)]))
             .expect("a call that ran and acted is said");
@@ -5955,6 +5984,15 @@ mod composer_clock_tests {
             cut_loop_answer(&reg, &ended(Vec::new())).is_none(),
             "a loop that called nothing has nothing to say"
         );
+        // Review 8, finding 2: the same call, on an ending the clock had nothing to do with. A loop
+        // that used its rounds or answered with nothing still has its time, and the turn did not run
+        // out — so this rule keeps its mouth shut and the arm's own answer stands.
+        for stop in [agent::Stop::MaxRounds, agent::Stop::Answered] {
+            assert!(
+                cut_loop_answer(&reg, &stopped_at(stop, vec![rec("wrote", true, false)])).is_none(),
+                "the ran-out sentence is for a loop the clock cut, not for {stop:?}"
+            );
+        }
     }
 
     /// Review 7, finding 1, driven: the about loop stores his fact, then the turn's clock cuts its next
@@ -6039,16 +6077,17 @@ mod composer_clock_tests {
 
     /// Review 7, finding 1, driven: the reading note the media loop saved is in his Notes, and the
     /// answer carries the note's own meta (the button and the slug), which is the effect the turn used
-    /// to drop on the floor. Media bounds its loop at 420 s, so the miss here is the model answering
-    /// with nothing after the call: the same empty-text outcome the clock produces.
+    /// to drop on the floor. Media lends its loop 420 s, so the cut here is made the way the owner's is:
+    /// the turn's 419 s are spent before the loop starts and the last second of its budget bounds it.
     #[tokio::test]
     async fn a_cut_media_loop_says_the_note_it_saved() {
-        let m = OneCallThen::empty(
+        let m = OneCallThen::silence(
             "save_reading_note",
             json!({"title": "Lecture 7: file carving", "content": "The slides list the carve depths."}),
         );
         let (st, _d) = cut_state(m);
-        let t = turn_saying(&st, "What did the pdf say?");
+        let mut t = turn_saying(&st, "What did the pdf say?");
+        t.began = Instant::now() - Duration::from_secs(419);
         let f = media_turn::try_turn(&t, "")
             .await
             .expect("a saved note is told, not asked again");
@@ -6065,6 +6104,42 @@ mod composer_clock_tests {
         assert!(
             !saved.is_empty(),
             "the arm reports a note the store does not have"
+        );
+    }
+
+    /// Review 8, finding 2, driven on the same arm: the note was saved and the model then answered with
+    /// nothing of its own. The loop kept its time — it was the model that had no sentence, not the
+    /// clock that had no more — so this arm has no running out to report and falls through as it did
+    /// before any of this, leaving the turn's own answer in place.
+    #[tokio::test]
+    async fn a_media_loop_that_answered_with_nothing_says_no_ran_out() {
+        let m = OneCallThen::empty(
+            "save_reading_note",
+            json!({"title": "Lecture 7: file carving", "content": "The slides list the carve depths."}),
+        );
+        let (st, _d) = cut_state(m);
+        let t = turn_saying(&st, "What did the pdf say?");
+        assert!(
+            media_turn::try_turn(&t, "").await.is_none(),
+            "a loop that ran out of rounds, not of time, is told as the turn running out"
+        );
+    }
+
+    /// Review 8, finding 2, driven: the loop kept calling until the round limit ended it, and its last
+    /// request had no sentence in it. The calls it made are durable — `about_me` wrote the fact — but
+    /// nothing of this turn ran out of time, so the arm falls through. The round limit is the loop's
+    /// own ending, and the turn's ran-out line is not its words to borrow.
+    #[tokio::test]
+    async fn a_loop_that_used_its_rounds_says_no_ran_out() {
+        let m = OneCallThen::rounds(
+            "about_me",
+            json!({"action": "add", "text": "He starts at Novo in January.", "category": "work"}),
+        );
+        let (st, _d) = cut_state(m);
+        let t = turn_saying(&st, "Remember that I start at Novo in January");
+        assert!(
+            about_turn::try_turn(&t, "").await.is_none(),
+            "a loop that stopped on its round limit is told to the owner as one the clock cut"
         );
     }
 
@@ -6128,11 +6203,11 @@ mod composer_clock_tests {
     }
 
     /// Review 7, finding 1, driven, on the loop of a shared file: his note asked for a note to be kept,
-    /// the note was kept, and the loop was cut before it wrote a sentence. The owner is told which note,
-    /// the note's own meta rides on the answer, and the job is still ledged as the share's.
+    /// the note was kept, and the clock cut the loop before it wrote a sentence. The owner is told which
+    /// note, the note's own meta rides on the answer, and the job is still ledged as the share's.
     #[tokio::test]
     async fn a_cut_share_loop_says_the_note_it_kept() {
-        let m = OneCallThen::empty(
+        let m = OneCallThen::silence(
             "notes",
             json!({"action": "create", "title": "File carving", "content": "The slides list the depths."}),
         );
