@@ -6289,7 +6289,8 @@ mod composer_clock_tests {
 
     /// Review 7, finding 1, driven, on the loop of a shared file: his note asked for a note to be kept,
     /// the note was kept, and the clock cut the loop before it wrote a sentence. The owner is told which
-    /// note, the note's own meta rides on the answer, and the job is still ledged as the share's.
+    /// note, and (review 8, finding 5) the job is ledged as the share that did what he asked, not as one
+    /// that failed.
     #[tokio::test]
     async fn a_cut_share_loop_says_the_note_it_kept() {
         let m = OneCallThen::silence(
@@ -6312,8 +6313,8 @@ mod composer_clock_tests {
             f.reply
         );
         assert_eq!(
-            f.action, "share_error",
-            "the job is not ledged as the share's"
+            f.action, "reply",
+            "a share whose note was kept is ledged as one that failed"
         );
         assert!(
             f.turn_left.is_some(),
@@ -6330,6 +6331,29 @@ mod composer_clock_tests {
             kept.iter()
                 .any(|s| s.contains("The slides list the depths.")),
             "the share reports a note its store does not have: {kept:?}"
+        );
+    }
+
+    /// The mirror, same arm: the loop kept nothing, so the share's own sentence and its error tag are
+    /// both true and stay.
+    #[tokio::test]
+    async fn a_share_loop_that_kept_nothing_is_still_an_error() {
+        let (st, _d) = cut_state(Arc::<NoCall>::default());
+        let mut t = turn_saying(&st, "keep these slides as a note");
+        t.share_note = "Keep the slides of this lecture as a note".to_owned();
+        let f = share_turn::run(&t, "").await;
+        assert_eq!(f.action, "share_error");
+        assert!(
+            f.reply.contains("couldn't produce a reply"),
+            "a share that kept nothing lost its own sentence: {:?}",
+            f.reply
+        );
+        assert!(
+            std::fs::read_dir(_d.path().join("notes"))
+                .map(|d| d.filter_map(|x| x.ok()).count())
+                .unwrap_or(0)
+                == 0,
+            "the error tag names a note the store does have"
         );
     }
 

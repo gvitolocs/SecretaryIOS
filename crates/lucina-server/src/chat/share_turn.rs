@@ -344,15 +344,32 @@ pub(super) async fn run(t: &Turn<'_>, memory: &str) -> Finish {
             // What the cut loop did is said and carried, as when it answers: a call that acted
             // before the clock fell must not leave the turn claiming it produced nothing, and its
             // effects (a reminder, a note, a gallery) go out with the line (review 7, finding 1).
-            let said = super::cut_loop_answer(&registry, &out)
-                .unwrap_or_else(|| "I read the share but couldn't produce a reply.".to_owned());
-            let mut f = super::effects_to_finish(
-                &ctx.effects(),
-                with_secret_sentence(&t.share_note, &lang, &said),
-            );
-            if f.action == "reply" {
-                f.action = "share_error".into();
-            }
+            //
+            // The share's own sentence and the `share_error` tag belong to the case where nothing of
+            // the loop ran (review 8, finding 5): a share whose note was kept is a share that was kept,
+            // and `share/mod.rs` turns this tag into `job.status = "error"` for a job that did what he
+            // asked. The tag goes with the fall-through, not after the rule has named what ran.
+            let said = super::cut_loop_answer(&registry, &out);
+            let mut f = match said {
+                Some(said) => super::effects_to_finish(
+                    &ctx.effects(),
+                    with_secret_sentence(&t.share_note, &lang, &said),
+                ),
+                None => {
+                    let mut f = super::effects_to_finish(
+                        &ctx.effects(),
+                        with_secret_sentence(
+                            &t.share_note,
+                            &lang,
+                            "I read the share but couldn't produce a reply.",
+                        ),
+                    );
+                    if f.action == "reply" {
+                        f.action = "share_error".into();
+                    }
+                    f
+                }
+            };
             t.note_loop(&mut f, &out, budget);
             f
         }
