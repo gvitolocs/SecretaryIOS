@@ -861,17 +861,19 @@ enum Route {
 
 impl Route {
     /// The table, row by row: `true` where that kind may be tried. The two kinds that answer here for
-    /// every row (`OwnerApp`) and no row but four (`OtherSender`) are dealt with above, so each arm
+    /// every row (`OwnerApp`) and for one row only (`OtherSender`) are dealt with above, so each arm
     /// below names only the three kinds left: his own channel turn, and the three MCP kinds.
     fn open_to(self, asker: Asker) -> bool {
         use Asker::*;
         use Route::*;
         if asker == OtherSender {
-            // The four routes whose own code answers a non-owner today, because what they read is the
-            // content the turn carried and not his data: his file, and the three that read an
-            // attachment back. Everything else is a shortcut of the owner's, and this is the column
-            // TC-C063 writes (finding C).
-            return matches!(self, SharedContent | Drive | VoiceMemos | PhotoLibrary);
+            // The container of a file the server wrapped is the one row left: what it answers from is
+            // the content that came with this message, not the owner's records, and its own guarded
+            // branch answers without tools (`if t.guarded` in the container block). Every other route
+            // is a shortcut of the owner's, including the three that run a tool loop over his Drive,
+            // his voice memos and his photo library with the guarded tool set — an MCP tool set is
+            // still his data. This is the column TC-C063 writes (finding C).
+            return self == SharedContent;
         }
         if asker == OwnerApp {
             return true;
@@ -900,7 +902,9 @@ impl Route {
             // answered today, and each keeps its own answer (`may`, the setting, the words).
             DecisionStatus | Mail | ComputerTask | OpsRecord | AuFind | CallerScreen
             | Delegation | CompoundQuestion | Notes | Tasks | Calendar | Grocery => true,
-            // The three that read back what the turn carried.
+            // The three that run a tool loop over his Drive, memos and photos. A guarded turn of the
+            // owner's (`Origin::Mcp` at `drive_turn.rs`, `memo_turn.rs`, `media_turn.rs`) was answered
+            // here as today; another sender is closed above, where the row was open by mistake.
             Drive | VoiceMemos | PhotoLibrary => true,
         }
     }
@@ -1066,7 +1070,17 @@ impl Turn<'_> {
 
     /// May this turn run planner action `action`? (The owner: everything; a guarded MCP turn:
     /// `mcp::ALLOWED_ACTIONS`; an agent's consult turn: `mcp::CONSULT_ACTIONS` plus its `allow`.)
+    ///
+    /// One kind runs nothing but the words of its own answer: a message from someone who is not the
+    /// owner, whose shortcuts the table above closed. The lists those other kinds are answered from were
+    /// written for a guarded MCP *caller of the owner's*, and a channel sender is not one: he is asked
+    /// from the same `Asker` the table reads, here where every planner action passes, so that an action
+    /// the model planned is no way round it (`TC-C063`, the lead's answer to finding C). What a refused
+    /// action is answered with is what a not-allowed action gets today.
     fn may(&self, action: &str) -> bool {
+        if Asker::of(self) == Asker::OtherSender {
+            return action == "reply";
+        }
         if self.consult {
             return mcp::CONSULT_ACTIONS.contains(&action)
                 || mcp::allow_kind_of(action)
@@ -1075,8 +1089,12 @@ impl Turn<'_> {
         !self.guarded || mcp::ALLOWED_ACTIONS.contains(&action)
     }
 
-    /// May this turn run grocery intent `intent`?
+    /// May this turn run grocery intent `intent`? The one kind that acts on nothing runs no intent,
+    /// read or write, on the same answer as [`Turn::may`].
     fn may_grocery(&self, intent: &str) -> bool {
+        if Asker::of(self) == Asker::OtherSender {
+            return false;
+        }
         if self.consult {
             return mcp::CONSULT_GROCERY_INTENTS.contains(&intent)
                 || (self.mcp.as_ref().is_some_and(|m| m.allows("shopping"))
@@ -2684,8 +2702,8 @@ async fn json_turn_planner(
     let memory = prepared.memory_context.as_str();
     let asker = Asker::of(t);
 
-    // Lucina's own Google Drive (LUCINA_DRIVE=true with a grant), read-only. A row of every kind,
-    // including another sender's: what it reads back is the file the turn carried (TC-C063, finding C).
+    // Lucina's own Google Drive (LUCINA_DRIVE=true with a grant), read-only. His own kinds and the
+    // owner's MCP callers; another sender is not tried, whatever tool set the route would use.
     if let Some(f) = gate_async(asker, Route::Drive, || drive_turn::try_turn(t, memory)).await {
         return f;
     }
@@ -2881,13 +2899,13 @@ async fn json_turn_planner(
     }
 
     // Voice memos: "cosa ho detto nel memo di ieri su X" (a short tool loop, before the library's).
-    // A row of every kind (TC-C063): what it reads back is what the turn carried.
+    // A loop over his own memos, so not another sender's turn (TC-C063, finding C).
     if let Some(f) = gate_async(asker, Route::VoiceMemos, || memo_turn::try_turn(t, memory)).await {
         return f;
     }
 
     // The photo library: "fammi vedere le foto di Copenaghen" (a short tool loop, like Meshy).
-    // A row of every kind, for the same reason.
+    // The same loop over his own library, and the same answer for him.
     if let Some(f) = gate_async(asker, Route::PhotoLibrary, || {
         media_turn::try_turn(t, memory)
     })
@@ -5733,7 +5751,7 @@ mod tests {
             YesNo            => [Y, Y, ., ., ., .],
             Meshy3d          => [Y, Y, ., Y, Y, .],
             Juno             => [Y, Y, ., Y, ., .],
-            Drive            => [Y, Y, Y, Y, Y, Y],
+            Drive            => [Y, Y, ., Y, Y, Y],
             OwnerPlugins     => [Y, ., ., ., ., .],
             AvatarOutfit     => [Y, Y, ., Y, ., .],
             Delegation       => [Y, Y, ., Y, Y, Y],
@@ -5741,8 +5759,8 @@ mod tests {
             Notes            => [Y, Y, ., Y, Y, Y],
             Tasks            => [Y, Y, ., Y, Y, Y],
             Calendar         => [Y, Y, ., Y, Y, Y],
-            VoiceMemos       => [Y, Y, Y, Y, Y, Y],
-            PhotoLibrary     => [Y, Y, Y, Y, Y, Y],
+            VoiceMemos       => [Y, Y, ., Y, Y, Y],
+            PhotoLibrary     => [Y, Y, ., Y, Y, Y],
             Grocery          => [Y, Y, ., Y, Y, Y],
         }
         assert_eq!(ALL.len(), 31, "the routes of json_turn, counted");
@@ -5760,16 +5778,14 @@ mod tests {
                 "{route:?} closed on the owner's app"
             );
         }
-        // And another sender keeps a shortcut on exactly the four rows the finding names, no others:
-        // the file the server wrapped, and the three routes that read his own attachment back.
+        // And another sender keeps one shortcut only, the row finding C's exception class leaves: the
+        // container of a file the server wrapped, which is answered from its content with no tools. The
+        // three routes that run a tool loop over his Drive, memos and photos are not exceptions: the
+        // guarded tool set is still a loop over his data.
         for route in ALL {
-            let keeps = matches!(
-                route,
-                Route::SharedContent | Route::Drive | Route::VoiceMemos | Route::PhotoLibrary
-            );
             assert_eq!(
                 route.open_to(Asker::OtherSender),
-                keeps,
+                *route == Route::SharedContent,
                 "the OtherSender row of {route:?} is not the one finding C says"
             );
         }
@@ -6085,6 +6101,404 @@ mod tests {
             out["job"].is_null(),
             "a guarded caller started a job: {out}"
         );
+    }
+
+    /// One planner plan, as the model writes it: the action it chose and the fields the code between the
+    /// plan and [`Turn::may`] reads. Made-up words and dates only.
+    fn a_plan_that_names(action: &str) -> String {
+        json!({
+            "action": action,
+            "text": "a made-up thing to do",
+            "dueDate": "2026-11-05T09:00:00Z",
+            "title": "a made-up title",
+            "start": "2026-11-05T09:00:00Z",
+            "end": "2026-11-05T10:00:00Z"
+        })
+        .to_string()
+    }
+
+    /// A turn of one sender kind, built as the entry points build it: the MCP marker, the two flags and
+    /// whose message the channel says it was — the four fields `Asker` reads (`TC-C063`).
+    fn a_turn_of<'a>(st: &'a crate::AppState, asker: Asker, message: &str) -> Turn<'a> {
+        let caller = |name: &str| {
+            Some(McpTurn {
+                caller: name.into(),
+                text: message.into(),
+                allow: Vec::new(),
+                conversation: None,
+            })
+        };
+        let (mcp, guarded, consult, origin) = match asker {
+            Asker::OwnerApp => (None, false, false, None),
+            Asker::OwnerChannel => (None, false, false, Some(a_text_turn_origin(st, true))),
+            Asker::OtherSender => (None, true, false, Some(a_text_turn_origin(st, false))),
+            // His own client on a relay he trusts is not guarded at all (`LUCINA_MCP_TRUSTED=true`).
+            Asker::TrustedRelay => (caller("chatgpt"), false, false, None),
+            Asker::GuardedMcp => (caller("claude"), true, false, None),
+            Asker::ConsultTurn => (caller("agents"), true, true, None),
+        };
+        Turn {
+            st,
+            message: message.to_owned(),
+            session: "chat-9".into(),
+            channel: "telegram".into(),
+            mcp,
+            surface: crate::surface::chat_surface(
+                &st.cfg,
+                Some(crate::surface::BearerVerified::checked()),
+                "telegram",
+                None,
+            ),
+            guarded,
+            consult,
+            user_label: USER_LABEL.to_owned(),
+            extra_system: String::new(),
+            share: ShareKind::NotShare,
+            share_note: String::new(),
+            origin: origin.map(Arc::new),
+        }
+    }
+
+    /// TC-C063, the lead's answer 2: a planner action is no way round the table. Another sender's turn, on
+    /// a model that plans each of the five actions a guarded MCP caller of the owner may run: none of them
+    /// runs. The turn is answered by the refusal a not-allowed action gets today — the same words,
+    /// `needs_confirmation` and its `blockedAction` — and the plan call is the only call the turn made, so
+    /// nothing of the owner's records was read back and nothing was written.
+    /// TC-C063, the lead's answer 2: a planner action is no way round the table.
+    ///
+    /// Group A: a stand-in model plans each of the five actions an MCP caller of the owner may run, on
+    /// another sender's turn. None of them runs. `schedule_reminder` reaches the funnel and is answered by
+    /// the refusal a not-allowed action gets today — the same words, `needs_confirmation` and its
+    /// `blockedAction` — and the four others (`notes`, `tasks`, `list_reminders`, `game`) never even get
+    /// that far: `plan_response` keeps only the action names it knows and folds any other into a plain
+    /// reply, which is why the funnel sees `reply` for them and why those four are run by the gated
+    /// shortcut routes rather than by a plan. Both answers carry no job, no `notRun` and no write.
+    ///
+    /// Group B: the same action as the turn settles it itself, from a sentence tier0 plans without asking a
+    /// model at all — the one path on which a stranger used to reach the reminder store. Refused, and the
+    /// store is empty afterwards.
+    #[tokio::test]
+    async fn a_planner_action_runs_nothing_for_another_sender() {
+        for action in [
+            "notes",
+            "tasks",
+            "list_reminders",
+            "schedule_reminder",
+            "game",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (st, model) = a_state_that_records(dir.path());
+            // Two answers, in the order the turn asks: the classifier's, which names no intent it knows
+            // and so sends the turn to the plan, and the plan itself.
+            model.push_text(r#"{"intent":"unknown","confidence":0.0,"reply_mode":"full_plan"}"#);
+            model.push_text(&a_plan_that_names(action));
+            let surface = crate::surface::chat_surface(
+                &st.cfg,
+                Some(crate::surface::BearerVerified::checked()),
+                "telegram",
+                None,
+            );
+            let out = channel_turn(
+                st.clone(),
+                "the made-up sentence the model was asked to plan".into(),
+                "telegram_chat-9".into(),
+                "telegram".into(),
+                surface,
+                a_text_turn_origin(&st, false),
+            )
+            .await
+            .unwrap();
+            assert_ne!(
+                out["action"].as_str(),
+                Some(action),
+                "{action}: a stranger's planned action ran: {out}"
+            );
+            assert!(
+                out["job"].is_null() && out["notRun"].is_null(),
+                "{action}: a stranger started something: {out}"
+            );
+            if action == "schedule_reminder" {
+                assert_eq!(
+                    (out["action"].as_str(), out["blockedAction"].as_str()),
+                    (Some("needs_confirmation"), Some(action)),
+                    "{action}: the funnel did not refuse a stranger's plan: {out}"
+                );
+                assert_eq!(
+                    out["reply"].as_str(),
+                    Some(mcp::refusal(&st.cfg.persona, action).as_str()),
+                    "{action}: a stranger's refused action got words of its own"
+                );
+            } else {
+                assert_eq!(
+                    out["action"].as_str(),
+                    Some("reply"),
+                    "{action}: a stranger's turn left the ordinary guarded path: {out}"
+                );
+            }
+            // The turn stopped there: the classifier, the plan, and no reply written from his records.
+            let purposes: Vec<&str> = model
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| r.purpose)
+                .collect();
+            assert_eq!(purposes, vec!["intent", "plan"], "{action}: {out}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (st, model) = a_state_that_records(dir.path());
+        let surface = crate::surface::chat_surface(
+            &st.cfg,
+            Some(crate::surface::BearerVerified::checked()),
+            "telegram",
+            None,
+        );
+        let out = channel_turn(
+            st.clone(),
+            "remind me to call the plumber tomorrow at 09:00".into(),
+            "telegram_chat-9".into(),
+            "telegram".into(),
+            surface,
+            a_text_turn_origin(&st, false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (out["action"].as_str(), out["blockedAction"].as_str()),
+            (Some("needs_confirmation"), Some("schedule_reminder")),
+            "a stranger's reminder was not refused: {out}"
+        );
+        assert_eq!(
+            out["reply"].as_str(),
+            Some(mcp::refusal(&st.cfg.persona, "schedule_reminder").as_str()),
+            "a stranger's refusal was rewritten"
+        );
+        assert_eq!(
+            model
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| r.purpose)
+                .collect::<Vec<_>>(),
+            Vec::<&str>::new(),
+            "the refused reminder asked a model anyway: {out}"
+        );
+        assert!(
+            st.reminders.list(true).unwrap().is_empty(),
+            "a stranger wrote a reminder"
+        );
+
+        // The owner's own channel turn on the same sentence: the action still runs for him, so the row
+        // closed nothing that was his. (Whether it stores or says reminders are off is the setting's, and
+        // the same on both sides of this change; what is proved here is that it is not a refusal.)
+        let dir = tempfile::tempdir().unwrap();
+        let (st, _model) = a_state_that_records(dir.path());
+        let surface = crate::surface::chat_surface(
+            &st.cfg,
+            Some(crate::surface::BearerVerified::checked()),
+            "telegram",
+            None,
+        );
+        let out = channel_turn(
+            st.clone(),
+            "remind me to call the plumber tomorrow at 09:00".into(),
+            "telegram_chat-8".into(),
+            "telegram".into(),
+            surface,
+            a_text_turn_origin(&st, true),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (out["action"].as_str(), out["blockedAction"].is_null()),
+            (Some("schedule_reminder"), true),
+            "the owner's own channel turn lost his reminder: {out}"
+        );
+    }
+
+    /// TC-C063, the lead's answer 1: the three routes that run a tool loop over the owner's own Drive,
+    /// voice memos and photo library are closed to another sender, and to him alone — the five kinds that
+    /// were answered by them keep their row. His turn carries none of their actions and starts nothing;
+    /// the loop itself needs a real grant, a memo store and a library, so the row is what is proved here.
+    #[tokio::test]
+    async fn another_sender_is_not_tried_on_the_loops_over_the_owners_data() {
+        for (route, action, words) in [
+            (Route::Drive, "drive", "find the lease pdf in your Drive"),
+            (
+                Route::VoiceMemos,
+                "memos",
+                "what did I say in yesterday's memo about the roof",
+            ),
+            (
+                Route::PhotoLibrary,
+                "media",
+                "show me the pictures of Copenhagen",
+            ),
+        ] {
+            assert!(
+                !route.open_to(Asker::OtherSender),
+                "{route:?} is still a shortcut for another sender"
+            );
+            for asker in [
+                Asker::OwnerApp,
+                Asker::OwnerChannel,
+                Asker::TrustedRelay,
+                Asker::GuardedMcp,
+                Asker::ConsultTurn,
+            ] {
+                assert!(
+                    route.open_to(asker),
+                    "{route:?} closed on {asker:?}, which this change does not touch"
+                );
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let (st, _model) = a_state_that_records(dir.path());
+            let surface = crate::surface::chat_surface(
+                &st.cfg,
+                Some(crate::surface::BearerVerified::checked()),
+                "telegram",
+                None,
+            );
+            let out = channel_turn(
+                st.clone(),
+                words.into(),
+                "telegram_chat-9".into(),
+                "telegram".into(),
+                surface,
+                a_text_turn_origin(&st, false),
+            )
+            .await
+            .unwrap();
+            assert_ne!(out["action"].as_str(), Some(action), "{route:?}: {out}");
+            assert!(
+                matches!(
+                    out["action"].as_str(),
+                    Some("reply") | Some("needs_confirmation")
+                ),
+                "{route:?}: a stranger's turn left the ordinary guarded path: {out}"
+            );
+            assert!(
+                out["job"].is_null(),
+                "{route:?}: a stranger started something: {out}"
+            );
+        }
+    }
+
+    /// TC-C063, the lead's answer 2 on the deterministic path: a sentence the owner's grocery intent
+    /// parser takes is not taken for another sender — the route is gated and `may_grocery` says no for
+    /// every intent, so nothing is added and nothing is read back. The owner's own app turn is the
+    /// contrast, asked at the same two places.
+    #[tokio::test]
+    async fn another_senders_grocery_sentence_is_not_taken() {
+        let words = "add eggs to my shopping list";
+        let intent = gi::parse_grocery_intent(words)
+            .expect("the sentence reads as a grocery intent")
+            .intent;
+        assert_eq!(intent, "grocery.shopping_list.add");
+        let dir = tempfile::tempdir().unwrap();
+        let (st, _model) = a_state_that_records(dir.path());
+        assert!(Route::Grocery.open_to(Asker::OwnerApp));
+        assert!(a_turn_of(&st, Asker::OwnerApp, words).may_grocery(intent));
+        assert!(!Route::Grocery.open_to(Asker::OtherSender));
+        assert!(!a_turn_of(&st, Asker::OtherSender, words).may_grocery(intent));
+        let surface = crate::surface::chat_surface(
+            &st.cfg,
+            Some(crate::surface::BearerVerified::checked()),
+            "telegram",
+            None,
+        );
+        let out = channel_turn(
+            st.clone(),
+            words.into(),
+            "telegram_chat-9".into(),
+            "telegram".into(),
+            surface,
+            a_text_turn_origin(&st, false),
+        )
+        .await
+        .unwrap();
+        assert_ne!(out["action"].as_str(), Some("grocery"), "{out}");
+        assert_ne!(out["meta"]["kind"].as_str(), Some("shopping"), "{out}");
+        assert!(
+            out["reply"]
+                .as_str()
+                .unwrap_or_default()
+                .lines()
+                .all(|l| !l.contains("eggs") || l.contains("did not do that")),
+            "a stranger's turn read his list back: {}",
+            out["reply"]
+        );
+        assert!(
+            out["job"].is_null(),
+            "a stranger's turn started something: {out}"
+        );
+    }
+
+    /// TC-C063, the lead's answer 2: the one funnel every planner action passes answers from the same six
+    /// kinds as the table. The rows are written here, not computed from the two functions: the owner's own
+    /// two kinds and the relay he trusts run whatever the planner plans, a guarded caller is held to
+    /// `mcp::ALLOWED_ACTIONS` and `ALLOWED_GROCERY_INTENTS` as he was, an agent's consult turn without an
+    /// `allow` prefix keeps its reads, and another sender is left with the words of his own answer.
+    #[test]
+    fn the_one_funnel_answers_from_the_same_six_kinds_as_the_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, _model) = a_state_that_records(dir.path());
+        // Every action on the MCP list, plus one outside it: `computer_task` is deliberately not in it.
+        const PLANNED: [&str; 7] = [
+            "reply",
+            "list_reminders",
+            "schedule_reminder",
+            "notes",
+            "tasks",
+            "game",
+            "computer_task",
+        ];
+        for asker in [
+            Asker::OwnerApp,
+            Asker::OwnerChannel,
+            Asker::OtherSender,
+            Asker::TrustedRelay,
+            Asker::GuardedMcp,
+            Asker::ConsultTurn,
+        ] {
+            let t = a_turn_of(&st, asker, "add eggs to my shopping list");
+            assert_eq!(Asker::of(&t), asker, "the turn was not built as {asker:?}");
+            for action in PLANNED {
+                let want = match asker {
+                    Asker::OwnerApp | Asker::OwnerChannel | Asker::TrustedRelay => true,
+                    Asker::GuardedMcp => action != "computer_task",
+                    Asker::ConsultTurn => matches!(action, "reply" | "list_reminders"),
+                    Asker::OtherSender => action == "reply",
+                };
+                assert_eq!(t.may(action), want, "{asker:?} may run {action}");
+            }
+            for intent in mcp::ALLOWED_GROCERY_INTENTS {
+                let want = match asker {
+                    Asker::OwnerApp | Asker::OwnerChannel | Asker::TrustedRelay => true,
+                    Asker::GuardedMcp => true,
+                    Asker::ConsultTurn => mcp::CONSULT_GROCERY_INTENTS.contains(intent),
+                    Asker::OtherSender => false,
+                };
+                assert_eq!(t.may_grocery(intent), want, "{asker:?} may run {intent}");
+            }
+            // An intent off both lists, and one that is no intent at all: only the owner's kinds and the
+            // relay he trusts pass them, exactly as they did before the table.
+            for intent in [
+                "grocery.shopping_list.remove",
+                "grocery.nothing.of.the.sort",
+            ] {
+                assert_eq!(
+                    t.may_grocery(intent),
+                    matches!(
+                        asker,
+                        Asker::OwnerApp | Asker::OwnerChannel | Asker::TrustedRelay
+                    ),
+                    "{asker:?} may run {intent}"
+                );
+            }
+        }
     }
 
     /// TC-C042 landing 2: the bound that was missing when the merge of trunk overflowed a Telegram test
