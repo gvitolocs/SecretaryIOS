@@ -4402,7 +4402,8 @@ fn effects_to_finish(effects: &[Effect], reply: String) -> Finish {
 ///   answered with nothing has its time left, and a loop that used its rounds was stopped by the round
 ///   limit (review 8, finding 2);
 /// - *did this call finish answering* — `ToolRecord::ok`: a tool that raised said so, and is not
-///   claimed as done (review 8, finding 1);
+///   claimed as done (review 8, finding 1). A call the loop cut off has no answer at all: it is not known
+///   not to have run, and a class that can act is named as not confirmed (review 10, finding B2);
 /// - *what did it do* — [`lucina_tools::Tool::outcome`] with the call's own arguments and answer, not
 ///   `Tool::side_effect` with its class: `drive list`, `tasks list`, `about_me lookup` and the read
 ///   actions of `notes`/`memos`/`media` belong to tools whose class writes, and a read changed nothing
@@ -4419,6 +4420,18 @@ pub(super) fn loop_answer(reg: &Registry, end: &LoopEnd) -> Option<String> {
     let mut unconfirmed = Vec::new();
     for r in end.records.iter().filter(|r| r.executed()) {
         if !r.ok {
+            // A call the loop cut off never answered: the cut diagnostic says this point cannot tell
+            // whether it finished, so a tool whose class can act is named as not confirmed rather than
+            // skipped (review 10, finding B2). A call that raised answered, and stays not claimed; a
+            // read-only class cannot have left anything behind; a tool the arm never registered has an
+            // unknown class and stays not named.
+            if r.output["code"] == "TOOL_TIMEOUT"
+                && reg
+                    .get(&r.name)
+                    .is_some_and(|t| t.side_effect() != lucina_tools::SideEffect::None)
+            {
+                unconfirmed.push(r.summary.clone());
+            }
             continue;
         }
         match reg
@@ -9312,6 +9325,281 @@ mod composer_clock_tests {
         assert!(
             said_of(&reg, &ended(vec![rec("read", true, false)])).is_none(),
             "a loop of reads has nothing to report"
+        );
+    }
+
+    // ---- review 10, finding B2: a call the loop cut off, driven through the real loop ----
+
+    /// How a `CutTool` answers, if it answers at all. `Ran` returns at once and did its work; `Hang`
+    /// sleeps far past the test loop's budget, so the real loop loses the race and records its own
+    /// `TOOL_TIMEOUT` (a true cut); `Raise` answers at once with its own error, which is not a cut.
+    enum CutBehaviour {
+        Ran,
+        Hang,
+        Raise,
+    }
+
+    /// A stand-in tool for finding B2. `acts` says its class (`Local` can act, `None` cannot); the
+    /// name doubles as its one-line summary, so a test points at the call it means by that name.
+    struct CutTool {
+        name: &'static str,
+        acts: bool,
+        behaviour: CutBehaviour,
+    }
+
+    #[async_trait::async_trait]
+    impl lucina_tools::Tool for CutTool {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn description(&self) -> &'static str {
+            "a stand-in for a call the loop cuts off"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn side_effect(&self) -> SideEffect {
+            if self.acts {
+                SideEffect::Local
+            } else {
+                SideEffect::None
+            }
+        }
+        fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+            if self.acts && output.get("ran") == Some(&json!(true)) {
+                CallOutcome::Changed
+            } else {
+                CallOutcome::Nothing
+            }
+        }
+        fn summarize(&self, _: &Value) -> String {
+            self.name.into()
+        }
+        fn time_limit(&self, _: &Value) -> Duration {
+            Duration::from_secs(30)
+        }
+        async fn call(&self, _: Value, _: &Ctx) -> lucina_tools::ToolResult {
+            match self.behaviour {
+                CutBehaviour::Ran => Ok(json!({"ran": true})),
+                CutBehaviour::Hang => {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Ok(json!({"ran": true}))
+                }
+                CutBehaviour::Raise => Err(lucina_tools::ToolError::diag(
+                    "UPSTREAM_ERROR",
+                    "the call answered with its own failure",
+                )),
+            }
+        }
+    }
+
+    /// The `ChatModel` these tests drive the loop with: the first round asks for every call at once,
+    /// then it never answers again, so the loop ends where its own clock ends it — the cut call spent
+    /// that clock. Nothing here reaches a provider.
+    struct ThenCut {
+        calls: Vec<(&'static str, Value)>,
+        asked: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ChatModel for ThenCut {
+        async fn complete(&self, _: ChatRequest) -> Result<ChatResponse, LlmError> {
+            if self.asked.fetch_add(1, Ordering::SeqCst) > 0 {
+                return std::future::pending().await;
+            }
+            let tool_calls = self
+                .calls
+                .iter()
+                .enumerate()
+                .map(|(i, (name, args))| ToolCall {
+                    id: format!("call_{i}"),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: (*name).into(),
+                        arguments: args.to_string(),
+                    },
+                })
+                .collect();
+            Ok(ChatResponse {
+                message: Message {
+                    role: Role::Assistant,
+                    content: None,
+                    tool_calls: Some(tool_calls),
+                    tool_call_id: None,
+                    reasoning_content: None,
+                },
+                finish_reason: Some("tool_calls".into()),
+                usage: None,
+                model: "then-cut".into(),
+            })
+        }
+    }
+
+    /// Runs the real `agent::run` over `tools` with a model that asks for `calls` then falls silent, on
+    /// a budget short enough that a hanging call loses its race with the clock, and hands the ending to
+    /// the one rule every arm calls. A `Some` here is the arm answering; `None` is its fall-through to
+    /// the planner (the gate the arms key on), so a test of the rule tests the fall-through too.
+    async fn cut_through_the_loop(
+        tools: Vec<CutTool>,
+        calls: Vec<(&'static str, Value)>,
+    ) -> (agent::AgentOutcome, Option<String>) {
+        let mut reg = Registry::new();
+        for t in tools {
+            reg.register(Arc::new(t)).unwrap();
+        }
+        let env = lucina_tools::ToolEnv::new(std::env::temp_dir(), chrono_tz::Europe::Copenhagen);
+        let ctx = Ctx::new(Arc::new(env), "ios", "cut-loop").with_origin(Origin::Owner);
+        let pending =
+            lucina_tools::pending::PendingStore::memory(lucina_tools::pending::DEFAULT_TTL);
+        let model = ThenCut {
+            calls,
+            asked: AtomicUsize::new(0),
+        };
+        let cfg = AgentConfig {
+            deadline: Duration::from_millis(400),
+            max_rounds: 3,
+            ..AgentConfig::default()
+        };
+        let out = agent::run(
+            &model,
+            &reg,
+            vec![Message::system("sys"), Message::user("do the thing")],
+            &ctx,
+            &pending,
+            &cfg,
+            &|_| {},
+        )
+        .await
+        .expect("the loop ends on its clock, not on a model error");
+        let said = loop_answer(&reg, &LoopEnd::stopped(&out));
+        (out, said)
+    }
+
+    /// The review's worked example (a): the first call ran and acted, the second was cut off mid-flight.
+    /// The first is named as one that ran; the cut one is named as *could not be confirmed*, and the
+    /// clock's own "Nothing else of it ran." is dropped, because it is the false half.
+    #[tokio::test]
+    async fn a_real_cut_of_an_acting_call_is_named_after_a_call_that_ran() {
+        let (out, said) = cut_through_the_loop(
+            vec![
+                CutTool {
+                    name: "made the folder",
+                    acts: true,
+                    behaviour: CutBehaviour::Ran,
+                },
+                CutTool {
+                    name: "deleted the old one",
+                    acts: true,
+                    behaviour: CutBehaviour::Hang,
+                },
+            ],
+            vec![
+                ("made the folder", json!({})),
+                ("deleted the old one", json!({})),
+            ],
+        )
+        .await;
+        let cut = out
+            .records
+            .iter()
+            .find(|r| r.name == "deleted the old one")
+            .expect("the cut call made a record");
+        assert!(
+            !cut.ok,
+            "the call the loop lost answered, after all: {cut:?}"
+        );
+        assert_eq!(cut.output["code"], "TOOL_TIMEOUT", "{:?}", cut.output);
+        let said = said.expect("a cut call that can act is not left unnamed");
+        assert!(said.contains("This did run: made the folder."), "{said}");
+        assert!(
+            said.contains("This could not be confirmed: deleted the old one."),
+            "{said}"
+        );
+        assert!(said.contains("Check before asking again."), "{said}");
+        assert!(
+            !said.contains("Nothing else of it ran"),
+            "the sentence denies the very call it is about: {said}"
+        );
+    }
+
+    /// (b): one call, cut. It can act, so the rule answers with the *could not be confirmed* part —
+    /// the arm's `.map` yields a `Finish` and the turn is never handed to the planner, which is where a
+    /// planner's stand-in would be asked. No "This did run" (it never answered), no "Nothing else."
+    #[tokio::test]
+    async fn a_lone_cut_acting_call_answers_rather_than_falling_through() {
+        let (out, said) = cut_through_the_loop(
+            vec![CutTool {
+                name: "sent it",
+                acts: true,
+                behaviour: CutBehaviour::Hang,
+            }],
+            vec![("sent it", json!({}))],
+        )
+        .await;
+        assert_eq!(out.records.len(), 1, "{:?}", out.records);
+        assert!(!out.records[0].ok);
+        assert_eq!(out.records[0].output["code"], "TOOL_TIMEOUT");
+        let said =
+            said.expect("a cut acting call answers, so the arm does not fall through to a planner");
+        assert!(
+            said.contains("This could not be confirmed: sent it."),
+            "{said}"
+        );
+        assert!(!said.contains("This did run"), "{said}");
+        assert!(
+            !said.contains("Nothing else of it ran"),
+            "the sentence denies the cut call it names: {said}"
+        );
+    }
+
+    /// (c): the same lone cut, but the tool's class is `None` (read-only). It cannot have left anything
+    /// behind, so it is not named and the rule falls through exactly as before.
+    #[tokio::test]
+    async fn a_lone_cut_readonly_call_is_not_named_and_falls_through() {
+        let (out, said) = cut_through_the_loop(
+            vec![CutTool {
+                name: "read the list",
+                acts: false,
+                behaviour: CutBehaviour::Hang,
+            }],
+            vec![("read the list", json!({}))],
+        )
+        .await;
+        assert!(
+            out.records
+                .iter()
+                .any(|r| !r.ok && r.output["code"] == "TOOL_TIMEOUT"),
+            "the read call was not actually cut: {:?}",
+            out.records
+        );
+        assert!(
+            said.is_none(),
+            "a read-only class cannot have left anything, so a cut of it is nothing to name: {said:?}"
+        );
+    }
+
+    /// (d): a call that raised with its own error answer. That is not the loop's cut — it answered, and
+    /// said it did not finish — so it is not named as one that may have run.
+    #[tokio::test]
+    async fn a_call_that_raised_with_its_own_error_is_not_named() {
+        let (out, said) = cut_through_the_loop(
+            vec![CutTool {
+                name: "asked and failed",
+                acts: true,
+                behaviour: CutBehaviour::Raise,
+            }],
+            vec![("asked and failed", json!({}))],
+        )
+        .await;
+        assert_eq!(out.records.len(), 1, "{:?}", out.records);
+        assert!(!out.records[0].ok);
+        assert_ne!(
+            out.records[0].output["code"], "TOOL_TIMEOUT",
+            "a raised call must not look like a cut one to the rule"
+        );
+        assert!(
+            said.is_none(),
+            "a call that answered with its own failure is not one that may have run: {said:?}"
         );
     }
 

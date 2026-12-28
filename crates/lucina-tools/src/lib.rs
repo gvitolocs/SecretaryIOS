@@ -506,7 +506,9 @@ impl Ctx {
 }
 
 /// What one call of a tool did, asked of the tool itself with the call's arguments and its own
-/// answer. A call that raised (`ok == false`) is never asked: it is not done.
+/// answer. A call that raised with an answer (`ok == false`) is never asked: its answer says it did not
+/// finish. A call the loop cut off never answered, so it is not known not to have run — see
+/// [`Tool::time_limit`]; the chat loop names such a call of a class that can act as unconfirmed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallOutcome {
     /// The call did what it was asked and something was changed, sent, stored, deleted, started or
