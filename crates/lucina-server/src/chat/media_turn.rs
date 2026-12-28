@@ -232,6 +232,18 @@ impl lucina_tools::Tool for SaveReadingNote {
     fn side_effect(&self) -> lucina_tools::SideEffect {
         lucina_tools::SideEffect::Local
     }
+    fn outcome(
+        &self,
+        _: &serde_json::Value,
+        output: &serde_json::Value,
+    ) -> lucina_tools::CallOutcome {
+        // Its answer is the `notes` create answer it forwards: `saved` is the note.
+        if output["saved"].as_bool() == Some(true) {
+            lucina_tools::CallOutcome::Changed
+        } else {
+            lucina_tools::CallOutcome::Nothing
+        }
+    }
     async fn call(&self, args: serde_json::Value, ctx: &Ctx) -> lucina_tools::ToolResult {
         let a: SaveReadingArgs = serde_json::from_value(args)
             .map_err(|e| lucina_tools::ToolError::new(e.to_string()))?;
@@ -332,11 +344,12 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
             Some(f)
         }
         Ok(out) => {
-            // The turn's clock cut the loop (review 7, finding 1): a reading note it saved is in his
-            // Notes now, so the arm says what ran (with the gallery the search found, which is what
-            // `effects_to_finish` carries) instead of the turn answering "ask me again". Nothing
-            // writable ran: the fall-through is honest.
-            let text = super::cut_loop_answer(&reg, &out)?;
+            // The loop ended without a sentence of its own (review 7, finding 1; review 9, findings
+            // 3–4): a reading note it saved is in his Notes now, whatever ended the loop — his clock, its
+            // round limit, or a model that answered with nothing — so the arm says what ran (with the
+            // gallery the search found, which is what `effects_to_finish` carries) instead of the turn
+            // answering "ask me again". Nothing that changed something ran: the fall-through is honest.
+            let text = super::loop_answer(&reg, &super::LoopEnd::stopped(&out))?;
             let mut f = super::effects_to_finish(&ctx.effects(), text);
             f.action = "media".into();
             t.note_loop(&mut f, &out, budget);
@@ -344,11 +357,18 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
             f.action_result = format!("[media {done} call(s)]");
             Some(f)
         }
-        // A failed loop carries no records (`agent::run` returns the error, not the outcome), so no
-        // effect of it can be named here; a cut by the clock is the `Ok` arm above.
         Err(e) => {
             tracing::warn!(error = %e, "media turn failed");
-            None
+            // A model error carries the calls that ran before it (review 9, finding 9): the note that is
+            // saved is named, then the error's own line. Nothing ran: the fall-through this arm always
+            // had.
+            let line = super::model_error_line(t.st, &e.error);
+            let text = super::loop_answer(&reg, &super::LoopEnd::failed(&e, &line))?;
+            let mut f = super::effects_to_finish(&ctx.effects(), text);
+            f.action = "media".into();
+            let done = e.records.iter().filter(|r| r.name == "media").count();
+            f.action_result = format!("[media {done} call(s)]");
+            Some(f)
         }
     }
 }
@@ -436,6 +456,35 @@ mod tests {
                 "tasks: {q}"
             );
             assert!(!super::super::memo_turn::is_memo_request(q), "memo: {q}");
+        }
+    }
+
+    /// Decision 8, for this server-side tool: its class is `Local`, so its answer is asked and tabled.
+    /// Its `call` builds exactly one shape, the `notes(action="create")` answer it forwards
+    /// (media_turn.rs:246), so that row is read from there; the other rows are what the rule sees when
+    /// the forwarded answer is not a saved note.
+    #[test]
+    fn save_reading_note_outcome_table() {
+        use lucina_tools::{CallOutcome, Tool};
+        // notes.rs:967 — the create answer: the note exists.
+        let saved = serde_json::json!(
+            {"saved": true, "title": "The lecture", "slug": "the-lecture", "chars": 900, "stored": "secretary"}
+        );
+        assert_eq!(
+            SaveReadingNote.outcome(&serde_json::json!({}), &saved),
+            CallOutcome::Changed
+        );
+        // notes.rs:1548 reads the same field: without it nothing was filed, and a `false` is not a note.
+        for not_a_note in [
+            serde_json::json!({}),
+            serde_json::json!({"saved": false}),
+            serde_json::json!({"notes": ["an old one"]}),
+        ] {
+            assert_eq!(
+                SaveReadingNote.outcome(&serde_json::json!({}), &not_a_note),
+                CallOutcome::Nothing,
+                "{not_a_note}"
+            );
         }
     }
 }

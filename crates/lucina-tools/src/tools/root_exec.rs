@@ -10,7 +10,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{schema_for, Ctx, SideEffect, Tool, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, SideEffect, Tool, ToolError, ToolResult};
 
 #[derive(Deserialize, JsonSchema)]
 struct Args {
@@ -100,6 +100,12 @@ impl Tool for RootExecTool {
             "root_exec {} command(s)",
             args["commands"].as_array().map_or(0, Vec::len)
         )
+    }
+    /// Neither answer ran a command: both say the request is waiting for his approval on his phone
+    /// (`awaiting_owner_approval`, or `already_waiting_for_approval` when it was waiting before this
+    /// call). The command itself runs later, outside this call.
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         let a: Args = super::args_for("root_exec", args)?;

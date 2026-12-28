@@ -23,7 +23,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::{schema_for, Ctx, SideEffect, Tool, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, SideEffect, Tool, ToolResult};
 
 /// The file name the house facts live under, inside the configured directory.
 pub const FACTS_FILE: &str = "lucina-house.json";
@@ -996,6 +996,9 @@ impl Tool for HouseFactsTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::None
+    }
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
     }
     async fn call(&self, _args: Value, _ctx: &Ctx) -> ToolResult {
         let house = House::load(&self.dir);

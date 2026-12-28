@@ -119,10 +119,13 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
             Some(f)
         }
         Ok(out) => {
-            // The turn's clock cut the loop (review 7, finding 1): a `tasks add` that already ran is a
-            // task he now has, so the arm says what did run rather than letting the turn answer
-            // "ask me again" and him asking for the task twice. Nothing writable ran: fall through.
-            let text = super::cut_loop_answer(&reg, &out)?;
+            // The loop ended without a sentence of its own (review 7, finding 1; review 9, findings
+            // 3–4): a `tasks add` that already ran is a task he now has, whether his clock cut the loop,
+            // its round limit did, or the model answered with nothing. The arm says what did run rather
+            // than letting the turn answer "ask me again" and him asking for the task twice — which is
+            // what the planner handed back, and the planner never saw the record. Nothing writable ran:
+            // fall through.
+            let text = super::loop_answer(&reg, &super::LoopEnd::stopped(&out))?;
             let mut f = super::effects_to_finish(&ctx.effects(), text);
             f.action = "memos".into();
             t.note_loop(&mut f, &out, budget);
@@ -130,11 +133,18 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
             f.action_result = format!("[memos cut: {calls} task call(s)]");
             Some(f)
         }
-        // A failed loop carries no records (`agent::run` returns the error, not the outcome), so no
-        // effect of it can be named here; a cut by the clock is the `Ok` arm above.
         Err(e) => {
             tracing::warn!(error = %e, "memo turn failed");
-            None
+            // A model error carries the calls that ran before it (review 9, finding 9): the task that
+            // is in his list is named, then the error's own line. Nothing ran: the fall-through this
+            // arm always had.
+            let line = super::model_error_line(t.st, &e.error);
+            let text = super::loop_answer(&reg, &super::LoopEnd::failed(&e, &line))?;
+            let mut f = super::effects_to_finish(&ctx.effects(), text);
+            f.action = "memos".into();
+            let calls = e.records.iter().filter(|r| r.name == "tasks").count();
+            f.action_result = format!("[memos cut: {calls} task call(s)]");
+            Some(f)
         }
     }
 }

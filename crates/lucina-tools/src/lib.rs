@@ -505,6 +505,19 @@ impl Ctx {
     }
 }
 
+/// What one call of a tool did, asked of the tool itself with the call's arguments and its own
+/// answer. A call that raised (`ok == false`) is never asked: it is not done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallOutcome {
+    /// The call did what it was asked and something was changed, sent, stored, deleted, started or
+    /// spent.
+    Changed,
+    /// The call only read, or its own answer says the asked thing was not done.
+    Nothing,
+    /// The tool cannot tell whether it went through.
+    Unconfirmed,
+}
+
 /// A tool plugin.
 #[async_trait::async_trait]
 pub trait Tool: Send + Sync {
@@ -513,12 +526,10 @@ pub trait Tool: Send + Sync {
     /// JSON Schema (an object schema) for the arguments.
     fn parameters(&self) -> Value;
     fn side_effect(&self) -> SideEffect;
-    /// Does *this call* change something? A tool whose class says it writes and still answers reads
-    /// (`drive list`, `tasks list`, a lookup) overrides this with the actions that write, so an effect
-    /// is a property of the call and not of the tool. Default: what the class says.
-    fn writes(&self, _args: &Value) -> bool {
-        self.side_effect() != SideEffect::None
-    }
+    /// What did *this call* do? Asked once, with the arguments and the tool's own answer, and it has
+    /// no default body: a new tool does not compile until someone has said what its calls do. An
+    /// implementation reads the fields its own `call` builds, never prose.
+    fn outcome(&self, args: &Value, output: &Value) -> CallOutcome;
     /// Always ask the owner first.
     fn confirm(&self) -> bool {
         false
@@ -871,6 +882,9 @@ mod tests {
         }
         fn side_effect(&self) -> SideEffect {
             SideEffect::External
+        }
+        fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+            CallOutcome::Changed
         }
         async fn call(&self, _: Value, _: &Ctx) -> ToolResult {
             unreachable!()

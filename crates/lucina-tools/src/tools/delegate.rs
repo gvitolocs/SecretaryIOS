@@ -14,7 +14,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{schema_for, Ctx, SideEffect, Tool, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, SideEffect, Tool, ToolError, ToolResult};
 
 /// The slack TC-C037 §5-D2's formula adds over `judge + inline_wait`, so the call returns its
 /// own answer instead of meeting the tool loop's cut.
@@ -274,6 +274,19 @@ fn summarize(name: &str, args: &Value) -> String {
     format!("{name} {task}").trim().to_owned()
 }
 
+/// What a hand-over call did. The answers this file's `call` can build carry one of five `status`
+/// values: `refused` (:222), and the engine's `JobStatus` as `chat_result` writes it — `skipped`
+/// (:227, the self-review decided not to ask), `running`, `done`, `error`. Only the two that name a
+/// job an agent was really given changed something, so those are the ones listed: a status this file
+/// has never seen answers `Nothing`, which is the direction a new word cannot be announced as done
+/// (review 9, finding 4 — `skipped` was such a word, and the list of the old ones was a denial).
+fn handed_over(output: &Value) -> CallOutcome {
+    match output.get("status").and_then(Value::as_str) {
+        Some("running") | Some("done") => CallOutcome::Changed,
+        _ => CallOutcome::Nothing,
+    }
+}
+
 macro_rules! ask_tool {
     ($ty:ident, $name:literal, $agent:expr, $default_kind:expr, $desc:literal) => {
         pub struct $ty;
@@ -291,6 +304,9 @@ macro_rules! ask_tool {
             }
             fn side_effect(&self) -> SideEffect {
                 SideEffect::Delegate
+            }
+            fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+                handed_over(output)
             }
             fn call_time_limit(&self, _: &Value, ctx: &Ctx) -> Duration {
                 asked_limit(ctx)
@@ -353,6 +369,9 @@ impl Tool for DelegateTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::Delegate
+    }
+    fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+        handed_over(output)
     }
     fn call_time_limit(&self, _: &Value, ctx: &Ctx) -> Duration {
         asked_limit(ctx)
@@ -426,8 +445,8 @@ impl Tool for DelegationJobsTool {
         SideEffect::Delegate
     }
     /// Asking which delegated jobs there are starts, stops and changes nothing.
-    fn writes(&self, _args: &Value) -> bool {
-        false
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
     }
     fn summarize(&self, _: &Value) -> String {
         "delegation_jobs".into()
@@ -487,6 +506,15 @@ impl Tool for DelegationCancelTool {
     }
     fn summarize(&self, args: &Value) -> String {
         format!("delegation_cancel {}", args["job"].as_str().unwrap_or(""))
+    }
+    /// The answer says which it was: a stopped job (`cancelled`) or one that was not stopped
+    /// (`not_cancelled`, because it was already finished or never existed).
+    fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+        if output["status"].as_str() == Some("cancelled") {
+            CallOutcome::Changed
+        } else {
+            CallOutcome::Nothing
+        }
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         let a: CancelArgs = super::args_for("delegation_cancel", args)?;

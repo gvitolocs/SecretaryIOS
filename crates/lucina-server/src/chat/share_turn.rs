@@ -343,15 +343,16 @@ pub(super) async fn run(t: &Turn<'_>, memory: &str) -> Finish {
             // The empty-text outcome is where the agent's own deadline lands
             // (a cut loop returns no text): mark the turn over budget so the
             // composer is skipped rather than given its 25 s after the fact.
-            // What the cut loop did is said and carried, as when it answers: a call that acted
-            // before the clock fell must not leave the turn claiming it produced nothing, and its
-            // effects (a reminder, a note, a gallery) go out with the line (review 7, finding 1).
+            // What the cut loop did is said and carried, as when it answers: a call that acted before
+            // the turn was over is the owner's whether the clock, the loop's own round limit, or a model
+            // that answered with nothing ended it (review 9, findings 3–4), and its effects (a reminder,
+            // a note, a gallery) go out with the line (review 7, finding 1).
             //
             // The share's own sentence and the `share_error` tag belong to the case where nothing of
             // the loop ran (review 8, finding 5): a share whose note was kept is a share that was kept,
             // and `share/mod.rs` turns this tag into `job.status = "error"` for a job that did what he
             // asked. The tag goes with the fall-through, not after the rule has named what ran.
-            let said = super::cut_loop_answer(&registry, &out);
+            let said = super::loop_answer(&registry, &super::LoopEnd::stopped(&out));
             let mut f = match said {
                 Some(said) => super::effects_to_finish(
                     &ctx.effects(),
@@ -380,16 +381,21 @@ pub(super) async fn run(t: &Turn<'_>, memory: &str) -> Finish {
             // the one plain sentence for a failure that is not a known class. With the gateway's busy
             // answer his own note is answered as well: nothing of it ran (LA-C066, TURN-15).
             tracing::error!(surface = "share", error = %e, "share turn failed");
-            let said = crate::planner::model_error_text_with(
-                &e,
+            let line = crate::planner::model_error_text_with(
+                &e.error,
                 &lang,
                 crate::planner::CardHolder::read(t.st),
             );
-            let said = if crate::busy_wait::gpu_is_busy(&e) {
-                with_instruction_sentence(&t.share_note, &lang, said)
+            let line = if crate::busy_wait::gpu_is_busy(&e.error) {
+                with_instruction_sentence(&t.share_note, &lang, line)
             } else {
-                said.to_owned()
+                line.to_owned()
             };
+            // The model error carries the calls that ran before it (review 9, finding 9), and the one
+            // rule names them ahead of the line: a share whose loop saved a note or set a reminder did
+            // that, and the failure of the next request does not take it back.
+            let named = super::loop_answer(&registry, &super::LoopEnd::failed(&e, &line));
+            let said = named.unwrap_or(line);
             Finish::reply(
                 with_secret_sentence(&t.share_note, &lang, &said),
                 "share_error",
@@ -448,6 +454,13 @@ mod tests {
         }
         fn side_effect(&self) -> lucina_tools::SideEffect {
             lucina_tools::SideEffect::None
+        }
+        fn outcome(
+            &self,
+            _: &serde_json::Value,
+            _: &serde_json::Value,
+        ) -> lucina_tools::CallOutcome {
+            lucina_tools::CallOutcome::Nothing
         }
         async fn call(&self, _: serde_json::Value, _: &Ctx) -> lucina_tools::ToolResult {
             Ok(serde_json::json!({}))

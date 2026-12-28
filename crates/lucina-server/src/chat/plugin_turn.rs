@@ -190,21 +190,28 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
             Some(f)
         }
         Ok(out) => {
-            // The turn's clock cut the loop (review 7, finding 1): a watch he set or a save to the
-            // gallery stands whatever the model was doing when the time went, so the arm says what ran.
-            // Nothing writable ran, and the fall-through is the honest answer.
-            let text = super::cut_loop_answer(&reg, &out)?;
+            // The loop ended without a sentence of its own (review 7, finding 1; review 9, findings
+            // 3–4): a watch he set or a save to the gallery stands whatever ended the loop — his clock,
+            // its round limit, or a model that answered with nothing — so the arm says what ran. Nothing
+            // that changed something ran, and the fall-through is the honest answer.
+            let text = super::loop_answer(&reg, &super::LoopEnd::stopped(&out))?;
             let mut f = super::effects_to_finish(&ctx.effects(), text);
             f.action = PRIVATE_ACTION.into();
             t.note_loop(&mut f, &out, budget);
             f.action_result = format!("[plugins {} call(s)]", out.records.len());
             Some(f)
         }
-        // A failed loop carries no records (`agent::run` returns the error, not the outcome), so no
-        // effect of it can be named here; a cut by the clock is the `Ok` arm above.
         Err(e) => {
             tracing::warn!(error = %e, "plugin turn failed");
-            None
+            // A model error carries the calls that ran before it (review 9, finding 9): the watch that
+            // is set and the file that is in the gallery are named, then the error's own line. Nothing
+            // ran: the fall-through this arm always had.
+            let line = super::model_error_line(t.st, &e.error);
+            let text = super::loop_answer(&reg, &super::LoopEnd::failed(&e, &line))?;
+            let mut f = super::effects_to_finish(&ctx.effects(), text);
+            f.action = PRIVATE_ACTION.into();
+            f.action_result = format!("[plugins {} call(s)]", e.records.len());
+            Some(f)
         }
     }
 }

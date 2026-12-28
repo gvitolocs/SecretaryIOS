@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::{schema_for, Ctx, SideEffect, Tool, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, SideEffect, Tool, ToolError, ToolResult};
 
 #[derive(Deserialize, JsonSchema, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -219,11 +219,16 @@ impl Tool for OpsTool {
         SideEffect::Local
     }
     /// `search` and `get` read the log; `record` adds an entry to it.
-    fn writes(&self, args: &Value) -> bool {
-        !matches!(
-            args.get("action").and_then(Value::as_str),
-            Some("search") | Some("get")
-        )
+    /// `search` and `get` read the record. `record` answers with the pages it wrote — unless it was
+    /// already there, which it says with `duplicate: true` and stores nothing.
+    fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+        if output["duplicate"].as_bool() == Some(true) {
+            CallOutcome::Nothing
+        } else if output["pages"].is_object() {
+            CallOutcome::Changed
+        } else {
+            CallOutcome::Nothing
+        }
     }
     fn summarize(&self, args: &Value) -> String {
         format!(

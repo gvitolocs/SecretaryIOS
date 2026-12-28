@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::mail::{self, Mailbox};
-use crate::{schema_for, Ctx, SideEffect, Tool, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, SideEffect, Tool, ToolError, ToolResult};
 
 #[derive(Deserialize, JsonSchema, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -237,9 +237,14 @@ An address that was removed, or a tool that was taken off it, is refused. Sendin
     fn side_effect(&self) -> SideEffect {
         SideEffect::External
     }
-    /// Only `send` lets a message out; the rest read what the mailbox already holds.
-    fn writes(&self, args: &Value) -> bool {
-        args.get("action").and_then(Value::as_str) == Some("send")
+    /// Only a sent message left: the answer of `send` says `sent: true`, and every other action
+    /// reads what the mailbox already holds.
+    fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+        if output["sent"].as_bool() == Some(true) {
+            CallOutcome::Changed
+        } else {
+            CallOutcome::Nothing
+        }
     }
     fn needs_confirmation(&self, args: &Value) -> bool {
         args.get("action").and_then(Value::as_str) == Some("send")

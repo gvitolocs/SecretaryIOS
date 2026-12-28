@@ -12,7 +12,8 @@ use lucina_llm::ScriptedModel;
 use lucina_tools::agent::{self, call_gate, AgentConfig, CallGate};
 use lucina_tools::pending::{settle, PendingStore, Reply, Settle};
 use lucina_tools::{
-    is_denied_name, Ctx, Origin, Registry, SideEffect, Tool, ToolEnv, ToolResult, DENY_TERMS,
+    is_denied_name, CallOutcome, Ctx, Origin, Registry, SideEffect, Tool, ToolEnv, ToolResult,
+    DENY_TERMS,
 };
 use proptest::prelude::*;
 use serde_json::{json, Value};
@@ -144,6 +145,15 @@ impl Tool for Fake {
     }
     fn side_effect(&self) -> SideEffect {
         self.side
+    }
+    /// The fake answers `{"ok": true}` to whatever it is asked, so a call of a tool that can
+    /// change something changed something; a read-only one read.
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        if self.side == SideEffect::None {
+            CallOutcome::Nothing
+        } else {
+            CallOutcome::Changed
+        }
     }
     fn confirm(&self) -> bool {
         self.confirm

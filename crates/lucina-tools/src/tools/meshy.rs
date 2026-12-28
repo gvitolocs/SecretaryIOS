@@ -17,7 +17,7 @@ use std::sync::Arc;
 use lucina_meshy::{Action, Args, MeshyService, Origin};
 use serde_json::{json, Value};
 
-use crate::{Ctx, Origin as TurnOrigin, SideEffect, Tool, ToolError, ToolResult};
+use crate::{CallOutcome, Ctx, Origin as TurnOrigin, SideEffect, Tool, ToolError, ToolResult};
 
 pub struct MeshyTool {
     svc: Arc<MeshyService>,
@@ -167,10 +167,18 @@ impl Tool for MeshyTool {
     fn side_effect(&self) -> SideEffect {
         SideEffect::External
     }
-    /// The file already draws the line: an effect is a call that spends credits. `plan`, `status`
-    /// and `list` answer without spending.
-    fn writes(&self, args: &Value) -> bool {
-        spends(args)
+    /// A spend answers that the job `started` and carries its `jobId`; a started job whose id is
+    /// missing is not yet provably his. `plan`, `list` and `status` answer without spending, and a
+    /// spend without his yes raises rather than answering.
+    fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+        match (
+            output["status"].as_str(),
+            output["jobId"].as_str().filter(|s| !s.is_empty()),
+        ) {
+            (Some("started"), Some(_)) => CallOutcome::Changed,
+            (Some("started"), None) => CallOutcome::Unconfirmed,
+            _ => CallOutcome::Nothing,
+        }
     }
     fn needs_confirmation(&self, args: &Value) -> bool {
         // A plan over the limits is refused by `call` without asking anyone.
@@ -364,6 +372,65 @@ mod tests {
         let ok = t.call(knight, &ctx(dir.path()).confirmed()).await.unwrap();
         assert_eq!(ok["status"], "started");
         assert!(ok["jobId"].is_string());
+    }
+
+    /// The table of this tool's own answers (fix 9, decision 8): the row `ok["jobId"].is_string()`
+    /// above is the same fact the `Unconfirmed` row of this table pins.
+    #[tokio::test]
+    async fn meshy_outcome_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let (t, _m) = tool(dir.path(), Limits::new(60, 60)).await;
+        let rows: &[(
+            &str,
+            serde_json::Value,
+            serde_json::Value,
+            crate::CallOutcome,
+        )] = &[
+            // A plan spends nothing (meshy.rs:238).
+            (
+                "plan",
+                json!({"action": "plan"}),
+                json!({"plan": {"totalCredits": 41}, "text": "…", "spent": 0, "withinLimits": true}),
+                crate::CallOutcome::Nothing,
+            ),
+            // The gallery and a job's state are reads (meshy.rs:215).
+            (
+                "list",
+                json!({"action": "list"}),
+                json!({"models": [{"id": "m1"}], "count": 1}),
+                crate::CallOutcome::Nothing,
+            ),
+            (
+                "status",
+                json!({"action": "status", "job_id": "j1"}),
+                json!({"jobId": "j1", "state": "running", "credits": 41}),
+                crate::CallOutcome::Nothing,
+            ),
+            // A spend that started, with the job that proves it (meshy.rs:276).
+            (
+                "started",
+                json!({"action": "text_to_3d"}),
+                json!({"status": "started", "jobId": "j1", "plan": {}}),
+                crate::CallOutcome::Changed,
+            ),
+            // Started with no job id: the credits went and the job cannot be named (decision 2), so
+            // the row the `ok["jobId"].is_string()` assertion above is the same fact.
+            (
+                "started, empty id",
+                json!({"action": "text_to_3d"}),
+                json!({"status": "started", "jobId": ""}),
+                crate::CallOutcome::Unconfirmed,
+            ),
+            (
+                "started, no id field",
+                json!({"action": "text_to_3d"}),
+                json!({"status": "started"}),
+                crate::CallOutcome::Unconfirmed,
+            ),
+        ];
+        for (what, args, out, want) in rows {
+            assert_eq!(t.outcome(args, out), *want, "row: {what}");
+        }
     }
 
     #[tokio::test]

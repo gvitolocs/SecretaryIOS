@@ -134,31 +134,7 @@ impl ToolRecord {
     pub fn executed(&self) -> bool {
         self.pending.is_none()
     }
-
-    /// Did this call do what it was asked? `ok` only says the tool answered instead of raising: a
-    /// send can report its own failure inside `Ok` (`reach.rs` answers `{"status": "failed", …}`
-    /// with the instruction to tell the owner it did not go out). Read the `status` field, never the
-    /// prose: a delivered report's body can carry these words about something else, and a call that
-    /// succeeded is still free to say so.
-    pub fn succeeded(&self) -> bool {
-        self.ok && !self.reported_failure()
-    }
-
-    fn reported_failure(&self) -> bool {
-        self.output.is_object()
-            && FAILED_STATUSES.contains(&self.output["status"].as_str().unwrap_or_default())
-    }
 }
-
-/// The `status` values a tool uses to say the call did not do it, in an answer that did not raise.
-const FAILED_STATUSES: &[&str] = &[
-    "failed",
-    "error",
-    "refused",
-    "timeout",
-    "no_connection",
-    "declined",
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop {
@@ -177,6 +153,36 @@ pub struct AgentOutcome {
     pub records: Vec<ToolRecord>,
     pub stop: Stop,
     pub messages: Vec<Message>,
+}
+
+/// A loop that ended on a model error, with the calls it made before that error (review 9, finding 9).
+///
+/// The records used to be dropped with the error, so a turn that sent a message and then lost its model
+/// could say nothing about the send, or say the turn failed. The arm still sees an error — `Err` keeps
+/// its shape — and what it does with it is unchanged; what it gains is the list beside it.
+#[derive(Debug)]
+pub struct RunFailed {
+    pub error: LlmError,
+    pub records: Vec<ToolRecord>,
+    pub rounds: usize,
+}
+
+impl std::fmt::Display for RunFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for RunFailed {}
+
+impl From<LlmError> for RunFailed {
+    fn from(error: LlmError) -> Self {
+        Self {
+            error,
+            records: Vec::new(),
+            rounds: 0,
+        }
+    }
 }
 
 fn clip_output(v: &Value, max: usize) -> String {
@@ -881,6 +887,8 @@ fn budget_note(ratio: Option<f64>, used: usize, max: usize) -> Option<String> {
 
 /// Run the loop. `on_executed` sees every executed (not deferred) tool call
 /// right after it finished (the server appends it to the timeline).
+///
+/// A model error ends the loop and carries the calls that ran before it ([`RunFailed`]).
 pub async fn run(
     model: &dyn ChatModel,
     registry: &Registry,
@@ -889,7 +897,7 @@ pub async fn run(
     pending: &PendingStore,
     cfg: &AgentConfig,
     on_executed: &(dyn Fn(&ToolRecord) + Send + Sync),
-) -> Result<AgentOutcome, LlmError> {
+) -> Result<AgentOutcome, RunFailed> {
     let deadline = Instant::now() + cfg.deadline;
     let mut records = Vec::new();
     let specs = registry.specs();
@@ -925,7 +933,16 @@ pub async fn run(
             thinking: None,
         };
         let response = match tokio::time::timeout(remaining, model.complete(request)).await {
-            Ok(r) => r?,
+            Ok(Ok(r)) => r,
+            // A model error ends the loop, and the calls that ran before it come with it (review 9,
+            // finding 9): what a tool did is the owner's whether or not the next request answered.
+            Ok(Err(error)) => {
+                return Err(RunFailed {
+                    error,
+                    records,
+                    rounds: round + 1,
+                })
+            }
             Err(_) => {
                 return Ok(AgentOutcome {
                     text: String::new(),
@@ -1072,7 +1089,18 @@ pub async fn run(
         thinking: None,
     };
     let response = match tokio::time::timeout(remaining, model.complete(request)).await {
-        Ok(r) => r?,
+        // The one request this loop makes after its rounds is a model call like any other: when it
+        // fails, the calls that ran are still the owner's (review 9, finding 9). A `?` here turned the
+        // ending into `From<LlmError>`'s empty record list, so an arm that asked the rule about it was
+        // told nothing had run after a mail had gone out.
+        Ok(Err(error)) => {
+            return Err(RunFailed {
+                error,
+                records,
+                rounds: max + 1,
+            })
+        }
+        Ok(Ok(r)) => r,
         Err(_) => {
             return Ok(AgentOutcome {
                 text: String::new(),
@@ -1167,7 +1195,7 @@ pub(crate) async fn handle_call_for_test(
 #[cfg(test)]
 mod guard_canary_tests {
     use super::*;
-    use crate::{schema_for, SideEffect, Tool, ToolEnv, ToolResult};
+    use crate::{schema_for, CallOutcome, SideEffect, Tool, ToolEnv, ToolResult};
     use lucina_llm::ScriptedModel;
 
     const CANARY: &str = "hunter2-CANARY-7731";
@@ -1199,6 +1227,9 @@ mod guard_canary_tests {
         }
         fn side_effect(&self) -> SideEffect {
             SideEffect::None
+        }
+        fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+            CallOutcome::Changed
         }
         fn summarize(&self, args: &Value) -> String {
             format!(
@@ -1280,7 +1311,7 @@ mod guard_canary_tests {
 #[cfg(test)]
 mod diag_tests {
     use super::*;
-    use crate::{SideEffect, Tool, ToolEnv, ToolResult, ToolSelection};
+    use crate::{CallOutcome, SideEffect, Tool, ToolEnv, ToolResult, ToolSelection};
 
     fn ctx() -> Ctx {
         Ctx::new(
@@ -1308,6 +1339,9 @@ mod diag_tests {
         fn side_effect(&self) -> SideEffect {
             SideEffect::None
         }
+        fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+            CallOutcome::Nothing
+        }
         async fn call(&self, _: Value, _: &Ctx) -> ToolResult {
             Err(ToolError::diag(
                 "UPSTREAM_ERROR",
@@ -1330,6 +1364,9 @@ mod diag_tests {
         }
         fn side_effect(&self) -> SideEffect {
             SideEffect::None
+        }
+        fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+            CallOutcome::Nothing
         }
         async fn call(&self, _: Value, _: &Ctx) -> ToolResult {
             tokio::time::sleep(Duration::from_secs(30)).await;
@@ -1461,6 +1498,13 @@ mod diag_tests {
         fn side_effect(&self) -> SideEffect {
             SideEffect::None
         }
+        /// The cut report only answers when the job is in the store: a hand-over that started.
+        fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+            match output["status"].as_str() {
+                Some("running") => CallOutcome::Changed,
+                _ => CallOutcome::Nothing,
+            }
+        }
         async fn call(&self, _: Value, ctx: &Ctx) -> ToolResult {
             ctx.note_handover("abcdef01");
             tokio::time::sleep(Duration::from_secs(30)).await;
@@ -1506,6 +1550,9 @@ mod diag_tests {
         }
         fn side_effect(&self) -> SideEffect {
             SideEffect::None
+        }
+        fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+            CallOutcome::Nothing
         }
         async fn call(&self, _: Value, _: &Ctx) -> ToolResult {
             tokio::time::sleep(Duration::from_secs(30)).await;
@@ -1555,6 +1602,9 @@ mod diag_tests {
         }
         fn side_effect(&self) -> SideEffect {
             SideEffect::None
+        }
+        fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+            CallOutcome::Nothing
         }
         fn time_limit(&self, _: &Value) -> Duration {
             Duration::from_secs(10)
@@ -1621,37 +1671,38 @@ mod diag_tests {
         assert!(out["error"].as_str().unwrap().contains("invalid arguments"));
     }
 
-    /// Review 8, finding 1: the shape a send reports its own failure in — the tool answered, so the
-    /// record is `ok`, and what it answered with is that nothing went out. `ok` alone calls that a run.
+    /// Review 8, finding 1, carried to the one question of fix 9 (decision 1): the shape a send
+    /// reports its own failure in — the tool answered, so the record is `ok`, and what it answered
+    /// with is that nothing went out. Same inputs, same expectations as the `succeeded()` version.
     #[test]
-    fn a_record_that_answered_with_a_failed_status_did_not_succeed() {
-        let rec = |output: Value| ToolRecord {
-            call_id: "c1".into(),
-            name: "message_grok".into(),
-            args: json!({}),
-            ok: true,
-            output,
-            summary: "send to Grok".into(),
-            pending: None,
-            ms: 1,
+    fn a_record_that_answered_with_a_failed_status_changed_nothing() {
+        use crate::tools::reach::MessageGrokTool;
+        let done = |output: Value| {
+            MessageGrokTool.outcome(&json!({ "message": "hi" }), &output) == CallOutcome::Changed
         };
         assert!(
-            !rec(json!({"status": "failed", "error": "the gateway is down"})).succeeded(),
+            !done(json!({"status": "failed", "error": "the gateway is down"})),
             "a send that reported its own failure is not one that ran"
         );
         for status in ["error", "refused", "timeout", "no_connection", "declined"] {
             assert!(
-                !rec(json!({"status": status})).succeeded(),
+                !done(json!({"status": status})),
                 "a recorded status of {status} is not a run"
             );
         }
         // The other direction, twice over: a call that went out may write the word about something
         // else, and an answer with no status of its own says nothing either way.
         assert!(
-            rec(json!({"status": "sent", "report": "nothing failed, it all worked"})).succeeded(),
+            done(json!({"status": "sent", "report": "nothing failed, it all worked"})),
             "the words of an output are not its recorded status"
         );
-        assert!(rec(json!({"thread": "rt_1"})).succeeded());
-        assert!(rec(json!("failed")).succeeded());
+        assert!(done(json!({"thread": "rt_1", "status": "sent"})));
+        // The same input and the same claim it pinned under `succeeded` (that an answer of this shape
+        // is not silently dropped): an answer that is not the object this tool builds proves no
+        // delivery either way, so it is named unconfirmed rather than changed or nothing.
+        assert_eq!(
+            MessageGrokTool.outcome(&json!({ "message": "hi" }), &json!("failed")),
+            CallOutcome::Unconfirmed
+        );
     }
 }

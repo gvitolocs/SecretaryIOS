@@ -28,7 +28,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{schema_for, Ctx, Effect, SideEffect, Tool, ToolEnv, ToolError, ToolResult};
+use crate::{
+    schema_for, CallOutcome, Ctx, Effect, SideEffect, Tool, ToolEnv, ToolError, ToolResult,
+};
 
 #[derive(Deserialize, JsonSchema, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -330,12 +332,18 @@ impl Tool for CalendarTool {
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
     }
-    /// `list` and `free` ask the calendar; create, move and delete answer it.
-    fn writes(&self, args: &Value) -> bool {
-        !matches!(
-            args.get("action").and_then(Value::as_str),
-            Some("list") | Some("free")
-        )
+    /// `list` and `free` ask the calendar; create, move and delete answer it with `created`, `moved`,
+    /// `deleted` true. A create that became a proposal answers `created: false, proposed: true` —
+    /// nothing was put in his calendar, so it changed nothing.
+    fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+        if output["created"].as_bool() == Some(true)
+            || output["moved"].as_bool() == Some(true)
+            || output["deleted"].as_bool() == Some(true)
+        {
+            CallOutcome::Changed
+        } else {
+            CallOutcome::Nothing
+        }
     }
     fn needs_confirmation(&self, args: &Value) -> bool {
         match args.get("action").and_then(Value::as_str) {
