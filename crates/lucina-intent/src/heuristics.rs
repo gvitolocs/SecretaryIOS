@@ -991,7 +991,18 @@ fn looks_like_a_report(text: &str) -> bool {
 /// `as said, remind me at 09:00 to stretch` and `you already told me: remind me at 09:00 to stretch` are the
 /// owner restating his own ask, which no one else reported (2026-12-27, TC-C044 review 7 finding 5). The
 /// colon list gains `wrote`, which the `writ` stem cannot reach: the vowel of the past is not in it.
+///
+/// Round 8 exempted the listener and the comma and read no speaker, so `I wrote: add a reminder at 09:00
+/// for the stand-up` was still swallowed as reported speech while trunk armed it: the owner keeps his ask
+/// list in a note and reads back one line of it, naming himself as the one who wrote it. A first-person
+/// telling therefore stands the two reporting readings down, and only the quoted-ask reading is left to
+/// object — `luca wrote:` and `the note says:` keep their refusals because their teller is a third party
+/// (2026-12-28, TC-C044 review 8 finding 2).
 fn a_turn_that_quotes_or_reports(text: &str) -> bool {
+    // the owner quoting his own note is the note, not a report of someone's
+    if re!(r"(?<![\p{L}\p{N}_])(?:i|io|noi|we|jeg|vi)(?:\s+\w+){0,2}\s+(?:said|says|say|told|wrote|writ[\p{L}\p{N}_]*|scriv[\p{L}\p{N}_]*|dic[\p{L}\p{N}_]*|har\s+skrevet|ha\s+scritto|ho\s+scritto|ho\s+detto)(?![\p{L}\p{N}_])", "i").test(text) {
+        return a_turn_that_quotes_a_request(text);
+    }
     a_turn_that_quotes_a_request(text)
         || re!(
             r"(?<![\p{L}\p{N}_])(?:dice[\p{L}\p{N}_]*|dicono|disse|dett[\p{L}\p{N}_]*|(?:ha|aveva)\s+(?:detto|scritto)|said|says|told|wrote|writ[\p{L}\p{N}_]*|skrev|skriv[\p{L}\p{N}_]*|scriv[\p{L}\p{N}_]*)(?![\p{L}\p{N}_])(?!\s+me\b)[^.!?\n,]{0,8}:",
@@ -2958,8 +2969,10 @@ mod tests {
     /// TC-C044 review 7, read as a table: the fourteen explicit requests of its §4(a) and the five Danish
     /// asks §4(a) lists beside them arm, and every must-not-arm sentence the review prints in full stays
     /// refused — finding 1's four reports of a finished thing, the refusals §5 holds open for findings 3
-    /// to 6, and the three rows §4(a) itself says are not lost requests. A row the review names without
-    /// printing its text (`x{eighty}`, its §4(d) set of 65) is left out rather than invented.
+    /// to 6, and the three rows §4(a) itself says are not lost requests. Review 8's rows join it on the
+    /// same rule: the asks its five findings restore arm, and the rows its fixes leave refused carry its
+    /// reason. A row either review names without printing its text (`x{eighty}`, its §4(d) set of 65,
+    /// review 8's §4(a) ids) is left out rather than invented.
     #[test]
     fn review_sevens_rows_keep_the_answer_the_review_records() {
         // §4(a), the rows whose loss the review calls blocking, plus §4(a)'s five Danish asks: the arming
@@ -3018,6 +3031,22 @@ mod tests {
             assert!(
                 looks_like_reminder_request(t),
                 "review 8 §1: {t:?} must arm"
+            );
+        }
+        // Review 8 §5 finding 2: the owner's own telling, which the guard read as reported speech. Its
+        // third-party tellers — `luca wrote:` and `the note says:`, both refused below — are the rows the
+        // review names as the ones this exemption must not reach.
+        for t in [
+            "I wrote: add a reminder at 09:00 for the stand-up",
+            "I said: remind me at 09:00 to stretch",
+            "I always write: promemoria alle 09:00 per la bolletta",
+            "I wrote it down: remind me at 09:00 to stretch",
+            "I wrote: call the bank at 09:00",
+            "he texted: promemoria alle 09:00 per la bolletta",
+        ] {
+            assert!(
+                looks_like_reminder_request(t),
+                "review 8 finding 2: {t:?} must arm"
             );
         }
         // Each refused row carries the reason the review gives it.
