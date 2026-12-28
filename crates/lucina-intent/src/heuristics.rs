@@ -1031,6 +1031,10 @@ fn looks_like_a_report(text: &str) -> bool {
 /// thing the entry is about and not someone's instruction (2026-12-28, TC-C044 review 8 finding 5). The test
 /// is read here and not inside [`a_turn_that_quotes_a_request`], whose own test pins it as the reading of the
 /// marks alone — true for `she said "remind me at 09:00 to stretch"`, which this guard must still refuse.
+/// The second half costs a real ask with no teller of its own: `add "remind me at 09:00 to stretch" to my
+/// reminders` and `salvami "promemoria alle 09:00 chiamare il dentista" come nota` carry their only ask
+/// wording between the marks, so they are refused here and the request goes to the planner, and their rows
+/// under the known-differences heading say so (2026-12-28, TC-C044 review 9B §3).
 fn a_turn_that_quotes_or_reports(text: &str) -> bool {
     // the owner quoting his own note is the note, not a report of someone's
     if re!(r"(?<![\p{L}\p{N}_])(?:i|io|noi|we|jeg|vi)(?:\s+\w+){0,2}\s+(?:said|says|say|told|wrote|writ[\p{L}\p{N}_]*|scriv[\p{L}\p{N}_]*|dic[\p{L}\p{N}_]*|har\s+skrevet|ha\s+scritto|ho\s+scritto|ho\s+detto)(?![\p{L}\p{N}_])", "i").test(text) {
@@ -3361,6 +3365,14 @@ mod tests {
             (
                 "non aggiungere niente al calendario alle 8:00",
                 "§3: the refusal round 8's report leans on, held under every fix review 8 proposes",
+            ),
+            (
+                r#"add "remind me at 09:00 to stretch" to my reminders"#,
+                "review 9B §3: a message whose only ask wording is the text it quotes, with no telling verb, is refused; the request goes to the planner",
+            ),
+            (
+                r#"salvami "promemoria alle 09:00 chiamare il dentista" come nota"#,
+                "review 9B §3: a message whose only ask wording is the text it quotes, with no telling verb, is refused; the request goes to the planner",
             ),
         ] {
             assert!(!looks_like_reminder_request(t), "{t:?}: {why}");
