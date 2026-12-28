@@ -147,7 +147,7 @@ fn browser_outcome_table() {
         "tree" => (json!({"action": "tree"}), json!({"action": "tree", "nodes": []})) = nothing(),
         "find" => (json!({"action": "find", "text": "carve"}), json!({"action": "find", "hits": []})) = nothing(),
         "tabs" => (json!({"action": "tabs"}), json!({"action": "tabs_list", "tabs": []})) = nothing(),
-        "screenshot" => (json!({"action": "screenshot"}), json!({"action": "screenshot", "path": "/tmp/x.png"})) = nothing(),
+        "screenshot" => (json!({"action": "screenshot"}), json!({"action": "screenshot", "path": "shots/x.png"})) = nothing(),
         "console" => (json!({"action": "console"}), json!({"action": "console", "lines": []})) = nothing(),
         "inspect" => (json!({"action": "inspect"}), json!({"action": "inspect", "html": ""})) = nothing(),
         // `wait` waits: decision 2 puts it with the reads.

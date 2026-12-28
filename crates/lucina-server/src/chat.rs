@@ -8929,9 +8929,8 @@ mod composer_clock_tests {
         Fail,
     }
 
-    /// Round 1 is one tool call, round 2 is [`After`]. Nothing here reaches a provider: this is the
-    /// `ChatModel` the arm's loop talks to, and the tools it names run on a temp dir or a loopback
-    /// stub.
+    /// Round 1 is one tool call, round 2 is [`After`]. Nothing here reaches a provider: this is
+    /// the `ChatModel` the arm's loop talks to, with tools that run on a temp dir or a loopback stub.
     struct OneCallThen {
         tool: &'static str,
         args: Value,
