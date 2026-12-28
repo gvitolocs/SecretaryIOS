@@ -6,7 +6,7 @@ import Foundation
 // can be unit-tested without a network.
 
 enum TimelineChannel: String, Codable, CaseIterable, Sendable {
-    case telegram, discord, web, ios, alexa, other
+    case telegram, discord, web, ios, alexa, whatsapp, other
 
     init(raw: String) { self = TimelineChannel(rawValue: raw.lowercased()) ?? .other }
 
@@ -17,6 +17,7 @@ enum TimelineChannel: String, Codable, CaseIterable, Sendable {
         case .telegram: return "paperplane"
         case .discord: return "gamecontroller"
         case .alexa: return "homepod"
+        case .whatsapp: return "message"
         case .other: return "ellipsis.bubble"
         }
     }
@@ -28,6 +29,7 @@ enum TimelineChannel: String, Codable, CaseIterable, Sendable {
         case .telegram: return "Telegram"
         case .discord: return "Discord"
         case .alexa: return "Alexa"
+        case .whatsapp: return "WhatsApp"
         case .other: return "Other"
         }
     }
