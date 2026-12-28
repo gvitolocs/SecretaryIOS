@@ -6187,8 +6187,8 @@ mod composer_clock_tests {
 
     /// A literal or comment replaced by spaces of the same byte length, newlines kept.
     fn blanked(out: &mut Vec<u8>, src: &[u8], from: usize, to: usize) {
-        for k in from..to {
-            out.push(if src[k] == b'\n' { b'\n' } else { b' ' });
+        for &b in &src[from..to] {
+            out.push(if b == b'\n' { b'\n' } else { b' ' });
         }
     }
 
@@ -6446,9 +6446,9 @@ mod composer_clock_tests {
             let Some(close) = close_brace(masked, open) else {
                 continue;
             };
-            for k in at..=close {
-                if out[k] != b'\n' {
-                    out[k] = b' ';
+            for b in &mut out[at..=close] {
+                if *b != b'\n' {
+                    *b = b' ';
                 }
             }
         }
