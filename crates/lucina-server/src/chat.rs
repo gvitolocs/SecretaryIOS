@@ -7935,21 +7935,25 @@ mod composer_clock_tests {
                 new shape, or a loop whose endings go somewhere else; read it and say so here")
     }
 
-    /// The files that run a tool loop: the gate's list, read here so a new arm is this test's business
-    /// the day it is written.
-    const LOOP_ARMS: &[&str] = &[
-        "chat.rs",
-        "chat/about_turn.rs",
-        "chat/drive_turn.rs",
-        "chat/juno_turn.rs",
-        "chat/media_turn.rs",
-        "chat/memo_turn.rs",
-        "chat/meshy_turn.rs",
-        "chat/plugin_turn.rs",
-        "chat/reach_turn.rs",
-        "chat/secret_turn.rs",
-        "chat/share_turn.rs",
-    ];
+    /// The files that run a tool loop, read from the tree rather than from a list kept by hand, so a new
+    /// arm file is this test's business the day it is written (review 10, note 7). A file counts when its
+    /// masked, test-stripped code runs `agent::run` at least once — the same reading the test below does.
+    fn loop_arm_files(src: &std::path::Path) -> Vec<String> {
+        let mut files = vec!["chat.rs".to_string()];
+        for e in std::fs::read_dir(src.join("chat")).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().and_then(|x| x.to_str()) == Some("rs") {
+                files.push(format!("chat/{}", p.file_name().unwrap().to_str().unwrap()));
+            }
+        }
+        files
+            .into_iter()
+            .filter(|f| {
+                let text = std::fs::read_to_string(src.join(f)).unwrap();
+                strip_tests(&masked_code(&text)).contains("agent::run(")
+            })
+            .collect()
+    }
 
     /// Review 9, finding 2, read rather than searched: every arm of a loop hands its ending to the one
     /// rule. For each file that runs `agent::run`, the block that handles the result is found by its
@@ -7974,8 +7978,18 @@ mod composer_clock_tests {
         // carries is re-read here rather than trusted: its reason is a needle in the exempt file, and
         // the file's fall-through must be the bare `None` the reason argues for.
         let exempt: &[(&str, &str)] = &[("chat/meshy_turn.rs", "MeshyTool::needs_confirmation")];
+        let files = loop_arm_files(&src);
+        assert!(
+            files.len() >= 11,
+            "only {} files run a tool loop; the tree walk is wrong",
+            files.len()
+        );
+        assert!(
+            files.iter().any(|f| f.as_str() == exempt[0].0),
+            "the exempt arm is not in the walked files: it no longer runs a loop"
+        );
         let mut named = 0;
-        for file in LOOP_ARMS {
+        for file in &files {
             let text =
                 std::fs::read_to_string(src.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
             let masked = strip_tests(&masked_code(&text));
@@ -7990,9 +8004,9 @@ mod composer_clock_tests {
             }
             assert!(
                 !runs.is_empty(),
-                "{file} runs no loop outside its own tests, so the list above is wrong"
+                "{file} runs no loop outside its own tests, so the tree walk is wrong"
             );
-            let free = exempt.iter().find(|(n, _)| *n == *file);
+            let free = exempt.iter().find(|(n, _)| *n == file.as_str());
             let mut read = 0;
             for run_at in &runs {
                 let (open, close) = result_block(&masked, *run_at, file);
@@ -10396,13 +10410,24 @@ mod composer_clock_tests {
             }
         }
         let mut loops = 0;
+        let mut sites = 0usize;
         for f in &files {
             let text = std::fs::read_to_string(src.join(f)).unwrap();
-            if !text.contains("agent::run(") {
+            // Masked and with this file's own tests stripped: a `LoopEnd::` or `agent::run(` that lives
+            // only in a comment, a string or a test is not what this arm runs (review 10, note 7).
+            let masked = strip_tests(&masked_code(&text));
+            let mut here = 0usize;
+            let mut at = 0usize;
+            while let Some(rel) = masked[at..].find("agent::run(") {
+                here += 1;
+                at = at + rel + "agent::run(".len();
+            }
+            if here == 0 {
                 continue;
             }
             loops += 1;
-            if text.contains("LoopEnd::") {
+            sites += here;
+            if masked.contains("LoopEnd::") {
                 continue;
             }
             let why = exempt
@@ -10411,7 +10436,7 @@ mod composer_clock_tests {
                 .map(|(_, w)| *w);
             assert!(
                 why.is_some(),
-                "{f} runs a tool loop and never asks the rule (decision 7)"
+                "{f} runs {here} tool loop(s) and never asks the rule (decision 7)"
             );
         }
         // The exemption is a name that still means something, not one that drifted out of use.
@@ -10420,12 +10445,20 @@ mod composer_clock_tests {
                 files.iter().any(|f| f == name),
                 "exempt file is gone: {name}"
             );
-            let text = std::fs::read_to_string(src.join(name)).unwrap();
+            let masked = strip_tests(&masked_code(
+                &std::fs::read_to_string(src.join(name)).unwrap(),
+            ));
             assert!(
-                text.contains("agent::run("),
-                "exempt file runs no loop: {name}"
+                masked.contains("agent::run("),
+                "exempt file runs no loop outside its own tests: {name}"
             );
         }
+        // `sites` is what the first test must find a rule-ending for in each of these files: a loop that
+        // only the raw-text match counted would leave a real one unchecked.
         assert!(loops >= 10, "only {loops} files run a tool loop");
+        assert!(
+            sites >= loops,
+            "{loops} files run a loop but only {sites} loop sites were counted: the mask lost one"
+        );
     }
 }
