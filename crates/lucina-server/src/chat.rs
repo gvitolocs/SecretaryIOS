@@ -6322,6 +6322,165 @@ mod tests {
         );
     }
 
+    /// What the Discord and WhatsApp bridges build for a turn of someone who is not the owner: the
+    /// channel's own sentence for refusing reminders, which they set from `!owner` and never on the
+    /// owner's own turn.
+    fn a_channel_with_its_own_reminder_refusal(st: &crate::AppState, owner: bool) -> ChannelOrigin {
+        ChannelOrigin {
+            reminders_refused: (!owner).then(|| {
+                format!(
+                    "{}: on Discord, reminders are only for my owner.",
+                    st.cfg.persona
+                )
+            }),
+            ..a_text_turn_origin(st, owner)
+        }
+    }
+
+    /// The two reminder asks as tier 0 settles them, without a model.
+    const REMINDER_ASKS: [(&str, &str); 2] = [
+        (
+            "remind me to call the plumber tomorrow at 09:00",
+            "schedule_reminder",
+        ),
+        ("quali promemoria ho oggi?", "list_reminders"),
+    ];
+
+    /// `a_state_that_records` with the local reminder writer, as the end-to-end harness picks: what the
+    /// owner's turn stores lands in `st.reminders`, where the default writer forwards it to a Node Lucina
+    /// no unit test has.
+    fn a_state_that_stores(
+        dir: &std::path::Path,
+    ) -> (crate::AppState, Arc<lucina_llm::ScriptedModel>) {
+        let (st, model) = a_state_that_records(dir);
+        let mut cfg = st.cfg.clone();
+        cfg.reminders_writer = crate::WriterKind::Local;
+        (
+            crate::AppState::build(cfg, Some(model.clone())).unwrap(),
+            model,
+        )
+    }
+
+    /// TURN-50: where the channel carries its own sentence for refusing reminders, that sentence answers,
+    /// before the general refusal of [`Turn::may`] — for a reminder to schedule and for one to list, and
+    /// nothing is stored either way.
+    #[tokio::test]
+    async fn the_channels_own_reminder_refusal_is_said_before_the_general_one() {
+        for (words, action) in REMINDER_ASKS {
+            let dir = tempfile::tempdir().unwrap();
+            let (st, _model) = a_state_that_records(dir.path());
+            let origin = a_channel_with_its_own_reminder_refusal(&st, false);
+            let sentence = origin.reminders_refused.clone().unwrap();
+            let surface = crate::surface::chat_surface(
+                &st.cfg,
+                Some(BearerVerified::checked()),
+                "telegram",
+                None,
+            );
+            let out = channel_turn(
+                st.clone(),
+                words.into(),
+                "telegram_chat-9".into(),
+                "telegram".into(),
+                surface,
+                origin,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                out["reply"].as_str(),
+                Some(sentence.as_str()),
+                "{action}: the channel's own sentence did not answer: {out}"
+            );
+            assert_eq!(
+                out["action"].as_str(),
+                Some(action),
+                "{action}: the reminder refusal was answered as another action: {out}"
+            );
+            assert!(
+                out["blockedAction"].is_null() && out["job"].is_null(),
+                "{action}: the general refusal or a job answered instead: {out}"
+            );
+            assert!(
+                st.reminders.list(true).unwrap().is_empty(),
+                "{action}: a stranger wrote a reminder"
+            );
+        }
+    }
+
+    /// The same two asks on a channel that carries no sentence of its own: the general refusal, exactly as
+    /// today, and nothing stored.
+    #[tokio::test]
+    async fn a_channel_without_its_own_reminder_refusal_keeps_the_general_one() {
+        for (words, action) in REMINDER_ASKS {
+            let dir = tempfile::tempdir().unwrap();
+            let (st, _model) = a_state_that_records(dir.path());
+            let surface = crate::surface::chat_surface(
+                &st.cfg,
+                Some(BearerVerified::checked()),
+                "telegram",
+                None,
+            );
+            let out = channel_turn(
+                st.clone(),
+                words.into(),
+                "telegram_chat-9".into(),
+                "telegram".into(),
+                surface,
+                a_text_turn_origin(&st, false),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                (out["action"].as_str(), out["blockedAction"].as_str()),
+                (Some("needs_confirmation"), Some(action)),
+                "{action}: the general refusal did not answer: {out}"
+            );
+            assert_eq!(
+                out["reply"].as_str(),
+                Some(mcp::refusal(&st.cfg.persona, action).as_str()),
+                "{action}: the general refusal was rewritten"
+            );
+            assert!(
+                st.reminders.list(true).unwrap().is_empty(),
+                "{action}: a stranger wrote a reminder"
+            );
+        }
+    }
+
+    /// The owner on that same channel: his turn carries no sentence of the channel's, and his reminder is
+    /// stored.
+    #[tokio::test]
+    async fn the_owner_on_a_channel_with_a_reminder_refusal_still_sets_his() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, _model) = a_state_that_stores(dir.path());
+        let surface = crate::surface::chat_surface(
+            &st.cfg,
+            Some(BearerVerified::checked()),
+            "telegram",
+            None,
+        );
+        let out = channel_turn(
+            st.clone(),
+            REMINDER_ASKS[0].0.into(),
+            "telegram_chat-9".into(),
+            "telegram".into(),
+            surface,
+            a_channel_with_its_own_reminder_refusal(&st, true),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (out["action"].as_str(), out["blockedAction"].is_null()),
+            (Some("schedule_reminder"), true),
+            "the owner's reminder was refused: {out}"
+        );
+        let all = st.reminders.list(true).unwrap();
+        assert_eq!(all.len(), 1, "the owner's reminder was not stored: {out}");
+        assert_eq!(all[0].chat_id, "chat-9", "{out}");
+        assert_eq!(all[0].source, "telegram", "{out}");
+    }
+
     /// TC-C063, the lead's answer 1: the three routes that run a tool loop over the owner's own Drive,
     /// voice memos and photo library are closed to another sender, and to him alone — the five kinds that
     /// were answered by them keep their row. His turn carries none of their actions and starts nothing;
