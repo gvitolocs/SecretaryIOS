@@ -1,8 +1,11 @@
 # Mistral as a model provider (2026-11-02)
 
-Mistral answers through the same client as DeepSeek (`crates/lucina-llm`), selected by `Dialect::Mistral`. DeepSeek stays the
-default: Mistral answers her turns only with `LUCINA_MODEL_PROVIDER=mistral` and a key. Without a key that setting logs an error and
-DeepSeek answers.
+Mistral answers through the same client as DeepSeek (`crates/lucina-llm`), selected by `Dialect::Mistral`. Nothing is the default
+since TC-C038: the free Qoder model answers her turns (`docs/design/qoder-provider.md`), and Mistral becomes the primary only with
+`LUCINA_MODEL_PROVIDER=mistral` and a key. Without a key that setting logs an error and the free models answer — not DeepSeek, which
+the owner did not name. With a key, Mistral is the primary and the free chain, Qoder first, stands behind it; it is that chain's
+second leg only when the owner did not name it, because a turn never asks the same model twice (`free_legs`,
+`crates/lucina-server/src/lib.rs`) — and it is the report agent either way (`LUCINA_REACH_MISTRAL`, not a turn).
 
 ## What differs from DeepSeek
 
@@ -25,6 +28,15 @@ redactor, with her real tool specs if asked (`"tools": "registry"`). No turn run
 is executed. The CLI is `lucina-rs model-try [--provider mistral] [--model id] [--stream] [--tools] "prompt"`.
 
 `/health` shows `modelProvider` and `mistral.{model, hasKey}`.
+
+Two rules from TC-C038 hold this route to the owner's settings. A provider is answerable here only when his
+setting put it in the process: `{"provider":"deepseek"}` is refused with `403 not_enabled` until
+`LUCINA_MODEL_PROVIDER=deepseek` names it, because naming a provider in a request body is not permission to build
+its client — that was the one place a paid client was made from a word (finding N1). And a failed try reports the
+error's class, never its contents: `{"ok":false,"error":"transport","message":"transport: the provider did not
+answer"}`, with the code from `LlmError::code()`. The CLI's stderr and a provider's body ride inside `Transport` and
+`Status`, they say who the account is, and they reach the log rather than the caller; the error path goes through
+the redactor as the answer does (finding N10).
 
 ## Rollback
 

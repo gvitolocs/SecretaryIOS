@@ -28,6 +28,7 @@
 //! or an agent's process). So do writing a file and making a download token: a run can
 //! read its own workspace's files, never write one, and never read another's.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use axum::body::Body;
@@ -185,18 +186,33 @@ fn project_view(p: &lucina_agents::workspace::ProjectRecord) -> Value {
 }
 
 async fn projects(State(m): State<Manager>) -> ApiResult {
-    let projects = m
-        .workspaces()
-        .projects()
+    let projects = m.workspaces().projects();
+    // Which projects carry a real icon, so a client skips a 404 round trip (TC-C036). The scan stats
+    // a bounded set of paths per root: collect each root once, stat them all in a single blocking
+    // job, and never on the async runtime.
+    let mut roots: Vec<PathBuf> = projects
+        .iter()
+        .map(|p| PathBuf::from(&p.root_path))
+        .collect();
+    roots.sort_unstable();
+    roots.dedup();
+    let with_icon = tokio::task::spawn_blocking(move || {
+        roots
+            .into_iter()
+            .filter(|root| icons::has_icon(root))
+            .collect::<HashSet<PathBuf>>()
+    })
+    .await
+    .unwrap_or_default();
+    let views = projects
         .iter()
         .map(|p| {
             let mut v = project_view(p);
-            // Which projects carry a real icon, so a client skips a 404 round trip (TC-C036).
-            v["hasIcon"] = json!(icons::has_icon(std::path::Path::new(&p.root_path)));
+            v["hasIcon"] = json!(with_icon.contains(std::path::Path::new(&p.root_path)));
             v
         })
         .collect::<Vec<_>>();
-    to_json(json!({"projects": projects}))
+    to_json(json!({"projects": views}))
 }
 
 /// `GET /projects/{id}/icon`: a project's real icon as raw image bytes, or a 404 when it has none.

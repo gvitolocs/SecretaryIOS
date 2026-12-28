@@ -1,11 +1,13 @@
 import { createEffect, createMemo, createResource, createSignal, Match, on, onCleanup, onMount, Show, Switch } from "solid-js";
 import { Portal } from "solid-js/web";
 import { batch, patchItem, previewUrl, type GalleryItem, type ItemEdit, type Stack } from "../../api/gallery";
+import { usePlayOnTv } from "../../api/screens";
 import { t } from "../../i18n";
 import { nextRotation } from "../../lib/galleryInfo";
 import { isLive } from "../../lib/galleryLive";
 import { supportsJxl } from "../../lib/jxl";
 import { ContextMenu, menuMode, type MenuAction, type MenuRequest } from "../ContextMenu";
+import { TvIcon } from "../Icons";
 import { PhotoViewer, type ViewerItem } from "../PhotoViewer";
 import "../../styles/gallery-viewer.css";
 import { AlbumPicker } from "./AlbumPicker";
@@ -53,6 +55,8 @@ export interface GalleryViewerProps {
   onPeopleChanged?: () => void;
   /** The page's context menu for the photo shown (a right-click on the picture); none without it. */
   contextActions?: (item: GalleryItem) => MenuAction[];
+  /** The album the owner is in (`/gallery/album/:id`): a screen that plays the photo stays inside it. */
+  castAlbum?: string;
 }
 
 type Dialog = "delete" | "album" | "rename" | "share" | "lab" | null;
@@ -161,6 +165,14 @@ function ViewerBody(props: GalleryViewerProps & { onStackPick?: (stack: Stack, i
   }
 
   const faces = createViewerFaces(() => current()?.id, { onPeopleChanged: () => props.onPeopleChanged?.(), onError: setError });
+
+  // "Play on TV" (TC-C049): the id of the photo or video on screen, in the album being browsed. The bytes never
+  // come through here — the screen fetches the item from the media server with its own session.
+  const cast = usePlayOnTv(() => {
+    const item = current();
+    if (!item) return null;
+    return { kind: item.kind === "video" ? "video" : "photo", item: item.id, scope: "gallery", album: props.castAlbum };
+  });
 
   const favorite = () => {
     const item = current();
@@ -395,6 +407,23 @@ function ViewerBody(props: GalleryViewerProps & { onStackPick?: (stack: Stack, i
           onPointerLeave={(e) => e.pointerType === "mouse" && live.release("hover")}><LiveIcon /></button>
       </Show>
       <button type="button" class="pv-btn" classList={{ "pv-btn--active": infoOpen() }} aria-label={t("galleryInfo.info")} aria-pressed={infoOpen()} onClick={toggleInfo}><InfoIcon /></button>
+      <Show when={cast.available()}>
+        <button
+          type="button"
+          class="pv-btn"
+          aria-label={t("screens.cast")}
+          title={t("screens.cast")}
+          disabled={cast.disabled() || cast.busy()}
+          aria-haspopup={cast.screens().length > 1 ? "menu" : undefined}
+          aria-expanded={cast.screens().length > 1 ? cast.picking() : undefined}
+          onClick={(e) => cast.press(e.currentTarget, menuMode(), item().title || item().origin.filename || undefined)}
+        >
+          <TvIcon />
+        </button>
+        <ContextMenu request={cast.menu()} actions={cast.rows(t("screens.offline"), TvIcon)} label={t("screens.choose")} onClose={cast.close} />
+      </Show>
+      {/* Outside the guard above: a `not_a_screen` press re-reads the list, and the line must outlive the button it answers. */}
+      <Show when={cast.notice()}>{(notice) => <span class="pv-count">{t(notice().key, notice().params)}</span>}</Show>
       <Show when={!props.trash}>
         <button type="button" class="pv-btn" classList={{ "pv-btn--on": item().favorite }} aria-label={item().favorite ? t("galleryInfo.unfavorite") : t("galleryInfo.favorite")} aria-pressed={item().favorite} onClick={favorite}><HeartIcon filled={item().favorite} /></button>
         <Show when={item().kind === "photo"}><button type="button" class="pv-btn" aria-label={item().edited ? t("editor.editEdited") : t("editor.edit")} onClick={() => setEditing(true)}><EditIcon /></button></Show>

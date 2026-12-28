@@ -23,6 +23,9 @@ doc = false
 [dependencies]
 lucina-agents = { path = "../lucina-agents" }
 lucina-approvals = { path = "../lucina-approvals" }
+# Only for the paid Qoder lane list (`providers/qoder::paid_only`), so this daemon and the server's
+# own Qoder client cannot disagree about which lanes cost credits (TC-C038, finding 14).
+lucina-llm = { path = "../lucina-llm" }
 async-trait = { workspace = true }
 axum = "0.8"
 chrono = { workspace = true }

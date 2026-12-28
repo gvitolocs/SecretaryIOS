@@ -16,6 +16,11 @@ sandbox_root = "/home/nez/scratch/lucina-delegate"
 # work happens on branch lucina/<job>, which is fetched back; never main, never pushed).
 allowed_repo_roots = ["/home/nez/Projects"]
 # "bwrap" (bubblewrap) or "none" (tests only; code tasks are refused without bwrap).
+# Never "locked": that fence is picked per pinned pilot run by the code that starts one —
+# lucina_delegate::sandbox::prepare_pinned, the only entry point that pins a stranger's
+# repository and hands it to the locked run (no script selects it; the pilot planner in
+# the server names that function as the fence it authorises). The loader refuses it here —
+# every API agent would lose its network and its own state dir.
 isolation = "bwrap"
 # Lucina's self-review before each call (one JSON-mode DeepSeek call).
 judge = true
@@ -76,3 +81,53 @@ openai_model = "gpt-5.5"
 openai_key_setting = "delegate.openai_api_key"
 # or: openai_key_file = "/home/nez/.config/lucina-rs/openai.key"
 timeout_secs = 900
+
+# The pinned pilot run's caps (TC-C043): what one fenced run of a stranger's repository may
+# use. They are applied by the pilot run itself, never selected by `isolation` above, and a
+# locked run is refused rather than started when no user manager is there to hold them.
+#
+# Which of these the run cannot pass, and which one is measured afterwards. A bound that only holds
+# for a well-behaved run is not written here as a bound:
+#
+# mem_mib / max_pids / cpu_percent are enforced by the kernel on the run's whole process group, on
+# its transient systemd scope (MemoryMax=, TasksMax=, CPUQuota=; 200 is two cores' worth). The scope
+# is named uniquely per run and carries its own clocks: RuntimeMaxSec= is that run's timeout_secs
+# **plus 30 s**, so the delegate's own timer is the one that ends a live run and systemd is only the
+# backstop, and TimeoutStopSec= is how long that stop may take (10 s) — a run that hid a child from
+# SIGTERM with setsid is killed within seconds of its limit instead of at the manager's default 90 s,
+# after this program had already reported the run stopped, deleted its job directory and returned.
+# disk_mib is the largest single file it may write (RLIMIT_FSIZE, set by prlimit), and tmpfs_mib is
+# the --size bwrap puts on each of the sandbox's /tmp and /dev/shm. Such a limit cannot be exceeded
+# at any instant, by anyone: the run is stopped where the bytes, the PIDs or the second would be.
+#
+# scratch_total_mib is the one bound that is checked after the fact: a host-side supervisor counts
+# allocated blocks in the job directory every 250 ms, and a run that passes the bound or makes its
+# directory unreadable to hide writes is stopped and its directory deleted (a failed deletion is
+# reported, not discarded). Two things follow, and they are the reason this file does not call it a
+# quota. The real total can exceed the cap by what one interval writes. And the walk has no budget of
+# its own — no ceiling on the entries it visits or on the time it spends — while its cost grows with
+# the tree the run just made: a run that first creates a few hundred thousand directories and then
+# streams into the job directory can hold one walk for seconds to minutes, and during it nothing is
+# compared, the run's exit is not seen and its own timeout does not fire. Both bounds take effect
+# when the walk returns, so the total converges and a TimedOut can arrive late.
+#
+# Those three writable trees — the job directory and the two tmpfses — are the whole space a locked
+# run can write: its own root and its /dev are remounted read-only, and only the device nodes a
+# program opens are handed back.
+#
+# One cap reports itself as the stranger's own failure, so read it the other way: every /tmp and
+# /dev/shm write is charged to the same MemoryMax, so a run the memory controller stops is killed by
+# SIGKILL *inside* its deadline and reaches the delegate as a signal death with no exit code,
+# reported as the run's own exit and not as a limit reached (a locked run separates only a timeout and
+# the total write bound). A cap of zero, or of a number no host could bound, is refused when this file
+# is read and the setting is named (finding N8) — it does not mean "no limit" — but these fields are
+# never checked against each other: mem_mib has to leave room for twice tmpfs_mib on top of what the
+# build itself uses, or every locked run of a repository with a large temp directory dies of memory
+# and is filed as a failing test suite.
+[pilot_caps]
+mem_mib = 8192
+disk_mib = 2048
+max_pids = 256
+tmpfs_mib = 512
+scratch_total_mib = 2048
+cpu_percent = 200

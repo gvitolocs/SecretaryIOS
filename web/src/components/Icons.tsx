@@ -856,3 +856,46 @@ export function DiceIcon() {
     </svg>
   );
 }
+
+// A store plugin's own picture (components/pluginIcons.tsx): these four are the ones the set lacked.
+
+/** A remote control: a body narrower than the phone's, a power dot in the rounded tip, two buttons below. */
+export function RemoteIcon() {
+  return (
+    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+      <rect x="8.25" y="2.5" width="7.5" height="19" rx="3.5" />
+      <path d="M12 6.6h.01M12 12.6h.01M12 17.4h.01" />
+    </svg>
+  );
+}
+
+/** A television: a 16:9 screen on a short A-frame stand with a foot wider than the computer's. */
+export function TvIcon() {
+  return (
+    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+      <rect x="2.5" y="4" width="19" height="11" rx="2.5" />
+      <path d="M4.5 20.5h15M8.5 20.5 12 18l3.5 2.5" />
+    </svg>
+  );
+}
+
+/** A chart that climbs: axes, a rising line, an arrow at its end. */
+export function ChartUpIcon() {
+  return (
+    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M4.5 4v15.5h15" />
+      <path d="m8 15.5 3-4 2.5 2 5-6" />
+      <path d="M14.5 7.5h4v4" />
+    </svg>
+  );
+}
+
+/** A quaver: a note head, a stem and a flag. */
+export function MusicNoteIcon() {
+  return (
+    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+      <circle cx="8" cy="16.5" r="2.5" />
+      <path d="M10.5 16.5V5.5h4.5a2.5 2.5 0 0 1 2.5 2.5v1.5" />
+    </svg>
+  );
+}

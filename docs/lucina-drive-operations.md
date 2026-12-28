@@ -8,6 +8,8 @@ LucinaDrive is the Drive view of the owner's `lucina-media` service. Files stay 
 
 The user service is `lucina-media.service`; its configuration is `~/.config/lucina-media/env`. `LUCINA_MEDIA_FOLDERS` contains semicolon-separated `label=absolute-path` entries. Every configured folder except the labels in `LUCINA_MEDIA_FILM_FOLDERS` belongs to Drive. The default film labels are `Film` and `Dansk film`. Device backups belong to Gallery.
 
+Where the films themselves live, and how one gets in, is ["Films and Theater"](media-library.md#films-and-theater): a film is always on the bulk disk, and a film folder's configured path may be a link to it there.
+
 | Drive label | Configured path on nezopt |
 | --- | --- |
 | Lezioni | `/home/nez/mnt/mybook/Data/Lectures` |

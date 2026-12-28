@@ -1,5 +1,6 @@
 import { createSignal } from "solid-js";
 import { instagramApi, type IgBadges, type IgWatch, type IgWatchSettings } from "../api/instagram";
+import { resetInstagramBackend } from "./instagramBackend";
 
 // The red dots of the Instagram plugin: new stories and posts of the accounts the owner watches
 // (GET /v1/instagram/badges). Polled while the app is open; the total also goes to the desktop rail
@@ -79,6 +80,7 @@ export function resetInstagramBadges(): void {
   setWatched([]);
   setWatchSettings(null);
   settingsAsked = false;
+  resetInstagramBackend();
   apply(NONE);
 }
 

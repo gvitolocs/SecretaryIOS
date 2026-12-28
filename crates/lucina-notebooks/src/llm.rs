@@ -1,23 +1,35 @@
-//! The language models notebooks use: DeepSeek with Lucina's own key (default) or the local
-//! Qwen 3.8 27B behind the llama.cpp gateway. Both speak the OpenAI chat API, so both are a
-//! `lucina_llm::DeepSeek` client with its own base URL. Never a free or anonymous route:
-//! the owner's documents go only to these two.
+//! The language models notebooks use: the model Lucina's own turns run on, and the local Qwen 3.8 27B
+//! behind the llama.cpp gateway. Which model that is is the server's (`crates/lucina-server/src/notebooks.rs`
+//! hands this crate the model it answers with): with the default provider it is the free chain, so a
+//! notebook costs nothing, and the paid DeepSeek only comes back when `LUCINA_MODEL_PROVIDER` names it
+//! (TC-C038, finding 1).
+
+use std::sync::Arc;
 
 use async_trait::async_trait;
-use lucina_llm::{ChatRequest, DeepSeek, Message as LlmMessage};
+use lucina_llm::{ChatModel, ChatRequest, Message as LlmMessage};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Model {
+    /// The notebook's own route: this machine's gateway, unless `LUCINA_NOTEBOOKS_MODEL` named a route off it.
+    /// The wire word stays `deepseek`, which is what the clients already send.
     #[default]
     Deepseek,
     Qwen,
 }
 
 impl Model {
+    /// The words a request may name.
+    ///
+    /// `deepseek` is what the apps already installed on a phone send as their default, and the answer to it is
+    /// the notebook's own route: the word never selects the paid provider, and never a cloud route — that is
+    /// the owner's `LUCINA_MODEL_PROVIDER` and `LUCINA_NOTEBOOKS_MODEL` alone, and this crate holds no client
+    /// for the paid provider unless his setting built one (`crates/lucina-server/src/notebooks.rs`, TC-C038
+    /// round 6, finding 1). A word that names no route of this server is refused.
     pub fn parse(s: Option<&str>) -> Option<Self> {
         match s.map(str::trim).unwrap_or("") {
-            "" | "deepseek" | "default" => Some(Self::Deepseek),
+            "" | "default" | "deepseek" => Some(Self::Deepseek),
             "qwen" | "local" => Some(Self::Qwen),
             _ => None,
         }
@@ -39,13 +51,22 @@ pub struct Turn {
 
 impl Turn {
     pub fn system(t: impl Into<String>) -> Self {
-        Self { role: Role::System, text: t.into() }
+        Self {
+            role: Role::System,
+            text: t.into(),
+        }
     }
     pub fn user(t: impl Into<String>) -> Self {
-        Self { role: Role::User, text: t.into() }
+        Self {
+            role: Role::User,
+            text: t.into(),
+        }
     }
     pub fn assistant(t: impl Into<String>) -> Self {
-        Self { role: Role::Assistant, text: t.into() }
+        Self {
+            role: Role::Assistant,
+            text: t.into(),
+        }
     }
 }
 
@@ -65,17 +86,20 @@ pub type Delta = Box<dyn FnMut(&str) + Send + 'static>;
 #[async_trait]
 pub trait Llm: Send + Sync {
     /// The answer text and the model's name. `on_delta` (when given) gets the text as it streams.
-    async fn complete(
-        &self,
-        ask: Ask,
-        on_delta: Option<Delta>,
-    ) -> anyhow::Result<(String, String)>;
+    ///
+    /// The name is the one the answering route reports for itself, never the word the request carried: an
+    /// answer this machine gave is never badged with a paid provider's name (TC-C038, round 6, finding 5).
+    async fn complete(&self, ask: Ask, on_delta: Option<Delta>)
+        -> anyhow::Result<(String, String)>;
 }
 
-/// DeepSeek (Lucina's key) and, when configured, the local Qwen.
+/// The deployment's primary model and, when configured, the local Qwen.
 pub struct Clients {
-    pub deepseek: DeepSeek,
-    pub qwen: Option<DeepSeek>,
+    /// Where a notebook's documents go: the local gateway unless `LUCINA_NOTEBOOKS_MODEL` named a route off
+    /// this machine (`crates/lucina-server/src/notebooks.rs`, TC-C038 finding 1). `Model::Deepseek` selects
+    /// this slot, which is the route the shipped apps' default word means.
+    pub primary: Arc<dyn ChatModel>,
+    pub qwen: Option<Arc<dyn ChatModel>>,
 }
 
 /// Reasoning models may answer `<think>…</think>` first; that never reaches a user.
@@ -97,11 +121,11 @@ impl Llm for Clients {
         ask: Ask,
         on_delta: Option<Delta>,
     ) -> anyhow::Result<(String, String)> {
-        let client = match ask.model {
-            Model::Deepseek => &self.deepseek,
+        let client: &dyn ChatModel = match ask.model {
+            Model::Deepseek => &*self.primary,
             Model::Qwen => self
                 .qwen
-                .as_ref()
+                .as_deref()
                 .ok_or_else(|| anyhow::anyhow!("the local model is not configured"))?,
         };
         let req = ChatRequest {
@@ -123,9 +147,11 @@ impl Llm for Clients {
             ..Default::default()
         };
         let resp = match on_delta {
-            Some(mut f) => client.stream(req, move |d| f(d)).await?,
-            None => client.chat(req).await?,
+            Some(mut f) => client.complete_streaming(req, &mut |d| f(d)).await?,
+            None => client.complete(req).await?,
         };
+        // The name the answering route gives itself, which is what a reply is labelled with: the word the
+        // request carried says nothing about who answered it (finding 5).
         Ok((strip_think(resp.message.text()), resp.model))
     }
 }
@@ -158,7 +184,13 @@ pub mod fake {
             ask: Ask,
             on_delta: Option<Delta>,
         ) -> anyhow::Result<(String, String)> {
-            let model = format!("{:?}", ask.model).to_lowercase();
+            // The slot that answers, named as the slot: the word `deepseek` reaching this one is the
+            // notebook's own route, and a reply never carries a route that did not answer it (finding 5).
+            let model = match ask.model {
+                Model::Deepseek => "primary",
+                Model::Qwen => "qwen",
+            }
+            .to_owned();
             self.asked.lock().unwrap().push(ask);
             let r = self.replies.lock().unwrap().pop().unwrap_or_default();
             if let Some(mut f) = on_delta {
@@ -182,5 +214,11 @@ mod tests {
         assert_eq!(Model::parse(Some("qwen")), Some(Model::Qwen));
         assert_eq!(Model::parse(None), Some(Model::Deepseek));
         assert_eq!(Model::parse(Some("gpt")), None);
+        // The word the apps on a phone send as their default is taken as the default, on every server and not
+        // only on one whose provider setting names the paid provider: it is a word for the notebook's own
+        // route, never a selector of a paid client (TC-C038, round 6, finding 1).
+        assert_eq!(Model::parse(Some("deepseek")), Some(Model::Deepseek));
+        assert_eq!(Model::parse(Some(" deepseek ")), Some(Model::Deepseek));
+        assert_eq!(Model::parse(Some("deepseek")), Model::parse(None));
     }
 }

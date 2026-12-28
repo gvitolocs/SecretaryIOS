@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use super::{api_key, has_key, responses, Agent, AgentJob, AgentReply};
+use super::{api_key, has_key, refuse_locked, responses, Agent, AgentJob, AgentReply};
 use crate::config::GrokConfig;
 use crate::types::{AgentId, Kind};
 
@@ -320,6 +320,7 @@ impl Agent for Grok {
     }
 
     async fn run(&self, job: &AgentJob) -> Result<AgentReply, String> {
+        refuse_locked("grok", job)?;
         match self.pick()? {
             "gbot" => self.run_gbot(job).await,
             _ => self.run_xai(job).await,
@@ -329,7 +330,32 @@ impl Agent for Grok {
 
 #[cfg(test)]
 mod tests {
+    use crate::config::Isolation;
+
     use super::*;
+
+    /// Finding 1: an API agent never runs under the locked pilot kind, and it is
+    /// refused before any bot, gateway or API is contacted.
+    #[tokio::test]
+    async fn the_locked_kind_is_refused() {
+        let g = Grok::new(GrokConfig::default(), reqwest::Client::new(), None);
+        // `tempfile::tempdir()` honours `TMPDIR`, so where that is unset this is the shared `/tmp`
+        // after all; the run is refused before the directory is touched, and nothing here writes.
+        let t = tempfile::tempdir().unwrap();
+        let job = AgentJob {
+            job_id: "j".into(),
+            kind: Kind::Research,
+            prompt: "p".into(),
+            workdir: t.path().to_path_buf(),
+            writable: t.path().to_path_buf(),
+            timeout: Duration::from_secs(1),
+            max_turns: 1,
+            resume_session: None,
+            isolation: Isolation::Locked,
+        };
+        let e = g.run(&job).await.unwrap_err();
+        assert!(e.contains("locked") && e.contains("API agent"), "{e}");
+    }
 
     #[test]
     fn reads_gbot_threads() {
@@ -355,7 +381,11 @@ mod tests {
         ], "nextBeforeSeq": 10}});
         let (c, e) = thread_page(&v);
         assert!(c.is_none());
-        let bot: Vec<String> = e.iter().filter(|e| is_bot_entry(e)).map(entry_text).collect();
+        let bot: Vec<String> = e
+            .iter()
+            .filter(|e| is_bot_entry(e))
+            .map(entry_text)
+            .collect();
         assert_eq!(bot, vec!["pong"]);
     }
 
@@ -372,7 +402,7 @@ mod tests {
         assert!(g.backend().await.unwrap_err().contains("xAI"));
         let t = tempfile::tempdir().unwrap();
         let key = t.path().join("xai.key");
-        std::fs::write(&key, "xai-test-key-0123456789\n").unwrap();
+        std::fs::write(&key, "not-a-real-key\n").unwrap();
         let g = Grok::new(
             GrokConfig {
                 backend: "auto".into(),

@@ -16,7 +16,7 @@ pub use vision::stop_orphans;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -65,6 +65,11 @@ pub struct ShareConfig {
     pub vision_url: Option<String>,
     /// How long one image may wait for vision (lease, cold load, the answer) before the read goes on with OCR.
     pub vision_budget: Duration,
+    /// Whether Qoder (the free model) reads a picture that is not private. Off: the local reader reads
+    /// every picture, as before TC-C039.
+    pub vision_qoder: bool,
+    /// How long one Qoder picture call may take before the local reader takes the picture instead.
+    pub vision_qoder_timeout: Duration,
     pub whisper: lucina_memo::transcribe::WhisperConfig,
     /// Whisper for short clips (voice notes and chat voice, at most `whisper_short_secs`): a small model with a
     /// small GPU lease that fits beside Qwen, a short wait for it, and the same small model on the CPU after.
@@ -144,6 +149,20 @@ impl ShareConfig {
                     .and_then(|v| v.trim().parse().ok())
                     .unwrap_or(360),
             ),
+            // Opt-in: unset or unrecognised means the local vision model reads every picture. The cloud
+            // reader is on only when the owner says so with one of these words.
+            vision_qoder: matches!(
+                get("LUCINA_VISION_QODER")
+                    .map(|v| v.trim().to_ascii_lowercase())
+                    .as_deref(),
+                Some("1") | Some("true") | Some("on") | Some("yes")
+            ),
+            vision_qoder_timeout: Duration::from_secs(
+                get("LUCINA_VISION_QODER_TIMEOUT_SECS")
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(20)
+                    .clamp(1, 120),
+            ),
             whisper,
             whisper_short,
             whisper_short_secs,
@@ -168,11 +187,32 @@ pub struct ShareRuntime {
     vision_use: vision::UseCount,
     /// Vision servers this code ended and has not yet confirmed gone; a release waits for these.
     ending: Arc<vision::Ending>,
+    /// A Qoder picture call reported credits. From then on every picture goes to the local reader:
+    /// a picture must never cost the owner anything, and this outlives the one-shot CLI run.
+    qoder_pictures_cost: AtomicBool,
+    /// When the picture reader last failed in a way that repeats (it is not there, it cannot take a
+    /// picture, it timed out, it answered wrong). While that moment is young —
+    /// [`vision::PICTURES_DOWN_FOR`] — the local reader alone is asked, so one bad lane is paid once
+    /// rather than once per picture. A time and not a flag: a lane that comes back is used again, and the
+    /// outage is never the rest of the daemon's uptime (finding 4).
+    qoder_pictures_down: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Picture calls that failed one after the other, whichever way they failed; the second one in a row
+    /// opens the window above, and a picture that is answered closes the count.
+    qoder_picture_failures: AtomicUsize,
+    /// One Qoder picture call at a time, and the copy is made inside that slot: the first copy of a state
+    /// sweeps the private directory clean, so no other call's copy may be in it (finding 3). One bad call
+    /// says nothing about the next one being asked in parallel.
+    picture_call: Semaphore,
+    /// This state's first picture copy has swept the directory of what an earlier run left behind.
+    picture_swept: AtomicBool,
     /// What Lucina read from every share (opened on first use).
     pub memory: Arc<memory::Memory>,
 }
 impl ShareRuntime {
     pub fn new(cfg: &ShareConfig) -> Self {
+        // The cost latch outlives this process: a picture that cost credits once is not tried again
+        // after a restart, and the fact lives in one empty file beside the share state.
+        let costs = cfg.dir.join("qoder-picture-costs");
         Self {
             ingest: Mutex::new(()),
             storing_again: AtomicBool::new(false),
@@ -183,6 +223,11 @@ impl ShareRuntime {
             vision_start: Mutex::new(()),
             vision_use: vision::UseCount::default(),
             ending: Arc::default(),
+            qoder_pictures_cost: AtomicBool::new(costs.exists()),
+            qoder_pictures_down: std::sync::Mutex::new(None),
+            qoder_picture_failures: AtomicUsize::new(0),
+            picture_call: Semaphore::new(1),
+            picture_swept: AtomicBool::new(false),
             memory: Arc::new(memory::Memory::new(cfg.dir.join("attachments.db"))),
         }
     }
@@ -1445,6 +1490,11 @@ pub(crate) async fn read_local_file(
                 on_device: None,
                 lang: "",
                 summarize: true,
+                // A file that arrives outside a share job comes with no message of its own here, and it
+                // was not handed over by the owner: its picture is read on this machine whatever it says.
+                note: "",
+                source: Some(path),
+                from_owner_share: false,
                 timing: ShareTiming::silent(),
             },
         ),
@@ -1567,6 +1617,11 @@ async fn process_parts(st: &AppState, dir: &Path, job: &mut Job) -> anyhow::Resu
                     on_device: on_device.as_deref(),
                     lang: &lang,
                     summarize: true,
+                    note: &job.note,
+                    source: original.as_deref(),
+                    // The one share whose pictures the owner handed over himself: this is what may be
+                    // read by the cloud reader, and only once nothing marks the picture private.
+                    from_owner_share: true,
                     timing: &timing,
                 },
             ),
@@ -1632,6 +1687,7 @@ async fn process_parts(st: &AppState, dir: &Path, job: &mut Job) -> anyhow::Resu
                 text: x.text.clone(),
                 summary: x.summary.clone(),
                 structured: x.structured.clone(),
+                reader: x.reader.clone(),
             };
             let memory = st.share.memory.clone();
             let memory_phase = timing.begin("memory", false);
@@ -1851,6 +1907,50 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// Finding 5: the cloud reader is opt-in. A deployment that reads the docs and changes nothing keeps
+    /// reading every picture on this machine.
+    #[test]
+    fn qoder_reads_pictures_only_when_the_setting_says_so() {
+        let none =
+            ShareConfig::from_lookup(&|k: &str| (k == "HOME").then(|| "/home/test".to_string()));
+        assert!(
+            !none.vision_qoder,
+            "unset means the local vision model reads every picture"
+        );
+        assert_eq!(
+            none.vision_qoder_timeout,
+            std::time::Duration::from_secs(20),
+            "the owner waited 78 s for a picture once; a Qoder look is bounded"
+        );
+        for on in ["1", "true", "on", "YES", " on "] {
+            let c = ShareConfig::from_lookup(&|k: &str| {
+                (k == "LUCINA_VISION_QODER").then(|| on.to_owned())
+            });
+            assert!(c.vision_qoder, "{on} turns Qoder picture reading on");
+        }
+        for off in ["0", "false", "off", "NO", " off ", "", "maybe"] {
+            let c = ShareConfig::from_lookup(&|k: &str| {
+                (k == "LUCINA_VISION_QODER").then(|| off.to_owned())
+            });
+            assert!(!c.vision_qoder, "{off:?} does not turn the cloud reader on");
+        }
+        let slow = ShareConfig::from_lookup(&|k: &str| {
+            (k == "LUCINA_VISION_QODER_TIMEOUT_SECS").then(|| "45".to_owned())
+        });
+        assert_eq!(
+            slow.vision_qoder_timeout,
+            std::time::Duration::from_secs(45)
+        );
+        let silly = ShareConfig::from_lookup(&|k: &str| {
+            (k == "LUCINA_VISION_QODER_TIMEOUT_SECS").then(|| "9999".to_owned())
+        });
+        assert_eq!(
+            silly.vision_qoder_timeout,
+            std::time::Duration::from_secs(120),
+            "a typo cannot hold a share for hours"
+        );
+    }
+
     #[test]
     fn names_limits_and_wording() {
         for name in ["../../etc/passwd", "a\\b\n.jpg", "...", "", "/"] {
@@ -2147,5 +2247,43 @@ mod tests {
         let (section, _) = read_local_file(&st, dir.path(), &file, "notes.txt", "text/plain").await;
         assert!(section.contains("a short note"), "{section}");
         assert!(!vision::test_support::alive(pid), "the lease was kept");
+    }
+
+    /// Finding 2: a picture that arrives through a messaging bridge is nobody's share turn. The consent
+    /// that is missing is the sender's, and no content rule can express it — the origin decides, and any
+    /// role reaching this function is read on this machine.
+    #[tokio::test]
+    async fn a_picture_that_arrives_in_a_chat_is_read_here() {
+        use crate::share::vision::test_support;
+        let dir = tempfile::tempdir().unwrap();
+        let local = test_support::local_reader().await;
+        let (cli, log) = test_support::fake_cli(
+            dir.path(),
+            "qodercli",
+            &test_support::cli_line(test_support::QODER_ANSWER, "0"),
+        );
+        let st = test_support::app_with_qoder(&dir, &cli, &local.uri(), true, 20);
+        let file = dir.path().join("photo.jpg");
+        let made = std::process::Command::new("convert")
+            .args(["-size", "90x60", "xc:white"])
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (section, _) = read_local_file(&st, dir.path(), &file, "photo.jpg", "image/jpeg").await;
+        // Which reader answered is in the text: the local one's words, not Qoder's.
+        assert!(
+            section.contains("A red rectangle on a white ground."),
+            "{section}"
+        );
+        assert!(
+            !section.contains("with the word TOTAL beside it"),
+            "a stranger's picture was read in the cloud: {section}"
+        );
+        assert!(
+            !log.exists(),
+            "the fake qodercli was run for a bridge picture"
+        );
+        assert_eq!(test_support::kept(&dir.path().join("vision-qoder")), 0);
     }
 }
