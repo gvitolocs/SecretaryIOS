@@ -24,6 +24,8 @@ final class NotificationCenterStore {
     private(set) var loaded = false
     /// This iPhone's APNs token reached the server (kept across launches).
     private(set) var apnsRegistered: Bool
+    /// The token's trip to the server succeeded in *this* run, not a past launch's restored from defaults.
+    @ObservationIgnored private var registeredThisSession = false
     var errorMessage: String?
 
     @ObservationIgnored private let api: () -> NotificationsClient
@@ -60,13 +62,25 @@ final class NotificationCenterStore {
     }
 
     /// Apple delivers this iPhone's notifications: the local engine stands down.
+    ///
+    /// A token delivered in *this* run is trusted outright (the server took it just now, and its `subscriptions`
+    /// list may not carry it yet). A token restored across launches from `UserDefaults` counts only while the
+    /// server still lists a live `apns` subscription for this device — once it drops a dead one
+    /// (`BadDeviceToken` / `Unregistered`), the local schedule takes the alerts back instead of going silent.
     var apnsActive: Bool {
-        apnsBundleEnabled() && apnsRegistered && (state?.apns?.enabled ?? cachedState?.apns?.enabled ?? false)
+        guard apnsBundleEnabled(), (state?.apns?.enabled ?? cachedState?.apns?.enabled ?? false) else { return false }
+        guard let s = state else { return apnsRegistered } // settings not back yet: trust the last delivered token
+        let liveSub = s.subscriptions.contains { t in
+            t.kind == "apns" && t.service == "apns" && t.failures == 0
+                && (s.currentDevice == nil || t.deviceId == s.currentDevice?.id)
+        }
+        return liveSub || (registeredThisSession && apnsRegistered)
     }
 
     /// The token's trip to the server came back (`APNsAdapter`), or did not.
     func setAPNsRegistered(_ registered: Bool) {
         apnsRegistered = registered
+        registeredThisSession = registered
         if registered { defaults.set(true, forKey: Self.apnsRegisteredKey) } else { defaults.removeObject(forKey: Self.apnsRegisteredKey) }
     }
 
@@ -127,8 +141,10 @@ final class NotificationCenterStore {
         guard !apnsActive else { return }
         let fresh = page.items.filter { !$0.read && $0.id > last }.sorted { $0.id < $1.id }
         let previews = rules.settings.previews
+        // What the server already pushed over APNs, queried once for the whole batch (not once per entry).
+        let alreadyDelivered = await notifier.center.deliveredNotificationIds()
         for n in fresh where shouldPost(n) {
-            await notifier.post(n, previews: previews)
+            await notifier.post(n, previews: previews, alreadyDelivered: alreadyDelivered)
         }
     }
 
@@ -160,7 +176,7 @@ final class NotificationCenterStore {
     }
 
     /// Timeline items from the live stream: Lucina's new ones alert when the chat is not in view.
-    func consider(timeline: [TimelineItem], chatVisible: Bool, now: Date = Date()) async {
+    func consider(timeline: [TimelineItem], chatVisible: Bool, foreground: Bool = false, now: Date = Date()) async {
         guard !chatVisible else {
             alertedTimeline.append(contentsOf: timeline.map(\.id))
             trimAlerted()
@@ -171,13 +187,16 @@ final class NotificationCenterStore {
         for item in timeline where item.role == .lucina && !item.backfilled && !item.isLocal
             && now.timeIntervalSince(item.ts) < Self.freshness && !alertedTimeline.contains(item.id) {
             alertedTimeline.append(item.id)
-            if remote { continue } // Apple pushed it: these are the pushes' own timeline lines
+            // Closed: Apple pushed every line, so alerting here is his second banner. In front the server holds
+            // its message pushes back (`present()` skips `Category::LucinaMessage`), so these still alert here.
+            if remote && !foreground { continue }
             if item.channel == .whatsapp { continue } // WhatsApp answers push themselves, elsewhere and on his iPhone
             if let kind = item.meta?.kind, Self.unalertedMetaKinds.contains(kind) { continue }
             if item.meta?.isDeviceCommand == true { continue } // the confirmation sheet handles these
             if item.meta?.isAgentChat == true { continue } // her chats with agents make no alert
             if item.meta?.isToolTrace == true { continue } // nor do a turn's tool-trace lines
             // Her question to the owner: a decision notification (buttons, opens the decision), not a chat line.
+            // Its APNs push, if it came, is caught by the delivered check below, not by `foreground`.
             if item.meta?.kind == "decision", item.meta?.via == nil, let id = item.meta?.decisionId,
                let d = await decisionLookup?(id), d.isPending {
                 guard rules.shouldAlert(.lucinaMessage, at: now) else { continue }
@@ -187,6 +206,8 @@ final class NotificationCenterStore {
                 continue
             }
             let category: NotificationCategory = item.meta?.isReminder == true ? .reminder : .lucinaMessage
+            // A reminder the server pushes over APNs even while present: a local one here fires it twice.
+            if remote && category == .reminder { continue }
             guard rules.shouldAlert(category, at: now), !item.text.isEmpty else { continue }
             await notifier.post(timelineId: item.id, category: category, text: item.text, previews: rules.settings.previews)
         }
@@ -350,6 +371,7 @@ final class NotificationCenterStore {
         loaded = false
         errorMessage = nil
         apnsRegistered = false
+        registeredThisSession = false
         alertedTimeline = []
         defaults.removeObject(forKey: Self.lastAlertedKey)
         defaults.removeObject(forKey: Self.settingsCacheKey)

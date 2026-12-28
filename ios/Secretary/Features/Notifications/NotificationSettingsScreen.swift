@@ -103,15 +103,19 @@ struct NotificationSettingsScreen: View {
 
             Section {
                 LabeledContent("Remote push (APNs)") {
-                    Text(apnsOn ? "On" : "Off")
+                    Text(apnsOn ? String(localized: "On") : apnsWaiting ? String(localized: "Waiting for token") : String(localized: "Off"))
                         .foregroundStyle(.secondary)
                 }
             } footer: {
-                Text(apnsOn
-                    ? "This iPhone gets its notifications from Apple Push Notification service: they arrive with Secretary closed, and Lucina's reminders and calendar events come from the server instead of being scheduled on the iPhone."
-                    : APNsAdapter.isEnabled
-                        ? "The server has no APNs key yet, so pushes don't reach this iPhone. Notifications come from the app itself: in the foreground, or from a background refresh."
-                        : "Remote push needs a paid Apple Developer account. Until then: add the Secretary website to the Home Screen and enable notifications there to get pushes when this app is closed.")
+                if apnsOn {
+                    Text("This iPhone gets its notifications from Apple Push Notification service: they arrive with Secretary closed, and Lucina's reminders and calendar events come from the server instead of being scheduled on the iPhone.")
+                } else if apnsWaiting {
+                    Text("Apple Push Notification service is on for this account; this iPhone is still registering its token. Until it reaches the server, reminders and calendar events are scheduled on the iPhone.")
+                } else if APNsAdapter.isEnabled {
+                    Text("The server has no APNs key yet, so pushes don't reach this iPhone. Notifications come from the app itself: in the foreground, or from a background refresh.")
+                } else {
+                    Text("Remote push needs a paid Apple Developer account. Until then: add the Secretary website to the Home Screen and enable notifications there to get pushes when this app is closed.")
+                }
             }
 
             if let error {
@@ -125,10 +129,16 @@ struct NotificationSettingsScreen: View {
         }
     }
 
-    /// Apple delivers this iPhone's notifications: the server pushes over APNs and this install has its token
-    /// (or the registration is on its way). The local engine stands down when it is on.
+    /// Apple delivers this iPhone's notifications: the local engine has stood down. Only while this holds can the
+    /// footers promise that reminders and calendar events arrive from the server rather than the iPhone.
     private var apnsOn: Bool {
-        store.apnsActive || (APNsAdapter.isEnabled && store.state?.apns?.enabled == true)
+        store.apnsActive
+    }
+
+    /// The build carries the entitlement and the server enables APNs, but this iPhone's token has not reached the
+    /// server yet, so the local schedule is still what fires (it would be wrong to promise server delivery here).
+    private var apnsWaiting: Bool {
+        APNsAdapter.isEnabled && store.state?.apns?.enabled == true && !store.apnsActive
     }
 
     private func save(_ change: @escaping (inout NotificationSettings) -> Void) {

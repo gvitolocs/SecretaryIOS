@@ -198,11 +198,12 @@ enum DecisionNotifier {
     /// already made its sound), and take the push's copy off.
     static func replacePush(id: String, title: String, body: String, options: [String], previews: Bool,
                             center: UNUserNotificationCenter = .current()) async {
-        // iOS has not necessarily indexed the push's own banner by the time it wakes the app with it, so the
-        // first sweep finds nothing: post the labelled copy, then sweep again once the list caught up.
-        // One decision, one notification.
-        await removeOtherCopies(of: id, center: center)
+        // Post the labelled copy FIRST, then sweep the push's: iOS has not necessarily indexed the push's own
+        // banner yet, so the immediate sweep may find nothing and the one after the sleep catches it. Taking the
+        // push's copy down before the labelled one is up would risk a window with no decision notification at all
+        // if the `add` ever failed. One decision, one notification.
         await post(id: id, title: title, body: body, options: options, previews: previews, sound: false, center: center)
+        await removeOtherCopies(of: id, center: center)
         try? await Task.sleep(for: .milliseconds(350))
         await removeOtherCopies(of: id, center: center)
     }

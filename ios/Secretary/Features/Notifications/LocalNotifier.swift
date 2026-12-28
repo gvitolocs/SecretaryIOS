@@ -100,8 +100,9 @@ final class LocalNotifier {
         return c
     }
 
-    /// An inbox notification, now.
-    func post(_ n: AppNotification, previews: Bool = true) async {
+    /// An inbox notification, now. `alreadyDelivered` (ids already on the lock screen) lets a caller that posts
+    /// a batch query the delivered list once instead of once per notification.
+    func post(_ n: AppNotification, previews: Bool = true, alreadyDelivered: Set<String>? = nil) async {
         if let id = n.decisionId {
             // Already on the lock screen from the server's push: the push's wake-up replaces it with the labelled one.
             if await !DecisionNotifier.delivered(id: id).isEmpty { return }
@@ -111,7 +112,8 @@ final class LocalNotifier {
         }
         // The server's push of the same inbox entry got there first (or this is its own notification
         // re-posted): a second copy of one message is what the owner must never see.
-        if await center.deliveredNotificationIds().contains(n.id) { return }
+        let delivered = alreadyDelivered ?? await center.deliveredNotificationIds()
+        if delivered.contains(n.id) { return }
         let body = previews ? n.body : String(localized: "Open Secretary to read it.")
         let request = UNNotificationRequest(identifier: "inbox.\(n.id)",
                                             content: content(title: n.displayTitle, body: body, category: n.category, route: n.route, id: n.id),

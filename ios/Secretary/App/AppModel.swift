@@ -394,7 +394,8 @@ final class AppModel {
             wardrobe.consider(items)
             notes.consider(items)
             let chatVisible = self.map { $0.isForeground && $0.selectedTab == .chat } ?? false
-            Task { await notifications.consider(timeline: items, chatVisible: chatVisible) }
+            let foreground = self?.isForeground ?? false
+            Task { await notifications.consider(timeline: items, chatVisible: chatVisible, foreground: foreground) }
         }
         weight.onLogged = { grams, date in Task { await device.health.exportWeight(grams: grams, at: date) } }
         gym.onFinished = { start, end in Task { await device.health.exportWorkout(start: start, end: end) } }

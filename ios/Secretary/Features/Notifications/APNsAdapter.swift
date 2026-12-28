@@ -137,8 +137,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 
     func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
         DebugEvents.record("apns.register", ["ok": false, "error": error])
-        // No remote push for this install: the local notifications carry everything.
-        Task { @MainActor in AppModel.shared.notifications.setAPNsRegistered(false) }
+        // No remote push for this install: the local notifications carry everything. Stand the local engine back
+        // up and re-arm the reminder and calendar schedules at once (they were cleared while the token looked live).
+        Task { @MainActor in
+            let notifications = AppModel.shared.notifications
+            notifications.setAPNsRegistered(false)
+            await notifications.reschedule()
+        }
     }
 
     /// An approval push woke the app (`content-available`): refresh the approvals and the widget. The push's own

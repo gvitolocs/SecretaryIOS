@@ -824,13 +824,16 @@ pub fn apns_body(payload: &Payload) -> Value {
             "thread-id": payload.category,
             "category": aps_category,
         },
-        "id": payload.id,
-        // The key the app's own local notifications use for the same inbox entry: a tapped push
-        // finds it there and marks the entry read (`LocalNotifier.idKey`).
-        "notificationId": payload.id,
         "route": payload.route,
         "category": payload.category,
     });
+    // The inbox entry a tap marks read: an APNs push names it `id`, the app's own local notifications
+    // `notificationId` (`LocalNotifier.idKey`). Only when there is an entry to name — a digest or a test push has
+    // none, and a null id would only make the tap look up nothing.
+    if let Some(id) = &payload.id {
+        body["id"] = json!(id);
+        body["notificationId"] = json!(id);
+    }
     if let Some(id) = &payload.approval_id {
         let sensitive = payload.sensitive.unwrap_or(false);
         body["approvalId"] = json!(id);
@@ -999,10 +1002,11 @@ mod tests {
         let b = apns_body(&approval_payload(false, Some("ls".into())));
         assert_eq!(b["id"], "n_1");
         assert_eq!(b["notificationId"], "n_1");
+        // No entry to name (a digest, a test push): the keys are absent, not null.
         let mut p = approval_payload(false, None);
         p.id = None;
         let b = apns_body(&p);
-        assert!(b["id"].is_null() && b["notificationId"].is_null());
+        assert!(b.get("id").is_none() && b.get("notificationId").is_none());
     }
 
     fn stored(
@@ -1035,7 +1039,8 @@ mod tests {
         let topic = one.topic.clone().expect("a push collapses somewhere");
         assert_eq!(topic, key_topic("n:n_1"));
         assert_eq!(topic.chars().count(), 32, "base64url of 24 bytes");
-        assert!(topic.len() <= 64, "APNs takes at most 64 bytes");
+        // Fits RFC 8030's 32-character `Topic` ceiling, and APNs' far larger 256-byte `apns-collapse-id`.
+        assert!(topic.len() <= 32, "RFC 8030 Topic allows at most 32 chars");
         assert_eq!(
             topic,
             PushOpts::for_notification(&stored(Category::Approval, "n_1", None))
