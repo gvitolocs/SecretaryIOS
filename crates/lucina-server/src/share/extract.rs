@@ -1599,6 +1599,36 @@ mod tests {
         assert!(x.text.contains("Vision: a receipt photo"), "{}", x.text);
     }
 
+    /// Review findings 1, 2, 10 and 12, at a production call site: what a part keeps is
+    /// only what was read. The named sources are rendered when the share's message is
+    /// built, so nothing derived is stored or indexed, and no clip can cut the list away.
+    #[tokio::test]
+    async fn an_image_part_keeps_only_what_was_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::AppState::build(crate::Config::for_data_dir(dir.path()), None).unwrap();
+        let mut x = Extracted::new("image");
+        image_close(
+            &st,
+            &mut x,
+            "a screenshot of a repository page",
+            "github.com/ggerganov/llama.cpp",
+            &dir.path().join("x.vision.jpg"),
+            ShareTiming::silent(),
+            crate::share::vision::Route::Share,
+        )
+        .await;
+        assert!(
+            x.text.contains("github.com/ggerganov/llama.cpp"),
+            "the read text stays: {}",
+            x.text
+        );
+        assert!(
+            !x.text.contains("[named in the source]"),
+            "a derived line must not be folded into stored, indexed text: {}",
+            x.text
+        );
+    }
+
     /// The release through a real call site: the read of a long document summarizes with the local text
     /// model, which — as in the incident — cannot answer while a vision server still holds the GPU lease.
     /// Delete the `lease_back` above the summary and this fails on its 503.
