@@ -229,8 +229,12 @@ pub struct Composer {
     pub one_attempt_over: usize,
 }
 
-/// Ask the model for v1 JSON (JSON output mode); `attempts` retries on invalid JSON or schema
-/// errors, each one bounded by what the turn has left.
+/// Ask the model for v1 JSON (JSON output mode), one attempt plus at most one retry, each bounded by
+/// what the turn has left. An attempt whose answer came back but cannot be used — not valid, or its
+/// widgets would cut the draft's text — is corrected once whatever the draft's length. An attempt that
+/// ended on its own timeout is not retried once the draft is at or above [`Composer::one_attempt_over`]:
+/// a long answer must not pay a second wall for a richer version the owner waits too long for (review F4,
+/// TC-C045 fix 10).
 pub async fn compose_with_model(
     model: &Arc<dyn ChatModel>,
     draft: &str,
@@ -240,6 +244,9 @@ pub async fn compose_with_model(
     c: &Composer,
     attempts: usize,
 ) -> Option<RichMessage> {
+    // Length decides only whether a timed-out attempt is retried; the correction of an answer that
+    // came back unusable is worth one ask at any length.
+    let long = draft.chars().count() >= c.one_attempt_over;
     let mut messages = vec![
         Message::system(composer_system_prompt(lang)),
         Message::user(composer_user_prompt(draft, user_text, lang, preset)),
@@ -272,12 +279,18 @@ pub async fn compose_with_model(
                 return None;
             }
             Err(_) => {
+                // The attempt bought nothing back but its own wall. A short draft keeps its retry;
+                // a long one stops here, because the wait it just paid is what one_attempt_over exists
+                // to bound (review F4). Either way the turn's remaining time caps any attempt below.
                 tracing::warn!(
                     attempt,
                     wall_ms = wall.as_millis(),
                     "rich compose timed out"
                 );
-                return None;
+                if long {
+                    return None;
+                }
+                continue;
             }
         };
         let problem = match parse_json_object(&content) {
@@ -290,12 +303,16 @@ pub async fn compose_with_model(
                         if !dropped.is_empty() {
                             tracing::warn!(dropped = ?dropped, "rich compose dropped parts");
                         }
-                        // The format's limits would cut the text: better none of its widgets.
+                        // The format's limits would cut the draft's text: this answer cannot be used,
+                        // but it came back, so it is worth one correction, not a silent drop.
                         if rich::loses_text(&parsed, &message) {
                             tracing::warn!("rich compose over the format's limits");
-                            return None;
+                            "the answer is over the format's limits and would cut the draft's text \
+                             into ellipses; keep every card short enough to print in full"
+                                .to_owned()
+                        } else {
+                            return Some(message);
                         }
-                        return Some(message);
                     }
                     Err(errors) => errors.join("; "),
                 }
@@ -307,7 +324,7 @@ pub async fn compose_with_model(
             content.chars().take(4000).collect::<String>(),
         ));
         messages.push(Message::user(format!(
-            "That was not a valid Lucina message format v1 json object ({problem}). Return only the corrected json object."
+            "That was not a usable Lucina message format v1 json object ({problem}). Return only the corrected json object, keeping every word of the draft."
         )));
     }
     None
@@ -390,11 +407,11 @@ pub async fn compose(model: &Arc<dyn ChatModel>, d: Draft<'_>, c: Composer) -> O
             "rich compose skipped"
         );
     } else if !rich::is_conversational(&body) {
-        // One attempt for a long draft: it is the second 25 s §2.10's turn paid for a richer
-        // version that failed. A shorter draft keeps the retry, because an invalid answer there
-        // costs the owner the structure of the ordinary reply (the lead's rule, review F4).
-        let attempts = 2 - usize::from(body.chars().count() >= c.one_attempt_over);
-        message = compose_with_model(model, &body, d.user_text, lang, &preset, &c, attempts).await;
+        // One attempt plus at most one retry, whatever the draft's length: an answer that came back
+        // unusable is worth one correction, and the turn's remaining time still caps every attempt.
+        // Only a timed-out attempt on a draft at or above `one_attempt_over` stops at one, decided
+        // inside the loop where the reason for the last attempt is known (review F4, TC-C045 fix 10).
+        message = compose_with_model(model, &body, d.user_text, lang, &preset, &c, 2).await;
     }
     let mut message = match message {
         Some(m) => m,
@@ -808,6 +825,25 @@ mod tests {
         }
     }
 
+    /// `SlowModel` with a tally, so a timeout test can say how many attempts the composer made.
+    #[derive(Default)]
+    struct SlowCounter(std::sync::atomic::AtomicUsize);
+
+    impl SlowCounter {
+        fn count(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ChatModel for SlowCounter {
+        async fn complete(&self, _: ChatRequest) -> Result<lucina_llm::ChatResponse, LlmError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Err(LlmError::Timeout)
+        }
+    }
+
     #[tokio::test]
     async fn the_composer_fits_inside_the_turn_it_is_formatting() {
         // §2.10's real cost: the turn had its answer, then spent 2 × 25 s on a richer version
@@ -834,32 +870,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_long_draft_gets_one_attempt_and_a_short_one_keeps_its_retry() {
-        // The lead's rule for review F4, which this branch had the wrong way round (review N1):
-        // the long answer is formatted once, because its second 25 s is what the owner waits too
-        // long for; the short one — the ordinary reply — keeps the retry, because a draft rejected
-        // there costs the owner the structure of the message he reads. Both are still capped by the
-        // turn (`the_composer_fits_inside_the_turn_it_is_formatting`).
-        // Both drafts are structured (a heading and a list), so neither is the short sentence the
-        // composer skips on its own: only their length differs, one side of the setting each.
+    async fn an_unusable_answer_is_retried_whatever_the_drafts_length() {
+        // The rule this branch had backwards, set right (TC-C045 fix 10): an attempt that came back
+        // with an answer that cannot be used is corrected once for a draft of any length. Only a
+        // draft that ended on its own timeout is bounded by length, which
+        // `a_long_draft_that_times_out_gets_one_attempt` covers. Both drafts are structured (a
+        // heading and a list), so neither is the short sentence the composer skips on its own.
+        let head = "# Inventario\n";
+        let short = format!("{head}{}", "- voce di prova\n".repeat(18));
+        let long = format!("{head}{}", "- voce di prova\n".repeat(160));
+        assert!(short.chars().count() < 1500 && long.chars().count() >= 1500);
+        for text in [short.as_str(), long.as_str()] {
+            let s = Arc::new(ScriptedModel::new());
+            // Not a v1 object either time: the answer comes back but cannot be used, so it is retried.
+            s.push_text("testo");
+            s.push_text("testo");
+            let m: Arc<dyn ChatModel> = s.clone();
+            let _ = compose(&m, draft(text), composer(Duration::from_secs(5))).await;
+            assert_eq!(
+                s.request_count(),
+                2,
+                "a {}-char draft with an unusable answer got {} request(s), not the guaranteed one retry",
+                text.chars().count(),
+                s.request_count()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_draft_that_times_out_gets_one_attempt_but_a_short_one_retries() {
+        // The half of the rule length still decides (TC-C045 fix 10): an attempt that bought back
+        // nothing but its own wall is not retried once the draft is at or above `one_attempt_over` —
+        // the wait it just paid is what the setting exists to bound — while a short draft keeps its
+        // retry. `SlowCounter` never answers, so every attempt runs to its wall (2 s, the composer
+        // timeout, which cuts the wait even though the model sleeps far longer).
         let head = "# Inventario\n";
         let short = format!("{head}{}", "- voce di prova\n".repeat(18));
         let long = format!("{head}{}", "- voce di prova\n".repeat(160));
         assert!(short.chars().count() < 1500 && long.chars().count() >= 1500);
         for (text, want) in [(short.as_str(), 2usize), (long.as_str(), 1)] {
-            let s = Arc::new(ScriptedModel::new());
-            // Not a v1 object either time: the composer retries only where it may.
-            for _ in 0..want {
-                s.push_text("testo");
-            }
+            let s = Arc::new(SlowCounter::default());
             let m: Arc<dyn ChatModel> = s.clone();
-            let _ = compose(&m, draft(text), composer(Duration::from_secs(5))).await;
+            let _ = compose(&m, draft(text), composer(Duration::from_secs(2))).await;
             assert_eq!(
-                s.request_count(),
+                s.count(),
                 want,
-                "a {}-char draft got {} request(s)",
+                "a {}-char draft that timed out got {} attempt(s)",
                 text.chars().count(),
-                want
+                s.count()
             );
         }
     }
