@@ -198,9 +198,20 @@ enum DecisionNotifier {
     /// already made its sound), and take the push's copy off.
     static func replacePush(id: String, title: String, body: String, options: [String], previews: Bool,
                             center: UNUserNotificationCenter = .current()) async {
-        let pushed = await delivered(id: id, center: center).filter { $0 != "decision.\(id)" }
+        // Post the labelled copy FIRST, then sweep the push's: iOS has not necessarily indexed the push's own
+        // banner yet, so the immediate sweep may find nothing and the one after the sleep catches it. Taking the
+        // push's copy down before the labelled one is up would risk a window with no decision notification at all
+        // if the `add` ever failed. One decision, one notification.
         await post(id: id, title: title, body: body, options: options, previews: previews, sound: false, center: center)
-        if !pushed.isEmpty { center.removeDeliveredNotifications(withIdentifiers: pushed) }
+        await removeOtherCopies(of: id, center: center)
+        try? await Task.sleep(for: .milliseconds(350))
+        await removeOtherCopies(of: id, center: center)
+    }
+
+    /// The delivered notifications about decision `id` that are not the app's own `decision.<id>`.
+    private static func removeOtherCopies(of id: String, center: UNUserNotificationCenter) async {
+        let others = await delivered(id: id, center: center).filter { $0 != "decision.\(id)" }
+        if !others.isEmpty { center.removeDeliveredNotifications(withIdentifiers: others) }
     }
 
     static func register(id: String, options: [String], center: UNUserNotificationCenter = .current()) async {
