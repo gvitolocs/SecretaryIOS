@@ -224,7 +224,7 @@ on p1; the gateway key grants the same owner memory surface as the authenticated
 | `LUCINA_VISION_MODEL` | `$HOME/models/gemma-4-12b-it-qat/gemma-4-12b-it-qat-q4_0.gguf` |
 | `LUCINA_VISION_MMPROJ` | `$HOME/models/gemma-4-12b-it-qat/mmproj-gemma-4-12b-it-qat-q4_0.gguf` |
 | `LUCINA_VISION_URL` | Unset: manage a local server under `gpu-lease`. Optional already managed OpenAI-compatible endpoint (used by integration tests). |
-| `LUCINA_VISION_QODER` | Unset or anything but `1`/`true`/`on`/`yes`: the local vision model reads every picture, as before. Set to one of those words: a picture the owner handed over in the turn being answered, that nothing marks private, is read by Qoder (`qodercli`, the free model) in one prompt-only call, before the local reader is considered. Opt-in — nothing turns it on by itself: the line is commented out in [the environment template](../deploy/lucina-rs/share.env.example), the install copies no part of that file, and the switch is writing `LUCINA_VISION_QODER=1` into the server's own settings file (`~/.config/lucina-rs/mode.env`). The picture call is given the owner's Qoder sign-in through one symbolic link, `<data-dir>/vision-qoder-config/.auth` to `<HOME>/.qoder/.auth`, and the server hands over no other part of his Qoder configuration — no settings, hooks, MCP servers, plugins, skills, memories or projects; it looks at the metadata of his Qoder home and of the sign-in directory, refuses either if it is a link, another owner's, or writable by anyone else, and never opens, lists or logs anything inside them. With no sign-in to hand over, or one it will not trust, the picture is read on this machine instead, and each reason for that is said once for the process. |
+| `LUCINA_VISION_QODER` | Unset or anything but `1`/`true`/`on`/`yes`: the local vision model reads every picture, as before. Set to one of those words: a picture the owner handed over in the turn being answered, that nothing marks private, is read by Qoder (`qodercli`, the free model) in one prompt-only call, before the local reader is considered. Opt-in — nothing turns it on by itself: the line is commented out in [the environment template](../deploy/lucina-rs/share.env.example), the install copies no part of that file, and the switch is writing `LUCINA_VISION_QODER=1` into the server's own settings file (`~/.config/lucina-rs/mode.env`). The picture call is given the owner's Qoder sign-in through one symbolic link, `<data-dir>/vision-qoder-config/.auth` to `<HOME>/.qoder/.auth`, and the server hands over no other part of his Qoder configuration — no settings, hooks, MCP servers, plugins, skills, memories or projects; it looks at the metadata of his Qoder home and of the sign-in directory, refuses the home if it is a link, another owner's, or writable by an account outside this process's own group, refuses the sign-in if it is a link, another owner's, or carries any bit at all for group or others, and never opens, lists or logs anything inside them; the tool may write through that one link into his own sign-in directory, which is how it refreshes its sign-in, and the server never writes through it. With no sign-in to hand over, or one it will not trust, the picture is read on this machine instead, and each of the six reasons for that is said once for the process. |
 | `LUCINA_VISION_QODER_TIMEOUT_SECS` | `20`, clamped to 1–120: how long one Qoder picture call may take. Past it the picture goes to the local reader. |
 | `LUCINA_WHISPER_BIN` | `$HOME/Projects/whisper.cpp/build/bin/whisper-cli` (gpu-lease shim). |
 | `LUCINA_WHISPER_MODEL` | `$HOME/models/whisper/ggml-large-v3.bin` |
@@ -363,28 +363,37 @@ path into the owner's library. That home is `<data-dir>/vision-qoder-config`: th
 process is pointed at it and started inside it, after the directory was made owner-only and checked to
 belong to this user, so what it reads as configuration is nothing another account — or the picture itself
 — could have prepared. It is never a name in a shared temporary directory. Empty, though, that home is a
-tool with nothing to sign in with, and it would answer every picture with "Not logged in"; so the home is
+tool with nothing to sign in with, and it would answer every picture with "Not logged in" — which is what the
+owner's own run of the tool showed, since no test here runs it; so the home is
 given the owner's sign-in the one way that keeps the rest of his configuration out of it — a symbolic link
 from `<data-dir>/vision-qoder-config/.auth` to `<HOME>/.qoder/.auth`, the directory `qodercli` keeps its own
 credentials in. That link is the only part of his Qoder home the server hands over: none of his
 `settings.json`, hooks, MCP servers, plugins, skills, memories or projects is linked, copied, read or listed
 by it, and the server asks only for the metadata of two directories — his Qoder home, and the sign-in inside
-it — never opening or listing anything in either. What the *tool* may reach is another matter: it is given
+it — never opening or listing anything in either. The link is not read-only, and it is not meant to be: the
+tool may write through it into his own sign-in directory, which his own `qodercli` does whenever it refreshes
+its sign-in, and the server itself never writes through it. What the *tool* may reach is another matter: it is given
 `HOME` like any program, and what keeps his other files away from it is the flags and the emptied environment
 below, not this link. The sign-in is handed over only when both directories are real directories rather than
-a link standing where one should be, owned by this uid, with no write bit for group or others on the Qoder
-home and no bit for them at all on the sign-in. The home above is part of the question because the link holds
-a *path*, which the tool resolves again every time it reads its credentials, long after this check: whoever
+a link standing where one should be, owned by this uid, with no write bit on the Qoder home for anybody
+outside this process's own group and no bit for them at all on the sign-in. The home
+above is part of the question because the link holds a *path*, which the tool resolves again every time it
+reads its credentials, long after this check: whoever
 may write into `<HOME>/.qoder` could otherwise move `.auth` aside and put a directory of their own behind that
-name.
+name. What that does not see is one thing: an account that is not this user but holds the home's group as its
+own may write there too, and no mode bit says so — group membership, not the mode, is what answers it.
 
 What already stands at the name is dealt with rather than trusted: nothing there, the link is made; the link
 at exactly that directory, it is kept; a link anywhere else, it is replaced and what it pointed at is left
-alone; an empty directory the tool once made, the link takes its place; a file, a directory holding entries,
+alone; an empty directory, whatever made it, the link takes its place, an empty one holding nothing to lose; a
+file, a directory holding entries,
 or a directory this process cannot list, the home is closed and the name is left exactly as it was. A
 `symlink()` that fails because the name appeared in the meantime is not a loss — the name is looked at again,
-and the very link this call wanted counts as success whoever made it — and the whole decision is taken while
-the call holds the one picture slot, so two pictures never work on that name at once. The Qoder home is
+and the very link this call wanted counts as success whoever made it, so losing that race keeps the picture on
+its way to Qoder and spends no line — and the whole decision is taken while
+the call holds the one picture slot, so two calls are never at that name at once. The slot is a call's, not a
+process's: a `qodercli` that outlived the call which started it can still be writing beside the name, which
+closes a home at worst and never points the link somewhere else. The Qoder home is
 derived from `HOME` at this one point; nowhere else in the sign-in decision is it assembled.
 The process also starts from an emptied environment holding only what the tool needs to run and sign in
 (`PATH`, `HOME`, `USER`, `LOGNAME`,
@@ -393,8 +402,9 @@ The process also starts from an emptied environment holding only what the tool n
 gateway key, no model setting: the allowlist is by exact name, so nothing else can slip through on a
 suffix. A picture whose home cannot be trusted is read here instead, and so is one whose sign-in cannot be
 handed over: the failure is closed. What the log says about it is one line per *reason* — no home to look in,
-no sign-in directory, a sign-in or a Qoder home that cannot be trusted, a name that is not this call's to
-write, a link that could not be made — each of them written once for the whole process in a line that names
+no sign-in directory, a Qoder home that cannot be trusted, a sign-in directory that cannot be trusted, a name
+that is not this call's to
+write, a link that could not be made — six of them, each written once for the whole process in a line that names
 the reason and no path, rather than one line for whichever cause came first and silence for every cause after
 it. A Qoder that cannot take a picture, fails, runs past
 `LUCINA_VISION_QODER_TIMEOUT_SECS`, or reports credits spent leaves that picture to the
