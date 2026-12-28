@@ -1426,6 +1426,20 @@ fn plain_confirmation(tool: &str, args: &Value) -> bool {
     asks && classify(tool, a) == Class::Plain && args.get("decision_id").is_none_or(Value::is_null)
 }
 
+/// The driver tools this file already calls a look — the names its own `outcome` below lists as those
+/// that "only looked at Juno". An `intent` whose name is one of these is a read the call's own arguments
+/// show; any other intent runs a method whose effect the wrapper hides, so it is never taken as a read
+/// (the rule `LOOK_COMMANDS` states: an effect that is unclear is not called a read).
+const KNOWN_READ_TOOLS: &[&str] = &[
+    "ui_tree",
+    "list_apps",
+    "list_dir",
+    "read_file",
+    "status",
+    "wait",
+    "notifications",
+];
+
 #[async_trait::async_trait]
 impl Tool for JunoCallTool {
     fn name(&self) -> &'static str {
@@ -1495,7 +1509,10 @@ impl Tool for JunoCallTool {
     /// A call parked on a decision sent nothing (`{"decision_id": …}`); otherwise the driver tool
     /// named in the answer is asked in its own class: a plain one (`ui_tree`, `list_apps`,
     /// `list_dir`, `read_file`, `status`, `wait`, `notifications`, …) only looked at Juno, a risky or
-    /// off-limits one moved it.
+    /// off-limits one moved it. An `intent` is the one call whose class the wrapper hides: it ran a
+    /// driver method (`notes.create`, …) that the answer never says whether it changed anything, so it
+    /// is `Unconfirmed` — an effect is never hidden — unless its own name is a read [`KNOWN_READ_TOOLS`]
+    /// already knows as one, which then reads `Nothing` like the plain tools.
     fn outcome(&self, args: &Value, output: &Value) -> CallOutcome {
         if output.get("decision_id").is_some_and(|d| !d.is_null()) {
             return CallOutcome::Nothing;
@@ -1503,6 +1520,13 @@ impl Tool for JunoCallTool {
         let tool = output["tool"].as_str().unwrap_or_default();
         if tool.is_empty() {
             return CallOutcome::Nothing;
+        }
+        if tool == "intent" {
+            let name = args["arguments"]["name"].as_str().unwrap_or_default();
+            if KNOWN_READ_TOOLS.contains(&name) {
+                return CallOutcome::Nothing;
+            }
+            return CallOutcome::Unconfirmed;
         }
         match classify(tool, &args["arguments"]) {
             Class::Plain => CallOutcome::Nothing,

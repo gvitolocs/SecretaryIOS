@@ -101,11 +101,13 @@ impl Tool for RootExecTool {
             args["commands"].as_array().map_or(0, Vec::len)
         )
     }
-    /// Neither answer ran a command: both say the request is waiting for his approval on his phone
-    /// (`awaiting_owner_approval`, or `already_waiting_for_approval` when it was waiting before this
-    /// call). The command itself runs later, outside this call.
+    /// An accepted call has started a root command reaching the machine: the answer is only that the
+    /// request waits for his approval (`awaiting_owner_approval`, or `already_waiting_for_approval`), and
+    /// the command itself runs later, outside this call, so nothing here says whether it changed anything.
+    /// An effect is never hidden — this is the call whose outcome the answer cannot read back, so it is
+    /// `Unconfirmed`, not `Nothing`.
     fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
-        CallOutcome::Nothing
+        CallOutcome::Unconfirmed
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         let a: Args = super::args_for("root_exec", args)?;

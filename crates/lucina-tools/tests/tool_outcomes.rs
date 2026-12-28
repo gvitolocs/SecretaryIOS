@@ -302,10 +302,11 @@ fn juno_call_outcome_table() {
         // Off limits is decided before risky, and a call that ran is never the read it looks like
         // (juno.rs:245 `off_limits`: the boot disks).
         "off limits" => (json!({"tool": "delete_file", "arguments": {"path": "/dev/ufs0lun1"}}), json!({"tool": "delete_file", "text": "gone"})) = changed(),
-        // An intent is classified by its driver tool name, which is not one of the three `risky`
-        // names: whatever the intent itself did, the class of `intent` is a look (divergence named
-        // in the report; decision 2 asks for the inner class and nothing else).
-        "intent" => (json!({"tool": "intent", "arguments": {"name": "notes.create"}}), json!({"tool": "intent", "text": "Created the note."})) = nothing(),
+        // An `intent` runs a driver method the wrapper's class hides: the answer never says whether it
+        // changed anything, so the effect is not taken as absent — `Unconfirmed`, not `Nothing`. Only a
+        // name in `KNOWN_READ_TOOLS` (juno.rs) is read as the look its own arguments show (→ `nothing`).
+        "intent" => (json!({"tool": "intent", "arguments": {"name": "notes.create"}}), json!({"tool": "intent", "text": "Created the note."})) = unconfirmed(),
+        "read intent" => (json!({"tool": "intent", "arguments": {"name": "list_apps"}}), json!({"tool": "intent", "text": "3 apps"})) = nothing(),
         // A call parked on a decision sent nothing (juno.rs:754).
         "awaiting decision" => (json!({"tool": "reboot", "arguments": {}}), json!({"decision_id": "d1", "text": "asked him"})) = nothing(),
         "no tool named" => (json!({"tool": "reboot", "arguments": {}}), json!({"text": "no echo of the tool"})) = nothing(),
@@ -566,11 +567,13 @@ fn reminders_outcome_table() {
 
 #[test]
 fn root_exec_outcome_table() {
-    // `root_exec` runs a command as root, and its answer is the command's text: whether anything
-    // changed is in what it printed, not in a field, so no answer kind of it is a claim either way.
+    // `root_exec` does not run anything in this call: its answer is only that the exact commands now
+    // wait for Giuseppe's approval (`awaiting_owner_approval`, or `already_waiting_for_approval`), and
+    // the command itself runs later, outside the call. Nothing in the answer says whether it changed
+    // anything, so an effect is never taken as absent here: `Unconfirmed`, not `Nothing`, for every kind.
     table! { RootExecTool,
-        "ran" => (json!({"command": "systemctl restart lucina"}), json!({"ok": true, "stdout": "active", "exit": 0})) = nothing(),
-        "quiet" => (json!({"command": "true"}), json!({"ok": true, "stdout": ""})) = nothing(),
+        "awaiting" => (json!({"reason": "restart", "commands": [["systemctl", "restart", "lucina"]]}), json!({"status": "awaiting_owner_approval", "approvalId": "a1"})) = unconfirmed(),
+        "already waiting" => (json!({"reason": "restart", "commands": [["true"]]}), json!({"status": "already_waiting_for_approval", "approvalId": "a2"})) = unconfirmed(),
     }
 }
 
@@ -827,14 +830,10 @@ fn the_question_is_asked_of_every_tool() {
             })
             .collect();
     // A tool whose class can change something and whose answer names no change, because there is none
-    // to read: the command output of `root_exec` is a program's text, and no field of it says whether
-    // the command wrote. Review 9, finding 4: the gate cannot ask it, and this list is where that
-    // admission has to be written rather than left as a silent gap.
-    let no_claim: &[(&str, &str)] = &[(
-        "RootExecTool",
-        "its answer is the command's own text (root_exec.rs:107): nothing in it says whether the \
-         command wrote, so no call of it is a claim either way",
-    )];
+    // to read. Review 9, finding 4 put `root_exec` here; it is gone now. An effect is never hidden:
+    // a root command that ran leaves this call's answer saying only that it waits for approval, so
+    // its outcome is `Unconfirmed`, and it is asked in a table of its own like every other class.
+    let no_claim: &[(&str, &str)] = &[];
     // A tool whose rows are written where the tool can be built: `MeshyTool` needs its mock service, so
     // its table is the unit test inside its own file. That file is read below, so its rows are checked
     // and not assumed.
