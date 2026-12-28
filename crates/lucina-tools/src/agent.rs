@@ -134,7 +134,31 @@ impl ToolRecord {
     pub fn executed(&self) -> bool {
         self.pending.is_none()
     }
+
+    /// Did this call do what it was asked? `ok` only says the tool answered instead of raising: a
+    /// send can report its own failure inside `Ok` (`reach.rs` answers `{"status": "failed", …}`
+    /// with the instruction to tell the owner it did not go out). Read the `status` field, never the
+    /// prose: a delivered report's body can carry these words about something else, and a call that
+    /// succeeded is still free to say so.
+    pub fn succeeded(&self) -> bool {
+        self.ok && !self.reported_failure()
+    }
+
+    fn reported_failure(&self) -> bool {
+        self.output.is_object()
+            && FAILED_STATUSES.contains(&self.output["status"].as_str().unwrap_or_default())
+    }
 }
+
+/// The `status` values a tool uses to say the call did not do it, in an answer that did not raise.
+const FAILED_STATUSES: &[&str] = &[
+    "failed",
+    "error",
+    "refused",
+    "timeout",
+    "no_connection",
+    "declined",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop {
@@ -1595,5 +1619,39 @@ mod diag_tests {
         assert!(!ok);
         assert_eq!(out["code"], "INVALID_ARG_VALUE");
         assert!(out["error"].as_str().unwrap().contains("invalid arguments"));
+    }
+
+    /// Review 8, finding 1: the shape a send reports its own failure in — the tool answered, so the
+    /// record is `ok`, and what it answered with is that nothing went out. `ok` alone calls that a run.
+    #[test]
+    fn a_record_that_answered_with_a_failed_status_did_not_succeed() {
+        let rec = |output: Value| ToolRecord {
+            call_id: "c1".into(),
+            name: "message_grok".into(),
+            args: json!({}),
+            ok: true,
+            output,
+            summary: "send to Grok".into(),
+            pending: None,
+            ms: 1,
+        };
+        assert!(
+            !rec(json!({"status": "failed", "error": "the gateway is down"})).succeeded(),
+            "a send that reported its own failure is not one that ran"
+        );
+        for status in ["error", "refused", "timeout", "no_connection", "declined"] {
+            assert!(
+                !rec(json!({"status": status})).succeeded(),
+                "a recorded status of {status} is not a run"
+            );
+        }
+        // The other direction, twice over: a call that went out may write the word about something
+        // else, and an answer with no status of its own says nothing either way.
+        assert!(
+            rec(json!({"status": "sent", "report": "nothing failed, it all worked"})).succeeded(),
+            "the words of an output are not its recorded status"
+        );
+        assert!(rec(json!({"thread": "rt_1"})).succeeded());
+        assert!(rec(json!("failed")).succeeded());
     }
 }

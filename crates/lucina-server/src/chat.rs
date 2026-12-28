@@ -3915,21 +3915,26 @@ fn effects_to_finish(effects: &[Effect], reply: String) -> Finish {
 }
 
 /// What a sub-turn's tool loop says when the turn's clock cut it before it had an answer of its own
-/// (review 7, finding 1): the calls that ran are the owner's whether or not a sentence about them got
-/// written. His clock bounds *waiting* — a model call, a retry, a hand-over's wait — and never falls
-/// between a call that changed something and the line that tells him about it, so the arms this names
-/// are the only honest fall-throughs: `None` means nothing of the loop had an effect.
+/// (review 7, finding 1; review 8, finding 1): the calls that ran are the owner's whether or not a
+/// sentence about them got written. His clock bounds *waiting* — a model call, a retry, a hand-over's
+/// wait — and never falls between a call that changed something and the line that tells him about it,
+/// so the arms this names are the only honest fall-throughs: `None` means nothing of the loop had an
+/// effect that happened.
 ///
 /// Durability is the tool's own declaration (`Tool::side_effect`: `None` reads, anything else writes),
 /// not [`Ctx::effects`], because six of these loops write through tools that report no display effect
 /// at all (`drive` move/trash, `tasks` add, `about_me` add, the reach send, `secret_tile`, the `juno_*`
-/// plays). What a loop does report as an effect rides on the `Finish` built from this text, exactly as
-/// in the plan's own tool loop ([`effects_to_finish`]).
+/// plays). Whether a call *did* what it was asked is the record's own answer
+/// ([`agent::ToolRecord::succeeded`]) and not its `ok`: a tool that answered with a failure is a tool
+/// that answered.
+///
+/// What a loop does report as an effect rides on the `Finish` built from this text, exactly as in the
+/// plan's own tool loop ([`effects_to_finish`]).
 pub(super) fn cut_loop_answer(reg: &Registry, out: &agent::AgentOutcome) -> Option<String> {
     let ran: Vec<String> = out
         .records
         .iter()
-        .filter(|r| r.executed() && r.ok)
+        .filter(|r| r.executed() && r.succeeded())
         .filter(|r| {
             reg.get(&r.name)
                 .is_some_and(|tool| tool.side_effect() != SideEffect::None)
@@ -5675,6 +5680,7 @@ mod composer_clock_tests {
 
     use lucina_llm::{ChatRequest, ChatResponse, FunctionCall, LlmError, Role, ToolCall};
     use lucina_tools::pending::PendingAction;
+    use lucina_tools::SideEffect;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// What the model of these tests does after its one tool call. `Silence` is never answered again,
@@ -5914,6 +5920,29 @@ mod composer_clock_tests {
             cut_loop_answer(&reg, &ended(vec![rec("wrote", false, false)])).is_none(),
             "a call that failed changed nothing"
         );
+        // Review 8, finding 1: the same call as the tool of `reach.rs` reports it — the tool answered,
+        // so `ok` is true, and what it answered with is that the send did not go out.
+        let mut refused = rec("wrote", true, false);
+        refused.output = json!({"status": "failed", "error": "the gateway is down"});
+        assert!(
+            cut_loop_answer(&reg, &ended(vec![refused])).is_none(),
+            "a call that reported its own failure did not run"
+        );
+        for status in ["error", "refused", "timeout", "no_connection", "declined"] {
+            let mut s = rec("wrote", true, false);
+            s.output = json!({"status": status});
+            assert!(
+                cut_loop_answer(&reg, &ended(vec![s])).is_none(),
+                "a call whose recorded status is {status} is not one that ran"
+            );
+        }
+        // The mirror of it: a call that succeeded and whose text happens to carry the word is said.
+        let mut said_ok = rec("wrote", true, false);
+        said_ok.output = json!({"status": "sent", "report": "nothing failed, it all worked"});
+        assert!(
+            cut_loop_answer(&reg, &ended(vec![said_ok])).is_some(),
+            "the words of a successful output are not its result"
+        );
         assert!(
             cut_loop_answer(&reg, &ended(vec![rec("wrote", true, true)])).is_none(),
             "a call deferred for his yes has not run"
@@ -6141,6 +6170,27 @@ mod composer_clock_tests {
             kept.iter()
                 .any(|s| s.contains("The slides list the depths.")),
             "the share reports a note its store does not have: {kept:?}"
+        );
+    }
+
+    /// Review 8, finding 1, driven: the reach loop writes to a Mistral thread that is not there, so the
+    /// tool answers with `{"status": "failed"}` inside its `Ok`, and the clock then cuts the loop. The
+    /// send did not go out, so the arm does not say it did: it falls through as it did before.
+    #[tokio::test]
+    async fn a_cut_reach_loop_whose_send_failed_does_not_say_it_was_sent() {
+        let m = OneCallThen::silence(
+            "message_mistral",
+            json!({"message": "Read the report on the build script.", "thread": "rt-ffffffffffff"}),
+        );
+        let (st, _d) = cut_state(m);
+        assert!(
+            st.tool_env.reach.is_some(),
+            "this host runs with LUCINA_REACH=off, so the reach arm answers no turn at all"
+        );
+        let t = turn_saying(&st, "ask Mistral to read the build-script report");
+        assert!(
+            reach_turn::try_turn(&t, "", "", "").await.is_none(),
+            "a send the tool reported as failed is told to the owner as one that ran"
         );
     }
 
