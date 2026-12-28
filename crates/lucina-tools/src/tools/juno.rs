@@ -1214,6 +1214,11 @@ impl Tool for JunoToolsTool {
         SideEffect::Device
     }
 
+    /// Asking which tools Juno has changes nothing on it.
+    fn writes(&self, _args: &Value) -> bool {
+        false
+    }
+
     fn summarize(&self, args: &Value) -> String {
         match s(args, "name").trim() {
             "" => "juno_tools".into(),
@@ -1372,6 +1377,11 @@ impl Tool for JunoScreenshotTool {
         SideEffect::Device
     }
 
+    /// Reading the laptop's screen changes nothing on it.
+    fn writes(&self, _args: &Value) -> bool {
+        false
+    }
+
     fn summarize(&self, _args: &Value) -> String {
         "juno_screenshot".into()
     }
@@ -1506,6 +1516,11 @@ impl Tool for JunoEventsTool {
 
     fn side_effect(&self) -> SideEffect {
         SideEffect::Device
+    }
+
+    /// The event log is read, never written, from here.
+    fn writes(&self, _args: &Value) -> bool {
+        false
     }
 
     fn summarize(&self, args: &Value) -> String {
@@ -1899,6 +1914,14 @@ impl Tool for JunoBrowserTool {
 
     fn side_effect(&self) -> SideEffect {
         SideEffect::Device
+    }
+
+    /// `read`, `find` and `wait` ask the page what it shows; open, click and type move it.
+    fn writes(&self, args: &Value) -> bool {
+        !matches!(
+            args.get("op").and_then(Value::as_str),
+            Some("read") | Some("find") | Some("wait")
+        )
     }
 
     fn time_limit(&self, args: &Value) -> Duration {

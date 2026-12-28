@@ -425,6 +425,10 @@ impl Tool for DelegationJobsTool {
     fn side_effect(&self) -> SideEffect {
         SideEffect::Delegate
     }
+    /// Asking which delegated jobs there are starts, stops and changes nothing.
+    fn writes(&self, _args: &Value) -> bool {
+        false
+    }
     fn summarize(&self, _: &Value) -> String {
         "delegation_jobs".into()
     }

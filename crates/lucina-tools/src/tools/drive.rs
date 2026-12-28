@@ -221,6 +221,13 @@ impl Tool for DriveTool {
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
     }
+    /// `list`, `search` and `read` ask Drive for something; the rest change a file or folder.
+    fn writes(&self, args: &Value) -> bool {
+        !matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("list") | Some("search") | Some("read")
+        )
+    }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         let a: Args = super::args_for("drive", args)?;
         let action = a.action.as_str();

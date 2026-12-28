@@ -513,6 +513,12 @@ pub trait Tool: Send + Sync {
     /// JSON Schema (an object schema) for the arguments.
     fn parameters(&self) -> Value;
     fn side_effect(&self) -> SideEffect;
+    /// Does *this call* change something? A tool whose class says it writes and still answers reads
+    /// (`drive list`, `tasks list`, a lookup) overrides this with the actions that write, so an effect
+    /// is a property of the call and not of the tool. Default: what the class says.
+    fn writes(&self, _args: &Value) -> bool {
+        self.side_effect() != SideEffect::None
+    }
     /// Always ask the owner first.
     fn confirm(&self) -> bool {
         false

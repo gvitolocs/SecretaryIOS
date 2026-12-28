@@ -87,6 +87,10 @@ impl Tool for AboutMeTool {
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
     }
+    /// `lookup` finds facts and stores nothing; every other action changes his memory.
+    fn writes(&self, args: &Value) -> bool {
+        args.get("action").and_then(Value::as_str) != Some("lookup")
+    }
     fn summarize(&self, args: &Value) -> String {
         format!(
             "about_me {} {}",

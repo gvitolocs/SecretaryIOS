@@ -124,6 +124,14 @@ impl Tool for ComputerTool {
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
     }
+    /// `screenshot` looks at the desktop and `tools` lists what it can do; a task, a command or
+    /// a driver tool changes it.
+    fn writes(&self, args: &Value) -> bool {
+        !matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("screenshot") | Some("tools")
+        )
+    }
 
     /// A whole task runs the Jev engine, then Hermes for up to 200 s; a shell command can install something.
     fn time_limit(&self, args: &Value) -> std::time::Duration {

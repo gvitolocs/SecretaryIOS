@@ -118,6 +118,14 @@ him for the carrier first."
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
     }
+    /// `list` and `status` only answer where a parcel is, however often they re-look it up;
+    /// `add` and `remove` change what he follows.
+    fn writes(&self, args: &Value) -> bool {
+        !matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("list") | Some("status")
+        )
+    }
     fn summarize(&self, args: &Value) -> String {
         format!(
             "parcel {} {}",

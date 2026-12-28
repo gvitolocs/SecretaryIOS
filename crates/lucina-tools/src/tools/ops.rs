@@ -218,6 +218,13 @@ impl Tool for OpsTool {
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
     }
+    /// `search` and `get` read the log; `record` adds an entry to it.
+    fn writes(&self, args: &Value) -> bool {
+        !matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("search") | Some("get")
+        )
+    }
     fn summarize(&self, args: &Value) -> String {
         format!(
             "ops {} {} {}",

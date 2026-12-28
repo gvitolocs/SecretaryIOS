@@ -331,6 +331,10 @@ impl Tool for TasksTool {
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
     }
+    /// `list` only reads Google Tasks; add, complete, reschedule and delete change them.
+    fn writes(&self, args: &Value) -> bool {
+        args.get("action").and_then(Value::as_str) != Some("list")
+    }
     fn needs_confirmation(&self, args: &Value) -> bool {
         args.get("action").and_then(Value::as_str) == Some("delete")
     }

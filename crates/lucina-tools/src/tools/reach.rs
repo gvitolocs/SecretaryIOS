@@ -2677,6 +2677,14 @@ owner's Claude chats working on a branch: `send` leaves one a message, and its a
     fn side_effect(&self) -> SideEffect {
         SideEffect::Delegate
     }
+    /// `list` and `read` look at runs that already happened; `run` and `send` start work on an
+    /// agent, which is the effect the owner asked for.
+    fn writes(&self, args: &Value) -> bool {
+        !matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("list") | Some("read")
+        )
+    }
     fn summarize(&self, args: &Value) -> String {
         format!(
             "lucina_agents {} {}",

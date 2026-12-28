@@ -186,6 +186,13 @@ from an installed build: never say something is fixed or verified unless status 
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
     }
+    /// `search`, `status` and `matrix` read the board; `report` and `update` write a row on it.
+    fn writes(&self, args: &Value) -> bool {
+        !matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("search") | Some("status") | Some("matrix")
+        )
+    }
     fn summarize(&self, args: &Value) -> String {
         format!(
             "flaw {} {}",

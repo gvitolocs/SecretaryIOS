@@ -132,6 +132,16 @@ impl Tool for AvatarOutfitTool {
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
     }
+    /// Without an outfit and without hair the call reads the wardrobe, as `summarize` already
+    /// says ("avatar_outfit (list)"); a choice is what she puts on.
+    fn writes(&self, args: &Value) -> bool {
+        let given = |k: &str| {
+            args.get(k)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        };
+        given("outfit") || given("hair")
+    }
     fn summarize(&self, args: &Value) -> String {
         match (args["outfit"].as_str(), args["hair"].as_str()) {
             (Some(o), Some(h)) => format!("avatar_outfit {o}, hair {h}"),

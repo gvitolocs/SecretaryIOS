@@ -237,6 +237,10 @@ An address that was removed, or a tool that was taken off it, is refused. Sendin
     fn side_effect(&self) -> SideEffect {
         SideEffect::External
     }
+    /// Only `send` lets a message out; the rest read what the mailbox already holds.
+    fn writes(&self, args: &Value) -> bool {
+        args.get("action").and_then(Value::as_str) == Some("send")
+    }
     fn needs_confirmation(&self, args: &Value) -> bool {
         args.get("action").and_then(Value::as_str) == Some("send")
     }

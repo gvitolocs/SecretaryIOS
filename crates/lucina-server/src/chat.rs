@@ -29,7 +29,7 @@ use lucina_store::timeline::{Meta, TimelineTurn};
 use lucina_store::timeutil::{iso_ms, now_iso, utf16_len};
 use lucina_tools::agent::{self, AgentConfig, ToolRecord};
 use lucina_tools::pending::{classify_reply, settle, Settle};
-use lucina_tools::{Ctx, Effect, Origin, Registry, SideEffect};
+use lucina_tools::{Ctx, Effect, Origin, Registry};
 use serde_json::{json, Value};
 
 use crate::api::{optional_string, owner_reminders, ApiError, PLATFORM_LABEL, USER_LABEL};
@@ -3926,10 +3926,12 @@ fn effects_to_finish(effects: &[Effect], reply: String) -> Finish {
 ///   nothing has its time left, and a loop that used its rounds was stopped by the round limit;
 /// - *did this call do what it was asked* ([`agent::ToolRecord::succeeded`]) and not its `ok`: a tool
 ///   that answered with a failure is a tool that answered;
-/// - *does this tool's class say it changes something* (`Tool::side_effect`: `None` reads, anything
-///   else writes), rather than [`Ctx::effects`], because six of these loops write through tools that
-///   report no display effect at all (`drive` move/trash, `tasks` add, `about_me` add, the reach send,
-///   `secret_tile`, the `juno_*` plays).
+/// - *did this call change something* — [`lucina_tools::Tool::writes`] with the call's own arguments,
+///   not `Tool::side_effect` with its class: `drive list`, `tasks list`, `about_me lookup` and the read
+///   actions of `notes`/`memos`/`media` belong to tools whose class writes, and a read changed nothing
+///   (review 8, finding 3). Durability is asked of the tool rather than of [`Ctx::effects`] because six
+///   of these loops write through tools that report no display effect at all (`drive` move/trash,
+///   `tasks` add, `about_me` add, the reach send, `secret_tile`, the `juno_*` plays).
 ///
 /// What a loop does report as an effect rides on the `Finish` built from this text, exactly as in the
 /// plan's own tool loop ([`effects_to_finish`]).
@@ -3944,10 +3946,7 @@ pub(super) fn cut_loop_answer(reg: &Registry, out: &agent::AgentOutcome) -> Opti
         .records
         .iter()
         .filter(|r| r.executed() && r.succeeded())
-        .filter(|r| {
-            reg.get(&r.name)
-                .is_some_and(|tool| tool.side_effect() != SideEffect::None)
-        })
+        .filter(|r| reg.get(&r.name).is_some_and(|tool| tool.writes(&r.args)))
         .map(|r| r.summary.clone())
         .collect();
     (!ran.is_empty()).then(|| {
@@ -5874,6 +5873,7 @@ mod composer_clock_tests {
     fn the_cut_answer_names_only_a_call_that_ran_and_acted() {
         struct Fake {
             name: &'static str,
+            /// What the tool's class declares, and (for all but `mixed`) what every call of it does.
             writes: bool,
         }
 
@@ -5895,6 +5895,15 @@ mod composer_clock_tests {
                     SideEffect::None
                 }
             }
+            /// The shape of `drive`, `tasks`, `about_me`, `notes` and `memos`: the class writes for every
+            /// call, and only the action says whether this one did (review 8, finding 3).
+            fn writes(&self, args: &Value) -> bool {
+                if self.name == "mixed" {
+                    args["action"] != "lookup"
+                } else {
+                    self.side_effect() != SideEffect::None
+                }
+            }
             fn summarize(&self, _: &Value) -> String {
                 self.name.into()
             }
@@ -5912,6 +5921,11 @@ mod composer_clock_tests {
         reg.register(Arc::new(Fake {
             name: "read",
             writes: false,
+        }))
+        .unwrap();
+        reg.register(Arc::new(Fake {
+            name: "mixed",
+            writes: true,
         }))
         .unwrap();
 
@@ -5941,6 +5955,12 @@ mod composer_clock_tests {
             messages: Vec::new(),
         };
         let ended = |records: Vec<agent::ToolRecord>| stopped_at(agent::Stop::Deadline, records);
+        // The same record with the arguments of a real call, for the per-call question below.
+        let called = |name: &str, action: &str| agent::ToolRecord {
+            args: json!({"action": action}),
+            summary: format!("{name} {action} the thing"),
+            ..rec(name, true, false)
+        };
 
         let said = cut_loop_answer(&reg, &ended(vec![rec("wrote", true, false)]))
             .expect("a call that ran and acted is said");
@@ -5952,6 +5972,16 @@ mod composer_clock_tests {
         assert!(
             cut_loop_answer(&reg, &ended(vec![rec("read", true, false)])).is_none(),
             "a read is nothing to report"
+        );
+        // Review 8, finding 3: the class of a tool is not what its call did. `mixed` is `drive`,
+        // `tasks`, `about_me`, `notes`: a class that writes, called with a read.
+        assert!(
+            cut_loop_answer(&reg, &ended(vec![called("mixed", "lookup")])).is_none(),
+            "a read of a tool that can also write is told to the owner as a call that ran"
+        );
+        assert!(
+            cut_loop_answer(&reg, &ended(vec![called("mixed", "add")])).is_some(),
+            "and a write of that same tool is not nothing"
         );
         assert!(
             cut_loop_answer(&reg, &ended(vec![rec("wrote", false, false)])).is_none(),
@@ -6181,6 +6211,32 @@ mod composer_clock_tests {
             .as_str()
             .expect("a tools turn carries its reply")
             .to_owned()
+    }
+
+    /// Review 8, finding 3, driven: the about loop answered his question by looking a fact up, and the
+    /// clock fell before it wrote the sentence. `about_me` declares `SideEffect::Local` for every call,
+    /// so the class alone reports a lookup as something that ran — he reads "This did run: about_me
+    /// lookup …" about a turn that changed nothing, and his own fact is never stored. The arm falls
+    /// through, as it did before any of this.
+    #[tokio::test]
+    async fn a_cut_about_loop_that_only_looked_up_falls_through() {
+        let m = OneCallThen::silence(
+            "about_me",
+            json!({"action": "lookup", "query": "January start"}),
+        );
+        let (st, _d) = cut_state(m);
+        let t = turn_saying(
+            &st,
+            "What do you know about me, and about my January start?",
+        );
+        assert!(
+            about_turn::try_turn(&t, "").await.is_none(),
+            "a lookup is reported to the owner as a fact she stored"
+        );
+        assert!(
+            st.about.facts_for(&t.session).is_empty(),
+            "and the store says something was kept after all"
+        );
     }
 
     /// Review 8, finding 4, driven on the tools-mode plan loop itself (rule 5): the loop wrote his note,

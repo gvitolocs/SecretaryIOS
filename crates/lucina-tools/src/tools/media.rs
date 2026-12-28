@@ -1035,6 +1035,14 @@ impl Tool for MediaTool {
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
     }
+    /// Searching, reading, listing albums and the digest ask the library; only the two album
+    /// actions change it.
+    fn writes(&self, args: &Value) -> bool {
+        !matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("search") | Some("read") | Some("albums") | Some("summary")
+        )
+    }
     fn summarize(&self, args: &Value) -> String {
         let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
         match s("action") {

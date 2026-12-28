@@ -330,6 +330,13 @@ impl Tool for CalendarTool {
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
     }
+    /// `list` and `free` ask the calendar; create, move and delete answer it.
+    fn writes(&self, args: &Value) -> bool {
+        !matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("list") | Some("free")
+        )
+    }
     fn needs_confirmation(&self, args: &Value) -> bool {
         match args.get("action").and_then(Value::as_str) {
             // Direct for the owner, a proposal for everyone else: never a pending action.

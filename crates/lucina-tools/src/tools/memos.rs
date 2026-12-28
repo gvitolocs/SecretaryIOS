@@ -158,6 +158,13 @@ impl Tool for MemosTool {
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
     }
+    /// `list`, `search` and `read` only ask for a memo; `resummarize` rewrites one.
+    fn writes(&self, args: &Value) -> bool {
+        !matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("list") | Some("search") | Some("read")
+        )
+    }
     fn summarize(&self, args: &Value) -> String {
         format!(
             "memos {} {}",

@@ -123,6 +123,10 @@ impl Tool for RemindersTool {
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
     }
+    /// `list` reads his reminders; create and cancel are the ones he feels.
+    fn writes(&self, args: &Value) -> bool {
+        args.get("action").and_then(Value::as_str) != Some("list")
+    }
     fn needs_confirmation(&self, args: &Value) -> bool {
         args["action"] == "cancel"
     }

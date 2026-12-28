@@ -167,6 +167,11 @@ impl Tool for MeshyTool {
     fn side_effect(&self) -> SideEffect {
         SideEffect::External
     }
+    /// The file already draws the line: an effect is a call that spends credits. `plan`, `status`
+    /// and `list` answer without spending.
+    fn writes(&self, args: &Value) -> bool {
+        spends(args)
+    }
     fn needs_confirmation(&self, args: &Value) -> bool {
         // A plan over the limits is refused by `call` without asking anyone.
         spends(args)

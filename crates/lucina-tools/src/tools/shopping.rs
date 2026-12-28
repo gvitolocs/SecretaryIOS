@@ -237,6 +237,10 @@ impl Tool for ShoppingTool {
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
     }
+    /// `list` reads the list; add, purchase and remove change it.
+    fn writes(&self, args: &Value) -> bool {
+        args.get("action").and_then(Value::as_str) != Some("list")
+    }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         let a: Args = super::args_for("shopping", args)?;
         let action = a.action.as_str();

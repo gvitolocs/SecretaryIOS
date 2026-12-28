@@ -1542,6 +1542,13 @@ impl Tool for NotesTool {
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
     }
+    /// Looking in the notes app stores nothing; create, append and update do.
+    fn writes(&self, args: &Value) -> bool {
+        !matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("list") | Some("read") | Some("search") | Some("labels")
+        )
+    }
     fn summarize(&self, args: &Value) -> String {
         format!(
             "notes {} {}",

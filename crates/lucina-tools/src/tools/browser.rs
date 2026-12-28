@@ -41,6 +41,20 @@ impl Tool for BrowserTool {
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
     }
+    /// The file's own line: looking (`status`, `tree`, `find`, `tabs_list`, `screenshot`,
+    /// `console`, `inspect`) is allowed while the owner drives; everything else moves his page.
+    fn writes(&self, args: &Value) -> bool {
+        !matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("status")
+                | Some("tree")
+                | Some("find")
+                | Some("tabs_list")
+                | Some("screenshot")
+                | Some("console")
+                | Some("inspect")
+        )
+    }
 
     /// A call waits for Lucinet's own `timeout_ms` plus the connect, and over
     /// ssh plus the login.
