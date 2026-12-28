@@ -130,6 +130,57 @@ bash -n scripts/build-ios-core.sh   # the iOS build itself runs on the Mac
 CC_x86_64_unknown_linux_musl=gcc cargo build --release --target x86_64-unknown-linux-musl -p secretary-server
 ```
 
+### Who may be tried on which shortcut route
+
+`crates/lucina-server/src/chat.rs` answers a turn from a route of its own before the JSON planner
+when the message matches one. `Route` and `Asker` in that file are the one place that says which of
+those routes a turn may be tried on at all; each route keeps its own checks inside it. `Y` means the
+sender kind does not stop the route — the words of the message, the route's setting (`LUCINA_*`),
+and the turn's own `may()` still decide once it is entered. `.` means the route is not tried: the
+turn falls through to the planner, which is guarded the same way it always was.
+
+| route | OwnerApp | OwnerChannel | OtherSender | TrustedRelay | GuardedMcp | ConsultTurn |
+| --- | --- | --- | --- | --- | --- | --- |
+| `SharedContent` | Y | Y | Y | . | . | . |
+| `DecisionAnswer` | Y | Y | . | . | . | . |
+| `DecisionStatus` | Y | Y | . | Y | Y | Y |
+| `VideoReport` | Y | Y | . | Y | . | . |
+| `Mail` | Y | Y | . | Y | Y | Y |
+| `Reach` | Y | Y | . | Y | . | . |
+| `FlawReport` | Y | Y | . | . | . | . |
+| `AgentTask` | Y | . | . | . | . | . |
+| `ParcelTrack` | Y | Y | . | . | . | . |
+| `HerTools` | Y | Y | . | Y | . | . |
+| `ComputerTask` | Y | Y | . | Y | Y | Y |
+| `SecretCard` | Y | Y | . | . | . | . |
+| `AboutHim` | Y | Y | . | . | . | . |
+| `Expansions` | Y | Y | . | . | . | . |
+| `OpsRecord` | Y | Y | . | Y | Y | Y |
+| `AuFind` | Y | Y | . | Y | Y | Y |
+| `CallerScreen` | Y | Y | . | Y | Y | Y |
+| `YesNo` | Y | Y | . | . | . | . |
+| `Meshy3d` | Y | Y | . | Y | Y | . |
+| `Juno` | Y | Y | . | Y | . | . |
+| `Drive` | Y | Y | Y | Y | Y | Y |
+| `OwnerPlugins` | Y | . | . | . | . | . |
+| `AvatarOutfit` | Y | Y | . | Y | . | . |
+| `Delegation` | Y | Y | . | Y | Y | Y |
+| `CompoundQuestion` | Y | Y | . | Y | Y | Y |
+| `Notes` | Y | Y | . | Y | Y | Y |
+| `Tasks` | Y | Y | . | Y | Y | Y |
+| `Calendar` | Y | Y | . | Y | Y | Y |
+| `VoiceMemos` | Y | Y | Y | Y | Y | Y |
+| `PhotoLibrary` | Y | Y | Y | Y | Y | Y |
+| `Grocery` | Y | Y | . | Y | Y | Y |
+
+The `OtherSender` column is `.` everywhere but the four rows whose own code answers a non-owner with
+a read-only or refused turn: the file he sent (`SharedContent`), and the three routes that read his
+attachments back to him (`Drive`, `VoiceMemos`, `PhotoLibrary`). The four kinds after it are the MCP
+kinds and the owner's own channel: an owner channel turn acts as the owner's app does, a trusted
+relay as he would, a guarded MCP caller is held to `mcp::ALLOWED_ACTIONS`, and an agent's consult
+turn answers only. `Mail` sends nothing for the last two: a whole letter in such a turn is refused
+through `not_run`, and its account/list/read answers stay as they were.
+
 The formal models and Verus proofs cover the shopping op-log sync kernel
 carried over from `lucina_shoppinglist` (idempotent apply, dedup gate,
 deleted-stays-deleted; the original snapshot sync's lost update is shown by
