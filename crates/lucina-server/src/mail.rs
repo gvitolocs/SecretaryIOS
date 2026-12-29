@@ -665,9 +665,7 @@ mod tests {
 
     #[test]
     fn the_read_route_hands_a_graph_id_to_the_program_and_answers_with_both() {
-        let dir = std::env::temp_dir().join(format!("lucimail-read-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch("read");
         let bin = dir.join("fake-lucimail");
         std::fs::write(
             &bin,
@@ -747,11 +745,24 @@ mod tests {
         assert!(mail_error(missing).status.as_u16() >= 400);
     }
 
-    /// A LuciMail that writes down what it was called with and what it was fed.
-    fn recording_lucimail(tag: &str) -> (Mailbox, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("lucimail-{tag}-{}", std::process::id()));
+    /// A scratch directory for one fake LuciMail. Named per invocation — the process and a time nonce —
+    /// rather than by the pid alone: a pid says which process is asking, not which run of the suite, and
+    /// a test that panics leaves its directory behind for the next name-holder to find.
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let pid = std::process::id();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("lucimail-{tag}-{pid}-{nonce:x}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A LuciMail that writes down what it was called with and what it was fed.
+    fn recording_lucimail(tag: &str) -> (Mailbox, std::path::PathBuf) {
+        let dir = scratch(tag);
         let bin = dir.join("fake-lucimail");
         std::fs::write(
             &bin,
