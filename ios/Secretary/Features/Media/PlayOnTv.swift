@@ -54,7 +54,7 @@ final class ScreensStore {
     }
 
     /// The screens that play `kind`: the awake ones first, an offline one still where its name can be read.
-    func screens(for kind: ScreenKind) -> [CastScreen] {
+    func playableScreens(for kind: ScreenKind) -> [CastScreen] {
         let matching = screens.filter { $0.plays.contains(kind) }
         return matching.filter(\.online) + matching.filter { !$0.online }
     }
@@ -62,18 +62,18 @@ final class ScreensStore {
     /// Whether to show the button at all: an item to cast, and a screen that could play its kind.
     func available(for kind: ScreenKind?) -> Bool {
         guard let kind else { return false }
-        return !screens(for: kind).isEmpty
+        return !playableScreens(for: kind).isEmpty
     }
 
     /// Nothing to press: no screen of this kind is awake.
     func awake(for kind: ScreenKind) -> Bool {
-        screens(for: kind).contains { $0.online }
+        playableScreens(for: kind).contains { $0.online }
     }
 
     /// The one screen for this kind, when the house has exactly one: a press starts it at once instead
     /// of opening a list of one.
     func onlyScreen(for kind: ScreenKind) -> CastScreen? {
-        let mine = screens(for: kind)
+        let mine = playableScreens(for: kind)
         return mine.count == 1 ? mine[0] : nil
     }
 
@@ -153,7 +153,7 @@ struct PlayOnTvButton: View {
         } else {
             Menu {
                 Section {
-                    ForEach(store.screens(for: req.kind)) { screen in row(screen) }
+                    ForEach(store.playableScreens(for: req.kind)) { screen in row(screen) }
                 } header: {
                     Text("Choose a screen")
                 }

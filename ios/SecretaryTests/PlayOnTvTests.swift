@@ -232,7 +232,7 @@ final class PlayOnTvTests: XCTestCase {
         // A screen for this kind: the button. None: not shown at all, not greyed out.
         XCTAssertTrue(store.available(for: .video))
         XCTAssertTrue(store.available(for: .photo))
-        XCTAssertEqual(store.screens(for: .photo).map(\.id), ["tv-stue", "tv-ny"])
+        XCTAssertEqual(store.playableScreens(for: .photo).map(\.id), ["tv-stue", "tv-ny"])
         // Nothing to cast (no item yet): no button, whatever the house has.
         XCTAssertFalse(store.available(for: nil))
 
@@ -246,7 +246,7 @@ final class PlayOnTvTests: XCTestCase {
         let two = makeStore()
         _ = await two.load()
         // The video screens: the living room awake, the bedroom asleep → a list of two to pick from.
-        XCTAssertEqual(two.screens(for: .video).map(\.id), ["tv-stue", "tv-sov"])
+        XCTAssertEqual(two.playableScreens(for: .video).map(\.id), ["tv-stue", "tv-sov"])
         XCTAssertNil(two.onlyScreen(for: .video))
         XCTAssertTrue(two.awake(for: .video))
 
@@ -268,7 +268,7 @@ final class PlayOnTvTests: XCTestCase {
             .init(body: #"{"screens":[{"id":"off","name":"Off","plays":["video"],"online":false},{"id":"on","name":"On","plays":["video"],"online":false},{"id":"up","name":"Up","plays":["video"],"online":true}]}"#)
         }
         _ = await store.load()
-        XCTAssertEqual(store.screens(for: .video).map(\.name), ["Up", "Off", "On"])
+        XCTAssertEqual(store.playableScreens(for: .video).map(\.name), ["Up", "Off", "On"])
     }
 
     func testThePlayerCastsAVideoWhoseLibraryItKnows() throws {
