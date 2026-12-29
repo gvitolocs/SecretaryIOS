@@ -7582,9 +7582,15 @@ mod composer_clock_tests {
         ] {
             let began = Instant::now() - Duration::from_secs(spent);
             let mut f = Finish::reply("Fatto.", "reply");
+            // `loop_clock` reads the turn's elapsed time itself, so the two sides of the comparison
+            // are read moments apart: the difference between those reads is the tolerance. A fixed one
+            // (50 ms) was a bound on the host, not on the rule (review 10's second pass: these run
+            // while builds run).
+            let read_before = began.elapsed();
             loop_clock(&mut f, &outcome(stop), began, Duration::from_secs(budget));
+            let read_after = began.elapsed();
             let (over, left) = crate::rich::turn_budget(
-                began.elapsed(),
+                read_before,
                 Duration::from_secs(budget),
                 stop == agent::Stop::Deadline,
             );
@@ -7595,8 +7601,9 @@ mod composer_clock_tests {
             let measured = f.turn_left.expect("a loop always leaves its clock");
             let (a, b) = (measured.min(left), measured.max(left));
             assert!(
-                b - a < Duration::from_millis(50),
-                "{spent}s of a {budget}s turn, {stop:?}: {measured:?} against {left:?}"
+                b - a <= read_after - read_before,
+                "{spent}s of a {budget}s turn, {stop:?}: {measured:?} against {left:?}, whose reads \
+                 were {read_after:?} apart from {read_before:?}"
             );
         }
     }
@@ -9057,8 +9064,18 @@ mod composer_clock_tests {
         }
     }
 
-    /// A state on a temp dir, with this test's model and a turn short enough that a loop of it is cut
-    /// by the clock while the test still waits under a second.
+    /// What a cut of this group is worth in real time: everything a loop has to finish *before* the step
+    /// that is meant to be cut (its context, the stand-in model's first round, the real tool call that
+    /// writes) runs inside the turn's own budget, so that budget is what a busy host has to fit in
+    /// (review 10's second pass: the merge gate runs the unit tests while other builds run, and a turn
+    /// of 1200 ms lost the call outright there). The step meant to be cut then takes the rest of it,
+    /// which is why every test here waits about this long: the wait is the turn's own deadline, never a
+    /// sleep of its own. Where an arm lends its loop more than the turn has, the test spends the
+    /// difference off the turn's start instead of widening this (the media test).
+    const CUT_TIME: Duration = Duration::from_secs(15);
+
+    /// A state on a temp dir with this test's model, on a turn long enough that everything before the
+    /// cut fits whatever the host is doing and short enough that a loop of it is still cut by the clock.
     fn cut_state(model: Arc<dyn ChatModel>) -> (AppState, tempfile::TempDir) {
         cut_state_with(model, |_, _| {})
     }
@@ -9071,7 +9088,7 @@ mod composer_clock_tests {
         let mut cfg = crate::Config::for_data_dir(dir.path());
         cfg.memory_mode = lucina_memory::MemoryMode::Off;
         cfg.about.enabled = true;
-        cfg.turn_deadline = Duration::from_millis(1200);
+        cfg.turn_deadline = CUT_TIME;
         setup(&mut cfg, dir.path());
         (AppState::build(cfg, Some(model)).unwrap(), dir)
     }
@@ -9358,7 +9375,7 @@ mod composer_clock_tests {
     // ---- review 10, finding B2: a call the loop cut off, driven through the real loop ----
 
     /// How a `CutTool` answers, if it answers at all. `Ran` returns at once and did its work; `Hang`
-    /// sleeps far past the test loop's budget, so the real loop loses the race and records its own
+    /// never answers, so the loop's own deadline is what ends it and the real loop records its
     /// `TOOL_TIMEOUT` (a true cut); `Raise` answers at once with its own error, which is not a cut.
     enum CutBehaviour {
         Ran,
@@ -9408,10 +9425,9 @@ mod composer_clock_tests {
         async fn call(&self, _: Value, _: &Ctx) -> lucina_tools::ToolResult {
             match self.behaviour {
                 CutBehaviour::Ran => Ok(json!({"ran": true})),
-                CutBehaviour::Hang => {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    Ok(json!({"ran": true}))
-                }
+                // Never returns: the loop's own [`CUT_TIME`] is what ends it, so the wait is bounded by
+                // the deadline the test set rather than by a sleep of its own.
+                CutBehaviour::Hang => std::future::pending::<lucina_tools::ToolResult>().await,
                 CutBehaviour::Raise => Err(lucina_tools::ToolError::diag(
                     "UPSTREAM_ERROR",
                     "the call answered with its own failure",
@@ -9463,9 +9479,10 @@ mod composer_clock_tests {
     }
 
     /// Runs the real `agent::run` over `tools` with a model that asks for `calls` then falls silent, on
-    /// a budget short enough that a hanging call loses its race with the clock, and hands the ending to
-    /// the one rule every arm calls. A `Some` here is the arm answering; `None` is its fall-through to
-    /// the planner (the gate the arms key on), so a test of the rule tests the fall-through too.
+    /// the group's [`CUT_TIME`] — the call that is meant to run has all of it, and the one that is meant
+    /// to be cut spends the rest of it, so the loop ends where its own clock ends it. Hands the ending
+    /// to the one rule every arm calls. A `Some` here is the arm answering; `None` is its fall-through
+    /// to the planner (the gate the arms key on), so a test of the rule tests the fall-through too.
     async fn cut_through_the_loop(
         tools: Vec<CutTool>,
         calls: Vec<(&'static str, Value)>,
@@ -9483,7 +9500,7 @@ mod composer_clock_tests {
             asked: AtomicUsize::new(0),
         };
         let cfg = AgentConfig {
-            deadline: Duration::from_millis(400),
+            deadline: CUT_TIME,
             max_rounds: 3,
             ..AgentConfig::default()
         };
@@ -9536,6 +9553,11 @@ mod composer_clock_tests {
             "the call the loop lost answered, after all: {cut:?}"
         );
         assert_eq!(cut.output["code"], "TOOL_TIMEOUT", "{:?}", cut.output);
+        assert!(
+            matches!(out.stop, agent::Stop::Deadline),
+            "the sentence it denies is not the clock's: {:?}",
+            out.stop
+        );
         let said = said.expect("a cut call that can act is not left unnamed");
         assert!(said.contains("This did run: made the folder."), "{said}");
         assert!(
@@ -9566,6 +9588,11 @@ mod composer_clock_tests {
         assert_eq!(out.records.len(), 1, "{:?}", out.records);
         assert!(!out.records[0].ok);
         assert_eq!(out.records[0].output["code"], "TOOL_TIMEOUT");
+        assert!(
+            matches!(out.stop, agent::Stop::Deadline),
+            "the cut that answers here is not the clock's: {:?}",
+            out.stop
+        );
         let said =
             said.expect("a cut acting call answers, so the arm does not fall through to a planner");
         assert!(
@@ -9713,7 +9740,8 @@ mod composer_clock_tests {
     /// Review 7, finding 1, driven: the reading note the media loop saved is in his Notes, and the
     /// answer carries the note's own meta (the button and the slug), which is the effect the turn used
     /// to drop on the floor. Media lends its loop 420 s, so the cut here is made the way the owner's is:
-    /// the turn's 419 s are spent before the loop starts and the last second of its budget bounds it.
+    /// all but [`CUT_TIME`] of that budget is spent off the turn's start, which leaves the note's write
+    /// the whole of [`CUT_TIME`] and the cut the rest of it.
     #[tokio::test]
     async fn a_cut_media_loop_says_the_note_it_saved() {
         let m = OneCallThen::silence(
@@ -9722,7 +9750,7 @@ mod composer_clock_tests {
         );
         let (st, _d) = cut_state(m);
         let mut t = turn_saying(&st, "What did the pdf say?");
-        t.began = Instant::now() - Duration::from_secs(419);
+        t.began = Instant::now() - (Duration::from_secs(420) - CUT_TIME);
         let f = media_turn::try_turn(&t, "")
             .await
             .expect("a saved note is told, not asked again");
