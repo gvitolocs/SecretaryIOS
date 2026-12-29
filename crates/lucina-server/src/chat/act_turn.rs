@@ -183,7 +183,7 @@ mod tests {
     fn turn<'a>(st: &'a AppState, message: &str, channel: &str, session: &str) -> Turn<'a> {
         Turn {
             st,
-            began: std::time::Instant::now(),
+            began: tokio::time::Instant::now(),
             deadline: crate::chat::TurnDeadline::new(crate::chat::turn_deadline(false, &st.cfg)),
             message: message.into(),
             session: session.into(),

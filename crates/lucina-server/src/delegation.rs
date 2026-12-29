@@ -5,7 +5,10 @@
 //! proactive engine).
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+// The delegation's wait is planned from the turn's own clock, so it is the runtime's instant: one
+// clock answers both what the turn has left and when this wait ends (TC-C064).
+use tokio::time::Instant;
 
 use lucina_delegate::engine::{chat_result, Card, Sink};
 use lucina_delegate::policy::Refusal;

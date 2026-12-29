@@ -14,7 +14,11 @@
 //! flow); it is not part of the Node parity surface.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+// The turn's clock is the runtime's: one instant answers both "how long has this turn run" and "when
+// does this wait end", so a test that drives a turn to its cut pauses the clock instead of waiting
+// (TC-C064). In production the mock clock is never installed and this is the wall clock as before.
+use tokio::time::Instant;
 
 use chrono::{Datelike, Utc};
 use futures_util::FutureExt;
@@ -449,7 +453,7 @@ async fn handle_chat_turn(
                 )
                 .boxed()
                 .shared();
-                map.insert(key.clone(), (Instant::now(), fut.clone()));
+                map.insert(key.clone(), (std::time::Instant::now(), fut.clone()));
                 Slot::Fresh(fut)
             }
         }
@@ -1188,6 +1192,9 @@ struct Turn<'a> {
     origin: Option<Arc<ChannelOrigin>>,
     /// When this turn began: one clock for the whole turn, and every place that asks "is this turn
     /// over its budget" reads it (see [`loop_clock`], [`composer_clock`], TC-C037 §2.10, review N2).
+    /// It is the async runtime's instant, so the waits the turn bounds and the time the turn has run
+    /// are read off one clock (TC-C064): a test that drives a turn to its cut pauses the clock instead
+    /// of waiting, and production, which never installs the mock clock, reads the wall clock as before.
     began: Instant,
     /// What this turn was given: [`turn_deadline`], or the longer budget a sub-turn's own loop runs
     /// under once it says so through [`Turn::note_more_time`] (review M6), carried up again on the
