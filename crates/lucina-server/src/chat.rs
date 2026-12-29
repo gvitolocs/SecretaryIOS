@@ -9077,9 +9077,11 @@ mod composer_clock_tests {
     /// (review 10's second pass: the merge gate runs the unit tests while other builds run, and a turn
     /// of 1200 ms lost the call outright there). The step meant to be cut then takes the rest of it:
     /// the wait is the turn's own deadline, never a sleep of its own, and the tests that reach it run
-    /// `start_paused` so the runtime spends those seconds rather than the host (TC-C064). Where an arm
-    /// lends its loop more than the turn has, the test spends the difference off the turn's start
-    /// instead of widening this (the media test).
+    /// `start_paused`, so the runtime spends those seconds rather than the host (TC-C064). The three
+    /// whose call is served by a mock over a loopback socket stay on the real clock: a paused runtime
+    /// jumps to the deadline before the request has been answered, which cuts the call it means to
+    /// show running. Where an arm lends its loop more than the turn has, the test spends the
+    /// difference off the turn's start instead of widening this (the media test).
     const CUT_TIME: Duration = Duration::from_secs(15);
 
     /// A state on a temp dir with this test's model, on a turn long enough that everything before the
