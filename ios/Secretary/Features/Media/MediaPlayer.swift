@@ -43,6 +43,9 @@ final class MediaPlayer {
     private(set) var rate: Float = 1
     /// The full-screen player is up.
     var presented = false
+    /// Where the queue came from, for "Play on TV": the list that started it says so, and a queue from a
+    /// library a screen cannot open (the Drive, a chat file) says nothing, so the player has no button.
+    private(set) var castSource: CastSource?
     /// Bumped when saved positions change, so lists redraw their progress bars.
     private(set) var progressRevision = 0
     private(set) var coreError: String?
@@ -92,9 +95,11 @@ final class MediaPlayer {
     // MARK: Queue
 
     /// Plays `items` from `index` (the list the owner tapped in becomes the queue). `fromStart`
-    /// forgets the saved minute of that item first ("Play from the beginning").
-    func play(_ items: [MediaItem], startAt index: Int, fromStart: Bool = false) {
+    /// forgets the saved minute of that item first ("Play from the beginning"). `cast` names the library
+    /// the queue came from, so "Play on TV" can be offered for it; nil: this queue is not castable.
+    func play(_ items: [MediaItem], startAt index: Int, fromStart: Bool = false, cast: CastSource? = nil) {
         reportNow(playing: false)
+        castSource = cast
         // Cleared now, not when the load task starts: a reader must not see the last play's numbers.
         lastFirstFrameMs = nil
         lastTiming = nil

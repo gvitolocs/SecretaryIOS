@@ -64,6 +64,9 @@ struct MiniPlayer: View {
 struct MediaPlayerScreen: View {
     @Environment(MediaPlayer.self) private var media
     @Environment(\.dismiss) private var dismiss
+    /// The screen's answer, read beside the button that asked it (the web keeps it outside the button's
+    /// guard: a press may hide the button, and the line must outlive it).
+    @State private var castNotice: CastNotice?
 
     var body: some View {
         Group {
@@ -95,6 +98,11 @@ struct MediaPlayerScreen: View {
                 .accessibilityLabel("Close")
                 .accessibilityIdentifier("closePlayer")
                 Spacer()
+                // The film from the second it is at; once a screen has answered, this player goes quiet.
+                PlayOnTvButton(item: { media.current.flatMap { media.castSource?.request(for: $0) } },
+                               notice: $castNotice,
+                               positionMs: { Int((media.position * 1000).rounded()) },
+                               onCast: { _ in if media.isPlaying { media.togglePlay() } })
                 SubtitleMenu()
             }
             .foregroundStyle(.white)
@@ -102,6 +110,16 @@ struct MediaPlayerScreen: View {
             .padding(.horizontal, 16)
             // Below AVKit's own top controls (Picture in Picture, AirPlay, volume).
             .padding(.top, 52)
+            if let castNotice {
+                Text(castNotice.line)
+                    .font(.callout)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.black.opacity(0.7), in: Capsule())
+                    .padding(.top, 108)
+                    .accessibilityIdentifier("castNotice")
+            }
         }
     }
 }

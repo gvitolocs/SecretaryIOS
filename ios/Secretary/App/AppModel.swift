@@ -160,6 +160,8 @@ final class AppModel {
     /// The photo library on the server (/v1/media), shown by the Gallery plugin.
     let gallery: GalleryStore
     let drive: GalleryStore
+    /// The screens that answer the gateway's `/v1/screens` (TC-C049): what "Play on TV" can cast to.
+    let screens: ScreensStore
     /// The Drive's folder levels, sort and roots (`/drive/folder/...` links set its stack).
     let driveNav: DriveNavigator
     /// Automatic backup of this iPhone's photos and videos to the server.
@@ -283,6 +285,8 @@ final class AppModel {
             GalleryStore(api: { GalleryAPI(client: mediaAPI()) }, scope: "gallery", thisDevice: PhotoBackup.stableDeviceId())
         }
         drive = PerfLog.measure("drive") { GalleryStore(api: { GalleryAPI(client: mediaAPI()) }, scope: "drive") }
+        // The screens live in secretary-server, not in the media service, so this is the API client.
+        screens = ScreensStore(api: { ScreensAPI(client: client) })
         driveNav = DriveNavigator()
         backup = PerfLog.measure("backup") { PhotoBackup(api: { GalleryAPI(client: mediaAPI()) }) }
         let memoClient = APIClient(baseURL: client.primaryURL, accessKey: client.accessKey)

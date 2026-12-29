@@ -32,7 +32,7 @@ struct FilmsView: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         LazyHStack(spacing: LucinaTokens.Space.gridGap) {
                             ForEach(resume) { film in
-                                FilmCard(film: film, showsRemaining: true) { play(film) }
+                                FilmCard(film: film, album: album(of: film), showsRemaining: true) { play(film) }
                                     .frame(width: 260)
                             }
                         }
@@ -47,7 +47,7 @@ struct FilmsView: View {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: LucinaTokens.Space.gridGap)],
                               alignment: .leading, spacing: LucinaTokens.Space.lg) {
                         ForEach(folder.films) { film in
-                            FilmCard(film: film) { play(film) }
+                            FilmCard(film: film, album: folder.id) { play(film) }
                         }
                     }
                     .padding(.horizontal, LucinaTokens.Space.gutter)
@@ -106,8 +106,13 @@ struct FilmsView: View {
 
     /// One film at a time: the next file in a folder is another film, not a next episode.
     private func play(_ film: MediaItem, fromStart: Bool = false) {
-        media.play([film], startAt: 0, fromStart: fromStart)
+        media.play([film], startAt: 0, fromStart: fromStart, cast: CastSource(scope: .films, album: album(of: film)))
         media.presented = true
+    }
+
+    /// The folder a film sits in: a screen asked to play it keeps to that album for next and previous.
+    private func album(of film: MediaItem) -> String? {
+        folders.first { folder in folder.films.contains { $0.id == film.id } }?.id
     }
 
     /// The film folders (user albums in `scope=films`, biggest first), then their videos.
@@ -143,10 +148,31 @@ struct FilmsView: View {
 private struct FilmCard: View {
     @Environment(MediaPlayer.self) private var media
     let film: MediaItem
+    /// The folder this card sits in: a screen asked for this film stays inside that album.
+    var album: String?
     var showsRemaining = false
     let play: () -> Void
+    /// The line the screen answers with, beside the button and outside its guard.
+    @State private var castNotice: CastNotice?
 
     var body: some View {
+        VStack(alignment: .leading, spacing: LucinaTokens.Space.xs) {
+            card
+            // The web's card has its cast tools beside the poster, not inside it: a button in a button
+            // never gets the press, and the Theater's whole card is one.
+            PlayOnTvButton(item: { CastRequest(kind: .video, item: film.id, scope: .films, album: album) },
+                           notice: $castNotice,
+                           showsTitle: true)
+            if let castNotice {
+                Text(castNotice.line)
+                    .font(LucinaTokens.Fonts.caption2)
+                    .foregroundStyle(Theme.textSecondary)
+                    .accessibilityIdentifier("castNotice")
+            }
+        }
+    }
+
+    private var card: some View {
         Button(action: play) {
             VStack(alignment: .leading, spacing: LucinaTokens.Space.xs) {
                 Poster(path: film.posterUrl, kind: film.kind)
@@ -164,7 +190,7 @@ private struct FilmCard: View {
             Button { play() } label: { Label(media.progress(of: film) == nil ? "Play" : "Resume", systemImage: "play.fill") }
             if media.progress(of: film) != nil || media.isFinished(film) {
                 Button {
-                    media.play([film], startAt: 0, fromStart: true)
+                    media.play([film], startAt: 0, fromStart: true, cast: CastSource(scope: .films, album: album))
                     media.presented = true
                 } label: { Label("Play from the beginning", systemImage: "backward.end.fill") }
             }

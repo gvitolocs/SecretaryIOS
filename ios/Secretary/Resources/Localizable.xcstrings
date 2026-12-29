@@ -4465,6 +4465,22 @@
     "Choose a PIN" : {},
     "Choose a PIN (optional)" : {},
     "Choose a file…" : {},
+    "Choose a screen" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vælg en skærm"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scegli uno schermo"
+          }
+        }
+      }
+    },
     "Choose another list" : {
       "localizations" : {
         "da" : {
@@ -10241,6 +10257,22 @@
         }
       }
     },
+    "It can't play this." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Den kan ikke afspille det."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Non riesce a riprodurlo."
+          }
+        }
+      }
+    },
     "It is deleted for good if no other notebook uses it." : {},
     "It is saved in Keep with the label “notebook”, and linked here." : {},
     "It isn't in the latest report anymore; it may have recovered." : {
@@ -15744,6 +15776,22 @@
         }
       }
     },
+    "Opening on %@." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Åbner på %@."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sto aprendo su %@."
+          }
+        }
+      }
+    },
     "Opening the sheet…" : {
       "localizations" : {
         "da" : {
@@ -16806,6 +16854,38 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Riproduci dall’inizio"
+          }
+        }
+      }
+    },
+    "Play on TV" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Afspil på TV"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Riproduci sulla TV"
+          }
+        }
+      }
+    },
+    "Playing on %@." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Spiller på %@."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "In riproduzione su %@."
           }
         }
       }
@@ -22628,6 +22708,70 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "L'accesso salvato viene eliminato dai tuoi segreti dopo che approvi con Face ID."
+          }
+        }
+      }
+    },
+    "The screen can't find it." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Skærmen kan ikke finde den."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lo schermo non lo trova."
+          }
+        }
+      }
+    },
+    "The screen did not answer." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Skærmen svarede ikke."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lo schermo non ha risposto."
+          }
+        }
+      }
+    },
+    "The screen did not take that." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Skærmen tog ikke imod det."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lo schermo non ha accettato la richiesta."
+          }
+        }
+      }
+    },
+    "The screen is busy." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Skærmen er optaget."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lo schermo è occupato."
           }
         }
       }
