@@ -8523,23 +8523,6 @@
         }
       }
     },
-    "Films, music and audio" : {
-      "extractionState" : "stale",
-      "localizations" : {
-        "da" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Film, musik og lyd"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Film, musica e audio"
-          }
-        }
-      }
-    },
     "Filter" : {
       "localizations" : {
         "da" : {

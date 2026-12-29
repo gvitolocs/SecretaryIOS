@@ -90,7 +90,7 @@ Each of these cost a film on 2026-12-24.
 ### How to check
 
 - The film count: the album and the scope (`GET /v1/media/items?scope=films&album=<album>`,
-  `GET /v1/media/albums?scope=films`, or the Films screen).
+  `GET /v1/media/albums?scope=films`, or the Theater screen).
 - The length against the disc's: what `ffprobe -f dvdvideo -title N` said for that title. Minutes over means cells
   the title does not play came along.
 - The Danish track by listening to it at points in the middle of the film.
@@ -154,7 +154,7 @@ kernel DK3).
   (`taken_at`, else `added_at`).
   - `scope` splits the library into the owner's three places (2026-10-26): `gallery` is what the devices backed
     up plus the pictures from chat and shares and Lucina's own (see "The Gallery" below); `films` is the film folders (`LUCINA_MEDIA_FILM_FOLDERS`, default
-    `Film;Dansk film`: the Films plugin); `drive` is everything else (old Nextcloud files, computer photo backups,
+    `Film;Dansk film`: the Theater plugin); `drive` is everything else (old Nextcloud files, computer photo backups,
     audio, other folders, shared documents, voice memos: the Drive). Without it, everything. `GET albums?scope=` lists
     only the albums with items there, counted there.
   - `q` searches title, caption, place, country (also in Danish/Italian), month words ("July 2025"), camera and album titles.
