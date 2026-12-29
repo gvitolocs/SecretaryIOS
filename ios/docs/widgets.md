@@ -17,7 +17,7 @@ All of these live in the `SecretaryWidgets` extension (`Extensions/SecretaryWidg
 | Training | small, medium (this week's sessions) | circular gauge, rectangular, inline | Start / Resume a workout |
 | Voice memo | small | circular, inline | opens the recorder recording |
 | Lucina plays Pokémon | small, medium, large (live screen) | rectangular, inline | the Pokémon plugin |
-| Continue watching | small, medium (3 films) | rectangular | plays the film where it stopped |
+| Continue watching (its header reads **Theater**) | small, medium (3 films) | rectangular | plays the film where it stopped |
 | Server | small, medium (top 2 attention items) | rectangular | the Server plugin (`server-health`) |
 | Countdown | small (the soonest pinned event, big), medium (up to 3, one per line) | rectangular, inline | the Countdown plugin (`countdowns`) |
 
