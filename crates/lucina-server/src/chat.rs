@@ -14,7 +14,11 @@
 //! flow); it is not part of the Node parity surface.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+// The turn's clock is the runtime's: one instant answers both "how long has this turn run" and "when
+// does this wait end", so a test that drives a turn to its cut pauses the clock instead of waiting
+// (TC-C064). In production the mock clock is never installed and this is the wall clock as before.
+use tokio::time::Instant;
 
 use chrono::{Datelike, Utc};
 use futures_util::FutureExt;
@@ -449,7 +453,7 @@ async fn handle_chat_turn(
                 )
                 .boxed()
                 .shared();
-                map.insert(key.clone(), (Instant::now(), fut.clone()));
+                map.insert(key.clone(), (std::time::Instant::now(), fut.clone()));
                 Slot::Fresh(fut)
             }
         }
@@ -1188,6 +1192,9 @@ struct Turn<'a> {
     origin: Option<Arc<ChannelOrigin>>,
     /// When this turn began: one clock for the whole turn, and every place that asks "is this turn
     /// over its budget" reads it (see [`loop_clock`], [`composer_clock`], TC-C037 §2.10, review N2).
+    /// It is the async runtime's instant, so the waits the turn bounds and the time the turn has run
+    /// are read off one clock (TC-C064): a test that drives a turn to its cut pauses the clock instead
+    /// of waiting, and production, which never installs the mock clock, reads the wall clock as before.
     began: Instant,
     /// What this turn was given: [`turn_deadline`], or the longer budget a sub-turn's own loop runs
     /// under once it says so through [`Turn::note_more_time`] (review M6), carried up again on the
@@ -9068,9 +9075,12 @@ mod composer_clock_tests {
     /// that is meant to be cut (its context, the stand-in model's first round, the real tool call that
     /// writes) runs inside the turn's own budget, so that budget is what a busy host has to fit in
     /// (review 10's second pass: the merge gate runs the unit tests while other builds run, and a turn
-    /// of 1200 ms lost the call outright there). The step meant to be cut then takes the rest of it,
-    /// which is why every test here waits about this long: the wait is the turn's own deadline, never a
-    /// sleep of its own. Where an arm lends its loop more than the turn has, the test spends the
+    /// of 1200 ms lost the call outright there). The step meant to be cut then takes the rest of it:
+    /// the wait is the turn's own deadline, never a sleep of its own, and the tests that reach it run
+    /// `start_paused`, so the runtime spends those seconds rather than the host (TC-C064). The three
+    /// whose call is served by a mock over a loopback socket stay on the real clock: a paused runtime
+    /// jumps to the deadline before the request has been answered, which cuts the call it means to
+    /// show running. Where an arm lends its loop more than the turn has, the test spends the
     /// difference off the turn's start instead of widening this (the media test).
     const CUT_TIME: Duration = Duration::from_secs(15);
 
@@ -9522,7 +9532,7 @@ mod composer_clock_tests {
     /// The review's worked example (a): the first call ran and acted, the second was cut off mid-flight.
     /// The first is named as one that ran; the cut one is named as *could not be confirmed*, and the
     /// clock's own "Nothing else of it ran." is dropped, because it is the false half.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_real_cut_of_an_acting_call_is_named_after_a_call_that_ran() {
         let (out, said) = cut_through_the_loop(
             vec![
@@ -9574,7 +9584,7 @@ mod composer_clock_tests {
     /// (b): one call, cut. It can act, so the rule answers with the *could not be confirmed* part —
     /// the arm's `.map` yields a `Finish` and the turn is never handed to the planner, which is where a
     /// planner's stand-in would be asked. No "This did run" (it never answered), no "Nothing else."
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_lone_cut_acting_call_answers_rather_than_falling_through() {
         let (out, said) = cut_through_the_loop(
             vec![CutTool {
@@ -9608,7 +9618,7 @@ mod composer_clock_tests {
 
     /// (c): the same lone cut, but the tool's class is `None` (read-only). It cannot have left anything
     /// behind, so it is not named and the rule falls through exactly as before.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_lone_cut_readonly_call_is_not_named_and_falls_through() {
         let (out, said) = cut_through_the_loop(
             vec![CutTool {
@@ -9634,7 +9644,7 @@ mod composer_clock_tests {
 
     /// (d): a call that raised with its own error answer. That is not the loop's cut — it answered, and
     /// said it did not finish — so it is not named as one that may have run.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_call_that_raised_with_its_own_error_is_not_named() {
         let (out, said) = cut_through_the_loop(
             vec![CutTool {
@@ -9660,7 +9670,7 @@ mod composer_clock_tests {
     /// Review 7, finding 1, driven: the about loop stores his fact, then the turn's clock cuts its next
     /// round. He is told what was stored — and the store really holds it — instead of reading "ask me
     /// again" and repeating himself.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_cut_about_loop_says_the_fact_it_stored() {
         let m = OneCallThen::silence(
             "about_me",
@@ -9693,7 +9703,7 @@ mod composer_clock_tests {
     }
 
     /// The mirror, same arm: the loop acted on nothing, so the arm still falls through to the turn.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_cut_about_loop_that_stored_nothing_falls_through() {
         let (st, _d) = cut_state(Arc::<NoCall>::default());
         let t = turn_saying(&st, "Remember that I start at Novo in January");
@@ -9706,7 +9716,7 @@ mod composer_clock_tests {
 
     /// Review 7, finding 1, driven: the secret loop opens his card, then the clock cuts it. The card is
     /// under his message now, so the arm says so.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_cut_secret_loop_says_the_card_it_opened() {
         let m = OneCallThen::silence(
             "secret_tile",
@@ -9729,7 +9739,7 @@ mod composer_clock_tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_cut_secret_loop_that_opened_nothing_falls_through() {
         let (st, _d) = cut_state(Arc::<NoCall>::default());
         let t = turn_saying(&st, "Here's my wifi password");
@@ -9742,7 +9752,7 @@ mod composer_clock_tests {
     /// to drop on the floor. Media lends its loop 420 s, so the cut here is made the way the owner's is:
     /// all but [`CUT_TIME`] of that budget is spent off the turn's start, which leaves the note's write
     /// the whole of [`CUT_TIME`] and the cut the rest of it.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_cut_media_loop_says_the_note_it_saved() {
         let m = OneCallThen::silence(
             "save_reading_note",
@@ -9775,7 +9785,7 @@ mod composer_clock_tests {
     /// that had no more — so the ran-out words are not this ending's to borrow (review 8, finding 2),
     /// and the note is named all the same: the arm that fell through here handed the turn to a planner
     /// that never saw the record and could save the note a second time (review 9, finding 7, decision 4).
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_media_loop_that_answered_with_nothing_says_no_ran_out() {
         let m = OneCallThen::empty(
             "save_reading_note",
@@ -9811,7 +9821,7 @@ mod composer_clock_tests {
     /// loop) and the turn is not handed to a planner that could ask for the same write again. What the
     /// arm must not do is borrow the clock's words: the round limit is the loop's own ending, and
     /// nothing of this turn ran out of time.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_loop_that_used_its_rounds_says_no_ran_out() {
         let m = OneCallThen::rounds(
             "about_me",
@@ -9846,7 +9856,7 @@ mod composer_clock_tests {
     /// stores his fact, and the model then fails. The fact is in his memory and `RunFailed` carries the
     /// records the loop made, so the arm names them and the error's own line stands with them. The
     /// answer was the error line alone, which left him to tell the same correction twice.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_model_error_after_a_write_names_the_write_and_the_error() {
         let m = OneCallThen::failing(
             "about_me",
@@ -9894,7 +9904,7 @@ mod composer_clock_tests {
     /// this arm gives carries the arm's memo of the call — a count, not an invented rendering — and the
     /// fact it names is the store's. The plan loop's note tests cover the other half, where an effect
     /// does ride and the button is kept.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_durable_write_is_named_though_the_ledger_holds_no_effect() {
         let m = OneCallThen::silence(
             "about_me",
@@ -9967,7 +9977,7 @@ mod composer_clock_tests {
     /// so the class alone reports a lookup as something that ran — he reads "This did run: about_me
     /// lookup …" about a turn that changed nothing, and his own fact is never stored. The arm falls
     /// through, as it did before any of this.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_cut_about_loop_that_only_looked_up_falls_through() {
         let m = OneCallThen::silence(
             "about_me",
@@ -9992,7 +10002,7 @@ mod composer_clock_tests {
     /// the clock cut it before it had a sentence, and what this arm had for him was the turn's fixed
     /// line — a sentence that says nothing happened, over a note that is in his Notes. It now says which
     /// note, and nothing else.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_cut_plan_loop_says_the_note_it_wrote() {
         let m = OneCallThen::silence(
             "notes",
@@ -10023,7 +10033,7 @@ mod composer_clock_tests {
 
     /// The mirror, same arm: a loop that called nothing has no write to name, so the turn's fixed line is
     /// true and stands.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_plan_loop_that_called_nothing_keeps_the_fixed_line() {
         let (st, _d) = cut_state_with(Arc::<NoCall>::default(), |cfg, _| cfg.rich_replies = false);
         let v = plan_turn_reply(&st, "what shall we do about the balcony plants").await;
@@ -10096,7 +10106,7 @@ mod composer_clock_tests {
     /// the note was kept, and the clock cut the loop before it wrote a sentence. The owner is told which
     /// note, and (review 8, finding 5) the job is ledged as the share that did what he asked, not as one
     /// that failed.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_cut_share_loop_says_the_note_it_kept() {
         let m = OneCallThen::silence(
             "notes",
@@ -10141,7 +10151,7 @@ mod composer_clock_tests {
 
     /// The mirror, same arm: the loop kept nothing, so the share's own sentence and its error tag are
     /// both true and stay.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_share_loop_that_kept_nothing_is_still_an_error() {
         let (st, _d) = cut_state(Arc::<NoCall>::default());
         let mut t = turn_saying(&st, "keep these slides as a note");
@@ -10166,7 +10176,7 @@ mod composer_clock_tests {
     /// names the note the rule found, so the share is ledged as the one that was kept — not with the
     /// `share_error` tag, which `share/mod.rs` turns into a job recorded as an error. The reply is true
     /// either way; the tag is what said so.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_share_note_kept_before_a_model_error_is_recorded_as_kept() {
         let m = OneCallThen::failing(
             "notes",
@@ -10202,7 +10212,7 @@ mod composer_clock_tests {
 
     /// The mirror, same arm: the model failed on its very first request and nothing ran, so the rule
     /// named nothing and both the error's own line and its `share_error` tag stay true.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_share_error_that_named_nothing_keeps_its_error_tag() {
         let (st, _d) = cut_state(Arc::new(FailNow));
         let mut t = turn_saying(&st, "keep these slides as a note");

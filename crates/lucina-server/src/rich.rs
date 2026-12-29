@@ -251,7 +251,9 @@ pub async fn compose_with_model(
         Message::system(composer_system_prompt(lang)),
         Message::user(composer_user_prompt(draft, user_text, lang, preset)),
     ];
-    let began = std::time::Instant::now();
+    // The composer's wall is the turn's clock (TC-C064): under a paused runtime the attempts it bounds
+    // and the time it measures move together.
+    let began = tokio::time::Instant::now();
     for attempt in 1..=attempts.max(1) {
         // The turn's remaining time caps the attempt: a composer that starts when the turn has
         // nothing left does not run at all (review F4).

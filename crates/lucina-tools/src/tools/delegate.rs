@@ -215,7 +215,9 @@ async fn run(
     // middle never reaches the point where a job exists, so nothing of it is kept and nothing
     // of it may be reported as running: only the wait after a real start is planned here, from
     // the budget the loop actually gave this call.
-    let began = std::time::Instant::now();
+    // The wall this call spends inside the turn is the turn's clock, which is what the wait it plans
+    // is measured against (TC-C064).
+    let began = tokio::time::Instant::now();
     // The call's own budget goes into the start with it (review M5): the clone a code job does
     // inside `start()` gets what the budget still holds instead of outlasting the call that asked.
     match d.start_within(req, ctx.call_budget()).await {

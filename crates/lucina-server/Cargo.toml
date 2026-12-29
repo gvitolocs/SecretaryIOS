@@ -90,6 +90,8 @@ flate2 = "1"
 secretary-core = { path = "../secretary-core" }
 
 [dev-dependencies]
+# The turn's clock is the runtime's, so a test that drives a turn to its cut pauses it (`start_paused`).
+tokio = { workspace = true, features = ["test-util"] }
 lucina-agentd = { path = "../lucina-agentd" }
 lucina-approvals = { path = "../lucina-approvals", features = ["testing"] }
 secretary-server = { path = "../secretary-server" }
