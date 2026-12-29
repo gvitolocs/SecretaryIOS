@@ -17,7 +17,10 @@ use lucina_intent::policy::{self, Policy};
 use lucina_intent::presence;
 use lucina_intent::tier0::{self, Classification};
 use lucina_memory::{Scope, Surface, TurnSurface};
+use lucina_parcels::{Cadence, ParcelState};
 use lucina_store::reminders::delivered_context;
+use lucina_store::timeutil::parse_js_date;
+use lucina_store::timeline::ConversationFilter;
 
 use crate::planner::TurnInput;
 use crate::AppState;
@@ -583,6 +586,123 @@ that is not RUNNING cannot be stopped because it has already ended.",
     )
 }
 
+/// The kinds Lucina sends him unprompted: an update he would otherwise be told twice, or believe she
+/// never gave. Anything else in the timeline is a chat turn, a tool result, or a delegate's — not this.
+pub const NOTIFY_KINDS: &[&str] = &[
+    "parcel_update",
+    "proactive",
+    "deal_alert",
+    "morning_brief",
+    "caller_digest",
+];
+
+/// The owner's active parcels, live: what each is, the carrier's last word, and how often it is
+/// checked. Grounds a "any news on the package?" and the "stop updating me on that" turn in the real
+/// tracked set, so she names the parcel she means and acts on it rather than asserting. Empty when
+/// nothing is active (or the tracker is off).
+pub fn parcels_block(st: &AppState, now: chrono::DateTime<Utc>) -> String {
+    let Some(svc) = st.tool_env.parcels.as_ref() else {
+        return String::new();
+    };
+    let key = |p: &lucina_parcels::Parcel| p.last_change.or(p.last_checked).unwrap_or(p.added_at);
+    let mut active: Vec<_> = svc
+        .store
+        .list()
+        .into_iter()
+        .filter(|p| p.state == ParcelState::Active)
+        .collect();
+    if active.is_empty() {
+        return String::new();
+    }
+    // Most recently heard-from first: the one he is asking about is usually the freshest.
+    active.sort_by(|a, b| key(b).cmp(&key(a)));
+    let cadence = |c: Cadence| match c {
+        Cadence::Hourly => "hourly",
+        Cadence::Daily => "daily",
+        Cadence::Stopped => "stopped",
+    };
+    let lines: Vec<String> = active
+        .iter()
+        .take(10)
+        .map(|p| {
+            let last = match p.status.as_ref() {
+                Some(s) => s
+                    .text
+                    .clone()
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| s.stage.as_str().replace('_', " ")),
+                None => "no status yet".to_owned(),
+            };
+            format!(
+                "- [{}] {} ({}): {} (cadence: {})",
+                p.id,
+                lucina_parcels::text::name(p),
+                p.number,
+                last,
+                cadence(svc.cadence_of(p, now))
+            )
+        })
+        .collect();
+    format!(
+        "ACTIVE PARCELS you are tracking for him (live state now):\n{}\n\
+If he asks to stop, remove, cancel or mute one, use parcel(action=\"remove\") — never say you did unless \
+that tool actually ran and returned ok.",
+        lines.join("\n")
+    )
+}
+
+/// The last 24 h of what Lucina already told him on her own (parcel updates, deal alerts, briefs),
+/// newest first: the ground truth so a proactive follow-up never repeats something already sent. Empty
+/// when she said nothing of these kinds recently.
+pub fn recent_notifications_block(st: &AppState, now: chrono::DateTime<Utc>) -> String {
+    let tz = st.cfg.time_zone;
+    let Ok(page) = st.timeline.page(None, None, 60, &ConversationFilter::All) else {
+        return String::new();
+    };
+    let since = now - chrono::Duration::hours(24);
+    let mut lines: Vec<String> = Vec::new();
+    // The page is newest first already; keep the five freshest of these kinds inside the day.
+    for item in &page.items {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&item.raw) else {
+            continue;
+        };
+        if v["role"].as_str() != Some("lucina") {
+            continue;
+        }
+        let Some(kind) = v["meta"]["kind"].as_str().filter(|k| NOTIFY_KINDS.contains(k)) else {
+            continue;
+        };
+        let Some(at) = v["ts"].as_str().and_then(parse_js_date).filter(|t| *t >= since) else {
+            continue;
+        };
+        let text = v["text"].as_str().unwrap_or("").trim();
+        if text.is_empty() {
+            continue;
+        }
+        let clipped: String = text.chars().take(220).collect();
+        let clipped = if text.chars().count() > 220 {
+            format!("{clipped}\u{2026}")
+        } else {
+            clipped
+        };
+        lines.push(format!(
+            "- {} [{kind}]: {clipped}",
+            at.with_timezone(&tz).format("%H:%M")
+        ));
+        if lines.len() == 5 {
+            break;
+        }
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!(
+        "WHAT YOU ALREADY TOLD HIM in the last 24 h (your own proactive messages, newest first): do not \
+repeat these — refer to them as already sent.\n{}",
+        lines.join("\n")
+    )
+}
+
 /// [`prepare_with`] for any channel. `channel_owner`: a channel turn's own verdict on whether the
 /// owner himself wrote it ([`crate::chat::ChannelOrigin::owner`]); `None` on the Secretary path,
 /// which has no origin.
@@ -758,6 +878,25 @@ pub async fn prepare_keyed(
         }
         _ => String::new(),
     };
+    // His parcels, live, and what she already sent him. Shown on the same turns as the other live
+    // state, and — because she must never lose track of a parcel — on every owner turn when one is
+    // active, even a PersonaOnly one (LS-C042).
+    let has_active_parcel = st
+        .tool_env
+        .parcels
+        .as_ref()
+        .is_some_and(|s| s.store.list().iter().any(|p| p.state == ParcelState::Active));
+    let show_live = owner && (policy != Policy::PersonaOnly || has_active_parcel);
+    let parcels = if show_live {
+        parcels_block(st, now)
+    } else {
+        String::new()
+    };
+    let notifications = if show_live {
+        recent_notifications_block(st, now)
+    } else {
+        String::new()
+    };
     let honcho = if owner && policy.uses_honcho() {
         let ctx = tokio::time::timeout(
             std::time::Duration::from_secs(12),
@@ -799,6 +938,8 @@ pub async fn prepare_keyed(
         shopping,
         reminders,
         delegations,
+        parcels,
+        notifications,
         recent,
         honcho,
     ]
