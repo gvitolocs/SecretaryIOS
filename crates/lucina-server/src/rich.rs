@@ -747,6 +747,16 @@ mod tests {
         }
     }
 
+    /// The shipped defaults with the timeout *and* the turn under test: what the turn has left is the
+    /// budget everything before a cut runs inside, so a test names it instead of leaving it open.
+    fn composer_within(turn_left: Duration, timeout: Duration) -> Composer {
+        Composer {
+            timeout,
+            turn_left: Some(turn_left),
+            one_attempt_over: 1500,
+        }
+    }
+
     #[tokio::test]
     async fn an_over_budget_turn_skips_the_composer_instead_of_timing_it_out() {
         let s = Arc::new(ScriptedModel::new());
@@ -902,8 +912,11 @@ mod tests {
         // The half of the rule length still decides (TC-C045 fix 10): an attempt that bought back
         // nothing but its own wall is not retried once the draft is at or above `one_attempt_over` —
         // the wait it just paid is what the setting exists to bound — while a short draft keeps its
-        // retry. `SlowCounter` never answers, so every attempt runs to its wall (2 s, the composer
-        // timeout, which cuts the wait even though the model sleeps far longer).
+        // retry. `SlowCounter` never answers inside its wall, so every attempt is cut by that wall
+        // (2 s) and nothing else decides the count: the turn's remaining time, 60 s here against the
+        // 4 s the two attempts can spend, only ever bounds the attempt from above, so no work before a
+        // cut has to fit in milliseconds and a busy host cannot reach the skip at
+        // `wall < MIN_ANSWERABLE_WALL` (review 10's second pass: the merge gate runs these while builds run).
         let head = "# Inventario\n";
         let short = format!("{head}{}", "- voce di prova\n".repeat(18));
         let long = format!("{head}{}", "- voce di prova\n".repeat(160));
@@ -911,7 +924,12 @@ mod tests {
         for (text, want) in [(short.as_str(), 2usize), (long.as_str(), 1)] {
             let s = Arc::new(SlowCounter::default());
             let m: Arc<dyn ChatModel> = s.clone();
-            let _ = compose(&m, draft(text), composer(Duration::from_secs(2))).await;
+            let _ = compose(
+                &m,
+                draft(text),
+                composer_within(Duration::from_secs(60), Duration::from_secs(2)),
+            )
+            .await;
             assert_eq!(
                 s.count(),
                 want,
