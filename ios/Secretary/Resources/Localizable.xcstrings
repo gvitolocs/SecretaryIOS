@@ -4465,6 +4465,22 @@
     "Choose a PIN" : {},
     "Choose a PIN (optional)" : {},
     "Choose a file…" : {},
+    "Choose a screen" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vælg en skærm"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scegli uno schermo"
+          }
+        }
+      }
+    },
     "Choose another list" : {
       "localizations" : {
         "da" : {
@@ -8507,55 +8523,6 @@
         }
       }
     },
-    "Films" : {
-      "localizations" : {
-        "da" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Film"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Film"
-          }
-        }
-      }
-    },
-    "Films in the Film and Dansk film folders on the server show up here." : {
-      "localizations" : {
-        "da" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Film i mapperne Film og Dansk film på serveren vises her."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Qui compaiono i film delle cartelle Film e Dansk film sul server."
-          }
-        }
-      }
-    },
-    "Films, music and audio" : {
-      "extractionState" : "stale",
-      "localizations" : {
-        "da" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Film, musik og lyd"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Film, musica e audio"
-          }
-        }
-      }
-    },
     "Filter" : {
       "localizations" : {
         "da" : {
@@ -10269,6 +10236,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Instagram è occupato, riprova tra %lld s"
+          }
+        }
+      }
+    },
+    "It can't play this." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Den kan ikke afspille det."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Non riesce a riprodurlo."
           }
         }
       }
@@ -13823,22 +13806,6 @@
         }
       }
     },
-    "No films yet" : {
-      "localizations" : {
-        "da" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ingen film endnu"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ancora nessun film"
-          }
-        }
-      }
-    },
     "No galleries" : {
       "localizations" : {
         "da" : {
@@ -14585,6 +14552,22 @@
       }
     },
     "Nothing here yet." : {},
+    "Nothing in the Theater yet" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Intet i Teater endnu"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ancora niente nel Teatro"
+          }
+        }
+      }
+    },
     "Nothing in progress" : {
       "localizations" : {
         "da" : {
@@ -14601,18 +14584,18 @@
         }
       }
     },
-    "Nothing in progress. Start a film in Films." : {
+    "Nothing in progress. Start a film in Theater." : {
       "localizations" : {
         "da" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Intet i gang. Start en film i Film."
+            "value" : "Intet i gang. Start en film i Teater."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Niente in corso. Inizia un film in Film."
+            "value" : "Niente in corso. Inizia un film in Teatro."
           }
         }
       }
@@ -15776,6 +15759,22 @@
         }
       }
     },
+    "Opening on %@." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Åbner på %@."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sto aprendo su %@."
+          }
+        }
+      }
+    },
     "Opening the sheet…" : {
       "localizations" : {
         "da" : {
@@ -16838,6 +16837,38 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Riproduci dall’inizio"
+          }
+        }
+      }
+    },
+    "Play on TV" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Afspil på TV"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Riproduci sulla TV"
+          }
+        }
+      }
+    },
+    "Playing on %@." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Spiller på %@."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "In riproduzione su %@."
           }
         }
       }
@@ -22259,6 +22290,22 @@
         }
       }
     },
+    "The Theater shows the films in the Film and Dansk film folders on the server." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Teateret viser de film, der ligger i mapperne Film og Dansk film på serveren."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il Teatro mostra i film nelle cartelle Film e Dansk film sul server."
+          }
+        }
+      }
+    },
     "The approval timed out; connect again." : {
       "localizations" : {
         "da" : {
@@ -22648,6 +22695,70 @@
         }
       }
     },
+    "The screen can't find it." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Skærmen kan ikke finde den."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lo schermo non lo trova."
+          }
+        }
+      }
+    },
+    "The screen did not answer." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Skærmen svarede ikke."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lo schermo non ha risposto."
+          }
+        }
+      }
+    },
+    "The screen did not take that." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Skærmen tog ikke imod det."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lo schermo non ha accettato la richiesta."
+          }
+        }
+      }
+    },
+    "The screen is busy." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Skærmen er optaget."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lo schermo è occupato."
+          }
+        }
+      }
+    },
     "The server address is not valid." : {
       "localizations" : {
         "da" : {
@@ -22862,6 +22973,22 @@
     },
     "The upload is not moving forward." : {},
     "The vault did not open" : {},
+    "Theater" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Teater"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Teatro"
+          }
+        }
+      }
+    },
     "Theme" : {
       "localizations" : {
         "da" : {

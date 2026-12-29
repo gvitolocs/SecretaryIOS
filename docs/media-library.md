@@ -90,7 +90,7 @@ Each of these cost a film on 2026-12-24.
 ### How to check
 
 - The film count: the album and the scope (`GET /v1/media/items?scope=films&album=<album>`,
-  `GET /v1/media/albums?scope=films`, or the Films screen).
+  `GET /v1/media/albums?scope=films`, or the Theater screen).
 - The length against the disc's: what `ffprobe -f dvdvideo -title N` said for that title. Minutes over means cells
   the title does not play came along.
 - The Danish track by listening to it at points in the middle of the film.
@@ -154,7 +154,7 @@ kernel DK3).
   (`taken_at`, else `added_at`).
   - `scope` splits the library into the owner's three places (2026-10-26): `gallery` is what the devices backed
     up plus the pictures from chat and shares and Lucina's own (see "The Gallery" below); `films` is the film folders (`LUCINA_MEDIA_FILM_FOLDERS`, default
-    `Film;Dansk film`: the Films plugin); `drive` is everything else (old Nextcloud files, computer photo backups,
+    `Film;Dansk film`: the Theater plugin); `drive` is everything else (old Nextcloud files, computer photo backups,
     audio, other folders, shared documents, voice memos: the Drive). Without it, everything. `GET albums?scope=` lists
     only the albums with items there, counted there.
   - `q` searches title, caption, place, country (also in Danish/Italian), month words ("July 2025"), camera and album titles.
@@ -438,8 +438,16 @@ could not be made", route `/gallery/lab`, `dedupKey lab:<job>`), the same path t
   - The Drive (`DriveScreen`, `app.showDrive`) browses the Drive folders with breadcrumbs, sort, type chips and search
     (`GET drive`, `drive/browse`); PDFs and Office files open in Quick Look, text and code in a highlighted viewer,
     archives as a listing, media in the viewers; every preview has Share and Download. Links: `/drive`,
-    `/drive/folder/<folder>/<path>`, `/drive/file/<id>` (branch `cloud/drive-ios`). Films have their own plugin
-    (the player session's, `scope=films`).
+    `/drive/folder/<folder>/<path>`, `/drive/file/<id>` (branch `cloud/drive-ios`). The owner's film library is a plugin
+    of its own, read **Theater** (the player session's, `scope=films`).
+  - **Play on TV** (`ios/Secretary/Features/Media/PlayOnTv.swift`, `ScreensAPI.swift`; the web's `usePlayOnTv`) asks the
+    gateway which screens answer (`GET /v1/screens`) and sends one item **by reference**
+    (`POST /v1/screens/<id>/play` with `{kind, item, scope, album?, positionMs?}`): the screen fetches the film from the
+    media server with its own session, so the phone never carries it and never knows the television's address. The button
+    is on a Theater card, in the player (with the minute it is at), on a Gallery item's info and in its viewer. One screen
+    starts at once, more give a picker, one that is off is named and cannot be picked, and where no screen could play the
+    item there is no button. The Drive's files and a chat's are not castable: the gateway's table knows `films` and
+    `gallery`.
   - Photo backup (`PhotoBackup.swift`) reads PhotoKit newest first.
     - It sends originals (edited renderings as new versions, both halves of Live Photos) and a JPEG preview, because the server cannot decode HEIC.
     - Transfers go through a background URLSession. A BGProcessingTask and the app-refresh task continue the work.

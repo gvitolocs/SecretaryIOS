@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 import WidgetKit
 
-/// Films: continue watching where you stopped, on any device.
+/// Theater: continue watching where you stopped, on any device.
 struct FilmsWidget: Widget {
     struct Entry: TimelineEntry {
         var date: Date
@@ -99,7 +99,7 @@ struct FilmsWidgetView: View {
             .widgetURL(url(nil))
         default:
             VStack(alignment: .leading, spacing: LucinaTokens.Space.xs) {
-                WidgetHeader(title: "Films", symbol: "film.fill")
+                WidgetHeader(title: "Theater", symbol: "film.fill")
                 if let film = films.first {
                     poster(film).frame(maxHeight: .infinity)
                     Text(film.title).font(LucinaTokens.Fonts.caption.weight(.semibold)).foregroundStyle(LucinaTokens.Colors.text).lineLimit(1)
@@ -116,7 +116,7 @@ struct FilmsWidgetView: View {
         if entry.state == .signedOut {
             WidgetMessage.signedOut()
         } else {
-            WidgetMessage(symbol: "film", text: entry.state == .offline ? "The library is unreachable." : "Nothing in progress. Start a film in Films.")
+            WidgetMessage(symbol: "film", text: entry.state == .offline ? "The library is unreachable." : "Nothing in progress. Start a film in Theater.")
         }
     }
 

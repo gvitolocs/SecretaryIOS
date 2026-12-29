@@ -57,7 +57,7 @@ struct Plugin: Identifiable {
             Plugin(id: "memos", icon: app.memos.recorder.isActive ? "waveform.circle.fill" : "waveform",
                    title: "Voice memos",
                    isActive: app.memos.recorder.isActive) { app.showMemos = true },
-            Plugin(id: "films", icon: "film", title: "Films") { app.showMedia = true },
+            Plugin(id: "films", icon: "film", title: "Theater") { app.showMedia = true },
             Plugin(id: "instagram", icon: "camera", title: "Instagram") { app.showInstagram = true },
             Plugin(id: "pixiv", icon: "paintpalette", title: "Pixiv") { app.showPixiv = true },
         ] + (showAdult ? [
