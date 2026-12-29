@@ -5177,8 +5177,12 @@ async fn unsure_tools_finish(
         Ok(out) => {
             let (reply, its_own_line) = match asked_in_time(
                 t.turn_left(),
-                st.planner
-                    .generate_reply(&t.input(memory, t.platform_label()), &extra, "", "reply"),
+                st.planner.generate_reply(
+                    &t.input(memory, t.platform_label()),
+                    &extra,
+                    "",
+                    "reply",
+                ),
             )
             .await
             {
