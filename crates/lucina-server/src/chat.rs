@@ -5124,8 +5124,9 @@ async fn unsure_tools_finish(
             }),
         );
     };
+    let budget = t.turn_clock();
     let agent_cfg = AgentConfig {
-        deadline: st.turn_deadline(),
+        deadline: t.turn_left(),
         // Jev's first-tool hint (off without JEV_API_KEY); an owner turn, never an MCP one.
         router: crate::jev_route::tool_router(),
         route_text: Some(t.message.clone()),
@@ -5163,28 +5164,72 @@ async fn unsure_tools_finish(
     .await
     {
         Ok(out) if !out.text.is_empty() => {
-            let mut f = effects_to_finish(&ctx.effects(), out.text);
+            let mut f = effects_to_finish(&ctx.effects(), out.text.clone());
+            t.note_loop(&mut f, &out, budget);
             if meshy_turn::after_agent(st, &out.records, &t.message).await {
                 meshy_turn::mark_pending(st, &mut f, &t.message);
             }
             f
         }
-        // The loop had nothing to say (no tools matched, or it failed): answer once, plainly, so an
-        // unsure turn never dies tool-less. Effects the loop already ran are kept either way.
-        Ok(_) | Err(_) => {
-            let text = st
-                .planner
-                .generate_reply(&t.input(memory, t.platform_label()), &extra, "", "reply")
-                .await
-                .unwrap_or_else(|e| {
+        // The loop stopped with no text of its own: ask once under the turn's remaining clock,
+        // and hand any fallback line to `loop_answer` / `LoopEnd::stopped` so effects that already
+        // ran are named truthfully (TC-C064 composer clock + loop-ending rule).
+        Ok(out) => {
+            let (reply, its_own_line) = match asked_in_time(
+                t.turn_left(),
+                st.planner
+                    .generate_reply(&t.input(memory, t.platform_label()), &extra, "", "reply"),
+            )
+            .await
+            {
+                None => (NO_TEXT_REPLY.to_owned(), true),
+                Some(Err(e)) => (
                     crate::planner::model_refusal_or_with(
                         &e,
                         crate::planner::plan_failed_text(),
                         crate::planner::CardHolder::read(st),
                     )
-                    .to_owned()
-                });
-            effects_to_finish(&ctx.effects(), text)
+                    .to_owned(),
+                    true,
+                ),
+                Some(Ok(text)) => (text, false),
+            };
+            let mut f = effects_to_finish(&ctx.effects(), reply);
+            if its_own_line {
+                if let Some(said) = loop_answer(&registry, &LoopEnd::stopped(&out)) {
+                    f.reply = said;
+                }
+            }
+            t.note_loop(&mut f, &out, budget);
+            f
+        }
+        Err(err) => {
+            let line = model_error_line(st, &err.error);
+            if let Some(said) = loop_answer(&registry, &LoopEnd::failed(&err, &line)) {
+                effects_to_finish(&ctx.effects(), said)
+            } else {
+                let text = match asked_in_time(
+                    t.turn_left(),
+                    st.planner.generate_reply(
+                        &t.input(memory, t.platform_label()),
+                        &extra,
+                        "",
+                        "reply",
+                    ),
+                )
+                .await
+                {
+                    None => NO_TEXT_REPLY.to_owned(),
+                    Some(Ok(text)) => text,
+                    Some(Err(e)) => crate::planner::model_refusal_or_with(
+                        &e,
+                        crate::planner::plan_failed_text(),
+                        crate::planner::CardHolder::read(st),
+                    )
+                    .to_owned(),
+                };
+                effects_to_finish(&ctx.effects(), text)
+            }
         }
     };
     // A reply of nothing at all (the plain answer came back empty) is said as plainly as `tools_turn`
