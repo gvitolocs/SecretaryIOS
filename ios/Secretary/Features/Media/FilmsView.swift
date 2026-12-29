@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Films (owner, 2026-10-26): the film folders on the server (`scope=films`, the "Film" and "Dansk
+/// Theater (owner, 2026-10-26): the film folders on the server (`scope=films`, the "Film" and "Dansk
 /// film" folders), apart from the Gallery (phone backups) and the Drive (the archive). Continue
 /// watching comes first; a tap plays from the saved minute.
 struct FilmsView: View {
@@ -53,13 +53,13 @@ struct FilmsView: View {
                     .padding(.horizontal, LucinaTokens.Space.gutter)
                 }
                 if folders.isEmpty, !loading, loadError == nil {
-                    ContentUnavailableView("No films yet", systemImage: "film",
-                                           description: Text("Films in the Film and Dansk film folders on the server show up here."))
+                    ContentUnavailableView("Nothing in the Theater yet", systemImage: "film",
+                                           description: Text("The Theater shows the films in the Film and Dansk film folders on the server."))
                 }
             }
             .padding(.bottom, LucinaTokens.Space.xxl)
         }
-        .lucinaScreen("Films")
+        .lucinaScreen("Theater")
         .overlay { if loading && folders.isEmpty { ProgressView() } }
         .searchable(text: $query, prompt: Text("Search films"))
         .safeAreaInset(edge: .bottom, spacing: 0) {

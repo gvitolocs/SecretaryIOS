@@ -8507,38 +8507,6 @@
         }
       }
     },
-    "Films" : {
-      "localizations" : {
-        "da" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Film"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Film"
-          }
-        }
-      }
-    },
-    "Films in the Film and Dansk film folders on the server show up here." : {
-      "localizations" : {
-        "da" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Film i mapperne Film og Dansk film på serveren vises her."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Qui compaiono i film delle cartelle Film e Dansk film sul server."
-          }
-        }
-      }
-    },
     "Films, music and audio" : {
       "extractionState" : "stale",
       "localizations" : {
@@ -13823,22 +13791,6 @@
         }
       }
     },
-    "No films yet" : {
-      "localizations" : {
-        "da" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ingen film endnu"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ancora nessun film"
-          }
-        }
-      }
-    },
     "No galleries" : {
       "localizations" : {
         "da" : {
@@ -14585,6 +14537,22 @@
       }
     },
     "Nothing here yet." : {},
+    "Nothing in the Theater yet" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Intet i Teater endnu"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ancora niente nel Teatro"
+          }
+        }
+      }
+    },
     "Nothing in progress" : {
       "localizations" : {
         "da" : {
@@ -14601,18 +14569,18 @@
         }
       }
     },
-    "Nothing in progress. Start a film in Films." : {
+    "Nothing in progress. Start a film in Theater." : {
       "localizations" : {
         "da" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Intet i gang. Start en film i Film."
+            "value" : "Intet i gang. Start en film i Teater."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Niente in corso. Inizia un film in Film."
+            "value" : "Niente in corso. Inizia un film in Teatro."
           }
         }
       }
@@ -22259,6 +22227,22 @@
         }
       }
     },
+    "The Theater shows the films in the Film and Dansk film folders on the server." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Teateret viser de film, der ligger i mapperne Film og Dansk film på serveren."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il Teatro mostra i film nelle cartelle Film e Dansk film sul server."
+          }
+        }
+      }
+    },
     "The approval timed out; connect again." : {
       "localizations" : {
         "da" : {
@@ -22862,6 +22846,22 @@
     },
     "The upload is not moving forward." : {},
     "The vault did not open" : {},
+    "Theater" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Teater"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Teatro"
+          }
+        }
+      }
+    },
     "Theme" : {
       "localizations" : {
         "da" : {
