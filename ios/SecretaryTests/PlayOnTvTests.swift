@@ -22,6 +22,18 @@ final class PlayOnTvTests: XCTestCase {
       {"id":"tv-ny","icon":"speaker","plays":["music","photo",3],"online":true}]}
     """
 
+    /// The same house after the owner uninstalled the living room's screen: the read that a `not_a_screen`
+    /// answer starts gives this, and so shows that a row really did drop out.
+    private static let listingWithoutStue = """
+    {"ok":true,"screens":[{"id":"tv-sov","name":"Sovn","plays":["video"],"online":false}]}
+    """
+
+    /// Waits for something the store started on its own, the way `InstagramTests` does.
+    private func waitUntil(timeout: TimeInterval = 5, _ condition: @MainActor () -> Bool) async {
+        let stop = Date().addingTimeInterval(timeout)
+        while !condition(), Date() < stop { try? await Task.sleep(nanoseconds: 10_000_000) }
+    }
+
     private func makeStore(_ reply: @escaping (URLRequest) -> StubURLProtocol.Reply = { _ in .init(body: PlayOnTvTests.listing) }) -> ScreensStore {
         StubURLProtocol.handler = reply
         return ScreensStore(api: { ScreensAPI(client: StubURLProtocol.makeClient()) })
@@ -43,14 +55,17 @@ final class PlayOnTvTests: XCTestCase {
     // MARK: The list
 
     func testTheScreenListIsReadAndNormalised() async {
-        let screens = await makeStore().load()
-        // The record without an id is not a screen; the rest are, the awake ones first.
-        XCTAssertEqual(screens.map(\.id), ["tv-stue", "tv-ny", "tv-sov"])
+        let store = makeStore()
+        let screens = await store.load()
+        // The record without an id is not a screen, and the list is kept in the order the gateway gave it;
+        // the awake-first order is the picker's, made where the picker reads the list.
+        XCTAssertEqual(screens.map(\.id), ["tv-stue", "tv-sov", "tv-ny"])
         XCTAssertEqual(screens[0], CastScreen(id: "tv-stue", name: "Stue", icon: "tv", plays: [.video, .photo], online: true))
         // A name it does not have is its id, and a kind the contract does not know is not a kind.
-        XCTAssertEqual(screens[1], CastScreen(id: "tv-ny", name: "tv-ny", icon: "speaker", plays: [.photo], online: true))
+        XCTAssertEqual(screens[1], CastScreen(id: "tv-sov", name: "Sovn", icon: nil, plays: [.video], online: false))
+        XCTAssertEqual(screens[2], CastScreen(id: "tv-ny", name: "tv-ny", icon: "speaker", plays: [.photo], online: true))
         // Only `online: true` is awake: a word that is missing, quoted or false is all asleep.
-        XCTAssertFalse(screens[2].online)
+        XCTAssertFalse(screens[1].online)
         XCTAssertEqual(StubURLProtocol.requests(toPath: "/v1/screens").map(\.httpMethod), ["GET"])
     }
 
@@ -176,7 +191,7 @@ final class PlayOnTvTests: XCTestCase {
             (409, #"{"message":"wait"}"#, .refused(.busy, message: "wait"), .busy),
             (415, #"{"message":"wait"}"#, .refused(.unsupported, message: "wait"), .unsupported),
             // The gateway's "that id is not a screen" reads as one that did not answer, and it says the
-            // list the button was built from is out of date (see testNotAScreenRereadsTheListTheButtonWasBuiltFrom).
+            // list the button was built from is out of date (see the test of that name below).
             (404, #"{"ok":false,"error":"not_a_screen"}"#, .refused(.notAScreen, message: ""), .unreachable),
             // Only the screen's own `not_found` may say the item is missing: a 404 that names no code of
             // the contract is not an answer from a screen at all.
@@ -199,16 +214,38 @@ final class PlayOnTvTests: XCTestCase {
         XCTAssertEqual(CastNotice(result, name: "Stue"), .unreachable)
     }
 
-    func testNotAScreenRereadsTheListTheButtonWasBuiltFrom() async {
+    /// A screen the owner uninstalled is still in the list a button was built from, and the gateway says so
+    /// with `not_a_screen`. The line comes as soon as the screen answered and the list is read again behind it
+    /// (screens.ts:262), so the row drops out by itself instead of when the app next comes to the front. The
+    /// two reads answer with different listings, which is what lets this test see a row go away: an answer of
+    /// `not_a_screen` against a list that never changes could not (N8), and a `play` that waited for the
+    /// second read would leave `playing.isDone` false while that read is held.
+    func testAScreenThatIsGoneDropsOutOfTheListBehindItsLine() async throws {
         let store = makeStore { request in
-            request.httpMethod == "POST" ? .init(status: 404, body: #"{"ok":false,"error":"not_a_screen"}"#) : .init(body: Self.listing)
+            switch request.url?.path {
+            case "/v1/screens":
+                return StubURLProtocol.requests(toPath: "/v1/screens").count > 1
+                    ? .init(body: Self.listingWithoutStue, hold: "again")
+                    : .init(body: Self.listing)
+            case "/v1/screens/tv-stue/play":
+                return .init(status: 404, body: #"{"ok":false,"error":"not_a_screen"}"#)
+            default: return .init(status: 404, body: "{}")
+            }
         }
         let screens = await store.load()
-        let result = await store.play(on: screens[0], CastRequest(kind: .video, item: "f-1", scope: .films))
-        XCTAssertEqual(result, .refused(.notAScreen, message: ""))
-        // The row of a screen the owner uninstalled goes away by itself, not when the app comes back.
-        XCTAssertEqual(StubURLProtocol.requests(toPath: "/v1/screens").count, 2)
-        XCTAssertTrue(store.screens.contains { $0.id == "tv-stue" })
+        let stale = try XCTUnwrap(screens.first { $0.id == "tv-stue" })
+        let playing = Task { await store.play(on: stale, CastRequest(kind: .video, item: "f-1", scope: .films)) }
+        await waitUntil { StubURLProtocol.requests(toPath: "/v1/screens").count == 2 }
+        XCTAssertTrue(playing.isDone, "the answer is handed back while the read behind it is still out")
+        let answer = await playing.value
+        XCTAssertEqual(answer, .refused(.notAScreen, message: ""))
+        XCTAssertEqual(CastNotice(answer, name: "Stue"), .unreachable, "the owner reads one line")
+        // The read is held, so the old list still stands at this moment: the line did not wait for it.
+        XCTAssertEqual(store.screens.map(\.id), ["tv-stue", "tv-sov", "tv-ny"])
+
+        StubURLProtocol.releaseGate("again")
+        _ = await store.load()
+        XCTAssertEqual(store.screens.map(\.id), ["tv-sov"], "the row of the screen that is gone goes by itself")
     }
 
     func testTheMinuteAndTheAlbumTravelWithTheItem() async {
@@ -226,8 +263,10 @@ final class PlayOnTvTests: XCTestCase {
 
     // MARK: The mount
 
-    /// The two questions a mounting button asks, answered from the item and the state rather than from the
-    /// visible button. The old body asked the first inside the guard of the second — `asked != nil` and
+    /// The two questions a screen asks when it shows a "Play on TV" button, answered from the item and the
+    /// state and never from the visible button: `ScreensReader`, on the body of the screen that owns the
+    /// button, asks the first, and the button renders on the answer to the second. The first body of this
+    /// change asked the first *inside* the guard of the second — `asked != nil` and
     /// `store.available(for: asked.kind)` — and nothing is available before the list is read, so the read
     /// never ran: `XCTAssertTrue(store.mustRead(for: film))` below is the line that fails there, while the
     /// matching `XCTAssertFalse(store.shows(for: film))` says the button is still hidden at that moment.
@@ -252,6 +291,44 @@ final class PlayOnTvTests: XCTestCase {
         XCTAssertFalse(cold.mustRead(for: film), "a request that cannot succeed is not carried into every card")
         XCTAssertFalse(cold.shows(for: film))
         XCTAssertTrue(cold.mustRead(for: film, foreground: true), "a TV that woke up is found on returning")
+    }
+
+    // MARK: The press
+
+    /// Whether a press would be taken, as the button asks it before it starts anything: a screen that is
+    /// off and an item that is not there are nothing to send, and a press already out is not a second one.
+    /// The web's `playOn` opens the same way (`!base || !screen.online || busy()`, screens.ts:258) and sets
+    /// its busy flag before the await, so a thumb that bounces twice on a row sends one request. The button
+    /// cannot be hosted or tapped in this target, so the guard is the rule's own function (S6).
+    func testAPressIsTakenOnceAtATime() {
+        let awake = CastScreen(id: "tv", name: "TV", icon: nil, plays: [.video], online: true)
+        let off = CastScreen(id: "tv", name: "TV", icon: nil, plays: [.video], online: false)
+        let film = CastRequest(kind: .video, item: "f-1", scope: .films)
+        XCTAssertTrue(PlayOnTvButton.canPress(screen: awake, busy: false, item: film))
+        XCTAssertFalse(PlayOnTvButton.canPress(screen: awake, busy: true, item: film), "the second press of a bounce does nothing")
+        XCTAssertFalse(PlayOnTvButton.canPress(screen: off, busy: false, item: film), "a screen that is off is not asked")
+        XCTAssertFalse(PlayOnTvButton.canPress(screen: awake, busy: false, item: nil), "nothing to cast, nothing to send")
+    }
+
+    func testThePlayersMinuteGoesOnlyWhenThereIsOne() {
+        // The web sends a minute only when the phone is past the start (Media.tsx:200, screens.ts:151):
+        // a film at 0:00 plays from the position the screen kept for it, not from the beginning the phone
+        // happens to sit at, and a minute that rounds away is no minute either.
+        XCTAssertNil(MediaPlayer.castPosition(seconds: 0), "at the start nothing is sent")
+        XCTAssertNil(MediaPlayer.castPosition(seconds: -30), "a position that has not arrived is no position")
+        XCTAssertNil(MediaPlayer.castPosition(seconds: 0.0004), "under a millisecond is still the start")
+        XCTAssertEqual(MediaPlayer.castPosition(seconds: 1.5), 1_500)
+        XCTAssertEqual(MediaPlayer.castPosition(seconds: 95.0), 95_000)
+    }
+
+    func testTheRequestIsBuiltWithinTheContract() async {
+        // The bounds sit where the request is built, so no caller can send what the gateway refuses: an
+        // album the owner did not name is no album, and a minute is never before the start (screens.ts:150).
+        let api = ScreensAPI(client: StubURLProtocol.makeClient())
+        StubURLProtocol.handler = { _ in .init(body: #"{"ok":true,"state":"playing"}"#) }
+        await api.play(id: "tv", CastRequest(kind: .video, item: "f-1", scope: .films, album: "", positionMs: -5_000))
+        XCTAssertEqual(Set(sentFields().keys), ["kind", "item", "scope", "positionMs"], "no empty album goes out")
+        XCTAssertEqual(sentFields()["positionMs"] as? Int, 0, "a minute before the start is the start")
     }
 
     // MARK: The show and hide rule

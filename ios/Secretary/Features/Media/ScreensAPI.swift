@@ -134,8 +134,13 @@ struct ScreensAPI: Sendable {
     }
 
     /// `POST /v1/screens/{id}/play`. A refusal comes back as a result, never as a thrown error to show:
-    /// the owner reads one line, and nothing is called a cast until a screen says it took it.
-    func play(id: String, _ req: CastRequest) async -> CastResult {
+    /// the owner reads one line, and nothing is called a cast until a screen says it took it. The bounds of
+    /// the contract are applied here, where the request is built, so no caller can send an empty album or a
+    /// minute before the start (screens.ts:150-151).
+    func play(id: String, _ asked: CastRequest) async -> CastResult {
+        var req = asked
+        if req.album?.isEmpty == true { req.album = nil }
+        req.positionMs = req.positionMs.map { max(0, $0) }
         // The body is one string, one id and two or three short fields: were it ever unbuildable, what
         // goes out is `{}` and the gateway's own 400 `bad_request` answers it.
         let body = (try? APIClient.encoder.encode(req)) ?? Data("{}".utf8)

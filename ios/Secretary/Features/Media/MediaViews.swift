@@ -99,10 +99,11 @@ struct MediaPlayerScreen: View {
                 .accessibilityIdentifier("closePlayer")
                 Spacer()
                 // The film from the second it is at; once a screen has answered, this player goes quiet.
-                PlayOnTvButton(item: { media.current.flatMap { media.castSource?.request(for: $0) } },
+                PlayOnTvButton(item: { castItem },
                                notice: $castNotice,
-                               positionMs: { Int((media.position * 1000).rounded()) },
-                               onCast: { _ in if media.isPlaying { media.togglePlay() } })
+                               positionMs: { media.castPositionMs },
+                               onCast: { _ in if media.isPlaying { media.togglePlay() } },
+                               title: media.current?.title)
                 SubtitleMenu()
             }
             .foregroundStyle(.white)
@@ -111,7 +112,7 @@ struct MediaPlayerScreen: View {
             // Below AVKit's own top controls (Picture in Picture, AirPlay, volume).
             .padding(.top, 52)
             if let castNotice {
-                Text(castNotice.line)
+                castNotice.line
                     .font(.callout)
                     .foregroundStyle(.white)
                     .padding(.horizontal, 12)
@@ -121,7 +122,13 @@ struct MediaPlayerScreen: View {
                     .accessibilityIdentifier("castNotice")
             }
         }
+        // The player's own body reads the house's screens: a queue that names no library (a chat file, a
+        // Drive preview) asks nothing at all, and shows nothing to cast.
+        .readsScreens(while: { castItem }, clearing: $castNotice)
     }
+
+    /// What a press would send from the player: the item on screen, from the library its own page came out of.
+    private var castItem: CastRequest? { media.current.flatMap { media.castSource?.request(for: $0) } }
 }
 
 private struct SubtitleMenu: View {

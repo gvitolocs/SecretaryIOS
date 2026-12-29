@@ -160,17 +160,21 @@ private struct FilmCard: View {
             card
             // The web's card has its cast tools beside the poster, not inside it: a button in a button
             // never gets the press, and the Theater's whole card is one.
-            PlayOnTvButton(item: { CastRequest(kind: .video, item: film.id, scope: .films, album: album) },
-                           notice: $castNotice,
-                           showsTitle: true)
+            PlayOnTvButton(item: { castItem }, notice: $castNotice, title: film.title, showsTitle: true)
             if let castNotice {
-                Text(castNotice.line)
+                castNotice.line
                     .font(LucinaTokens.Fonts.caption2)
                     .foregroundStyle(Theme.textSecondary)
                     .accessibilityIdentifier("castNotice")
             }
         }
+        // The card's own body reads the house's screens, never the button: the grid's thirty cards ask once
+        // between them, and a card with no screen for its film shows no button and no gap.
+        .readsScreens(while: { castItem }, clearing: $castNotice)
     }
+
+    /// What a press on this card would send: this film, in the folder the card sits in.
+    private var castItem: CastRequest? { CastRequest(kind: .video, item: film.id, scope: .films, album: album) }
 
     private var card: some View {
         Button(action: play) {

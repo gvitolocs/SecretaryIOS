@@ -46,6 +46,16 @@ final class MediaPlayer {
     /// Where the queue came from, for "Play on TV": the list that started it says so, and a queue from a
     /// library a screen cannot open (the Drive, a chat file) says nothing, so the player has no button.
     private(set) var castSource: CastSource?
+    /// Where a screen should take this video over: nothing at all while the film is still at its start, so
+    /// the screen plays from the minute it kept for the item instead of from the beginning (Media.tsx:200).
+    var castPositionMs: Int? { Self.castPosition(seconds: position) }
+
+    /// The player's own second as a cast wants it: whole milliseconds, and dropped at or before the start.
+    static func castPosition(seconds: TimeInterval) -> Int? {
+        let ms = Int((seconds * 1000).rounded())
+        return ms > 0 ? ms : nil
+    }
+
     /// Bumped when saved positions change, so lists redraw their progress bars.
     private(set) var progressRevision = 0
     private(set) var coreError: String?
