@@ -92,8 +92,9 @@ pub struct Status {
 pub const MAX_EVENTS: usize = 50;
 
 /// The longest silence from the carrier that still earns an hourly look (days). Past this the parcel
-/// is not "near" whatever its stage says: it drops back to the daily digest until the carrier speaks.
-/// A hand-off that stopped reporting used to stay hourly for the whole retention window (45 days).
+/// is not "near" whatever its stage says: it drops back to the daily digest until the carrier speaks, or
+/// names today as its delivery day. A hand-off that stopped reporting used to stay hourly for the whole
+/// retention window (45 days).
 pub const NEAR_STALE_DAYS: i64 = 7;
 
 /// Where the owner lives.
@@ -119,13 +120,14 @@ pub fn expected_date(s: &str, tz: Tz) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(s.get(..10)?, "%Y-%m-%d").ok()
 }
 
-/// `city` occurs in `haystack` as a whole word, ignoring case.
-fn has_word(haystack: &str, city: &str) -> bool {
-    let (hay, city) = (haystack.to_lowercase(), city.trim().to_lowercase());
-    if city.is_empty() {
+/// `word` occurs in `haystack` as a whole word, ignoring case: nothing alphanumeric on either side, so
+/// "red" is not found inside "ordered".
+pub fn has_word(haystack: &str, word: &str) -> bool {
+    let (hay, word) = (haystack.to_lowercase(), word.trim().to_lowercase());
+    if word.is_empty() {
         return false;
     }
-    hay.match_indices(&city).any(|(i, m)| {
+    hay.match_indices(&word).any(|(i, m)| {
         let before = hay[..i].chars().next_back();
         let after = hay[i + m.len()..].chars().next();
         !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
@@ -134,18 +136,11 @@ fn has_word(haystack: &str, city: &str) -> bool {
 
 /// The parcel is close enough to the owner to be worth an hourly look.
 pub fn near_destination(s: &Status, today: NaiveDate, tz: Tz, home: &Home) -> bool {
-    match s.stage {
-        Stage::Delivered | Stage::Returned => return false,
-        // A carrier that stopped reporting is not "near": silence past [`NEAR_STALE_DAYS`] days drops
-        // the parcel back to the daily digest, so a stuck hand-off is not polled hourly for weeks.
-        Stage::OutForDelivery | Stage::ReadyForPickup | Stage::FailedAttempt => {
-            return !last_update_stale(s, today, tz)
-        }
-        _ => {}
-    }
-    if last_update_stale(s, today, tz) {
+    if matches!(s.stage, Stage::Delivered | Stage::Returned) {
         return false;
     }
+    // A promise for today outranks the carrier's silence: the day he is waiting for the parcel is the
+    // day it is worth following every hour, whatever its stage said days ago.
     if s.expected_delivery
         .as_deref()
         .and_then(|e| expected_date(e, tz))
@@ -153,11 +148,20 @@ pub fn near_destination(s: &Status, today: NaiveDate, tz: Tz, home: &Home) -> bo
     {
         return true;
     }
-    s.stage == Stage::InTransit
-        && match (home.city.as_deref(), s.location.as_deref()) {
+    // A carrier that stopped reporting is not "near" whatever its stage says: silence past
+    // [`NEAR_STALE_DAYS`] days drops the parcel back to the daily digest, so a stuck hand-off is not
+    // polled hourly for weeks.
+    if last_update_stale(s, today, tz) {
+        return false;
+    }
+    match s.stage {
+        Stage::OutForDelivery | Stage::ReadyForPickup | Stage::FailedAttempt => true,
+        Stage::InTransit => match (home.city.as_deref(), s.location.as_deref()) {
             (Some(city), Some(loc)) => has_word(loc, city),
             _ => false,
-        }
+        },
+        _ => false,
+    }
 }
 
 /// The carrier has said nothing about the parcel for more than [`NEAR_STALE_DAYS`] days. No parseable
@@ -215,11 +219,40 @@ mod tests {
         assert_eq!(cadence_at(&fresh, today), Cadence::Hourly);
 
         let stale = status_at(Stage::ReadyForPickup, "2026-12-10T18:00:00Z");
-        assert!(!near_destination(&stale, today, Copenhagen, &Home::default()));
+        assert!(!near_destination(
+            &stale,
+            today,
+            Copenhagen,
+            &Home::default()
+        ));
         assert_eq!(cadence_at(&stale, today), Cadence::Daily);
 
         let on_the_bound = status_at(Stage::ReadyForPickup, "2026-12-21T09:00:00Z");
         assert_eq!(cadence_at(&on_the_bound, today), Cadence::Hourly);
+    }
+
+    // The day the carrier promised is the one that matters: silence from the feed does not get to
+    // de-escalate the parcel that is due today. The same silence with no promise for today does.
+    #[test]
+    fn the_promised_day_outranks_the_carriers_silence() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
+        let quiet = Status {
+            expected_delivery: Some("2026-12-28".into()),
+            ..status_at(Stage::ReadyForPickup, "2026-12-01T09:00:00Z")
+        };
+        assert!(near_destination(
+            &quiet,
+            today,
+            Copenhagen,
+            &Home::default()
+        ));
+        assert_eq!(cadence_at(&quiet, today), Cadence::Hourly);
+
+        let promised_later = Status {
+            expected_delivery: Some("2026-12-30".into()),
+            ..quiet
+        };
+        assert_eq!(cadence_at(&promised_later, today), Cadence::Daily);
     }
 
     // A parcel still moving that went quiet (or carries no parseable time) is followed as before:

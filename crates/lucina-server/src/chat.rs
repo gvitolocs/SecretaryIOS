@@ -859,6 +859,13 @@ struct Turn<'a> {
     consult: bool,
     user_label: String,
     extra_system: String,
+    /// The turn's own system text before any channel or MCP note is added: the secretary rule (its rich
+    /// variant with the composer), the voice-only and spoken rules, the device facts. A route that builds
+    /// its own model request has to fold this back in, or the turn answers in the wrong register.
+    base_system: String,
+    /// `Some` for a share turn's own reply meta: its message is the pipeline's container or a machine's
+    /// transcript, not the owner's words — so it never drives a route that acts as him.
+    reply_meta: Option<Meta>,
     /// The share pipeline's tool loop, and whose file a channel turn was built on.
     share: ShareKind,
     /// What was written with the attachment, by whoever wrote it: the owner's request, or a chat sender's
@@ -1349,6 +1356,8 @@ async fn run_turn_scoped(
         consult,
         user_label,
         extra_system,
+        base_system,
+        reply_meta: reply_meta.clone(),
         share,
         share_note,
         origin,
@@ -2269,16 +2278,21 @@ async fn json_turn(
         return f;
     }
 
-    // A parcel to follow ("track this 3UW1S8IAAKA23"), or where his parcels are (crate::parcels).
-    if let Some(f) = parcel_turn::try_turn(
+    // A parcel to follow ("track this 3UW1S8IAAKA23"), or where his parcels are (crate::parcels). What it
+    // explicitly leaves behind is the one parcel shape this path cannot answer: a turn about one parcel of
+    // the tracked set, which the tool loop below acts on. Nothing else it declined (a dead scraper, a
+    // weak route, no tracker) buys a multi-round agent loop.
+    let parcel_needs_loop = match parcel_turn::try_turn(
         t,
         &prepared.classification.intent,
         prepared.classification.confidence,
     )
     .await
     {
-        return f;
-    }
+        parcel_turn::Outcome::Handled(f) => return f,
+        parcel_turn::Outcome::NeedsToolLoop => true,
+        parcel_turn::Outcome::NotHandled => false,
+    };
 
     // "What tools do you have?": her real list, from the registry and her desktop.
     if !t.guarded && lucina_intent::computer_route::asks_for_her_tools(&t.message) {
@@ -2331,7 +2345,7 @@ async fn json_turn(
     // (or hedges a medical, legal or financial one) before the normal answer. The owner's own turns only
     // (no MCP, no other senders); it answers and never acts.
     if t.guarded || t.consult || t.mcp.is_some() || !crate::jev_yesno::enabled() {
-        return json_turn_rest(t, prepared, cmid, timeline).await;
+        return json_turn_rest(t, prepared, cmid, timeline, parcel_needs_loop).await;
     }
     let yn = crate::jev_yesno::run(
         st,
@@ -2357,9 +2371,11 @@ async fn json_turn(
         crate::jev_yesno::Outcome::Answer { reply } => {
             badge(Finish::reply(reply.clone(), crate::jev_yesno::ACTION).with("[jev yes/no]", None))
         }
-        crate::jev_yesno::Outcome::Pass { .. } => json_turn_rest(t, prepared, cmid, timeline).await,
+        crate::jev_yesno::Outcome::Pass { .. } => {
+            json_turn_rest(t, prepared, cmid, timeline, parcel_needs_loop).await
+        }
         crate::jev_yesno::Outcome::Unsure { line } | crate::jev_yesno::Outcome::Hedge { line } => {
-            let mut f = json_turn_rest(t, prepared, cmid, timeline).await;
+            let mut f = json_turn_rest(t, prepared, cmid, timeline, parcel_needs_loop).await;
             // A job's ack or a refusal is said as it is.
             if f.job.is_some() || f.action == "needs_confirmation" {
                 return f;
@@ -2407,12 +2423,14 @@ async fn create_turn_reminder(
 }
 
 /// The JSON turn after the read-only shortcuts that come before yes/no questions (decisions, YouTube,
-/// shares, her computer, the ops record, AU Find, caller screening).
+/// shares, her computer, the ops record, AU Find, caller screening). `parcel_needs_loop` is what
+/// [`parcel_turn`] left behind, carried down to the planner fallback that works it.
 async fn json_turn_rest(
     t: &Turn<'_>,
     prepared: &crate::context::Prepared,
     cmid: Option<&str>,
     timeline: &TimelineTurn,
+    parcel_needs_loop: bool,
 ) -> Finish {
     let memory = prepared.memory_context.as_str();
 
@@ -2434,11 +2452,17 @@ async fn json_turn_rest(
             crate::planner::TURN_SYSTEM
                 .scope(
                     with_juno_rule(&rule),
-                    Box::pin(json_turn_planner(t, prepared, cmid, timeline)),
+                    Box::pin(json_turn_planner(
+                        t,
+                        prepared,
+                        cmid,
+                        timeline,
+                        parcel_needs_loop,
+                    )),
                 )
                 .await
         }
-        None => json_turn_planner(t, prepared, cmid, timeline).await,
+        None => json_turn_planner(t, prepared, cmid, timeline, parcel_needs_loop).await,
     }
 }
 
@@ -2456,6 +2480,7 @@ async fn json_turn_planner(
     prepared: &crate::context::Prepared,
     cmid: Option<&str>,
     timeline: &TimelineTurn,
+    parcel_needs_loop: bool,
 ) -> Finish {
     let st = t.st;
     let persona = t.persona().to_owned();
@@ -2708,17 +2733,17 @@ async fn json_turn_planner(
     let game_live = !t.guarded && prepared.game_live;
     // The tool-less fallback, killed for the turns that ask for something done (LS-C042). Two reach
     // it: a turn Jev could not place ("stop updating me on that shipping" — a plain chat intent still
-    // sent to the full planner), and a parcel turn [`parcel_turn`] declined because it names one of
-    // his tracked parcels (a per-parcel status or change). Either way one tool-less plan can only
-    // describe the parcel, so the owner's own turn goes through the real tool loop instead. The guard
-    // is the same one that keeps this his own trusted turn (not a stranger, not MCP, not a share, not
-    // a channel relay), minus the game turn, which keeps its planner because `game_hint` is a planner
-    // action and not a tool.
+    // sent to the full planner), and a parcel turn [`parcel_turn`] explicitly left behind because it is
+    // about one parcel of the tracked set (a per-parcel status or change). Either way one tool-less plan
+    // can only describe it, so the owner's own turn goes through the real tool loop instead. The guard
+    // is the same one that keeps this his own trusted turn (not a stranger, not MCP, not a share, not a
+    // channel relay), minus the game turn, which keeps its planner because `game_hint` is a planner
+    // action and not a tool, and minus a voice-only share: its message is a machine's transcript of
+    // something someone else sent, and this loop acts as the owner.
     let owner_untrusted_off =
         !game_live && !t.guarded && !t.consult && t.mcp.is_none() && t.origin.is_none();
-    let parcel_needs_loop =
-        prepared.classification.intent == parcel_turn::ACTION && st.tool_env.parcels.is_some();
     if owner_untrusted_off
+        && t.reply_meta.is_none()
         && matches!(t.share, ShareKind::NotShare)
         && (prepared.is_unsure_plan() || parcel_needs_loop)
     {
@@ -4141,6 +4166,10 @@ async fn tools_turn(
         consult: false,
         user_label: USER_LABEL.into(),
         extra_system: String::new(),
+        // The turn is over: this record exists so the exchange is remembered, and nothing here asks a
+        // model again. The share's own reply meta is kept, since it is what the thread was answered with.
+        base_system: String::new(),
+        reply_meta: reply_meta.clone(),
         share: ShareKind::NotShare,
         share_note: String::new(),
         origin: None,
@@ -4179,12 +4208,14 @@ const GROUND_TRUTH_RULE: &str =
 tracked parcel, reminder, watchlist or job unless the corresponding mutating tool actually ran and \
 returned ok in this turn. If no mutating tool ran, say what you can or cannot do honestly.";
 
-/// A tool-less unsure owner turn gets the real tool loop (see
-/// [`crate::context::Prepared::is_unsure_plan`], and the guard at the planner fallback that calls
-/// this). The owner's own Secretary turn: the owner registry, an owner `Ctx` so his private tools
-/// (parcel, reminders) open, tool trace lines on the timeline like [`tools_turn`], and the
-/// ground-truth rule in the system prompt so a parcel she never touched is not reported gone. Its
-/// reply is a [`Finish`] the caller turns into the response exactly as the JSON planner's would.
+/// A tool-less owner turn gets the real tool loop: one Jev could not place (see
+/// [`crate::context::Prepared::is_unsure_plan`]) or one [`parcel_turn`] explicitly left behind. Which
+/// turns those are is the guard at the planner fallback that calls this. The owner's own Secretary turn:
+/// the owner registry, an owner `Ctx` so his private tools (parcel, reminders) open, the turn's own system
+/// text folded back in (this loop builds its request, and a spoken or DSi-surfacing turn must not answer
+/// in the wrong register), tool trace lines on the timeline like [`tools_turn`], and the ground-truth rule
+/// in the system prompt so a parcel she never touched is not reported gone. Its reply is a [`Finish`] the
+/// caller turns into the response exactly as the JSON planner's would.
 async fn unsure_tools_finish(
     t: &Turn<'_>,
     prepared: &crate::context::Prepared,
@@ -4198,6 +4229,11 @@ async fn unsure_tools_finish(
     // The owner's own turn: the owner-only tools open, and calendar creates go straight to Google.
     let ctx = Ctx::new(st.tool_env.clone(), &t.channel, &t.session).owner_turn();
     let on_tool = |r: &ToolRecord| {
+        // A thread that answers something it was shown (a share's) keeps the tool lines out of it, as
+        // `tools_turn` does.
+        if t.reply_meta.is_some() {
+            return;
+        }
         timeline.record_lucina(
             &tool_item_text(r),
             Vec::new(),
@@ -4215,25 +4251,27 @@ async fn unsure_tools_finish(
         route_text: Some(t.message.clone()),
         ..AgentConfig::default()
     };
+    // The turn's own system text, not a generic one: with the composer on it is the rich variant, and it
+    // carries the voice-only and spoken rules and the device facts. Without them the loop answers a
+    // spoken turn in the wrong register.
     let extra = format!(
-        "{SECRETARY_EXTRA_SYSTEM} {GROUND_TRUTH_RULE} {}",
+        "{} {GROUND_TRUTH_RULE} {}",
+        t.base_system,
         crate::capabilities::SUBLOOP_SCOPE_RULE
     );
     let system =
         st.planner
             .prompts
             .agent_system(PLATFORM_LABEL, &t.message, memory, extra.trim(), now, tz);
-    // The live game, if one is playing, rides in the system part like every other model call of the turn.
-    let system = if prepared.game.is_empty() {
-        system
-    } else {
-        format!("{system}\n\n{}", prepared.game)
-    };
+    // `agent::run` builds its own request, so the turn's fixed system text is folded in here like every
+    // other model call of the turn does: her live game, the Juno rule of a laptop turn, the spoken-answer
+    // rules and the device fact (which is why the game block is not added again below).
+    let system = crate::planner::with_turn_system(system, "agent");
     let msgs = vec![
         Message::system(system),
         Message::user(Prompts::user_block(USER_LABEL, memory, &t.message)),
     ];
-    match agent::run(
+    let mut finish = match agent::run(
         st.model.as_ref(),
         &registry,
         msgs,
@@ -4268,7 +4306,13 @@ async fn unsure_tools_finish(
                 });
             effects_to_finish(&ctx.effects(), text)
         }
+    };
+    // A reply of nothing at all (the plain answer came back empty) is said as plainly as `tools_turn`
+    // says it: an empty turn is never what the owner gets.
+    if finish.reply.trim().is_empty() {
+        finish.reply = NO_TEXT_REPLY.to_owned();
     }
+    finish
 }
 
 #[cfg(test)]

@@ -115,6 +115,17 @@ fn build_model(cfg: &Config, secrets: &Secrets) -> Result<Option<Arc<dyn ChatMod
     })
 }
 
+/// The model name a request may carry: `compose.model` is written for DeepSeek, so it goes only while
+/// DeepSeek really is the primary that answers. Under the free chain, or with a paid Mistral primary,
+/// the named model belongs to another provider and every leg answers with its own.
+fn compose_model(cfg: &Config, secrets: &Secrets) -> Option<String> {
+    let deepseek_answers =
+        matches!(secrets.model_provider, ModelProvider::DeepSeek) && secrets.deepseek.key_present();
+    deepseek_answers
+        .then(|| cfg.compose.model.clone())
+        .flatten()
+}
+
 /// One line for `lucina-proactive check`: what answers a message, without making a request.
 pub fn model_check(cfg: &Config, secrets: &Secrets) -> String {
     match choose_model(cfg, secrets) {
@@ -170,10 +181,11 @@ pub fn persona(cfg: &Config) -> String {
 }
 
 pub fn engine(cfg: Arc<Config>, secrets: &Secrets, store: Arc<dyn Store>, p: Parts) -> Engine {
+    let model_name = compose_model(&cfg, secrets);
     let composer: Arc<dyn Composer> = match (&p.model, cfg.compose.llm) {
         (Some(m), true) => Arc::new(LlmComposer {
             model: m.clone(),
-            model_name: cfg.compose.model.clone(),
+            model_name: model_name.clone(),
             persona: persona(&cfg),
             max_chars: cfg.compose.max_chars,
             tz: cfg.tz(),
@@ -183,7 +195,7 @@ pub fn engine(cfg: Arc<Config>, secrets: &Secrets, store: Arc<dyn Store>, p: Par
     let judge: Option<Arc<dyn Judge>> = match (&p.model, cfg.compose.judge) {
         (Some(m), true) => Some(Arc::new(LlmJudge {
             model: m.clone(),
-            model_name: cfg.compose.model.clone(),
+            model_name,
             language: cfg.language.clone(),
         })),
         _ => None,
@@ -386,5 +398,32 @@ mod tests {
             inline("r"),
         );
         assert!(choose_model(&c, &s).unwrap().is_none());
+    }
+
+    // A name written for DeepSeek belongs to no other provider's request.
+    #[test]
+    fn the_compose_model_name_only_goes_to_the_deepseek_primary() {
+        let mut c = cfg();
+        c.compose.model = Some("deepseek-reasoner".into());
+        let named = |provider: ModelProvider, with_key: bool| {
+            let mut s = secrets(
+                provider,
+                DeepSeekConfig::default(),
+                inline("m"),
+                inline("r"),
+            );
+            if with_key {
+                s.deepseek = inline("d");
+            }
+            compose_model(&c, &s)
+        };
+        assert_eq!(
+            named(ModelProvider::DeepSeek, true).as_deref(),
+            Some("deepseek-reasoner")
+        );
+        assert_eq!(named(ModelProvider::Mistral, true), None);
+        assert_eq!(named(ModelProvider::Free, true), None);
+        // Named without a key: the free chain answers, and it never sees the name either.
+        assert_eq!(named(ModelProvider::DeepSeek, false), None);
     }
 }

@@ -3,7 +3,8 @@
 //! tool-less plan that could only describe the parcel. `chat::unsure_tools_finish` is the divert;
 //! `context::parcels_block` / `recent_notifications_block` are the grounding; the `parcel` tool's
 //! `remove` is the mutation. The same turns prove the ground-truth rule rides in the system prompt,
-//! so a parcel she never touched is never reported gone.
+//! so a parcel she never touched is never reported gone. And the divert is narrow: a plain listing, or
+//! a turn whose carrier cannot be reached at all, keeps the planner it always had.
 
 mod common;
 
@@ -241,4 +242,38 @@ async fn a_plain_listing_still_answers_without_the_loop() {
     );
     assert_eq!(d["action"], "parcel_track", "{d}");
     assert_eq!(stored(&h).len(), 1, "listing never removes");
+}
+
+#[tokio::test]
+async fn an_unreachable_carrier_does_not_buy_the_loop() {
+    tier0_leaves_it_alone(&format!("remove my {LABEL} parcel"));
+    // The same sentence as above, with the tracker's scraper dead: what `parcel_turn` declined for that
+    // reason alone is not a per-parcel ask, so the turn keeps the planner it always had rather than
+    // starting a loop whose parcel tool would call the same unreachable carrier.
+    let h = harness(
+        script(json!({"rules": [
+            {"kind": "intent", "content": "{\"intent\":\"parcel_track\",\"confidence\":0.8,\"reply_mode\":\"full_plan\",\"needs_tools\":true}"},
+            {"kind": "plan", "content": "{\"action\":\"reply\",\"text\":\"I cannot reach the carrier right now.\"}"},
+        ]})),
+        |c: &mut Config| {
+            c.parcels.enabled = true;
+            // Nothing listens on this port: the detect call fails.
+            c.parcels.scraper_url = "http://127.0.0.1:1".into();
+        },
+    )
+    .await;
+    let svc = h.state.tool_env.parcels.clone().expect("the tracker is on");
+    svc.store.add(NUMBER, None, Some(LABEL), Utc::now());
+
+    let d = h.chat(&format!("remove my {LABEL} parcel")).await;
+    let ks = kinds(&h);
+    assert!(
+        !ks.contains(&"agent"),
+        "a dead carrier sent the turn into the tool loop: {ks:?} {d}"
+    );
+    assert_eq!(
+        d["reply"], "I cannot reach the carrier right now.",
+        "the planner's own answer never reached him: {d}"
+    );
+    assert_eq!(stored(&h).len(), 1, "nothing was removed");
 }

@@ -332,10 +332,13 @@ pub async fn classify(
                 // Jev only (owner, 2026-11-01). At the planner's confidence the chat stays chat.
                 let confidence = s.confidence_min.max(crate::planner::INTENT_CONFIDENCE_MIN);
                 if unsure_plan(mcp, deterministic, owner_turn) {
-                    // The words Jev could not place may still ask for something done, so the turn goes
-                    // to the JSON planner (`plan_response`): one plan, then that plan's action, under
-                    // the guards and confirmations of any other planner turn. It does not get the tool
-                    // registry, and nothing here starts a side effect by itself.
+                    // The words Jev could not place may still ask for something done, so this turn is not
+                    // answered from words alone. His own app turn goes to the real tool loop
+                    // (`chat::unsure_tools_finish`): the owner registry, and a change only a tool that ran
+                    // on this turn may report. Every other one (an MCP delegate, a guarded or channel turn)
+                    // goes to the tool-less JSON planner (`plan_response`): one plan, then that plan's
+                    // action, under the guards and confirmations of any other planner turn. Neither route
+                    // starts a side effect from this classification alone.
                     tracing::info!(target: "lucina_jev::route", event = "unsure_plan", reason,
                         jev = ?pick.map(|p| p.0), confidence = ?pick.map(|p| p.1));
                     let mut c = chat(confidence);
@@ -403,8 +406,8 @@ pub async fn classify(
 }
 
 /// `LUCINA_UNSURE_PLAN` (on unless off): a turn Jev was unsure of. Only the owner's own turn with no
-/// deterministic route to run and no agent behind it goes to the JSON planner; every other is
-/// answered as before. Pure: [`unsure_plan`] reads the environment.
+/// deterministic route to run and no agent behind it goes on to be worked (the tool loop, or the planner
+/// that follows it); every other is answered as before. Pure: [`unsure_plan`] reads the environment.
 pub fn unsure_plan_from(
     mcp: bool,
     deterministic: bool,
@@ -608,11 +611,15 @@ pub const NOTIFY_KINDS: &[&str] = &[
     "caller_digest",
 ];
 
+/// The longest carrier's last word shown for a parcel (see [`carrier_word`]).
+const CARRIER_WORD_CHARS: usize = 160;
+
 /// The owner's active parcels, live: what each is, the carrier's last word, and how often it is
 /// checked. Grounds a "any news on the package?" and the "stop updating me on that" turn in the real
 /// tracked set, so she names the parcel she means and acts on it rather than asserting. Empty when
-/// nothing is active (or the tracker is off).
-pub fn parcels_block(st: &AppState, now: chrono::DateTime<Utc>) -> String {
+/// nothing is active (or the tracker is off). The instruction to change one is only there when the turn
+/// has the tool to change it with.
+pub fn parcels_block(st: &AppState, surface: &TurnSurface, now: chrono::DateTime<Utc>) -> String {
     let Some(svc) = st.tool_env.parcels.as_ref() else {
         return String::new();
     };
@@ -640,8 +647,9 @@ pub fn parcels_block(st: &AppState, now: chrono::DateTime<Utc>) -> String {
             let last = match p.status.as_ref() {
                 Some(s) => s
                     .text
-                    .clone()
+                    .as_deref()
                     .filter(|t| !t.trim().is_empty())
+                    .map(carrier_word)
                     .unwrap_or_else(|| s.stage.as_str().replace('_', " ")),
                 None => "no status yet".to_owned(),
             };
@@ -655,12 +663,31 @@ pub fn parcels_block(st: &AppState, now: chrono::DateTime<Utc>) -> String {
             )
         })
         .collect();
+    // Telling the turn to call `parcel(action="remove")` only makes sense where that tool is registered:
+    // the owner's own surface. A trusted delegate's turn reads the same parcels but may not change them.
+    let change = if matches!(surface.surface(), Surface::OwnerDirect) {
+        "\nIf he asks to stop, remove, cancel or mute one, use parcel(action=\"remove\") — never say you \
+did unless that tool actually ran and returned ok."
+    } else {
+        ""
+    };
     format!(
-        "ACTIVE PARCELS you are tracking for him (live state now):\n{}\n\
-If he asks to stop, remove, cancel or mute one, use parcel(action=\"remove\") — never say you did unless \
-that tool actually ran and returned ok.",
+        "ACTIVE PARCELS you are tracking for him (live state now):\n{}{change}",
         lines.join("\n")
     )
+}
+
+/// The carrier's last word, as one line of at most [`CARRIER_WORD_CHARS`]: it is third-party text about
+/// to be interpolated into the owner's system prompt, where a newline would fake another parcel row and
+/// an unbounded report is size, and instruction, nobody vouched for.
+fn carrier_word(text: &str) -> String {
+    let flat = text.trim().replace(['\n', '\r'], " ");
+    let clipped: String = flat.chars().take(CARRIER_WORD_CHARS).collect();
+    if flat.chars().count() > CARRIER_WORD_CHARS {
+        format!("{clipped}\u{2026}")
+    } else {
+        clipped
+    }
 }
 
 /// The last 24 h of what Lucina already told him on her own (parcel updates, deal alerts, briefs),
@@ -704,10 +731,14 @@ pub fn recent_notifications_block(st: &AppState, now: chrono::DateTime<Utc>) -> 
         } else {
             clipped
         };
-        lines.push(format!(
-            "- {} [{kind}]: {clipped}",
-            at.with_timezone(&tz).format("%H:%M")
-        ));
+        let local = at.with_timezone(&tz);
+        // A clock time alone reads as today's: a notice from another day is stamped with its date too.
+        let stamp = if local.date_naive() == now.with_timezone(&tz).date_naive() {
+            local.format("%H:%M").to_string()
+        } else {
+            local.format("%d %b %H:%M").to_string()
+        };
+        lines.push(format!("- {stamp} [{kind}]: {clipped}"));
         if lines.len() == 5 {
             break;
         }
@@ -908,7 +939,7 @@ pub async fn prepare_keyed(
     });
     let show_live = owner && (policy != Policy::PersonaOnly || has_active_parcel);
     let parcels = if show_live {
-        parcels_block(st, now)
+        parcels_block(st, surface, now)
     } else {
         String::new()
     };

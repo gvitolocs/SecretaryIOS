@@ -618,7 +618,9 @@ pub struct Secrets {
     pub deepseek: DeepSeekConfig,
     /// Mistral (free tier): a leg of the chain unless it is the named primary.
     pub mistral: DeepSeekConfig,
-    /// The tailnet llama-server: no key, a leg whenever `LUCINA_RAFFY_URL` is set.
+    /// The tailnet llama-server: `RAFFY_BASE_URL`, `RAFFY_MODEL`, and a key of its own
+    /// (`RAFFY_API_KEY`, else `RAFFY_KEY_FILE`). A leg is only built when its key is present, so an
+    /// owner who sets the URL alone gets no raffy leg.
     pub raffy: DeepSeekConfig,
     pub qoder: lucina_llm::QoderConfig,
     /// Who answers by default; a paid provider is only a fallback's primary over the free chain.
@@ -722,10 +724,17 @@ pub const ENV_NAMES: &[&str] = &[
     "DEEPSEEK_TIMEOUT_MS",
     "DEEPSEEK_MAX_RETRIES",
     "MISTRAL_API_KEY",
+    "MISTRAL_KEY_FILE",
+    "MISTRAL_BASE_URL",
     "MISTRAL_MODEL",
+    "MISTRAL_TIMEOUT_MS",
+    "MISTRAL_MAX_RETRIES",
     "RAFFY_API_KEY",
+    "RAFFY_KEY_FILE",
     "RAFFY_BASE_URL",
     "RAFFY_MODEL",
+    "RAFFY_TIMEOUT_MS",
+    "RAFFY_MAX_RETRIES",
     "LUCINA_QODER_FALLBACK",
     "LUCINA_QODER_BIN",
     "LUCINA_QODER_MODEL",

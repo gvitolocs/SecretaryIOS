@@ -4,7 +4,7 @@
 //! self-test session looks parcels up but writes nothing.
 
 use chrono::Utc;
-use lucina_parcels::{text, Added, ParcelState, Service, Stage, TrackError};
+use lucina_parcels::{policy::has_word, text, Added, ParcelState, Service, Stage, TrackError};
 use lucina_store::timeline::Meta;
 
 use super::{Finish, Turn};
@@ -16,20 +16,51 @@ const ROUTE_MIN: f64 = 0.6;
 const LIST_REFRESH_MAX: usize = 5;
 const LIST_REFRESH_MINUTES: i64 = 30;
 const SELFTEST_NOTE: &str = " (self-test: not saved)";
+/// A label word this short can still name a parcel ("bag", "shoes"); shorter is an article or a prefix.
+const MIN_LABEL_WORD_CHARS: usize = 3;
+/// Words too ordinary to point at one parcel, whatever a label happens to contain.
+const LABEL_STOPWORDS: &[&str] = &[
+    "the", "and", "for", "per", "del", "con", "my", "this", "that",
+];
+/// A change asked of the tracked set, in the words that name only that change.
+const STOP_WORDS: &[&str] = &[
+    "stop", "cancel", "remove", "untrack", "mute", "pause", "forget", "delete",
+];
 
-pub(super) async fn try_turn(t: &Turn<'_>, routed_intent: &str, confidence: f64) -> Option<Finish> {
-    let svc = t.st.tool_env.parcels.clone()?;
+/// What the deterministic parcel turn made of the turn.
+///
+/// A `Finish` is passed by value through every route of the turn already, so boxing it for this one arm
+/// would only add a `*` where the outcome is read.
+#[allow(clippy::large_enum_variant)]
+pub(super) enum Outcome {
+    /// The turn is answered here, in full.
+    Handled(Finish),
+    /// The turn is about one parcel of the tracked set — a status, or a change to it — and this path only
+    /// ever adds a number or lists them all: the real tool loop acts on it.
+    NeedsToolLoop,
+    /// Not this path's turn at all: it never routed here, it is not the owner's own, the route was unsure,
+    /// or the tracker and its scraper are not answering. The planner answers it as before.
+    NotHandled,
+}
+
+pub(super) async fn try_turn(t: &Turn<'_>, routed_intent: &str, confidence: f64) -> Outcome {
+    let Some(svc) = t.st.tool_env.parcels.clone() else {
+        return Outcome::NotHandled;
+    };
     if t.guarded
         || t.mcp.is_some()
         || !t.surface.is_owner()
         || routed_intent != ACTION
         || confidence < ROUTE_MIN
     {
-        return None;
+        return Outcome::NotHandled;
     }
     let selftest = crate::selftest::is_session(&t.session);
-    // The scraper down: the normal turn answers.
-    let detection = svc.scraper.detect(&t.message).await.ok()?;
+    // The scraper down: the normal turn answers. A tracker that cannot be reached is not a reason to
+    // start a tool loop whose tools would call the same dead one.
+    let Ok(detection) = svc.scraper.detect(&t.message).await else {
+        return Outcome::NotHandled;
+    };
     let (reply, marker) = match detection.found() {
         Some(number) => {
             let added = svc
@@ -52,10 +83,13 @@ pub(super) async fn try_turn(t: &Turn<'_>, routed_intent: &str, confidence: f64)
             // about THAT parcel — its status, or a change to it (stop, remove, mute) — and this turn
             // only ever adds a number or lists them all, so a per-parcel ask belongs to the tool loop,
             // which acts on live ground truth (`crate::context::parcels_block`, the `parcel` tool)
-            // instead of a reply that only describes. A turn that names none of them is the plain
-            // "which am I tracking?" and stays here.
-            if references_tracked_parcel(&svc.store.list(), &t.message) {
-                return None;
+            // instead of a reply that only describes. A turn that names none of them, and asks for no
+            // change, is the plain "which am I tracking?" and stays here. A self-test session stays here
+            // too: it looks parcels up and never reaches the loop that changes one.
+            let tracked = svc.store.list();
+            if !selftest && needs_tool_loop(&tracked, &t.message) {
+                tracing::info!("parcel turn left for the tool loop");
+                return Outcome::NeedsToolLoop;
             }
             (
                 list_reply(&svc, !selftest).await,
@@ -64,13 +98,22 @@ pub(super) async fn try_turn(t: &Turn<'_>, routed_intent: &str, confidence: f64)
         }
     };
     tracing::info!(selftest, "parcel turn");
-    Some(Finish::reply(reply, ACTION).with(marker, Some(Meta::kind("parcel_turn"))))
+    Outcome::Handled(Finish::reply(reply, ACTION).with(marker, Some(Meta::kind("parcel_turn"))))
 }
 
-/// Does the message name one of the parcels being followed — by its id, its tracking number, or a
-/// word of the owner's own label for it? Compared against the live list (ground truth of what is
-/// tracked), never a fixed word list: a per-parcel ask points at something real in the list, a
-/// general "where are my parcels" points at nothing in particular.
+/// Must this turn go to the tool loop? Either it names one of the parcels being followed, or it asks a
+/// change of the tracked set; with nothing active to point at or stop, it is the plain listing.
+pub(super) fn needs_tool_loop(parcels: &[lucina_parcels::Parcel], message: &str) -> bool {
+    references_tracked_parcel(parcels, message) || asks_to_stop_tracking(parcels, message)
+}
+
+/// Does the message name one of the parcels being followed — by its id, its tracking number, or a word
+/// of the owner's own label for it? Compared against the live list (ground truth of what is tracked),
+/// never a fixed word list: a per-parcel ask points at something real in the list, a general "where are
+/// my parcels" points at nothing in particular.
+///
+/// A label word counts as a whole word only, and only when it says something: "red" names "Red shoes" in
+/// "where is my red shoe?", it does not name a parcel in "where are my ordered parcels".
 pub(super) fn references_tracked_parcel(parcels: &[lucina_parcels::Parcel], message: &str) -> bool {
     let hay = message.to_lowercase();
     parcels
@@ -80,12 +123,25 @@ pub(super) fn references_tracked_parcel(parcels: &[lucina_parcels::Parcel], mess
             let number = p.number.to_lowercase();
             let by_id = !p.id.is_empty() && hay.contains(&p.id.to_lowercase());
             let by_number = !number.is_empty() && hay.contains(&number);
-            let by_label = p.label.iter().flat_map(|l| l.split_whitespace()).any(|w| {
-                let w = w.to_lowercase();
-                w.chars().count() >= 3 && hay.contains(&w)
-            });
+            let by_label = p
+                .label
+                .iter()
+                .flat_map(|l| l.split(|c: char| !c.is_alphanumeric()))
+                .any(|w| {
+                    w.chars().count() >= MIN_LABEL_WORD_CHARS
+                        && !LABEL_STOPWORDS.contains(&w.to_lowercase().as_str())
+                        && has_word(message, w)
+                });
             by_id || by_number || by_label
         })
+}
+
+/// A change asked of the tracked set without spelling a name: "stop tracking my parcel", "mute that
+/// shipping". Only with something active to change, and only once the scraper found no new number in the
+/// message — that is what leaves a stop as the one thing such a sentence can ask for here.
+fn asks_to_stop_tracking(parcels: &[lucina_parcels::Parcel], message: &str) -> bool {
+    parcels.iter().any(|p| p.state == ParcelState::Active)
+        && STOP_WORDS.iter().any(|w| has_word(message, w))
 }
 
 fn add_reply(svc: &Service, added: &Added) -> String {
@@ -225,5 +281,52 @@ mod tests {
             &tracked,
             "the red shoes 3UW1S8IAAKA23"
         ));
+    }
+
+    // A label word is matched whole: a parcel labelled "Red shoes" is not named by an "ordered" that
+    // merely holds those three letters, or the listing fast path would be gone for that owner.
+    #[test]
+    fn an_ordinary_word_inside_another_word_names_no_parcel() {
+        let tracked = [parcel(
+            "pc-1",
+            "3UW1S8IAAKA23",
+            Some("Red shoes"),
+            ParcelState::Active,
+        )];
+        assert!(!needs_tool_loop(&tracked, "where are my ordered parcels?"));
+        assert!(!needs_tool_loop(
+            &tracked,
+            "the delivered ones, where are they?"
+        ));
+        assert!(needs_tool_loop(&tracked, "where is my red shoe?"));
+    }
+
+    // A change asked of the tracked set needs the loop even when it spells no name — and a stopped
+    // parcel leaves nothing to change, so the listing stays.
+    #[test]
+    fn a_stop_asked_of_the_tracked_set_leaves_for_the_loop() {
+        let tracked = [parcel(
+            "pc-1",
+            "3UW1S8IAAKA23",
+            Some("Red shoes"),
+            ParcelState::Active,
+        )];
+        assert!(needs_tool_loop(&tracked, "stop tracking that parcel"));
+        assert!(needs_tool_loop(
+            &tracked,
+            "stop updating me on that shipping"
+        ));
+        assert!(
+            !references_tracked_parcel(&tracked, "stop tracking that parcel"),
+            "no label word, no number: the stop itself is what routes it"
+        );
+        let stopped = [parcel(
+            "pc-1",
+            "3UW1S8IAAKA23",
+            Some("Red shoes"),
+            ParcelState::Stopped,
+        )];
+        assert!(!needs_tool_loop(&stopped, "stop tracking that parcel"));
+        assert!(!needs_tool_loop(&[], "stop tracking that parcel"));
     }
 }
