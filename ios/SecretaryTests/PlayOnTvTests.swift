@@ -224,6 +224,36 @@ final class PlayOnTvTests: XCTestCase {
         XCTAssertEqual(sentFields()["album"] as? String, "a-1")
     }
 
+    // MARK: The mount
+
+    /// The two questions a mounting button asks, answered from the item and the state rather than from the
+    /// visible button. The old body asked the first inside the guard of the second — `asked != nil` and
+    /// `store.available(for: asked.kind)` — and nothing is available before the list is read, so the read
+    /// never ran: `XCTAssertTrue(store.mustRead(for: film))` below is the line that fails there, while the
+    /// matching `XCTAssertFalse(store.shows(for: film))` says the button is still hidden at that moment.
+    func testAMountWithSomethingToCastAsksBeforeAnyButtonCanShow() async {
+        let store = makeStore()
+        let film = CastRequest(kind: .video, item: "f-1", scope: .films)
+        XCTAssertTrue(store.mustRead(for: film), "a card mounting with a film asks for the list")
+        XCTAssertFalse(store.shows(for: film), "…and its button is shown only when the answer comes")
+        _ = await store.load()
+        XCTAssertTrue(store.shows(for: film))
+        XCTAssertFalse(store.mustRead(for: film), "a known list is not read again: thirty cards, one request")
+        XCTAssertTrue(store.mustRead(for: film, foreground: true), "coming back to the app reads again")
+
+        // Nothing to cast (the Drive, a chat file): no read and no button, whatever the house has.
+        XCTAssertFalse(store.mustRead(for: nil))
+        XCTAssertFalse(store.shows(for: nil))
+
+        // A house with no route is asked once and then remembered, until something asks to read again.
+        let cold = makeStore { _ in .init(status: 404, body: #"{"error":"no_route"}"#) }
+        XCTAssertTrue(cold.mustRead(for: film))
+        _ = await cold.load()
+        XCTAssertFalse(cold.mustRead(for: film), "a request that cannot succeed is not carried into every card")
+        XCTAssertFalse(cold.shows(for: film))
+        XCTAssertTrue(cold.mustRead(for: film, foreground: true), "a TV that woke up is found on returning")
+    }
+
     // MARK: The show and hide rule
 
     func testTheButtonIsShownWhereAScreenCouldPlayThis() async {

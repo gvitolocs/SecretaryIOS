@@ -29,7 +29,7 @@ final class ScreensStore {
             screens = cached
             return cached
         }
-        if !refresh, let failedAt, Date().timeIntervalSince(failedAt) < Self.failureTTL { return screens }
+        if !refresh, rememberingFailure { return screens }
         if let inflight { return await inflight.value }
         let read = Task { [weak self] () -> [CastScreen] in
             guard let self else { return [] }
@@ -53,13 +53,33 @@ final class ScreensStore {
         return list
     }
 
+    /// Whether the last read is still being remembered as one that could not be made.
+    private var rememberingFailure: Bool {
+        guard let failedAt else { return false }
+        return Date().timeIntervalSince(failedAt) < Self.failureTTL
+    }
+
+    /// Whether a button mounting with `item` has to read the list now. The two questions a mount asks — read,
+    /// and show — are answered from the item and the state and never from the visible button: the list is
+    /// empty until it has been read, so a read hanging on the button could never happen and no button would
+    /// ever appear. Nothing to cast (the Drive, a chat file) asks nothing; `foreground` is the app coming
+    /// back to the front, which reads again so a TV that woke up shows as it is.
+    func mustRead(for item: CastRequest?, foreground: Bool = false) -> Bool {
+        guard item != nil else { return false }
+        if foreground { return true }
+        return cached == nil && inflight == nil && !rememberingFailure
+    }
+
+    /// Whether the button is in the tree: an item to cast, and a screen that could play its kind.
+    func shows(for item: CastRequest?) -> Bool { available(for: item?.kind) }
+
     /// The screens that play `kind`: the awake ones first, an offline one still where its name can be read.
     func playableScreens(for kind: ScreenKind) -> [CastScreen] {
         let matching = screens.filter { $0.plays.contains(kind) }
         return matching.filter(\.online) + matching.filter { !$0.online }
     }
 
-    /// Whether to show the button at all: an item to cast, and a screen that could play its kind.
+    /// Whether the house has a screen that could play this kind.
     func available(for kind: ScreenKind?) -> Bool {
         guard let kind else { return false }
         return !playableScreens(for: kind).isEmpty
@@ -101,6 +121,8 @@ extension GalleryStore {
 
 /// The "Play on TV" button (TC-C049). It lists the screens the gateway answers; one plays at once,
 /// more give a picker; a screen that is off is said so and cannot be picked. No screens: not shown.
+/// The mount reads the list — never the button, which the unread list hides — and the list is shared, so
+/// the Theater's thirty cards are one request.
 struct PlayOnTvButton: View {
     @Environment(ScreensStore.self) private var store
     @Environment(\.scenePhase) private var scenePhase
@@ -121,18 +143,36 @@ struct PlayOnTvButton: View {
 
     @ViewBuilder var body: some View {
         let asked = item()
-        if let asked, store.available(for: asked.kind) {
-            control(for: asked)
-                // Every button asks once when it appears; the list is cached, so thirty cards is one request.
-                .task { await store.load() }
-                // Coming back to the app reads the list again, so a TV that woke up or went away shows as it
-                // is before the owner presses anything. Every open button asks; one read serves them all.
-                .onChange(of: scenePhase) { _, phase in
-                    if phase == .active { Task { await store.load(refresh: true) } }
+        mounted(for: asked)
+            // The reading hangs on the mount, never on the visible button: the list is empty until it has
+            // been read, so a `.task` inside the button's guard would never run and no button would show.
+            // Every mount asks once; the list is cached, so thirty cards is one request.
+            .task(id: asked?.item) {
+                if store.mustRead(for: asked) { await store.load() }
+            }
+            // Coming back to the app reads the list again, so a TV that woke up or went away shows as it
+            // is before the owner presses anything. Every open button asks; one read serves them all.
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active, store.mustRead(for: asked, foreground: true) {
+                    Task { await store.load(refresh: true) }
                 }
-                // Another item is another question: its answer is not the last one's.
-                .onChange(of: asked.item) { _, _ in notice = nil }
+            }
+            // Another item is another question: its answer is not the last one's.
+            .onChange(of: asked?.item) { _, _ in notice = nil }
+    }
+
+    /// The button where the house has a screen for this item. Where it has none yet — the list not read, or
+    /// no screen of the kind — an anchor of no size and no words, so the read above has something to hang on
+    /// and the row or stack shows no gap and nothing to VoiceOver. Where there is nothing to cast at all:
+    /// nothing mounted, and no request made.
+    @ViewBuilder private func mounted(for asked: CastRequest?) -> some View {
+        if let asked, store.shows(for: asked) {
+            control(for: asked)
                 .accessibilityIdentifier("playOnTv")
+        } else if asked != nil {
+            Color.clear
+                .frame(width: 0, height: 0)
+                .accessibilityHidden(true)
         }
     }
 
