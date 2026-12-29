@@ -19,8 +19,8 @@ use lucina_intent::tier0::{self, Classification};
 use lucina_memory::{Scope, Surface, TurnSurface};
 use lucina_parcels::{Cadence, ParcelState};
 use lucina_store::reminders::delivered_context;
-use lucina_store::timeutil::parse_js_date;
 use lucina_store::timeline::ConversationFilter;
+use lucina_store::timeutil::parse_js_date;
 
 use crate::planner::TurnInput;
 use crate::AppState;
@@ -38,6 +38,18 @@ pub struct Prepared {
     /// The run is playing right now (`GameContext::running`): only then do owner turns skip the cheap
     /// router and take the full planner with the game rules. A paused run keeps `game` as information.
     pub game_live: bool,
+}
+
+impl Prepared {
+    /// The turn Jev could not place (`context::classify`'s unsure branch): a plain chat intent that
+    /// was still sent to the full planner. It is the one signature the unsure branch writes — an
+    /// acting intent that a guard moved to the planner keeps its own intent, not `chat` — so it names
+    /// the tool-less fallback without matching any keyword. `chat.rs` gives such an owner turn the
+    /// real tool loop instead of a single tool-less plan, so a "stop updating me on that parcel" can
+    /// call the mutating tool rather than only talk about it.
+    pub fn is_unsure_plan(&self) -> bool {
+        self.classification.intent == "chat" && self.classification.reply_mode == "full_plan"
+    }
 }
 
 /// Node's `clipRecentTurns`: keep the header and the newest turns.
@@ -615,7 +627,7 @@ pub fn parcels_block(st: &AppState, now: chrono::DateTime<Utc>) -> String {
         return String::new();
     }
     // Most recently heard-from first: the one he is asking about is usually the freshest.
-    active.sort_by(|a, b| key(b).cmp(&key(a)));
+    active.sort_by_key(|p| std::cmp::Reverse(key(p)));
     let cadence = |c: Cadence| match c {
         Cadence::Hourly => "hourly",
         Cadence::Daily => "daily",
@@ -669,10 +681,17 @@ pub fn recent_notifications_block(st: &AppState, now: chrono::DateTime<Utc>) -> 
         if v["role"].as_str() != Some("lucina") {
             continue;
         }
-        let Some(kind) = v["meta"]["kind"].as_str().filter(|k| NOTIFY_KINDS.contains(k)) else {
+        let Some(kind) = v["meta"]["kind"]
+            .as_str()
+            .filter(|k| NOTIFY_KINDS.contains(k))
+        else {
             continue;
         };
-        let Some(at) = v["ts"].as_str().and_then(parse_js_date).filter(|t| *t >= since) else {
+        let Some(at) = v["ts"]
+            .as_str()
+            .and_then(parse_js_date)
+            .filter(|t| *t >= since)
+        else {
             continue;
         };
         let text = v["text"].as_str().unwrap_or("").trim();
@@ -881,11 +900,12 @@ pub async fn prepare_keyed(
     // His parcels, live, and what she already sent him. Shown on the same turns as the other live
     // state, and — because she must never lose track of a parcel — on every owner turn when one is
     // active, even a PersonaOnly one (LS-C042).
-    let has_active_parcel = st
-        .tool_env
-        .parcels
-        .as_ref()
-        .is_some_and(|s| s.store.list().iter().any(|p| p.state == ParcelState::Active));
+    let has_active_parcel = st.tool_env.parcels.as_ref().is_some_and(|s| {
+        s.store
+            .list()
+            .iter()
+            .any(|p| p.state == ParcelState::Active)
+    });
     let show_live = owner && (policy != Policy::PersonaOnly || has_active_parcel);
     let parcels = if show_live {
         parcels_block(st, now)
@@ -998,5 +1018,31 @@ mod tests {
         // Unset is on.
         assert!(unsure_plan_from(false, false, true, None));
         assert!(!unsure_plan_from(false, false, false, None));
+    }
+
+    fn prepared(intent: &str, reply_mode: &str) -> Prepared {
+        let mut classification = Classification::fallback();
+        classification.intent = intent.into();
+        classification.reply_mode = reply_mode.into();
+        Prepared {
+            memory_context: String::new(),
+            recent_context: String::new(),
+            classification,
+            policy: Policy::PersonaOnly,
+            game: String::new(),
+            game_live: false,
+        }
+    }
+
+    /// The signature the unsure branch writes — a plain `chat` intent that was still sent to the full
+    /// planner — and nothing else, so `chat.rs` routes exactly those turns to the tool loop.
+    #[test]
+    fn the_unsure_turn_is_a_chat_intent_the_planner_was_asked_to_run() {
+        assert!(prepared("chat", "full_plan").is_unsure_plan());
+        // A direct chat answer, or an acting intent that only a guard moved to the planner: not unsure.
+        assert!(!prepared("chat", "chat").is_unsure_plan());
+        assert!(!prepared("chat", "direct").is_unsure_plan());
+        assert!(!prepared("parcel_track", "full_plan").is_unsure_plan());
+        assert!(!prepared("reminder", "after_tool").is_unsure_plan());
     }
 }

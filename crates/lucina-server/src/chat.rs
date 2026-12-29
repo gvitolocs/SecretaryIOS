@@ -1493,8 +1493,10 @@ async fn run_turn_scoped(
                 let finish = crate::planner::TURN_REPLY
                     .scope(
                         reply_block,
-                        crate::planner::TURN_SYSTEM
-                            .scope(game_system, json_turn(&t, &prepared, cmid.as_deref())),
+                        crate::planner::TURN_SYSTEM.scope(
+                            game_system,
+                            json_turn(&t, &prepared, cmid.as_deref(), &timeline),
+                        ),
                     )
                     .await;
                 if let Some(agent) = agent_phase {
@@ -2159,6 +2161,7 @@ async fn json_turn(
     t: &Turn<'_>,
     prepared: &crate::context::Prepared,
     cmid: Option<&str>,
+    timeline: &TimelineTurn,
 ) -> Finish {
     let st = t.st;
     let memory = prepared.memory_context.as_str();
@@ -2328,7 +2331,7 @@ async fn json_turn(
     // (or hedges a medical, legal or financial one) before the normal answer. The owner's own turns only
     // (no MCP, no other senders); it answers and never acts.
     if t.guarded || t.consult || t.mcp.is_some() || !crate::jev_yesno::enabled() {
-        return json_turn_rest(t, prepared, cmid).await;
+        return json_turn_rest(t, prepared, cmid, timeline).await;
     }
     let yn = crate::jev_yesno::run(
         st,
@@ -2354,9 +2357,9 @@ async fn json_turn(
         crate::jev_yesno::Outcome::Answer { reply } => {
             badge(Finish::reply(reply.clone(), crate::jev_yesno::ACTION).with("[jev yes/no]", None))
         }
-        crate::jev_yesno::Outcome::Pass { .. } => json_turn_rest(t, prepared, cmid).await,
+        crate::jev_yesno::Outcome::Pass { .. } => json_turn_rest(t, prepared, cmid, timeline).await,
         crate::jev_yesno::Outcome::Unsure { line } | crate::jev_yesno::Outcome::Hedge { line } => {
-            let mut f = json_turn_rest(t, prepared, cmid).await;
+            let mut f = json_turn_rest(t, prepared, cmid, timeline).await;
             // A job's ack or a refusal is said as it is.
             if f.job.is_some() || f.action == "needs_confirmation" {
                 return f;
@@ -2409,6 +2412,7 @@ async fn json_turn_rest(
     t: &Turn<'_>,
     prepared: &crate::context::Prepared,
     cmid: Option<&str>,
+    timeline: &TimelineTurn,
 ) -> Finish {
     let memory = prepared.memory_context.as_str();
 
@@ -2430,11 +2434,11 @@ async fn json_turn_rest(
             crate::planner::TURN_SYSTEM
                 .scope(
                     with_juno_rule(&rule),
-                    Box::pin(json_turn_planner(t, prepared, cmid)),
+                    Box::pin(json_turn_planner(t, prepared, cmid, timeline)),
                 )
                 .await
         }
-        None => json_turn_planner(t, prepared, cmid).await,
+        None => json_turn_planner(t, prepared, cmid, timeline).await,
     }
 }
 
@@ -2451,6 +2455,7 @@ async fn json_turn_planner(
     t: &Turn<'_>,
     prepared: &crate::context::Prepared,
     cmid: Option<&str>,
+    timeline: &TimelineTurn,
 ) -> Finish {
     let st = t.st;
     let persona = t.persona().to_owned();
@@ -2701,6 +2706,24 @@ async fn json_turn_planner(
     // finished), owner turns skip the casual chat shortcut (which clips the context and cannot choose actions)
     // so she reasons over the game state and can pass advice to her playing self (game_hint).
     let game_live = !t.guarded && prepared.game_live;
+    // The tool-less fallback, killed for the turns that ask for something done (LS-C042). Two reach
+    // it: a turn Jev could not place ("stop updating me on that shipping" — a plain chat intent still
+    // sent to the full planner), and a parcel turn [`parcel_turn`] declined because it names one of
+    // his tracked parcels (a per-parcel status or change). Either way one tool-less plan can only
+    // describe the parcel, so the owner's own turn goes through the real tool loop instead. The guard
+    // is the same one that keeps this his own trusted turn (not a stranger, not MCP, not a share, not
+    // a channel relay), minus the game turn, which keeps its planner because `game_hint` is a planner
+    // action and not a tool.
+    let owner_untrusted_off =
+        !game_live && !t.guarded && !t.consult && t.mcp.is_none() && t.origin.is_none();
+    let parcel_needs_loop =
+        prepared.classification.intent == parcel_turn::ACTION && st.tool_env.parcels.is_some();
+    if owner_untrusted_off
+        && matches!(t.share, ShareKind::NotShare)
+        && (prepared.is_unsure_plan() || parcel_needs_loop)
+    {
+        return unsure_tools_finish(t, prepared, timeline).await;
+    }
     let routed = if game_live {
         st.planner
             .plan_response(&t.input(memory, t.planner_platform()))
@@ -4147,6 +4170,105 @@ async fn tools_turn(
         out[k] = v;
     }
     Ok(out)
+}
+
+/// The ground-truth rule for [`unsure_tools_finish`]: an owner turn Jev could not place may still ask
+/// her to change something, and she may only report a change a tool actually made this turn.
+const GROUND_TRUTH_RULE: &str =
+    "Never claim you stopped, cancelled, removed, muted or updated any \
+tracked parcel, reminder, watchlist or job unless the corresponding mutating tool actually ran and \
+returned ok in this turn. If no mutating tool ran, say what you can or cannot do honestly.";
+
+/// A tool-less unsure owner turn gets the real tool loop (see
+/// [`crate::context::Prepared::is_unsure_plan`], and the guard at the planner fallback that calls
+/// this). The owner's own Secretary turn: the owner registry, an owner `Ctx` so his private tools
+/// (parcel, reminders) open, tool trace lines on the timeline like [`tools_turn`], and the
+/// ground-truth rule in the system prompt so a parcel she never touched is not reported gone. Its
+/// reply is a [`Finish`] the caller turns into the response exactly as the JSON planner's would.
+async fn unsure_tools_finish(
+    t: &Turn<'_>,
+    prepared: &crate::context::Prepared,
+    timeline: &TimelineTurn,
+) -> Finish {
+    let st = t.st;
+    let now = Utc::now();
+    let tz = st.cfg.time_zone;
+    let memory = prepared.memory_context.as_str();
+    let registry = st.registry.clone();
+    // The owner's own turn: the owner-only tools open, and calendar creates go straight to Google.
+    let ctx = Ctx::new(st.tool_env.clone(), &t.channel, &t.session).owner_turn();
+    let on_tool = |r: &ToolRecord| {
+        timeline.record_lucina(
+            &tool_item_text(r),
+            Vec::new(),
+            Some(Meta {
+                tool: Some(r.name.clone()),
+                ok: Some(r.ok),
+                ..Meta::kind("tool")
+            }),
+        );
+    };
+    let agent_cfg = AgentConfig {
+        deadline: st.turn_deadline(),
+        // Jev's first-tool hint (off without JEV_API_KEY); an owner turn, never an MCP one.
+        router: crate::jev_route::tool_router(),
+        route_text: Some(t.message.clone()),
+        ..AgentConfig::default()
+    };
+    let extra = format!(
+        "{SECRETARY_EXTRA_SYSTEM} {GROUND_TRUTH_RULE} {}",
+        crate::capabilities::SUBLOOP_SCOPE_RULE
+    );
+    let system =
+        st.planner
+            .prompts
+            .agent_system(PLATFORM_LABEL, &t.message, memory, extra.trim(), now, tz);
+    // The live game, if one is playing, rides in the system part like every other model call of the turn.
+    let system = if prepared.game.is_empty() {
+        system
+    } else {
+        format!("{system}\n\n{}", prepared.game)
+    };
+    let msgs = vec![
+        Message::system(system),
+        Message::user(Prompts::user_block(USER_LABEL, memory, &t.message)),
+    ];
+    match agent::run(
+        st.model.as_ref(),
+        &registry,
+        msgs,
+        &ctx,
+        &st.pending,
+        &agent_cfg,
+        &on_tool,
+    )
+    .await
+    {
+        Ok(out) if !out.text.is_empty() => {
+            let mut f = effects_to_finish(&ctx.effects(), out.text);
+            if meshy_turn::after_agent(st, &out.records, &t.message).await {
+                meshy_turn::mark_pending(st, &mut f, &t.message);
+            }
+            f
+        }
+        // The loop had nothing to say (no tools matched, or it failed): answer once, plainly, so an
+        // unsure turn never dies tool-less. Effects the loop already ran are kept either way.
+        Ok(_) | Err(_) => {
+            let text = st
+                .planner
+                .generate_reply(&t.input(memory, t.platform_label()), &extra, "", "reply")
+                .await
+                .unwrap_or_else(|e| {
+                    crate::planner::model_refusal_or_with(
+                        &e,
+                        crate::planner::plan_failed_text(),
+                        crate::planner::CardHolder::read(st),
+                    )
+                    .to_owned()
+                });
+            effects_to_finish(&ctx.effects(), text)
+        }
+    }
 }
 
 #[cfg(test)]

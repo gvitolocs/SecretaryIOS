@@ -47,13 +47,45 @@ pub(super) async fn try_turn(t: &Turn<'_>, routed_intent: &str, confidence: f64)
             }
             (reply, format!("[parcel {}]", added.parcel.id))
         }
-        None => (
-            list_reply(&svc, !selftest).await,
-            "[parcels listed]".to_owned(),
-        ),
+        None => {
+            // No new tracking number. A turn that names one of the parcels he already follows is
+            // about THAT parcel — its status, or a change to it (stop, remove, mute) — and this turn
+            // only ever adds a number or lists them all, so a per-parcel ask belongs to the tool loop,
+            // which acts on live ground truth (`crate::context::parcels_block`, the `parcel` tool)
+            // instead of a reply that only describes. A turn that names none of them is the plain
+            // "which am I tracking?" and stays here.
+            if references_tracked_parcel(&svc.store.list(), &t.message) {
+                return None;
+            }
+            (
+                list_reply(&svc, !selftest).await,
+                "[parcels listed]".to_owned(),
+            )
+        }
     };
     tracing::info!(selftest, "parcel turn");
     Some(Finish::reply(reply, ACTION).with(marker, Some(Meta::kind("parcel_turn"))))
+}
+
+/// Does the message name one of the parcels being followed — by its id, its tracking number, or a
+/// word of the owner's own label for it? Compared against the live list (ground truth of what is
+/// tracked), never a fixed word list: a per-parcel ask points at something real in the list, a
+/// general "where are my parcels" points at nothing in particular.
+pub(super) fn references_tracked_parcel(parcels: &[lucina_parcels::Parcel], message: &str) -> bool {
+    let hay = message.to_lowercase();
+    parcels
+        .iter()
+        .filter(|p| p.state == ParcelState::Active)
+        .any(|p| {
+            let number = p.number.to_lowercase();
+            let by_id = !p.id.is_empty() && hay.contains(&p.id.to_lowercase());
+            let by_number = !number.is_empty() && hay.contains(&number);
+            let by_label = p.label.iter().flat_map(|l| l.split_whitespace()).any(|w| {
+                let w = w.to_lowercase();
+                w.chars().count() >= 3 && hay.contains(&w)
+            });
+            by_id || by_number || by_label
+        })
 }
 
 fn add_reply(svc: &Service, added: &Added) -> String {
@@ -115,4 +147,83 @@ async fn list_reply(svc: &Service, refresh: bool) -> String {
         if parcels.len() == 1 { "" } else { "s" },
         lines.join("\n")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lucina_parcels::{Parcel, ParcelState};
+
+    fn parcel(id: &str, number: &str, label: Option<&str>, state: ParcelState) -> Parcel {
+        Parcel {
+            id: id.into(),
+            number: number.into(),
+            carrier: None,
+            label: label.map(str::to_owned),
+            added_at: Utc::now(),
+            state,
+            status: None,
+            last_checked: None,
+            last_change: None,
+            last_error: None,
+            final_sent: false,
+        }
+    }
+
+    #[test]
+    fn a_number_or_label_names_the_parcel_it_points_at() {
+        let tracked = [
+            parcel(
+                "pc-1",
+                "3UW1S8IAAKA23",
+                Some("Red shoes"),
+                ParcelState::Active,
+            ),
+            parcel("pc-2", "JJ000000000DK", None, ParcelState::Active),
+        ];
+        // A specific parcel is named (a change or a per-parcel ask): this turn is not a listing.
+        assert!(references_tracked_parcel(
+            &tracked,
+            "stop updating me on the red shoes"
+        ));
+        assert!(references_tracked_parcel(
+            &tracked,
+            "where is 3uw1s8iaaka23?"
+        ));
+        assert!(references_tracked_parcel(&tracked, "remove pc-2"));
+    }
+
+    #[test]
+    fn a_plain_listing_names_no_particular_parcel() {
+        let tracked = [parcel(
+            "pc-1",
+            "3UW1S8IAAKA23",
+            Some("Red shoes"),
+            ParcelState::Active,
+        )];
+        // "which am I tracking?" points at the whole set, not one entry: it stays the fast listing.
+        assert!(!references_tracked_parcel(
+            &tracked,
+            "which parcels are you tracking?"
+        ));
+        assert!(!references_tracked_parcel(
+            &tracked,
+            "any news on my packages?"
+        ));
+    }
+
+    #[test]
+    fn a_stopped_parcel_is_not_referenced() {
+        let tracked = [parcel(
+            "pc-1",
+            "3UW1S8IAAKA23",
+            Some("Red shoes"),
+            ParcelState::Stopped,
+        )];
+        // Only what is live now can be pointed at; a stopped number does not make a per-parcel ask.
+        assert!(!references_tracked_parcel(
+            &tracked,
+            "the red shoes 3UW1S8IAAKA23"
+        ));
+    }
 }
