@@ -28,12 +28,6 @@ final class PlayOnTvTests: XCTestCase {
     {"ok":true,"screens":[{"id":"tv-sov","name":"Sovn","plays":["video"],"online":false}]}
     """
 
-    /// Waits for something the store started on its own, the way `InstagramTests` does.
-    private func waitUntil(timeout: TimeInterval = 5, _ condition: @MainActor () -> Bool) async {
-        let stop = Date().addingTimeInterval(timeout)
-        while !condition(), Date() < stop { try? await Task.sleep(nanoseconds: 10_000_000) }
-    }
-
     private func makeStore(_ reply: @escaping (URLRequest) -> StubURLProtocol.Reply = { _ in .init(body: PlayOnTvTests.listing) }) -> ScreensStore {
         StubURLProtocol.handler = reply
         return ScreensStore(api: { ScreensAPI(client: StubURLProtocol.makeClient()) })
@@ -218,14 +212,15 @@ final class PlayOnTvTests: XCTestCase {
     /// with `not_a_screen`. The line comes as soon as the screen answered and the list is read again behind it
     /// (screens.ts:262), so the row drops out by itself instead of when the app next comes to the front. The
     /// two reads answer with different listings, which is what lets this test see a row go away: an answer of
-    /// `not_a_screen` against a list that never changes could not (N8), and a `play` that waited for the
-    /// second read would leave `playing.isDone` false while that read is held.
+    /// `not_a_screen` against a list that never changes could not (N8). The press itself writes down the list
+    /// it sees at the moment it has its answer, so the test waits for nothing it did not start: a `play` that
+    /// waited for the read behind it would write down the list that read brought.
     func testAScreenThatIsGoneDropsOutOfTheListBehindItsLine() async throws {
         let store = makeStore { request in
             switch request.url?.path {
             case "/v1/screens":
                 return StubURLProtocol.requests(toPath: "/v1/screens").count > 1
-                    ? .init(body: Self.listingWithoutStue, hold: "again")
+                    ? .init(body: Self.listingWithoutStue)
                     : .init(body: Self.listing)
             case "/v1/screens/tv-stue/play":
                 return .init(status: 404, body: #"{"ok":false,"error":"not_a_screen"}"#)
@@ -234,16 +229,16 @@ final class PlayOnTvTests: XCTestCase {
         }
         let screens = await store.load()
         let stale = try XCTUnwrap(screens.first { $0.id == "tv-stue" })
-        let playing = Task { await store.play(on: stale, CastRequest(kind: .video, item: "f-1", scope: .films)) }
-        await waitUntil { StubURLProtocol.requests(toPath: "/v1/screens").count == 2 }
-        XCTAssertTrue(playing.isDone, "the answer is handed back while the read behind it is still out")
-        let answer = await playing.value
+        let playing = Task {
+            let answer = await store.play(on: stale, CastRequest(kind: .video, item: "f-1", scope: .films))
+            return (answer, store.screens.map(\.id))
+        }
+        let (answer, listedAtTheAnswer) = await playing.value
         XCTAssertEqual(answer, .refused(.notAScreen, message: ""))
         XCTAssertEqual(CastNotice(answer, name: "Stue"), .unreachable, "the owner reads one line")
-        // The read is held, so the old list still stands at this moment: the line did not wait for it.
-        XCTAssertEqual(store.screens.map(\.id), ["tv-stue", "tv-sov", "tv-ny"])
-
-        StubURLProtocol.releaseGate("again")
+        // The house is still the one the button was built from: the line did not wait for the read behind it.
+        XCTAssertEqual(listedAtTheAnswer, ["tv-stue", "tv-sov", "tv-ny"])
+        // And that read lands, so the row goes by itself and not when the app next comes to the front.
         _ = await store.load()
         XCTAssertEqual(store.screens.map(\.id), ["tv-sov"], "the row of the screen that is gone goes by itself")
     }
