@@ -160,7 +160,11 @@ enum MailBox {
         case .folder(let account, let folder):
             return store.isFetching(account: account.address, folder: folder.name)
         case .allInboxes:
-            return store.accounts.contains { store.isFetching(account: $0.address, folder: MailFolder.inbox.name) }
+            return store.isLoading
+                || store.accounts.contains {
+                    store.isFetching(account: $0.address, folder: MailFolder.inbox.name)
+                        || store.isFetchingFolders(account: $0.address)
+                }
         }
     }
 
@@ -197,34 +201,59 @@ struct MailView: View {
 
     var body: some View {
         let store = app.mail
+        let syncingCount = store.syncingAccountsCount
         List {
             if let error = store.loadError, store.accounts.isEmpty {
                 Section { Text(error).foregroundStyle(.secondary) }
+            }
+            if store.isSyncingAny, !store.accounts.isEmpty {
+                Section {
+                    MailSyncBanner(
+                        text: syncingCount > 0
+                            ? "Syncing \(syncingCount) mailbox\(syncingCount == 1 ? "" : "es")…"
+                            : "Updating mail…"
+                    )
+                }
             }
             Section("Mailboxes") {
                 NavigationLink { AllInboxesView() } label: {
                     MailBoxRow(
                         title: "All Inboxes",
                         symbol: "tray.full",
-                        count: store.allInboxMessages().count,
-                        subtitle: store.readable.isEmpty ? nil : "\(store.readable.count) mailbox\(store.readable.count == 1 ? "" : "es")"
+                        count: store.allInboxCount,
+                        subtitle: store.readable.isEmpty ? nil : "\(store.readable.count) mailbox\(store.readable.count == 1 ? "" : "es")",
+                        isLoading: store.isSyncingAny && store.allInboxCount == 0
                     )
                 }
                 .accessibilityIdentifier("mailAllInboxes")
             }
             Section("Accounts") {
-                if store.readable.isEmpty, store.loadError == nil {
+                if store.readable.isEmpty, store.isLoading {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Loading mailboxes…")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 4)
+                } else if store.readable.isEmpty, store.loadError == nil {
                     Text("No mailbox yet. Add an address on the LuciMail desk — this phone stays signed in with Secretary.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
                 ForEach(store.readable) { account in
+                    let accountSyncing = store.isFetching(account: account.address, folder: MailFolder.inbox.name)
+                        || store.isFetchingFolders(account: account.address)
+                    let inboxError = store.listError(account: account.address, folder: MailFolder.inbox.name)
                     NavigationLink { MailFoldersView(account: account) } label: {
                         MailBoxRow(
                             title: account.address,
                             symbol: "envelope",
                             count: store.messages(account: account.address, folder: MailFolder.inbox.name).count,
-                            subtitle: account.canSend ? "Can send" : "Read only"
+                            subtitle: inboxError ?? (account.canSend ? "Can send" : "Read only"),
+                            subtitleIsWarning: inboxError != nil,
+                            isLoading: accountSyncing
                         )
                     }
                     .accessibilityIdentifier("mailAccount-\(account.address)")
@@ -237,12 +266,18 @@ struct MailView: View {
                     }
                 }
             }
-            if store.isLoading, store.accounts.isEmpty {
-                Section { ProgressView().frame(maxWidth: .infinity) }
-            }
         }
         .lucinaList()
         .navigationTitle("Mail")
+        .toolbar {
+            if store.isSyncingAny {
+                ToolbarItem(placement: .topBarTrailing) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityLabel("Syncing mail")
+                }
+            }
+        }
         .refreshable { await store.load() }
         .task { await store.load() }
     }
@@ -257,7 +292,12 @@ struct MailFoldersView: View {
 
     var body: some View {
         let store = app.mail
+        let foldersBusy = store.isFetchingFolders(account: account.address)
+            || store.isFetching(account: account.address, folder: MailFolder.inbox.name)
         List {
+            if foldersBusy {
+                Section { MailSyncBanner(text: "Updating folders…") }
+            }
             Section {
                 ForEach(store.folders(for: account.address)) { folder in
                     NavigationLink { MailInboxView(account: account, folder: folder) } label: {
@@ -265,7 +305,8 @@ struct MailFoldersView: View {
                             title: folder.displayName,
                             symbol: folder.symbol,
                             count: store.messages(account: account.address, folder: folder.name).count,
-                            subtitle: folder.kind == "other" ? folder.name : nil
+                            subtitle: folder.kind == "other" ? folder.name : nil,
+                            isLoading: store.isFetching(account: account.address, folder: folder.name)
                         )
                     }
                     .accessibilityIdentifier("mailFolder-\(folder.name)")
@@ -278,6 +319,15 @@ struct MailFoldersView: View {
         .lucinaList()
         .navigationTitle(account.address)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if foldersBusy {
+                ToolbarItem(placement: .topBarTrailing) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityLabel("Updating folders")
+                }
+            }
+        }
         .refreshable { await store.refreshFolders(account: account.address) }
         .task { await store.refreshFolders(account: account.address) }
     }
@@ -315,6 +365,11 @@ private struct MailListView: View {
         let fetching = mailbox.isFetching(from: store)
         let searching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         List {
+            if fetching, !rows.isEmpty {
+                Section {
+                    MailSyncBanner(text: mailbox.showsAccount ? "Syncing inboxes…" : "Checking for new mail…")
+                }
+            }
             if let error = mailbox.error(from: store), rows.isEmpty {
                 Section { Text(error).foregroundStyle(.secondary) }
             }
@@ -343,10 +398,25 @@ private struct MailListView: View {
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $query, prompt: Text(verbatim: "Search mail"))
         .overlay {
-            if rows.isEmpty, fetching { ProgressView().frame(maxWidth: .infinity) }
+            if rows.isEmpty, fetching {
+                VStack(spacing: 10) {
+                    ProgressView()
+                    Text("Loading messages…")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+            }
         }
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) { composeButton(from: store) }
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if fetching {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityLabel("Checking for new mail")
+                }
+                composeButton(from: store)
+            }
         }
         .refreshable { await mailbox.refresh(store, full: true) }
         .task { await mailbox.refresh(store, full: false) }
@@ -379,6 +449,10 @@ struct MailMessageView: View {
     let target: MailTarget
     let message: MailMessage
     @State private var composing: MailCompose.Kind?
+    @State private var renderedHTML: String?
+    @State private var renderedText: AttributedString?
+    @State private var renderedBodyKey: MailBody?
+    @State private var webLoading = true
 
     /// Straight out of the store: already there when the letter was read before, and the screen
     /// updates the moment a first download lands. Never reloaded on the way back.
@@ -390,23 +464,43 @@ struct MailMessageView: View {
         // An HTML letter is not put inside a `ScrollView`: WebKit paints nothing for a web view that
         // is nested and resized from the outside, so the page keeps its own scroller and the header
         // is fixed above it. Everything else — plain text, an error, the wait — is still one column.
+        let currentDetail = detail
+        let isHTMLMessage = currentDetail.map { MailBodyRenderer.isHTML(html: $0.html, text: $0.text) } ?? false
         Group {
-            if let detail, MailBodyRenderer.isHTML(html: detail.html, text: detail.text) {
+            if currentDetail != nil, isHTMLMessage {
                 VStack(alignment: .leading, spacing: 0) {
                     header
                         .padding([.horizontal, .top])
                         .padding(.bottom, 10)
                     Divider()
-                    MailBodyWebView(document: MailBodyRenderer.document(forHTML: detail.html ?? detail.text))
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .accessibilityIdentifier("mailBody")
+                    ZStack {
+                        if let doc = renderedHTML {
+                            MailBodyWebView(document: doc) { loading in
+                                webLoading = loading
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .accessibilityIdentifier("mailBody")
+                        }
+                        if renderedHTML == nil || webLoading {
+                            VStack(spacing: 8) {
+                                ProgressView()
+                                Text("Loading message…")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Color(.systemBackground).opacity(renderedHTML == nil ? 1 : 0.72))
+                            .allowsHitTesting(false)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         header
                         Divider()
-                        plainContent(detail)
+                        plainContent(currentDetail)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding()
@@ -423,12 +517,29 @@ struct MailMessageView: View {
                     .accessibilityLabel("Forward")
             }
         }
+        .task(id: currentDetail) {
+            guard let body = currentDetail, renderedBodyKey != body else { return }
+            renderedBodyKey = body
+            if MailBodyRenderer.isHTML(html: body.html, text: body.text) {
+                let raw = body.html ?? body.text
+                let doc = await Task.detached(priority: .userInitiated) {
+                    MailBodyRenderer.document(forHTML: raw)
+                }.value
+                renderedHTML = doc
+            } else {
+                let raw = body.text
+                let attr = await Task.detached(priority: .userInitiated) {
+                    MailBodyRenderer.attributed(raw)
+                }.value
+                renderedText = attr
+            }
+        }
         .task { await app.mail.loadBody(account: target.address, folder: target.folder, id: message.messageId, uid: message.uid) }
         .sheet(item: $composing) { kind in
             Group {
                 if let account = app.mail.accounts.first(where: { $0.address == target.address }) {
                     MailComposeView(account: account, kind: kind,
-                                    draft: MailCompose.draft(for: kind, message: message, body: detail))
+                                    draft: MailCompose.draft(for: kind, message: message, body: currentDetail))
                 }
             }
         }
@@ -473,18 +584,36 @@ struct MailMessageView: View {
     /// it from arriving, or the wait for a letter this phone has never held.
     @ViewBuilder private func plainContent(_ detail: MailBody?) -> some View {
         let store = app.mail
-        if let detail {
-            Text(MailBodyRenderer.attributed(detail.text))
-                .font(.body)
-                .lineSpacing(4)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier("mailBody")
+        if detail != nil {
+            if let renderedText {
+                Text(renderedText)
+                    .font(.body)
+                    .lineSpacing(4)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("mailBody")
+            } else {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("Preparing message…")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.vertical, 24)
+            }
         } else if let error = store.bodyError(account: target.address, folder: target.folder, id: message.messageId) {
             Text(error).foregroundStyle(.secondary)
         } else {
             // Only a letter the phone has never held waits here: anything cached is already above.
-            ProgressView().frame(maxWidth: .infinity)
+            VStack(spacing: 10) {
+                ProgressView()
+                Text("Loading message…")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 32)
         }
     }
 }
@@ -696,11 +825,29 @@ private struct MailRow: View {
     }
 }
 
+private struct MailSyncBanner: View {
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.small)
+            Text(verbatim: text)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 2)
+    }
+}
+
 private struct MailBoxRow: View {
     let title: String
     let symbol: String
     var count: Int?
     var subtitle: String?
+    var subtitleIsWarning = false
+    var isLoading = false
 
     var body: some View {
         HStack(spacing: 10) {
@@ -711,10 +858,18 @@ private struct MailBoxRow: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(verbatim: title)
                 if let subtitle, !subtitle.isEmpty {
-                    Text(verbatim: subtitle).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+                    Text(verbatim: subtitle)
+                        .font(.footnote)
+                        .foregroundStyle(subtitleIsWarning ? Color.orange : Color.secondary)
+                        .lineLimit(1)
                 }
             }
             Spacer(minLength: 6)
+            if isLoading {
+                ProgressView()
+                    .controlSize(.small)
+                    .accessibilityLabel("Loading")
+            }
             if let count, count > 0 {
                 Text(verbatim: "\(count)")
                     .font(.footnote)
