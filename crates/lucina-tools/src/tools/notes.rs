@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::calendar::server_of;
-use crate::{schema_for, Ctx, Effect, SideEffect, Tool, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, Effect, SideEffect, Tool, ToolError, ToolResult};
 
 /// A note's name for the model: its id when the slug, made from the first line, holds a token.
 fn model_slug(n: &Value) -> Value {
@@ -1541,6 +1541,15 @@ impl Tool for NotesTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
+    }
+    /// Looking in the notes app stores nothing. A write answers with what it wrote: `saved: true`
+    /// for a note created or appended, `updated: true` for a note changed.
+    fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+        if output["saved"].as_bool() == Some(true) || output["updated"].as_bool() == Some(true) {
+            CallOutcome::Changed
+        } else {
+            CallOutcome::Nothing
+        }
     }
     fn summarize(&self, args: &Value) -> String {
         format!(

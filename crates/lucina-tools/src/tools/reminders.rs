@@ -14,7 +14,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{schema_for, Ctx, Effect, SideEffect, Tool, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, Effect, SideEffect, Tool, ToolError, ToolResult};
 
 #[derive(Deserialize, JsonSchema, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -122,6 +122,17 @@ impl Tool for RemindersTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
+    }
+    /// `list` reads his reminders. A create that found the same one already there answers
+    /// `created: false`, and a cancel of one already gone answers `cancelled: false` — nothing was
+    /// changed either way.
+    fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+        let done = |k: &str| output[k].as_bool() == Some(true);
+        if done("created") || done("cancelled") {
+            CallOutcome::Changed
+        } else {
+            CallOutcome::Nothing
+        }
     }
     fn needs_confirmation(&self, args: &Value) -> bool {
         args["action"] == "cancel"

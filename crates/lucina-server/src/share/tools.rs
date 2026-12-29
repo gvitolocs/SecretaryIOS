@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use lucina_tools::{Ctx, SideEffect, Tool, ToolError, ToolResult};
+use lucina_tools::{CallOutcome, Ctx, SideEffect, Tool, ToolError, ToolResult};
 use serde_json::{json, Value};
 
 use super::memory::Memory;
@@ -54,6 +54,9 @@ impl Tool for AttachmentsSearch {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::None
+    }
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
     }
     async fn call(&self, args: Value, _ctx: &Ctx) -> ToolResult {
         let query = args["query"].as_str().unwrap_or("").to_owned();
@@ -106,6 +109,9 @@ impl Tool for AttachmentsGet {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::None
+    }
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
     }
     async fn call(&self, args: Value, _ctx: &Ctx) -> ToolResult {
         let id = args["id"]

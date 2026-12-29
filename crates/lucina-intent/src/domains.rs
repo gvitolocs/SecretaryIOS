@@ -135,6 +135,47 @@ mod tests {
         );
     }
 
+    /// F7 (2026-12-25): `read_domains` is one of the readers of the reminder predicate, and a turn
+    /// that was no reminder request on trunk is no reminder request after the question gate either —
+    /// so its domains stand. These rows are the non-reminder messages of the trunk dump, read with the
+    /// clock this module's cases are built on.
+    #[test]
+    fn an_ordinary_turn_keeps_the_domains_it_had() {
+        let cases: &[(&str, &[&str])] = &[
+            ("quali promemoria ho oggi?", &[REMINDERS]),
+            ("che promemoria ci sono?", &[REMINDERS]),
+            ("list my reminders", &[REMINDERS]),
+            ("cosa c'è nella lista della spesa?", &[SHOPPING]),
+            ("hvad står på min indkøbsliste", &[SHOPPING]),
+            ("cosa ho in programma oggi", &[CALENDAR]),
+            ("a che ora è il volo?", &[CALENDAR]),
+            ("what's in the note trip-plan", &[NOTES]),
+            ("mostrami le note", &[NOTES]),
+            ("aggiungi il latte alla lista della spesa", &[]),
+            ("aggiungi in calendario dentista domani alle 9:30", &[]),
+            ("cosa ho sbagliato?", &[]),
+            ("ciao", &[]),
+            ("quanto costa un volo per Roma?", &[]),
+        ];
+        for (t, want) in cases {
+            assert_eq!(&d(t), want, "{t}");
+        }
+    }
+
+    /// The consult turns of TC-C044: a clock time inside a question is not a reminder request, so the
+    /// message is no longer a write and its read comes back — `read_domains` was empty on trunk, where
+    /// the predicate called the question a reminder and dropped the whole list.
+    #[test]
+    fn a_clock_time_in_a_question_leaves_the_reads_alone() {
+        assert_eq!(
+            d("when does the hub list it at 13:51"),
+            vec![CALENDAR],
+            "the question still reads the calendar its date asks about"
+        );
+        // A reminder request, question mark and all, is still a write: no read domain at all.
+        assert!(d("puoi ricordarmi alle 18:00 di pagare la bolletta?").is_empty());
+    }
+
     /// The over-broad patterns of 2026-10-22 (same corpus as Node's
     /// tests/turn-domains.test.mjs).
     #[test]

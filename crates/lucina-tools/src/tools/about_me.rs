@@ -9,7 +9,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{schema_for, Ctx, Origin, SideEffect, Tool, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, Origin, SideEffect, Tool, ToolError, ToolResult};
 
 /// The server's store.
 #[async_trait::async_trait]
@@ -86,6 +86,15 @@ impl Tool for AboutMeTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
+    }
+    /// `lookup` finds facts and stores nothing; every other action changes his memory, and each of
+    /// those answers with the fact it wrote (a failure raises).
+    fn outcome(&self, args: &Value, _: &Value) -> CallOutcome {
+        if args.get("action").and_then(Value::as_str) == Some("lookup") {
+            CallOutcome::Nothing
+        } else {
+            CallOutcome::Changed
+        }
     }
     fn summarize(&self, args: &Value) -> String {
         format!(

@@ -49,7 +49,9 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::{schema_for, Ctx, Effect, Origin, SideEffect, Tool, ToolError, ToolResult};
+use crate::{
+    schema_for, CallOutcome, Ctx, Effect, Origin, SideEffect, Tool, ToolError, ToolResult,
+};
 
 /// Longest text a call returns to the model.
 pub const MAX_TEXT: usize = 12_000;
@@ -320,6 +322,143 @@ fn bash_deletes_outside_home(cmd: &str) -> bool {
                 (w.starts_with('/') || w.starts_with('~') || w.contains("..")) && outside_home(w)
             })
     })
+}
+
+/// Programs that only look: they print what is there and leave his files and laptop as they were.
+/// Anything not here (`git`, `curl`, `tar`, `systemctl`, …) is treated as a change: a command whose
+/// effect is unclear is never called a read.
+const LOOK_COMMANDS: [&str; 67] = [
+    "ls",
+    "ll",
+    "tree",
+    "cat",
+    "head",
+    "tail",
+    "less",
+    "more",
+    "bat",
+    "wc",
+    "file",
+    "stat",
+    "du",
+    "df",
+    "find",
+    "locate",
+    "readlink",
+    "realpath",
+    "basename",
+    "dirname",
+    "which",
+    "whereis",
+    "type",
+    "pwd",
+    "echo",
+    "printf",
+    "date",
+    "uname",
+    "hostname",
+    "uptime",
+    "nproc",
+    "tty",
+    "whoami",
+    "id",
+    "groups",
+    "env",
+    "printenv",
+    "free",
+    "ps",
+    "pgrep",
+    "lscpu",
+    "lsblk",
+    "lsusb",
+    "lspci",
+    "ip",
+    "ss",
+    "netstat",
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "ag",
+    "diff",
+    "sort",
+    "uniq",
+    "cut",
+    "tr",
+    "awk",
+    "sed",
+    "jq",
+    "yq",
+    "md5sum",
+    "sha256sum",
+    "base64",
+    "xxd",
+    "hexdump",
+    "strings",
+];
+
+/// A command only looks when every segment starts with a looking program, writes nothing to a
+/// file, and carries none of the flags that turn a looking program into a changing one.
+pub fn looks_only_command(cmd: &str) -> bool {
+    let cmd = cmd.trim();
+    !cmd.is_empty() && harmless_redirects_only(cmd) && segments(cmd).all(looks_only_segment)
+}
+
+/// `>&3` and `> /dev/null` send nothing into his files; every other `>` does.
+fn harmless_redirects_only(cmd: &str) -> bool {
+    let b = cmd.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'>' {
+            let mut j = i + 1;
+            while j < b.len() && b[j] == b' ' {
+                j += 1;
+            }
+            let to_fd = j < b.len() && (b[j] == b'&' || b[j].is_ascii_digit());
+            if !(to_fd || b.get(j..).is_some_and(|r| r.starts_with(b"/dev/null"))) {
+                return false;
+            }
+            i = j;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn segments(cmd: &str) -> impl Iterator<Item = &str> {
+    cmd.split(['&', ';', '|', '\n', '(', ')', '`'])
+}
+
+fn looks_only_segment(seg: &str) -> bool {
+    let mut words = seg.split_whitespace().map(|w| w.trim_matches(['"', '\'']));
+    let mut prog = None;
+    for w in words.by_ref() {
+        // `sudo`, `doas` and a leading `VAR=value` are not the program.
+        if w == "sudo" || w == "doas" || w.contains('=') {
+            continue;
+        }
+        prog = Some(w.rsplit('/').next().unwrap_or(w));
+        break;
+    }
+    // An empty piece between two separators says nothing either way.
+    let Some(prog) = prog else { return true };
+    if !LOOK_COMMANDS.contains(&prog) {
+        return false;
+    }
+    let flag = |names: &[&str]| {
+        words
+            .clone()
+            .any(|w| names.iter().any(|n| w == *n || w.starts_with(n)))
+    };
+    match prog {
+        "find" => !flag(&[
+            "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls",
+        ]),
+        "sed" => !flag(&["-i", "--in-place"]),
+        "sort" => !flag(&["-o", "--output"]),
+        "date" => !flag(&["-s", "--set"]),
+        _ => true,
+    }
 }
 
 /// Why a call waits for a decision: installs, reloads, power and wipes; a
@@ -1214,6 +1353,11 @@ impl Tool for JunoToolsTool {
         SideEffect::Device
     }
 
+    /// Asking which tools Juno has changes nothing on it.
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
+    }
+
     fn summarize(&self, args: &Value) -> String {
         match s(args, "name").trim() {
             "" => "juno_tools".into(),
@@ -1282,6 +1426,20 @@ fn plain_confirmation(tool: &str, args: &Value) -> bool {
     asks && classify(tool, a) == Class::Plain && args.get("decision_id").is_none_or(Value::is_null)
 }
 
+/// The driver tools this file already calls a look — the names its own `outcome` below lists as those
+/// that "only looked at Juno". An `intent` whose name is one of these is a read the call's own arguments
+/// show; any other intent runs a method whose effect the wrapper hides, so it is never taken as a read
+/// (the rule `LOOK_COMMANDS` states: an effect that is unclear is not called a read).
+const KNOWN_READ_TOOLS: &[&str] = &[
+    "ui_tree",
+    "list_apps",
+    "list_dir",
+    "read_file",
+    "status",
+    "wait",
+    "notifications",
+];
+
 #[async_trait::async_trait]
 impl Tool for JunoCallTool {
     fn name(&self) -> &'static str {
@@ -1347,6 +1505,34 @@ impl Tool for JunoCallTool {
         check_args(ctx, tool, &args)?;
         guarded(ctx, tool, args, a.decision_id.as_deref(), limit, "done").await
     }
+
+    /// A call parked on a decision sent nothing (`{"decision_id": …}`); otherwise the driver tool
+    /// named in the answer is asked in its own class: a plain one (`ui_tree`, `list_apps`,
+    /// `list_dir`, `read_file`, `status`, `wait`, `notifications`, …) only looked at Juno, a risky or
+    /// off-limits one moved it. An `intent` is the one call whose class the wrapper hides: it ran a
+    /// driver method (`notes.create`, …) that the answer never says whether it changed anything, so it
+    /// is `Unconfirmed` — an effect is never hidden — unless its own name is a read [`KNOWN_READ_TOOLS`]
+    /// already knows as one, which then reads `Nothing` like the plain tools.
+    fn outcome(&self, args: &Value, output: &Value) -> CallOutcome {
+        if output.get("decision_id").is_some_and(|d| !d.is_null()) {
+            return CallOutcome::Nothing;
+        }
+        let tool = output["tool"].as_str().unwrap_or_default();
+        if tool.is_empty() {
+            return CallOutcome::Nothing;
+        }
+        if tool == "intent" {
+            let name = args["arguments"]["name"].as_str().unwrap_or_default();
+            if KNOWN_READ_TOOLS.contains(&name) {
+                return CallOutcome::Nothing;
+            }
+            return CallOutcome::Unconfirmed;
+        }
+        match classify(tool, &args["arguments"]) {
+            Class::Plain => CallOutcome::Nothing,
+            _ => CallOutcome::Changed,
+        }
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -1370,6 +1556,11 @@ impl Tool for JunoScreenshotTool {
 
     fn side_effect(&self) -> SideEffect {
         SideEffect::Device
+    }
+
+    /// Reading the laptop's screen changes nothing on it.
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
     }
 
     fn summarize(&self, _args: &Value) -> String {
@@ -1418,6 +1609,19 @@ impl Tool for JunoBashTool {
 
     fn side_effect(&self) -> SideEffect {
         SideEffect::Device
+    }
+
+    /// A command parked on a decision ran nothing. Of the rest the command's own words decide: one
+    /// made only of looking programs left the laptop as it was; anything else ran on it.
+    fn outcome(&self, args: &Value, output: &Value) -> CallOutcome {
+        if output.get("decision_id").is_some_and(|d| !d.is_null()) {
+            return CallOutcome::Nothing;
+        }
+        if looks_only_command(args["command"].as_str().unwrap_or_default()) {
+            CallOutcome::Nothing
+        } else {
+            CallOutcome::Changed
+        }
     }
 
     fn time_limit(&self, args: &Value) -> Duration {
@@ -1506,6 +1710,11 @@ impl Tool for JunoEventsTool {
 
     fn side_effect(&self) -> SideEffect {
         SideEffect::Device
+    }
+
+    /// The event log is read, never written, from here.
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
     }
 
     fn summarize(&self, args: &Value) -> String {
@@ -1899,6 +2108,22 @@ impl Tool for JunoBrowserTool {
 
     fn side_effect(&self) -> SideEffect {
         SideEffect::Device
+    }
+
+    /// `read`, `find` and `wait` ask the page what it shows. A control that needs his yes answers
+    /// with a `decision_id` and sent nothing, and a secret field is refused in the answer, which
+    /// names this tool instead of the device tool it would have called. The rest moved the page.
+    fn outcome(&self, args: &Value, output: &Value) -> CallOutcome {
+        if matches!(
+            args.get("op").and_then(Value::as_str),
+            Some("read") | Some("find") | Some("wait")
+        ) || output.get("decision_id").is_some_and(|d| !d.is_null())
+            || output["tool"].as_str() == Some(BROWSER)
+        {
+            CallOutcome::Nothing
+        } else {
+            CallOutcome::Changed
+        }
     }
 
     fn time_limit(&self, args: &Value) -> Duration {

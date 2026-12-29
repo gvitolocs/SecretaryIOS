@@ -1,0 +1,303 @@
+import Observation
+import SwiftUI
+
+/// The screens of the house, read once and kept (web/src/api/screens.ts): every Theater card and every
+/// viewer asks the same question, so the list is cached for the session, a read that could not be made
+/// is remembered for a short window, and the callers waiting on one read share its answer.
+@Observable
+@MainActor
+final class ScreensStore {
+    private(set) var screens: [CastScreen] = []
+    @ObservationIgnored private var cached: [CastScreen]?
+    @ObservationIgnored private var inflight: Task<[CastScreen], Never>?
+    /// When a read last could not be made, so another card mounting asks again.
+    @ObservationIgnored private var failedAt: Date?
+    @ObservationIgnored private let api: () -> ScreensAPI
+
+    /// How long a read that could not be made is remembered, so a house with no screen does not carry a
+    /// request that cannot succeed into every card. A refresh still re-reads: a TV that woke up is found.
+    static let failureTTL: TimeInterval = 45
+
+    init(api: @escaping () -> ScreensAPI) {
+        self.api = api
+    }
+
+    /// The screens, from the cache when it has one; `refresh` asks the server again.
+    @discardableResult
+    func load(refresh: Bool = false) async -> [CastScreen] {
+        if !refresh, let cached {
+            screens = cached
+            return cached
+        }
+        if !refresh, rememberingFailure { return screens }
+        if let inflight { return await inflight.value }
+        let read = Task { [weak self] () -> [CastScreen] in
+            guard let self else { return [] }
+            do {
+                let list = try await self.api().screens()
+                self.cached = list
+                self.failedAt = nil
+                self.screens = list
+                return list
+            } catch is CancellationError {
+                return self.screens
+            } catch {
+                // No route yet, or no way to it: keep what we knew and remember that we could not read.
+                self.failedAt = Date()
+                return self.screens
+            }
+        }
+        inflight = read
+        let list = await read.value
+        inflight = nil
+        return list
+    }
+
+    /// Whether the last read is still being remembered as one that could not be made.
+    private var rememberingFailure: Bool {
+        guard let failedAt else { return false }
+        return Date().timeIntervalSince(failedAt) < Self.failureTTL
+    }
+
+    /// Whether a button mounting with `item` has to read the list now. The two questions a mount asks — read,
+    /// and show — are answered from the item and the state and never from the visible button: the list is
+    /// empty until it has been read, so a read hanging on the button could never happen and no button would
+    /// ever appear. Nothing to cast (the Drive, a chat file) asks nothing; `foreground` is the app coming
+    /// back to the front, which reads again so a TV that woke up shows as it is.
+    func mustRead(for item: CastRequest?, foreground: Bool = false) -> Bool {
+        guard item != nil else { return false }
+        if foreground { return true }
+        return cached == nil && inflight == nil && !rememberingFailure
+    }
+
+    /// Whether the button is in the tree: an item to cast, and a screen that could play its kind.
+    func shows(for item: CastRequest?) -> Bool { available(for: item?.kind) }
+
+    /// The screens that play `kind`: the awake ones first, an offline one still where its name can be read.
+    func playableScreens(for kind: ScreenKind) -> [CastScreen] {
+        let matching = screens.filter { $0.plays.contains(kind) }
+        return matching.filter(\.online) + matching.filter { !$0.online }
+    }
+
+    /// Whether the house has a screen that could play this kind.
+    func available(for kind: ScreenKind?) -> Bool {
+        guard let kind else { return false }
+        return !playableScreens(for: kind).isEmpty
+    }
+
+    /// Nothing to press: no screen of this kind is awake.
+    func awake(for kind: ScreenKind) -> Bool {
+        playableScreens(for: kind).contains { $0.online }
+    }
+
+    /// The one screen for this kind, when the house has exactly one: a press starts it at once instead
+    /// of opening a list of one.
+    func onlyScreen(for kind: ScreenKind) -> CastScreen? {
+        let mine = playableScreens(for: kind)
+        return mine.count == 1 ? mine[0] : nil
+    }
+
+    /// Asks one screen to take the item. `not_a_screen` says the list this button was built from is a lie, so
+    /// it is dropped and read again — behind the answer, which the owner sees at once and not after a second
+    /// request that could itself take fifteen seconds (screens.ts:262, where `listScreens(true)` is fired and
+    /// not waited for). The row of a screen the owner uninstalled still goes away by itself.
+    func play(on screen: CastScreen, _ req: CastRequest) async -> CastResult {
+        let result = await api().play(id: screen.id, req)
+        if case let .refused(failure, _) = result, failure == .notAScreen {
+            cached = nil
+            Task { [weak self] in await self?.load(refresh: true) }
+        }
+        return result
+    }
+}
+
+@MainActor
+extension GalleryStore {
+    /// The library this store shows, for a screen: the Gallery's photos can be cast, the Drive's files
+    /// cannot, so a Drive browser and a Drive folder have no button.
+    var castScope: PlayScope? { PlayScope(rawValue: scope ?? "") }
+    /// The album being browsed, so next and previous on the screen stay inside it.
+    var castAlbum: String? { filter.album }
+}
+
+/// The reading of the house's screens, done by the body of the screen that shows a "Play on TV" button and
+/// never by the button (TC-C049). The button sits in a toolbar on one surface and at the end of a row on
+/// another; a toolbar is hosted apart and is not reliably resident for `.task` and `.onChange`, and the
+/// zero-size placeholder that would hang a read there costs a step of spacing wherever no button is shown.
+/// So the screen that owns the button reads, and the button only renders. One modifier per screen over one
+/// shared store, so the Theater's thirty cards are still a single request. The shape is `ServerLive`
+/// (`Features/Server/ServerView.swift:91`), which keeps a screen fresh the same way.
+struct ScreensReader: ViewModifier {
+    @Environment(ScreensStore.self) private var store
+    @Environment(\.scenePhase) private var scenePhase
+    /// What this screen could cast, as it knows it: nil where there is nothing to send (the Drive, a chat file),
+    /// and then nothing is asked at all.
+    let item: () -> CastRequest?
+    /// The answer line the surface keeps beside its button, so another item can clear it.
+    var notice: Binding<CastNotice?>?
+
+    func body(content: Content) -> some View {
+        let asked = item()
+        content
+            // The screen mounts, so the read runs while nothing is shown yet; every screen asks once and the
+            // store answers from one request.
+            .task(id: asked?.item) {
+                if store.mustRead(for: asked) { await store.load() }
+            }
+            // Coming back to the app reads the list again, so a TV that woke up or went away shows as it is
+            // before the owner presses anything. One read serves every screen that asks.
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active, store.mustRead(for: asked, foreground: true) {
+                    Task { await store.load(refresh: true) }
+                }
+            }
+            // Another item is another question: its answer is not the last one's.
+            .onChange(of: asked?.item) { _, _ in notice?.wrappedValue = nil }
+    }
+}
+
+extension View {
+    /// Reads the house's screens for as long as this screen has something to cast, and drops `clearing` — the
+    /// line a screen answered with — when the item it would cast changes.
+    func readsScreens(while item: @escaping () -> CastRequest?, clearing: Binding<CastNotice?>? = nil) -> some View {
+        modifier(ScreensReader(item: item, notice: clearing))
+    }
+}
+
+/// The "Play on TV" button (TC-C049). It lists the screens the gateway answers; one plays at once,
+/// more give a picker; a screen that is off is said so and cannot be picked. No screens: not shown.
+/// The screen that owns it reads the list (`ScreensReader`), so the button renders and nothing else.
+struct PlayOnTvButton: View {
+    @Environment(ScreensStore.self) private var store
+    /// What a press would send, as the surface knows it: nil while there is nothing to cast. Reads
+    /// stable state only, so a list the owner has open is not torn down on every tick of a player.
+    let item: () -> CastRequest?
+    /// The line after a press, kept by the surface that shows it: it belongs beside the button, and out
+    /// of its guard, because a `not_a_screen` press hides the button and the answer must outlive it.
+    @Binding var notice: CastNotice?
+    /// Where to start a video, read at press time only (the player's own minute never reaches the list).
+    var positionMs: (() -> Int?)?
+    /// Runs once a screen has taken the item: the player goes quiet, the owner watches it there now.
+    var onCast: ((CastState) -> Void)?
+    /// The item's own name, so a list of screens says what is going before the owner chooses where
+    /// (Films.tsx:104, Media.tsx:348 title their list the same way).
+    var title: String?
+    /// The words beside the picture, for a card or a page; a toolbar's row of icons carries only the picture.
+    var showsTitle = false
+
+    @State private var busy = false
+
+    /// Renders only: where the house has no screen for this item, nothing is mounted, and the row or stack
+    /// shows no gap and nothing to VoiceOver — no placeholder stands here for a list not read yet, because
+    /// the list is read by the screen (above) and not by the button.
+    @ViewBuilder var body: some View {
+        if let asked = item(), store.shows(for: asked) {
+            control(for: asked)
+                .accessibilityIdentifier("playOnTv")
+        }
+    }
+
+    @ViewBuilder private func control(for req: CastRequest) -> some View {
+        if showsTitle {
+            titled(button(for: req))
+        } else {
+            button(for: req)
+        }
+    }
+
+    /// One screen plays at once; more give a picker. An offline screen stays in the list where its name
+    /// can be read, and cannot be picked.
+    @ViewBuilder private func button(for req: CastRequest) -> some View {
+        if let only = store.onlyScreen(for: req.kind) {
+            Button { press(only) } label: { label }
+                .disabled(!only.online || busy)
+        } else {
+            Menu {
+                Section {
+                    ForEach(store.playableScreens(for: req.kind)) { screen in row(screen) }
+                } header: {
+                    // The item first, then the question: the owner sees what is going before choosing where.
+                    if let title { Text(title) }
+                    Text("Choose a screen")
+                }
+            } label: {
+                label
+            }
+            .disabled(!store.awake(for: req.kind) || busy)
+        }
+    }
+
+    private func titled<V: View>(_ control: V) -> some View {
+        control
+            .buttonStyle(.plain)
+            .font(LucinaTokens.Fonts.footnote.weight(.medium))
+            .foregroundStyle(Theme.textSecondary)
+    }
+
+    @ViewBuilder private var label: some View {
+        if showsTitle {
+            Label("Play on TV", systemImage: "tv")
+        } else {
+            Image(systemName: "tv")
+                .accessibilityLabel("Play on TV")
+        }
+    }
+
+    private func row(_ screen: CastScreen) -> some View {
+        Button { press(screen) } label: {
+            Label {
+                if screen.online {
+                    Text(screen.name)
+                } else {
+                    // An offline screen keeps its name with the word for it, and cannot be picked.
+                    Text(screen.name) + Text(verbatim: " · ") + Text("Offline")
+                }
+            } icon: {
+                Image(systemName: "tv")
+            }
+        }
+        .disabled(!screen.online || busy)
+        .accessibilityIdentifier("playOnTv-\(screen.id)")
+    }
+
+    /// Whether a press of this button would be taken: a screen that is awake, no press of this button already
+    /// out, and an item to send. It is a function rather than a line of a view because the rule has to be one
+    /// a test can hold: a button cannot be hosted, or tapped, in this target.
+    static func canPress(screen: CastScreen, busy: Bool, item: CastRequest?) -> Bool {
+        !busy && screen.online && item != nil
+    }
+
+    /// A press. Everything it decides is decided and set *before* the task starts, so a second press in the
+    /// same turn — a thumb that bounces twice on the row — finds `busy` already set and does nothing, as the
+    /// web's `playOn` sets busy before its await (screens.ts:256). One press, one request.
+    private func press(_ screen: CastScreen) {
+        guard let asked = item(), Self.canPress(screen: screen, busy: busy, item: asked) else { return }
+        // The minute is read here, at press time, never while the view is built.
+        var req = asked
+        if let ms = positionMs?() { req.positionMs = max(0, ms) }
+        busy = true
+        notice = nil
+        Task { @MainActor in
+            let result = await store.play(on: screen, req)
+            notice = CastNotice(result, name: screen.name)
+            if case let .cast(state, _) = result { onCast?(state) }
+            busy = false
+        }
+    }
+}
+
+extension CastNotice {
+    /// The owner's line after a press: the web app's words (web/src/i18n/dict/screens.ts), so one cast
+    /// reads the same on the phone as on the laptop.
+    @MainActor var line: Text {
+        switch self {
+        case let .playing(name): return Text("Playing on \(name).")
+        case let .opening(name): return Text("Opening on \(name).")
+        case .unreachable: return Text("The screen did not answer.")
+        case .unsupported: return Text("It can't play this.")
+        case .busy: return Text("The screen is busy.")
+        case .notFound: return Text("The screen can't find it.")
+        case .badRequest: return Text("The screen did not take that.")
+        }
+    }
+}

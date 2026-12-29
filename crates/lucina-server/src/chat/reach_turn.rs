@@ -185,8 +185,10 @@ pub(super) async fn try_turn(
         Message::system(system),
         Message::user(Prompts::user_block(&t.user_label, &context, &t.message)),
     ];
+    // The turn's clock, not a fresh one (review M4).
+    let (budget, left) = t.loop_clock_at(st.turn_deadline());
     let cfg = AgentConfig {
-        deadline: st.cfg.turn_deadline,
+        deadline: left,
         max_rounds: 4,
         max_tool_output_chars: 12_000,
         ..AgentConfig::default()
@@ -224,7 +226,7 @@ pub(super) async fn try_turn(
         Ok(out) if !out.text.is_empty() => {
             let calls: Vec<String> = out.records.iter().map(|x| x.name.clone()).collect();
             tracing::info!(tools = ?calls, target = ?target.map(|x| x.as_str()), "reach turn");
-            Some(Finish::reply(out.text.clone(), ACTION).with(
+            let mut f = Finish::reply(out.text.clone(), ACTION).with(
                 format!(
                     "[reach: {}]",
                     if calls.is_empty() {
@@ -234,12 +236,42 @@ pub(super) async fn try_turn(
                     }
                 ),
                 Some(Meta::kind("reach")),
-            ))
+            );
+            t.note_loop(&mut f, &out, budget);
+            Some(f)
         }
-        Ok(_) => None,
+        Ok(out) => {
+            // The loop ended without a sentence of its own (review 7, finding 1; review 9, findings
+            // 3–4): a message that went out is with the other assistant now, whatever stopped the loop
+            // — his clock, its round limit, or a model that answered with nothing — so the arm says what
+            // ran instead of letting the turn answer "ask me again", which reads as "send it" and would
+            // message him twice. A send the tool cannot confirm is named as unconfirmed (finding 6).
+            // Nothing sent: out.
+            let text = super::loop_answer(&reg, &super::LoopEnd::stopped(&out))?;
+            let calls: Vec<String> = out.records.iter().map(|x| x.name.clone()).collect();
+            let mut f = super::effects_to_finish(&ctx.effects(), text).with(
+                format!("[reach: {}]", calls.join(", ")),
+                Some(Meta::kind("reach")),
+            );
+            f.action = ACTION.into();
+            t.note_loop(&mut f, &out, budget);
+            Some(f)
+        }
         Err(e) => {
             tracing::warn!(error = %e, "reach turn failed");
-            None
+            // A model error carries the calls that ran before it (review 9, finding 9): the send that
+            // went, or whose delivery is unknown, is said before the error's own line — a turn that
+            // reads as a plain failure is a turn he answers by sending the same message twice. Nothing
+            // ran: the fall-through this arm always had.
+            let line = super::model_error_line(t.st, &e.error);
+            let text = super::loop_answer(&reg, &super::LoopEnd::failed(&e, &line))?;
+            let calls: Vec<String> = e.records.iter().map(|x| x.name.clone()).collect();
+            let mut f = super::effects_to_finish(&ctx.effects(), text).with(
+                format!("[reach: {}]", calls.join(", ")),
+                Some(Meta::kind("reach")),
+            );
+            f.action = ACTION.into();
+            Some(f)
         }
     }
 }

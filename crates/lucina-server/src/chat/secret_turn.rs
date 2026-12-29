@@ -88,8 +88,10 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
         Message::system(system),
         Message::user(Prompts::user_block(&t.user_label, memory, &t.message)),
     ];
+    // The turn's clock, not a fresh one (review M4).
+    let (budget, left) = t.loop_clock_at(st.turn_deadline());
     let cfg = AgentConfig {
-        deadline: st.cfg.turn_deadline,
+        deadline: left,
         max_rounds: 4,
         max_tool_output_chars: 4_000,
         ..AgentConfig::default()
@@ -109,15 +111,42 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
         Ok(out) if !out.text.is_empty() => {
             let calls = out.records.len();
             tracing::info!(calls, "secret turn");
-            Some(Finish::reply(out.text.clone(), ACTION).with(
+            let mut f = Finish::reply(out.text.clone(), ACTION).with(
                 format!("[secret request: {calls} call(s)]"),
                 Some(Meta::kind("secret_turn")),
-            ))
+            );
+            t.note_loop(&mut f, &out, budget);
+            Some(f)
         }
-        Ok(_) => None,
+        Ok(out) => {
+            // The loop ended without a sentence of its own (review 7, finding 1; review 9, findings
+            // 3–4): the card it opened is under his message, and a secret it moved is moved, whatever
+            // stopped the loop — his clock, its own round limit, or a model that answered with nothing.
+            // The arm says what ran instead of letting the turn answer "ask me again" to a request it
+            // had already acted on. Nothing ran: out.
+            let text = super::loop_answer(&reg, &super::LoopEnd::stopped(&out))?;
+            let calls = out.records.len();
+            let mut f = super::effects_to_finish(&ctx.effects(), text).with(
+                format!("[secret request: {calls} call(s)]"),
+                Some(Meta::kind("secret_turn")),
+            );
+            f.action = ACTION.into();
+            t.note_loop(&mut f, &out, budget);
+            Some(f)
+        }
         Err(e) => {
             tracing::warn!(error = %e, "secret turn failed");
-            None
+            // A model error carries the calls that ran before it (review 9, finding 9): what moved is
+            // said, then the error's own line. Nothing ran: the fall-through this arm always had.
+            let line = super::model_error_line(t.st, &e.error);
+            let text = super::loop_answer(&reg, &super::LoopEnd::failed(&e, &line))?;
+            let calls = e.records.len();
+            let mut f = super::effects_to_finish(&ctx.effects(), text).with(
+                format!("[secret request: {calls} call(s)]"),
+                Some(Meta::kind("secret_turn")),
+            );
+            f.action = ACTION.into();
+            Some(f)
         }
     }
 }

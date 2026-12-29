@@ -11,7 +11,7 @@ use chrono_tz::Tz;
 use regex::Regex;
 use serde_json::Value;
 
-use super::{Finish, Turn};
+use super::{asked_in_time, Finish, Turn};
 
 pub const ACTION: &str = "expansions";
 /// The registry id of the CardTrader expansions upstream (`docs/upstreams.toml`).
@@ -356,16 +356,22 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str, _now: DateTime<Utc>) ->
         "If the knowledge block does not answer the question, say so.".to_owned(),
     ]
     .join(" ");
-    let reply = st
-        .planner
-        .generate_reply(
+    // The "no snapshot, no records" answer above needs no model and is given whatever the clock says.
+    // This one does: asked under the turn's own clock so a late turn falls to the record's `knowledge`
+    // text rather than eating the plan's remaining time (review 5, finding 4; moved off the dispatch by
+    // review 6, finding 2).
+    let reply = asked_in_time(
+        t.turn_left(),
+        st.planner.generate_reply(
             &t.input(memory, t.platform_label()),
             &extra,
             &knowledge,
             "reply",
-        )
-        .await
-        .unwrap_or_default();
+        ),
+    )
+    .await
+    .and_then(|r| r.ok())
+    .unwrap_or_default();
     let reply = if reply.trim().is_empty() {
         knowledge
     } else {

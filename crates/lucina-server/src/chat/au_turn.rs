@@ -24,7 +24,7 @@ use lucina_tools::tools::au::{
 use regex::Regex;
 use serde_json::{json, Value};
 
-use super::{Finish, Turn};
+use super::{asked_in_time, Finish, Turn};
 
 pub const ACTION: &str = "au_find";
 
@@ -287,11 +287,16 @@ pub fn parse_extraction(content: &str) -> Option<Ask> {
 
 async fn model_extract(t: &Turn<'_>, memory: &str) -> Option<Ask> {
     let extra = "Task: extract what the owner wants to look up at Aarhus University. Reply with ONLY one JSON object, no prose: {\"kind\":\"person|building|map\",\"query\":\"…\"}. person: the person's name as written; building: the building number or name; map: the building number, or \"\" for the whole campus. If the message names no person, building or map, reply {\"kind\":\"none\",\"query\":\"\"}.";
-    let out =
+    // The extraction is one of the turn's model calls: asked under the turn's clock, so a turn that is
+    // already out of time does not spend it here and simply falls through (the deterministic `extract`
+    // in `try_turn` is tried first). review 6, finding 2.
+    let out = asked_in_time(
+        t.turn_left(),
         t.st.planner
-            .generate_reply(&t.input(memory, t.platform_label()), extra, "", "reply")
-            .await
-            .ok()?;
+            .generate_reply(&t.input(memory, t.platform_label()), extra, "", "reply"),
+    )
+    .await
+    .and_then(|r| r.ok())?;
     parse_extraction(&out)
 }
 
@@ -618,18 +623,21 @@ async fn write_reply(
         .chain(extra.iter().copied())
         .collect::<Vec<_>>()
         .join(" ");
-    match t
-        .st
-        .planner
-        .generate_reply(
+    // The reply model runs under the turn's clock; when it is not answered the arm already keeps its
+    // deterministic `fallback` (the numbered "several matches" list, the "AU Find is down" line), which
+    // is why the model-free answers survive a turn that has run out (review 6, finding 2).
+    match asked_in_time(
+        t.turn_left(),
+        t.st.planner.generate_reply(
             &t.input(memory, t.platform_label()),
             &extra,
             knowledge,
             "reply",
-        )
-        .await
+        ),
+    )
+    .await
     {
-        Ok(r) if !r.trim().is_empty() && r.trim() != "I could not generate a reply." => r,
+        Some(Ok(r)) if !r.trim().is_empty() && r.trim() != "I could not generate a reply." => r,
         _ => fallback,
     }
 }

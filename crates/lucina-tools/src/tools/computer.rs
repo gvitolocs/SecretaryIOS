@@ -22,7 +22,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, to_value, Map, Value};
 
-use crate::{schema_for, Ctx, SideEffect, Tool, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, SideEffect, Tool, ToolError, ToolResult};
 
 /// Longest text a call returns to the model.
 const MAX_TEXT: usize = 12_000;
@@ -107,6 +107,38 @@ fn computer_error(e: lucina_computer_use::Error) -> ToolError {
 
 pub struct ComputerTool;
 
+/// The driver's looking-only tools: the same 18 the live view allows while the owner drives
+/// (`lucina-server`'s private `LOOK_TOOLS`), plus the three discovery tools the computer-use crate
+/// publishes. `computer` with `action: "tool"` forwards one of these unchanged, so a forwarded look
+/// is a read, not an effect.
+const LOOK_TOOLS: [&str; 21] = [
+    "get_desktop_state",
+    "get_screen_size",
+    "list_apps",
+    "list_windows",
+    "get_window_state",
+    "get_accessibility_tree",
+    "get_cursor_position",
+    "get_browser_state",
+    "zoom",
+    "health_report",
+    "get_config",
+    "get_guide",
+    "list_sessions",
+    "get_session",
+    "get_session_state",
+    "get_recording_state",
+    "get_agent_cursor_state",
+    "check_permissions",
+    "list_spaces",
+    "list_tools",
+    "stream_endpoint",
+];
+
+fn looks_only(tool: &Value) -> bool {
+    tool.as_str().is_some_and(|t| LOOK_TOOLS.contains(&t))
+}
+
 #[async_trait::async_trait]
 impl Tool for ComputerTool {
     fn name(&self) -> &'static str {
@@ -123,6 +155,17 @@ impl Tool for ComputerTool {
 
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
+    }
+    /// `screenshot` looks at the desktop, `tools` lists what it can do, and `tool` may forward a
+    /// driver tool that only looks; a task, a command or a moving driver tool changes the desktop.
+    fn outcome(&self, args: &Value, _: &Value) -> CallOutcome {
+        match args.get("action").and_then(Value::as_str) {
+            Some("screenshot") | Some("tools") => CallOutcome::Nothing,
+            // The answer carries the driver's own text, not its kind, so the driver tool's name is
+            // read from the arguments the call was built with.
+            Some("tool") if looks_only(&args["tool"]) => CallOutcome::Nothing,
+            _ => CallOutcome::Changed,
+        }
     }
 
     /// A whole task runs the Jev engine, then Hermes for up to 200 s; a shell command can install something.

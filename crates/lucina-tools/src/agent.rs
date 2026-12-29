@@ -27,6 +27,10 @@ use crate::{is_denied_name, Ctx, Origin, Registry, ToolError};
 pub const MAX_ROUNDS: usize = 6;
 const MAX_TOOL_OUTPUT_CHARS: usize = 8000;
 pub const PER_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a cut call gets to say what it started ([`crate::Tool::after_cut`]) before the loop
+/// writes the plain cut instead. Never more than what the loop has left of the time it gave the
+/// call, so a report that stalls cannot push one call — or the loop's own deadline — past it.
+const CUT_ANSWER_GRACE: Duration = Duration::from_secs(1);
 /// The note of the request after the tool rounds, unless
 /// [`AgentConfig::last_round_note`] replaces it.
 pub const SUMMARY_NOTE: &str = "The tool rounds of this turn are used up. Answer now without calling tools: say plainly what was done and what was not, using only the tool results above.";
@@ -149,6 +153,36 @@ pub struct AgentOutcome {
     pub records: Vec<ToolRecord>,
     pub stop: Stop,
     pub messages: Vec<Message>,
+}
+
+/// A loop that ended on a model error, with the calls it made before that error (review 9, finding 9).
+///
+/// The records used to be dropped with the error, so a turn that sent a message and then lost its model
+/// could say nothing about the send, or say the turn failed. The arm still sees an error — `Err` keeps
+/// its shape — and what it does with it is unchanged; what it gains is the list beside it.
+#[derive(Debug)]
+pub struct RunFailed {
+    pub error: LlmError,
+    pub records: Vec<ToolRecord>,
+    pub rounds: usize,
+}
+
+impl std::fmt::Display for RunFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for RunFailed {}
+
+impl From<LlmError> for RunFailed {
+    fn from(error: LlmError) -> Self {
+        Self {
+            error,
+            records: Vec::new(),
+            rounds: 0,
+        }
+    }
 }
 
 fn clip_output(v: &Value, max: usize) -> String {
@@ -358,8 +392,13 @@ pub async fn execute(
             summary,
         );
     }
-    let limit = tool.time_limit(&args);
+    let limit = tool.call_time_limit(&args, ctx);
     let budget = timeout.min(limit);
+    // The call is told the budget it was really given and what the turn has left of its deadline
+    // (TC-C037 §2.4, §2.5, review N6): a tool that waits for something plans inside these numbers,
+    // not inside constants of its own.
+    ctx.begin_call(budget, timeout);
+    let began = Instant::now();
     let mut context = json!({"tool": name});
     if let Some(action) = args.get("action").and_then(Value::as_str) {
         context["action"] = json!(action);
@@ -368,24 +407,58 @@ pub async fn execute(
         Ok(Ok(v)) => (true, v),
         Ok(Err(e)) => (false, e.to_json()),
         Err(_) => {
-            let err = ToolError::diag(
-                "TOOL_TIMEOUT",
-                format!(
-                    "tool `{name}` was cut off after {}s (its time budget for this call): it did not finish, and whatever it started on another machine may still complete.",
-                    budget.as_secs()
-                ),
-            )
-            .with_context(context)
-            .with_hint(format!(
-                "Retry `{name}` once with smaller or fewer arguments, or first read the result back (the matching get/list tool) to check whether the work already landed before calling it again."
-            ));
-            (false, err.to_json())
+            // The call lost its race with the clock. If it had already handed work over
+            // somewhere, the tool can say so from the store that holds the work: that answer
+            // is the truth of the turn, and it is data, not a promise about the future.
+            //
+            // What it may spend is what the loop still has: `timeout` is what [`run`] had left of its
+            // own deadline when it started this call, so a cut report can never push the loop past
+            // it, and a call cut at the end of the turn's deadline gets no grace at all while one cut
+            // early keeps the second it has (review N7). A report that answers from memory still
+            // arrives — a zero timeout polls the future once before it gives up.
+            let grace = CUT_ANSWER_GRACE.min(timeout.saturating_sub(began.elapsed()));
+            match tokio::time::timeout(grace, tool.after_cut(ctx)).await {
+                Ok(Some(v)) => {
+                    tracing::warn!(
+                        tool = name,
+                        ms = budget.as_millis(),
+                        "tool cut; the tool's own report of what it started"
+                    );
+                    (true, v)
+                }
+                Ok(None) => (false, cut_diagnostic(name, budget, context)),
+                Err(_) => {
+                    tracing::warn!(
+                        tool = name,
+                        "the cut report of a tool itself went past its grace"
+                    );
+                    (false, cut_diagnostic(name, budget, context))
+                }
+            }
         }
     };
     // A tool result goes to the model, the timeline and Honcho: whatever a
     // tool or an upstream echoed back, no secret value leaves this point.
     lucina_secrets::redactor().redact_json(&mut output);
     (ok, output, summary)
+}
+
+/// The text of a call the loop cut off. It says only what this point knows: the call ended,
+/// and nothing here has looked at what it started (TC-C037 §2.5, D4).
+fn cut_diagnostic(name: &str, budget: Duration, context: Value) -> Value {
+    // Rounded up: a call cut with half a second left was not cut "at 0s".
+    let secs = budget.as_millis().div_ceil(1000);
+    ToolError::diag(
+        "TOOL_TIMEOUT",
+        format!(
+            "the CALL to `{name}` was cut off at its own budget of {secs}s. That is the time this call had, nothing about the work: what it did may have finished, may still be going, or may never have started, and anything it handed to another machine (a delegation, a background job) may still report on its own — this point does not know either way."
+        ),
+    )
+    .with_context(context)
+    .with_hint(
+        "Read the result back where it is kept before you say either way (`delegation_jobs` for an ask-* or delegate call, the matching get/list tool for a tool that has one). Where nothing can be read back, say plainly that this attempt did not finish and what you do instead. Never promise the owner an answer the read-back does not show.",
+    )
+    .to_json()
 }
 
 /// The AI-first error of a call to a tool that is not registered: an empty
@@ -814,6 +887,8 @@ fn budget_note(ratio: Option<f64>, used: usize, max: usize) -> Option<String> {
 
 /// Run the loop. `on_executed` sees every executed (not deferred) tool call
 /// right after it finished (the server appends it to the timeline).
+///
+/// A model error ends the loop and carries the calls that ran before it ([`RunFailed`]).
 pub async fn run(
     model: &dyn ChatModel,
     registry: &Registry,
@@ -822,7 +897,7 @@ pub async fn run(
     pending: &PendingStore,
     cfg: &AgentConfig,
     on_executed: &(dyn Fn(&ToolRecord) + Send + Sync),
-) -> Result<AgentOutcome, LlmError> {
+) -> Result<AgentOutcome, RunFailed> {
     let deadline = Instant::now() + cfg.deadline;
     let mut records = Vec::new();
     let specs = registry.specs();
@@ -858,7 +933,16 @@ pub async fn run(
             thinking: None,
         };
         let response = match tokio::time::timeout(remaining, model.complete(request)).await {
-            Ok(r) => r?,
+            Ok(Ok(r)) => r,
+            // A model error ends the loop, and the calls that ran before it come with it (review 9,
+            // finding 9): what a tool did is the owner's whether or not the next request answered.
+            Ok(Err(error)) => {
+                return Err(RunFailed {
+                    error,
+                    records,
+                    rounds: round + 1,
+                })
+            }
             Err(_) => {
                 return Ok(AgentOutcome {
                     text: String::new(),
@@ -1005,7 +1089,18 @@ pub async fn run(
         thinking: None,
     };
     let response = match tokio::time::timeout(remaining, model.complete(request)).await {
-        Ok(r) => r?,
+        // The one request this loop makes after its rounds is a model call like any other: when it
+        // fails, the calls that ran are still the owner's (review 9, finding 9). A `?` here turned the
+        // ending into `From<LlmError>`'s empty record list, so an arm that asked the rule about it was
+        // told nothing had run after a mail had gone out.
+        Ok(Err(error)) => {
+            return Err(RunFailed {
+                error,
+                records,
+                rounds: max + 1,
+            })
+        }
+        Ok(Ok(r)) => r,
         Err(_) => {
             return Ok(AgentOutcome {
                 text: String::new(),
@@ -1100,7 +1195,7 @@ pub(crate) async fn handle_call_for_test(
 #[cfg(test)]
 mod guard_canary_tests {
     use super::*;
-    use crate::{schema_for, SideEffect, Tool, ToolEnv, ToolResult};
+    use crate::{schema_for, CallOutcome, SideEffect, Tool, ToolEnv, ToolResult};
     use lucina_llm::ScriptedModel;
 
     const CANARY: &str = "hunter2-CANARY-7731";
@@ -1132,6 +1227,9 @@ mod guard_canary_tests {
         }
         fn side_effect(&self) -> SideEffect {
             SideEffect::None
+        }
+        fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+            CallOutcome::Changed
         }
         fn summarize(&self, args: &Value) -> String {
             format!(
@@ -1213,7 +1311,7 @@ mod guard_canary_tests {
 #[cfg(test)]
 mod diag_tests {
     use super::*;
-    use crate::{SideEffect, Tool, ToolEnv, ToolResult, ToolSelection};
+    use crate::{CallOutcome, SideEffect, Tool, ToolEnv, ToolResult, ToolSelection};
 
     fn ctx() -> Ctx {
         Ctx::new(
@@ -1241,6 +1339,9 @@ mod diag_tests {
         fn side_effect(&self) -> SideEffect {
             SideEffect::None
         }
+        fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+            CallOutcome::Nothing
+        }
         async fn call(&self, _: Value, _: &Ctx) -> ToolResult {
             Err(ToolError::diag(
                 "UPSTREAM_ERROR",
@@ -1263,6 +1364,9 @@ mod diag_tests {
         }
         fn side_effect(&self) -> SideEffect {
             SideEffect::None
+        }
+        fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+            CallOutcome::Nothing
         }
         async fn call(&self, _: Value, _: &Ctx) -> ToolResult {
             tokio::time::sleep(Duration::from_secs(30)).await;
@@ -1352,12 +1456,185 @@ mod diag_tests {
         assert_eq!(out["code"], "TOOL_TIMEOUT");
         assert_eq!(out["context"]["tool"], "diag_hang");
         assert_eq!(out["context"]["action"], "wait");
+        let err = out["error"].as_str().unwrap();
+        assert!(err.contains("cut off"), "{err}");
+        // TC-C037 §2.5: the text states only what this point knows. A call cut with 50 ms left
+        // was not cut "at 0s", and nothing here has looked at what the call started, so the
+        // sentence may not claim a job exists (or that it is still going).
+        assert!(err.contains("the CALL to"), "{err}");
+        assert!(err.contains("budget of 1s"), "{err}");
+        assert!(err.contains("does not know either way"), "{err}");
         assert!(
-            out["error"].as_str().unwrap().contains("cut off"),
-            "{}",
-            out["error"]
+            !err.contains("did NOT time out") && !err.contains("keeps running"),
+            "{err}"
         );
-        assert!(out["hint"].is_string());
+        // An ordinary tool (a web search, a device command) is covered too: the hint sends the
+        // model to the read-back, and never asks it to keep the owner in the dark.
+        let hint = out["hint"].as_str().unwrap();
+        assert!(hint.contains("Read the result back"), "{hint}");
+        assert!(hint.contains("delegation_jobs"), "{hint}");
+        assert!(hint.contains("the matching get/list tool"), "{hint}");
+        assert!(
+            !hint.contains("say nothing") && !hint.contains("do not tell the owner"),
+            "{hint}"
+        );
+    }
+
+    /// A tool that hands work to another machine and then hangs: when the loop cuts it, the
+    /// answer the model sees is the tool's own report of the started job, not the clock text
+    /// (TC-C037 §2.5, review F3).
+    struct HandsThenHangs;
+    #[async_trait::async_trait]
+    impl Tool for HandsThenHangs {
+        fn name(&self) -> &'static str {
+            "diag_handover"
+        }
+        fn description(&self) -> &'static str {
+            "starts a job, then never finishes"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn side_effect(&self) -> SideEffect {
+            SideEffect::None
+        }
+        /// The cut report only answers when the job is in the store: a hand-over that started.
+        fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+            match output["status"].as_str() {
+                Some("running") => CallOutcome::Changed,
+                _ => CallOutcome::Nothing,
+            }
+        }
+        async fn call(&self, _: Value, ctx: &Ctx) -> ToolResult {
+            ctx.note_handover("abcdef01");
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(json!({}))
+        }
+        async fn after_cut(&self, ctx: &Ctx) -> Option<Value> {
+            ctx.handover()
+                .map(|id| json!({"status": "running", "jobId": id}))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cut_call_reports_the_work_it_handed_over() {
+        let mut reg = Registry::new();
+        reg.register(Arc::new(HandsThenHangs)).unwrap();
+        let (ok, out, _) = execute(
+            &reg,
+            "diag_handover",
+            json!({}),
+            &ctx(),
+            Duration::from_millis(50),
+        )
+        .await;
+        assert!(ok, "the cut path answered with the job: {out}");
+        assert_eq!(out["status"], "running");
+        assert_eq!(out["jobId"], "abcdef01");
+        assert!(!out.to_string().contains("TOOL_TIMEOUT"), "{out}");
+    }
+
+    /// A tool whose cut report never returns. The grace is bounded by the same time the call was
+    /// given, so a cut report cannot stretch the loop past its deadline (review N7).
+    struct CutsAndStalls;
+    #[async_trait::async_trait]
+    impl Tool for CutsAndStalls {
+        fn name(&self) -> &'static str {
+            "diag_stalled_cut"
+        }
+        fn description(&self) -> &'static str {
+            "hangs, and hangs again when asked what it started"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn side_effect(&self) -> SideEffect {
+            SideEffect::None
+        }
+        fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+            CallOutcome::Nothing
+        }
+        async fn call(&self, _: Value, _: &Ctx) -> ToolResult {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(json!({}))
+        }
+        async fn after_cut(&self, _: &Ctx) -> Option<Value> {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Some(json!({"late": true}))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cut_report_that_stalls_is_not_waited_past_the_calls_time() {
+        let mut reg = Registry::new();
+        reg.register(Arc::new(CutsAndStalls)).unwrap();
+        let began = Instant::now();
+        let (ok, out, _) = execute(
+            &reg,
+            "diag_stalled_cut",
+            json!({}),
+            &ctx(),
+            Duration::from_millis(200),
+        )
+        .await;
+        let took = began.elapsed();
+        assert!(!ok, "a report that cannot arrive is not an answer: {out}");
+        assert!(out.to_string().contains("TOOL_TIMEOUT"), "{out}");
+        assert!(
+            took < Duration::from_millis(600),
+            "the cut grace ran past the 200ms the call was given: {took:?}"
+        );
+    }
+
+    /// The budget a call is told is the one the loop really gave it: the smaller of what the
+    /// turn has left and what the tool asked for (review F1).
+    struct AsksForTen;
+    #[async_trait::async_trait]
+    impl Tool for AsksForTen {
+        fn name(&self) -> &'static str {
+            "diag_budget"
+        }
+        fn description(&self) -> &'static str {
+            "reports the budget it was given"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn side_effect(&self) -> SideEffect {
+            SideEffect::None
+        }
+        fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+            CallOutcome::Nothing
+        }
+        fn time_limit(&self, _: &Value) -> Duration {
+            Duration::from_secs(10)
+        }
+        async fn call(&self, _: Value, ctx: &Ctx) -> ToolResult {
+            Ok(json!({
+                "asked": 10_000,
+                "given": ctx.call_budget().map(|b| b.as_millis() as u64),
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_is_told_the_budget_the_loop_gave_it() {
+        let mut reg = Registry::new();
+        reg.register(Arc::new(AsksForTen)).unwrap();
+        let (_, out, _) = execute(
+            &reg,
+            "diag_budget",
+            json!({}),
+            &ctx(),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(
+            out["given"], 5_000,
+            "the turn's 5s binds, not the 10s asked for"
+        );
+        // Outside a loop call there is no budget to plan against, and the tool is told so.
+        assert_eq!(ctx().call_budget(), None);
     }
 
     #[tokio::test]
@@ -1392,5 +1669,40 @@ mod diag_tests {
         assert!(!ok);
         assert_eq!(out["code"], "INVALID_ARG_VALUE");
         assert!(out["error"].as_str().unwrap().contains("invalid arguments"));
+    }
+
+    /// Review 8, finding 1, carried to the one question of fix 9 (decision 1): the shape a send
+    /// reports its own failure in — the tool answered, so the record is `ok`, and what it answered
+    /// with is that nothing went out. Same inputs, same expectations as the `succeeded()` version.
+    #[test]
+    fn a_record_that_answered_with_a_failed_status_changed_nothing() {
+        use crate::tools::reach::MessageGrokTool;
+        let done = |output: Value| {
+            MessageGrokTool.outcome(&json!({ "message": "hi" }), &output) == CallOutcome::Changed
+        };
+        assert!(
+            !done(json!({"status": "failed", "error": "the gateway is down"})),
+            "a send that reported its own failure is not one that ran"
+        );
+        for status in ["error", "refused", "timeout", "no_connection", "declined"] {
+            assert!(
+                !done(json!({"status": status})),
+                "a recorded status of {status} is not a run"
+            );
+        }
+        // The other direction, twice over: a call that went out may write the word about something
+        // else, and an answer with no status of its own says nothing either way.
+        assert!(
+            done(json!({"status": "sent", "report": "nothing failed, it all worked"})),
+            "the words of an output are not its recorded status"
+        );
+        assert!(done(json!({"thread": "rt_1", "status": "sent"})));
+        // The same input and the same claim it pinned under `succeeded` (that an answer of this shape
+        // is not silently dropped): an answer that is not the object this tool builds proves no
+        // delivery either way, so it is named unconfirmed rather than changed or nothing.
+        assert_eq!(
+            MessageGrokTool.outcome(&json!({ "message": "hi" }), &json!("failed")),
+            CallOutcome::Unconfirmed
+        );
     }
 }

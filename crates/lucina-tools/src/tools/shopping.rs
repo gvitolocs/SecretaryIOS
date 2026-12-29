@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{schema_for, Ctx, Effect, SideEffect, Tool, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, Effect, SideEffect, Tool, ToolError, ToolResult};
 
 #[derive(Deserialize, JsonSchema, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -236,6 +236,16 @@ impl Tool for ShoppingTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
+    }
+    /// `list` reads the list. An add the gate turned entirely into questions answers `added: []`
+    /// with `needsConfirmation` and no list — nothing went on it. Anything that reached the list
+    /// answers with the list.
+    fn outcome(&self, args: &Value, output: &Value) -> CallOutcome {
+        if args["action"].as_str() == Some("list") || output.get("list").is_none() {
+            CallOutcome::Nothing
+        } else {
+            CallOutcome::Changed
+        }
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         let a: Args = super::args_for("shopping", args)?;

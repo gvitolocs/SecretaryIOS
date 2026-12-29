@@ -172,20 +172,101 @@ fn parse_json_object(content: &str) -> Result<Value, String> {
     }
 }
 
-/// Ask the model for v1 JSON (JSON output mode); one retry on invalid JSON or schema errors.
+/// The shortest wall a compose request is started under at all (review N9): below it the request
+/// is only ever abandoned, and what the journal says is "rich compose timed out" — the outcome this
+/// piece exists to replace with a recorded skip. A model answers a composer prompt in seconds, so
+/// two of them is not a promise anyone keeps by starting anyway.
+pub const MIN_ANSWERABLE_WALL: Duration = Duration::from_secs(2);
+
+/// What a turn's agent loop says about the composer, in the one place its rules are written
+/// (TC-C037 §2.10, reviews F4, F5): the turn is over budget when its loop stopped at its own
+/// deadline, and the ceiling of every compose attempt is what that loop had left of it. `spent`
+/// is measured from the start of the turn, so a share or a media loop with a longer deadline of
+/// its own is bounded by *that* budget and never by an ordinary turn's.
+pub fn turn_budget(
+    spent: Duration,
+    loop_budget: Duration,
+    stopped_at_deadline: bool,
+) -> (bool, Duration) {
+    (
+        stopped_at_deadline || spent > loop_budget,
+        loop_budget.saturating_sub(spent),
+    )
+}
+
+/// The wall one compose attempt really gets (review M3): the turn's remaining *and* the configured
+/// timeout, since the request is cut by whichever is smaller. `spent` is what the attempts before it
+/// took — zero for the ladder's first look at the draft, which is why the ladder and the attempt
+/// cannot disagree about whether the floor is met.
+fn attempt_wall(turn_left: Option<Duration>, timeout: Duration, spent: Duration) -> Duration {
+    match turn_left {
+        None => timeout,
+        Some(left) => left.saturating_sub(spent).min(timeout),
+    }
+}
+
+/// Which bound is the one too small to start under (review M3): an operator who sets
+/// `LUCINA_RICH_COMPOSE_TIMEOUT_MS` under [`MIN_ANSWERABLE_WALL`] turns rich replies off on every
+/// bounded turn, and the journal must not tell him it was his turn that had no time.
+fn wall_below_floor(c: &Composer) -> Option<&'static str> {
+    (attempt_wall(c.turn_left, c.timeout, Duration::ZERO) < MIN_ANSWERABLE_WALL).then(|| {
+        if c.turn_left.is_some_and(|left| left < MIN_ANSWERABLE_WALL) {
+            "the turn has no time left to compose in"
+        } else {
+            "the configured compose timeout is under the shortest answerable wall"
+        }
+    })
+}
+
+/// What the composer may spend. `timeout` is one attempt's wall; `turn_left` is what the turn
+/// this reply belongs to has left of its own budget, so the composer is bounded by the turn and
+/// not by a wall (§2.10, review F4); `one_attempt_over` is the draft length at or above which a
+/// draft is the long answer whose second attempt the owner waits too long for, and below which it
+/// keeps the retry.
+pub struct Composer {
+    pub timeout: Duration,
+    pub turn_left: Option<Duration>,
+    pub one_attempt_over: usize,
+}
+
+/// Ask the model for v1 JSON (JSON output mode), one attempt plus at most one retry, each bounded by
+/// what the turn has left. An attempt whose answer came back but cannot be used — not valid, or its
+/// widgets would cut the draft's text — is corrected once whatever the draft's length. An attempt that
+/// ended on its own timeout is not retried once the draft is at or above [`Composer::one_attempt_over`]:
+/// a long answer must not pay a second wall for a richer version the owner waits too long for (review F4,
+/// TC-C045 fix 10).
 pub async fn compose_with_model(
     model: &Arc<dyn ChatModel>,
     draft: &str,
     user_text: &str,
     lang: &str,
     preset: &[Value],
-    timeout: Duration,
+    c: &Composer,
+    attempts: usize,
 ) -> Option<RichMessage> {
+    // Length decides only whether a timed-out attempt is retried; the correction of an answer that
+    // came back unusable is worth one ask at any length.
+    let long = draft.chars().count() >= c.one_attempt_over;
     let mut messages = vec![
         Message::system(composer_system_prompt(lang)),
         Message::user(composer_user_prompt(draft, user_text, lang, preset)),
     ];
-    for attempt in 1..=2 {
+    // The composer's wall is the turn's clock (TC-C064): under a paused runtime the attempts it bounds
+    // and the time it measures move together.
+    let began = tokio::time::Instant::now();
+    for attempt in 1..=attempts.max(1) {
+        // The turn's remaining time caps the attempt: a composer that starts when the turn has
+        // nothing left does not run at all (review F4).
+        let wall = attempt_wall(c.turn_left, c.timeout, began.elapsed());
+        if wall < MIN_ANSWERABLE_WALL {
+            tracing::info!(
+                attempt,
+                wall_ms = wall.as_millis(),
+                why = wall_below_floor(c).unwrap_or("the attempts before it took the turn's time"),
+                "rich compose skipped: no wall an attempt can meet"
+            );
+            return None;
+        }
         let request = ChatRequest {
             messages: messages.clone(),
             temperature: Some(0.3),
@@ -193,15 +274,25 @@ pub async fn compose_with_model(
             json_object: true,
             ..ChatRequest::default()
         };
-        let content = match tokio::time::timeout(timeout, model.complete(request)).await {
+        let content = match tokio::time::timeout(wall, model.complete(request)).await {
             Ok(Ok(r)) => r.message.text().to_owned(),
             Ok(Err(e)) => {
                 tracing::warn!(attempt, error = %e, "rich compose failed");
                 return None;
             }
             Err(_) => {
-                tracing::warn!(attempt, "rich compose timed out");
-                return None;
+                // The attempt bought nothing back but its own wall. A short draft keeps its retry;
+                // a long one stops here, because the wait it just paid is what one_attempt_over exists
+                // to bound (review F4). Either way the turn's remaining time caps any attempt below.
+                tracing::warn!(
+                    attempt,
+                    wall_ms = wall.as_millis(),
+                    "rich compose timed out"
+                );
+                if long {
+                    return None;
+                }
+                continue;
             }
         };
         let problem = match parse_json_object(&content) {
@@ -214,12 +305,16 @@ pub async fn compose_with_model(
                         if !dropped.is_empty() {
                             tracing::warn!(dropped = ?dropped, "rich compose dropped parts");
                         }
-                        // The format's limits would cut the text: better none of its widgets.
+                        // The format's limits would cut the draft's text: this answer cannot be used,
+                        // but it came back, so it is worth one correction, not a silent drop.
                         if rich::loses_text(&parsed, &message) {
                             tracing::warn!("rich compose over the format's limits");
-                            return None;
+                            "the answer is over the format's limits and would cut the draft's text \
+                             into ellipses; keep every card short enough to print in full"
+                                .to_owned()
+                        } else {
+                            return Some(message);
                         }
-                        return Some(message);
                     }
                     Err(errors) => errors.join("; "),
                 }
@@ -231,7 +326,7 @@ pub async fn compose_with_model(
             content.chars().take(4000).collect::<String>(),
         ));
         messages.push(Message::user(format!(
-            "That was not a valid Lucina message format v1 json object ({problem}). Return only the corrected json object."
+            "That was not a usable Lucina message format v1 json object ({problem}). Return only the corrected json object, keeping every word of the draft."
         )));
     }
     None
@@ -245,14 +340,14 @@ pub struct Draft<'a> {
     pub action_result: &'a str,
     /// `false`: deterministic formatting only (job results).
     pub use_model: bool,
+    /// The turn already ran past its own budget (`agent::Stop::Deadline`): the
+    /// composer waits for nothing, so it is skipped, never timed out
+    /// (TC-C037 §2.10).
+    pub over_budget: bool,
 }
 
 /// Turn a finished reply into a v1 message. `None`: send it as plain text (empty, or v1 would cut it).
-pub async fn compose(
-    model: &Arc<dyn ChatModel>,
-    d: Draft<'_>,
-    timeout: Duration,
-) -> Option<RichMessage> {
+pub async fn compose(model: &Arc<dyn ChatModel>, d: Draft<'_>, c: Composer) -> Option<RichMessage> {
     let source = d.text.trim();
     if source.is_empty() {
         return None;
@@ -296,8 +391,29 @@ pub async fn compose(
         .collect();
 
     let mut message = None;
-    if d.use_model && !rich::is_conversational(&body) {
-        message = compose_with_model(model, &body, d.user_text, lang, &preset, timeout).await;
+    // Recorded at `info`: the service journal runs `RUST_LOG=info`, and a skip the journal
+    // cannot print is indistinguishable from a draft that was never composed (review F8).
+    let skip = if d.over_budget {
+        Some("the turn is over its own budget")
+    } else if !d.use_model {
+        Some("the wording is fixed")
+    } else {
+        wall_below_floor(&c)
+    };
+    if let Some(why) = skip {
+        tracing::info!(
+            over_budget = d.over_budget,
+            use_model = d.use_model,
+            action = d.action,
+            why,
+            "rich compose skipped"
+        );
+    } else if !rich::is_conversational(&body) {
+        // One attempt plus at most one retry, whatever the draft's length: an answer that came back
+        // unusable is worth one correction, and the turn's remaining time still caps every attempt.
+        // Only a timed-out attempt on a draft at or above `one_attempt_over` stops at one, decided
+        // inside the loop where the reason for the last attempt is known (review F4, TC-C045 fix 10).
+        message = compose_with_model(model, &body, d.user_text, lang, &preset, &c, 2).await;
     }
     let mut message = match message {
         Some(m) => m,
@@ -339,8 +455,9 @@ mod tests {
                 action: "reply",
                 action_result: "",
                 use_model: true,
+                over_budget: false,
             },
-            Duration::from_secs(5),
+            composer(Duration::from_secs(5)),
         )
         .await
         .unwrap();
@@ -364,8 +481,10 @@ mod tests {
                 action: "reply",
                 action_result: "",
                 use_model: true,
+                over_budget: false,
             },
-            Duration::from_secs(5),
+            // The draft is the ordinary short one, which under the shipped rule keeps the retry.
+            composer(Duration::from_secs(5)),
         )
         .await
         .unwrap();
@@ -398,8 +517,9 @@ mod tests {
                 action: "reply",
                 action_result: "",
                 use_model: true,
+                over_budget: false,
             },
-            Duration::from_secs(5),
+            composer(Duration::from_secs(5)),
         )
         .await
         .unwrap();
@@ -417,8 +537,9 @@ mod tests {
                 action: "reply",
                 action_result: "",
                 use_model: true,
+                over_budget: false,
             },
-            Duration::from_secs(5),
+            composer(Duration::from_secs(5)),
         )
         .await
         .unwrap();
@@ -434,7 +555,8 @@ mod tests {
             action: "calendar_confirm",
             action_result: "[calendar event awaiting confirmation]",
             use_model: true,
-        }, Duration::from_secs(5)).await.unwrap();
+            over_budget: false,
+        }, composer(Duration::from_secs(5))).await.unwrap();
         assert_eq!(
             r.bubbles,
             vec!["Confermi? Aggiungo «Dentista» domani alle 9:30 su Google Calendar."]
@@ -461,6 +583,7 @@ mod tests {
             action: "reply",
             action_result: "",
             use_model: true,
+            over_budget: false,
         }
     }
 
@@ -471,7 +594,9 @@ mod tests {
         for text in [code.as_str(), long.as_str()] {
             let s = ScriptedModel::new();
             let m = model(s);
-            assert!(compose(&m, draft(text), Duration::from_secs(5)).await.is_none());
+            assert!(compose(&m, draft(text), composer(Duration::from_secs(5)))
+                .await
+                .is_none());
         }
     }
 
@@ -483,7 +608,7 @@ mod tests {
         s.push_text(&format!(
             r#"{{"bubbles": ["Ecco"], "blocks": [{{"type": "card", "title": "T", "body": "{body}"}}]}}"#
         ));
-        let r = compose(&model(s), draft(&text), Duration::from_secs(5)).await;
+        let r = compose(&model(s), draft(&text), composer(Duration::from_secs(5))).await;
         assert!(r.is_none(), "{r:?}");
     }
 
@@ -491,8 +616,12 @@ mod tests {
     async fn a_composed_message_within_the_limits_is_kept() {
         let text = "Una frase qualsiasi che si ripete. ".repeat(40);
         let s = ScriptedModel::new();
-        s.push_text(r#"{"bubbles": ["Ecco"], "blocks": [{"type": "card", "title": "T", "body": "corto"}]}"#);
-        let r = compose(&model(s), draft(&text), Duration::from_secs(5)).await.unwrap();
+        s.push_text(
+            r#"{"bubbles": ["Ecco"], "blocks": [{"type": "card", "title": "T", "body": "corto"}]}"#,
+        );
+        let r = compose(&model(s), draft(&text), composer(Duration::from_secs(5)))
+            .await
+            .unwrap();
         assert_eq!(r.bubbles, ["Ecco"]);
         assert_eq!(r.blocks.len(), 1);
     }
@@ -514,5 +643,513 @@ mod tests {
         // Owner rule (2026-11-02): Italian is understood but never answered; the fallback is English.
         assert_eq!(guess_language("Lo aggiungo?", "aggiungi dentista"), "en");
         assert_eq!(guess_language("", ""), "en");
+    }
+
+    use std::sync::Mutex;
+    use tracing::field::{Field, Visit};
+    use tracing::{Event, Metadata, Subscriber};
+
+    /// Every `lucina_server::rich` line written while it runs: level, message, then the event's
+    /// fields — which bound the composer blamed is in a field, not in the message (review M3).
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<String>>>);
+
+    impl Capture {
+        fn messages(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+
+        fn lines_about(&self, what: &str) -> Vec<String> {
+            self.messages()
+                .into_iter()
+                .filter(|m| m.contains(what))
+                .collect()
+        }
+    }
+
+    #[derive(Default)]
+    struct Push {
+        level: &'static str,
+        message: String,
+        fields: Vec<String>,
+    }
+
+    impl Push {
+        fn finish(self, out: &Arc<Mutex<Vec<String>>>) {
+            let line = if self.fields.is_empty() {
+                self.message
+            } else {
+                format!("{} {}", self.message, self.fields.join(" "))
+            };
+            out.lock().unwrap().push(format!("{} {}", self.level, line));
+        }
+    }
+
+    impl Visit for Push {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.message = format!("{value:?}");
+            } else {
+                self.fields.push(format!("{}={value:?}", field.name()));
+            }
+        }
+
+        fn record_str(&mut self, field: &Field, value: &str) {
+            if field.name() == "message" {
+                self.message = value.to_owned();
+            } else {
+                self.fields.push(format!("{}={value:?}", field.name()));
+            }
+        }
+    }
+
+    impl Subscriber for Capture {
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+        fn event(&self, event: &Event<'_>) {
+            // Any lucina-server event on this thread (the composer's own lines).
+            if !event.metadata().target().starts_with("lucina_server") {
+                return;
+            }
+            let mut push = Push {
+                level: event.metadata().level().as_str(),
+                ..Default::default()
+            };
+            event.record(&mut push);
+            push.finish(&self.0);
+        }
+    }
+
+    /// A draft the composer must not re-ask a model about.
+    fn draft_final(over_budget: bool, use_model: bool) -> Draft<'static> {
+        Draft {
+            text: WALL,
+            user_text: "inventario",
+            action: "reply",
+            action_result: "",
+            use_model,
+            over_budget,
+        }
+    }
+
+    /// The shipped defaults, with only the timeout under test.
+    fn composer(timeout: Duration) -> Composer {
+        Composer {
+            timeout,
+            turn_left: None,
+            one_attempt_over: 1500,
+        }
+    }
+
+    /// The shipped defaults with the timeout *and* the turn under test: what the turn has left is the
+    /// budget everything before a cut runs inside, so a test names it instead of leaving it open.
+    fn composer_within(turn_left: Duration, timeout: Duration) -> Composer {
+        Composer {
+            timeout,
+            turn_left: Some(turn_left),
+            one_attempt_over: 1500,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_over_budget_turn_skips_the_composer_instead_of_timing_it_out() {
+        let s = Arc::new(ScriptedModel::new());
+        // Even with an answer ready the model is not asked: the composer is
+        // skipped before the wait, so it can never reach the timeout branch.
+        s.push_text(r#"{"bubbles":["ricco"]}"#);
+        let m: Arc<dyn ChatModel> = s.clone();
+        let capture = Capture::default();
+        let guard = tracing::subscriber::set_default(capture.clone());
+        let r = compose(
+            &m,
+            draft_final(true, true),
+            composer(Duration::from_secs(5)),
+        )
+        .await;
+        drop(guard);
+        assert!(r.is_some(), "a deterministic message still goes out");
+        assert_eq!(
+            s.request_count(),
+            0,
+            "the over-budget turn never asks the model"
+        );
+        let msgs = capture.messages();
+        assert!(
+            msgs.iter().any(|m| m.contains("rich compose skipped")),
+            "the skip is recorded: {msgs:?}"
+        );
+        assert!(
+            !msgs.iter().any(|m| m.contains("rich compose timed out")),
+            "a skip is never a timeout: {msgs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_skip_is_recorded_where_the_journal_prints() {
+        // The service runs `RUST_LOG=info` (deploy/lucina-rs.service), so a skip written at
+        // debug never reaches the journal §2.11 was read from: both skip reasons — an
+        // over-budget turn and a draft whose wording is fixed — have to show up at info
+        // (review F8).
+        for (over_budget, use_model) in [(true, true), (false, false)] {
+            let s = Arc::new(ScriptedModel::new());
+            s.push_text(r#"{"bubbles":["ricco"]}"#);
+            let m: Arc<dyn ChatModel> = s.clone();
+            let capture = Capture::default();
+            let guard = tracing::subscriber::set_default(capture.clone());
+            let r = compose(
+                &m,
+                draft_final(over_budget, use_model),
+                composer(Duration::from_secs(5)),
+            )
+            .await;
+            drop(guard);
+            assert!(r.is_some(), "the plain message still goes out");
+            assert_eq!(s.request_count(), 0, "skipped, not run");
+            let msgs = capture.messages();
+            assert!(
+                msgs.iter()
+                    .any(|m| m.starts_with("INFO rich compose skipped")),
+                "over_budget={over_budget} use_model={use_model}: {msgs:?}"
+            );
+            assert!(
+                !msgs.iter().any(|m| m.contains("rich compose timed out")),
+                "{msgs:?}"
+            );
+        }
+    }
+
+    /// Never answers: a compose attempt that outlasts whatever it is bounded by.
+    struct SlowModel;
+
+    #[async_trait::async_trait]
+    impl ChatModel for SlowModel {
+        async fn complete(&self, _: ChatRequest) -> Result<lucina_llm::ChatResponse, LlmError> {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Err(LlmError::Timeout)
+        }
+    }
+
+    /// `SlowModel` with a tally, so a timeout test can say how many attempts the composer made.
+    #[derive(Default)]
+    struct SlowCounter(std::sync::atomic::AtomicUsize);
+
+    impl SlowCounter {
+        fn count(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ChatModel for SlowCounter {
+        async fn complete(&self, _: ChatRequest) -> Result<lucina_llm::ChatResponse, LlmError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Err(LlmError::Timeout)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_composer_fits_inside_the_turn_it_is_formatting() {
+        // §2.10's real cost: the turn had its answer, then spent 2 × 25 s on a richer version
+        // that failed. Bounded by the turn, the composer spends what the turn has left and
+        // does not start a second attempt after that is gone (review F4).
+        let m: Arc<dyn ChatModel> = Arc::new(SlowModel);
+        let began = std::time::Instant::now();
+        let r = compose(
+            &m,
+            draft_final(false, true),
+            Composer {
+                timeout: Duration::from_secs(10),
+                turn_left: Some(Duration::from_millis(300)),
+                one_attempt_over: 1500,
+            },
+        )
+        .await;
+        let took = began.elapsed();
+        assert!(r.is_some(), "the draft still goes out as plain bubbles");
+        assert!(
+            took < Duration::from_secs(2),
+            "the composer spent {took:?} on a turn with 300ms left"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unusable_answer_is_retried_whatever_the_drafts_length() {
+        // The rule this branch had backwards, set right (TC-C045 fix 10): an attempt that came back
+        // with an answer that cannot be used is corrected once for a draft of any length. Only a
+        // draft that ended on its own timeout is bounded by length, which
+        // `a_long_draft_that_times_out_gets_one_attempt` covers. Both drafts are structured (a
+        // heading and a list), so neither is the short sentence the composer skips on its own.
+        let head = "# Inventario\n";
+        let short = format!("{head}{}", "- voce di prova\n".repeat(18));
+        let long = format!("{head}{}", "- voce di prova\n".repeat(160));
+        assert!(short.chars().count() < 1500 && long.chars().count() >= 1500);
+        for text in [short.as_str(), long.as_str()] {
+            let s = Arc::new(ScriptedModel::new());
+            // Not a v1 object either time: the answer comes back but cannot be used, so it is retried.
+            s.push_text("testo");
+            s.push_text("testo");
+            let m: Arc<dyn ChatModel> = s.clone();
+            let _ = compose(&m, draft(text), composer(Duration::from_secs(5))).await;
+            assert_eq!(
+                s.request_count(),
+                2,
+                "a {}-char draft with an unusable answer got {} request(s), not the guaranteed one retry",
+                text.chars().count(),
+                s.request_count()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_draft_that_times_out_gets_one_attempt_but_a_short_one_retries() {
+        // The half of the rule length still decides (TC-C045 fix 10): an attempt that bought back
+        // nothing but its own wall is not retried once the draft is at or above `one_attempt_over` —
+        // the wait it just paid is what the setting exists to bound — while a short draft keeps its
+        // retry. `SlowCounter` never answers inside its wall, so every attempt is cut by that wall
+        // (2 s) and nothing else decides the count: the turn's remaining time, 60 s here against the
+        // 4 s the two attempts can spend, only ever bounds the attempt from above, so no work before a
+        // cut has to fit in milliseconds and a busy host cannot reach the skip at
+        // `wall < MIN_ANSWERABLE_WALL` (review 10's second pass: the merge gate runs these while builds run).
+        let head = "# Inventario\n";
+        let short = format!("{head}{}", "- voce di prova\n".repeat(18));
+        let long = format!("{head}{}", "- voce di prova\n".repeat(160));
+        assert!(short.chars().count() < 1500 && long.chars().count() >= 1500);
+        for (text, want) in [(short.as_str(), 2usize), (long.as_str(), 1)] {
+            let s = Arc::new(SlowCounter::default());
+            let m: Arc<dyn ChatModel> = s.clone();
+            let _ = compose(
+                &m,
+                draft(text),
+                composer_within(Duration::from_secs(60), Duration::from_secs(2)),
+            )
+            .await;
+            assert_eq!(
+                s.count(),
+                want,
+                "a {}-char draft that timed out got {} attempt(s)",
+                text.chars().count(),
+                s.count()
+            );
+        }
+    }
+
+    #[test]
+    fn a_loop_that_stopped_at_its_deadline_is_over_budget_and_has_nothing_left() {
+        // The rule every agent loop goes through (chat.rs `loop_clock`), tested at its own
+        // numbers because the loops themselves need a whole server (review F6).
+        let (over, left) = turn_budget(Duration::from_secs(91), Duration::from_secs(90), true);
+        assert!(over, "a loop cut at its deadline is over budget");
+        assert_eq!(left, Duration::ZERO, "and it has nothing left to spend");
+        let (over, left) = turn_budget(Duration::from_secs(20), Duration::from_secs(90), false);
+        assert!(!over, "a loop that answered is not");
+        assert_eq!(left, Duration::from_secs(70));
+        // A loop that finished inside its deadline still gets the skip when it overshot it.
+        let (over, _) = turn_budget(Duration::from_secs(95), Duration::from_secs(90), false);
+        assert!(over);
+    }
+
+    #[test]
+    fn a_share_loop_is_bounded_by_its_own_budget_not_the_ordinary_turns() {
+        // §2.10's turn: 210 s of a 480 s share budget, `Stop::Answered`. The composer's ceiling is
+        // the share's own remainder, never an ordinary turn's 90 s (review F5).
+        let (over, left) = turn_budget(Duration::from_secs(210), Duration::from_secs(480), false);
+        assert!(!over);
+        assert_eq!(left, Duration::from_secs(270));
+    }
+
+    #[tokio::test]
+    async fn a_turn_with_no_time_left_skips_the_composer_and_says_so() {
+        // Where the fact lands: a draft that the composer would otherwise re-ask for is skipped
+        // when the turn handed it nothing, and the plain message still goes out (review F6).
+        let s = Arc::new(ScriptedModel::new());
+        s.push_text(r#"{"bubbles":["ricco"]}"#);
+        let m: Arc<dyn ChatModel> = s.clone();
+        let capture = Capture::default();
+        let guard = tracing::subscriber::set_default(capture.clone());
+        let r = compose(
+            &m,
+            draft(WALL),
+            Composer {
+                timeout: Duration::from_secs(5),
+                turn_left: Some(Duration::ZERO),
+                one_attempt_over: 1500,
+            },
+        )
+        .await;
+        drop(guard);
+        assert!(r.is_some(), "the draft still goes out as plain bubbles");
+        assert_eq!(s.request_count(), 0, "no time left means no model call");
+        let msgs = capture.messages();
+        assert!(
+            msgs.iter()
+                .any(|m| m.starts_with("INFO rich compose skipped")),
+            "the skip is in the journal: {msgs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_turn_with_seconds_left_is_skipped_before_a_doomed_request() {
+        // Review N9: a `turn_left` of one second is not zero, so the ladder let the request start
+        // with a 1 s wall. A model answers a compose prompt in seconds: that request was only ever
+        // going to be abandoned, and what the journal got was "rich compose timed out" — the thing
+        // this piece exists to replace. A wall under the floor is a recorded skip instead.
+        let s = Arc::new(ScriptedModel::new());
+        s.push_text(r#"{"bubbles":["ricco"]}"#);
+        let m: Arc<dyn ChatModel> = s.clone();
+        let capture = Capture::default();
+        let guard = tracing::subscriber::set_default(capture.clone());
+        let r = compose(
+            &m,
+            draft(WALL),
+            Composer {
+                timeout: Duration::from_secs(5),
+                turn_left: Some(Duration::from_secs(1)),
+                one_attempt_over: 1500,
+            },
+        )
+        .await;
+        drop(guard);
+        assert!(r.is_some(), "the draft still goes out as plain bubbles");
+        assert_eq!(s.request_count(), 0, "a 1s wall cannot be met");
+        let msgs = capture.messages();
+        assert!(
+            msgs.iter()
+                .any(|m| m.starts_with("INFO rich compose skipped")),
+            "the skip is in the journal: {msgs:?}"
+        );
+        assert!(
+            !msgs.iter().any(|m| m.contains("rich compose timed out")),
+            "a request that cannot answer is not started to fail: {msgs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_floor_holds_for_an_attempt_asked_directly_too() {
+        // The same floor inside `compose_with_model`, where a call site that bounds itself by the
+        // turn still arrives (review N9).
+        let s = Arc::new(ScriptedModel::new());
+        s.push_text(r#"{"bubbles":["ricco"]}"#);
+        let m: Arc<dyn ChatModel> = s.clone();
+        let capture = Capture::default();
+        let guard = tracing::subscriber::set_default(capture.clone());
+        let c = Composer {
+            timeout: Duration::from_secs(5),
+            turn_left: Some(Duration::from_millis(900)),
+            one_attempt_over: 1500,
+        };
+        let r = compose_with_model(&m, WALL, "inventario", "en", &[], &c, 2).await;
+        drop(guard);
+        assert!(r.is_none(), "nothing was asked, so nothing was composed");
+        assert_eq!(s.request_count(), 0, "900ms cannot answer a compose call");
+        let msgs = capture.messages();
+        assert!(
+            msgs.iter()
+                .any(|m| m.starts_with("INFO rich compose skipped")),
+            "the skip is recorded, not a timeout: {msgs:?}"
+        );
+        assert!(
+            !msgs.iter().any(|m| m.contains("rich compose timed out")),
+            "{msgs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_compose_timeout_under_the_floor_is_skipped_and_blames_the_setting() {
+        // Review M3, with the reviewer's input: an operator who thinks 25 s is too generous sets
+        // `LUCINA_RICH_COMPOSE_TIMEOUT_MS=1500` (config.rs allows 1000). Rich replies are off on
+        // every bounded turn, and before this fix the ladder — which read only the turn — let each
+        // one fall through to the attempt's gate, which printed "no turn time left for it" on a
+        // turn that had 60 s. The floor is now read where both numbers meet, and the journal says
+        // which bound bit.
+        let s = Arc::new(ScriptedModel::new());
+        s.push_text(r#"{"bubbles":["ricco"]}"#);
+        let m: Arc<dyn ChatModel> = s.clone();
+        let capture = Capture::default();
+        let guard = tracing::subscriber::set_default(capture.clone());
+        let r = compose(
+            &m,
+            draft(WALL),
+            Composer {
+                timeout: Duration::from_millis(1500),
+                turn_left: Some(Duration::from_secs(60)),
+                one_attempt_over: 1500,
+            },
+        )
+        .await;
+        drop(guard);
+        assert!(r.is_some(), "the draft still goes out as plain bubbles");
+        assert_eq!(s.request_count(), 0, "a 1500ms wall cannot be met");
+        let lines = capture.lines_about("rich compose skipped");
+        assert_eq!(lines.len(), 1, "the skip is in the journal: {lines:?}");
+        assert!(
+            lines[0].starts_with("INFO rich compose skipped"),
+            "recorded where the journal prints: {lines:?}"
+        );
+        assert!(
+            lines[0].contains("configured compose timeout"),
+            "the setting is what bit: {lines:?}"
+        );
+        assert!(
+            !lines[0].contains("the turn has no time left"),
+            "the turn had 60 s: {lines:?}"
+        );
+        assert!(
+            !capture
+                .messages()
+                .iter()
+                .any(|m| m.contains("rich compose timed out")),
+            "{:?}",
+            capture.messages()
+        );
+    }
+
+    #[test]
+    fn the_floor_names_whichever_bound_is_too_small() {
+        // The one place both numbers are read, at the three inputs where they disagree (review M3).
+        let c = |timeout: u64, turn: Option<u64>| Composer {
+            timeout: Duration::from_millis(timeout),
+            turn_left: turn.map(Duration::from_secs),
+            one_attempt_over: 1500,
+        };
+        let why = |timeout, turn| {
+            wall_below_floor(&c(timeout, turn))
+                .unwrap_or("started")
+                .to_owned()
+        };
+        assert_eq!(
+            why(1500, Some(60)).as_str(),
+            "the configured compose timeout is under the shortest answerable wall",
+            "a turn with time and a setting without it"
+        );
+        assert_eq!(
+            why(25000, Some(1)).as_str(),
+            "the turn has no time left to compose in",
+            "a generous setting cannot promise a wall the turn will not fund"
+        );
+        assert_eq!(why(25000, Some(60)), "started");
+        assert_eq!(why(25000, None), "started");
+        // An unbounded turn is capped by the setting alone, and the attempt's wall is the smaller.
+        assert_eq!(
+            attempt_wall(None, Duration::from_millis(1500), Duration::ZERO),
+            Duration::from_millis(1500)
+        );
+        assert_eq!(
+            attempt_wall(
+                Some(Duration::from_secs(9)),
+                Duration::from_secs(25),
+                Duration::from_secs(8)
+            ),
+            Duration::from_secs(1),
+            "what the earlier attempts spent is gone"
+        );
     }
 }

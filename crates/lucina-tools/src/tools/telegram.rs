@@ -14,7 +14,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::{schema_for, Ctx, SideEffect, Tool, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, SideEffect, Tool, ToolError, ToolResult};
 
 /// Longest message this tool accepts (Telegram itself splits at 4096 UTF-16
 /// units; the bridge chunks it — this is the authoring cap).
@@ -287,6 +287,16 @@ The text is secret-redacted before it leaves. Only the owner's turns get this to
     }
     fn needs_confirmation(&self, _args: &Value) -> bool {
         false
+    }
+    /// `status` and `recent` ask the bridge what it holds. `send`, `delete` and `typing` each answer
+    /// with what they let out (`sent`, `deleted`).
+    fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+        let out = |k: &str| output[k].as_bool() == Some(true);
+        if out("sent") || out("deleted") {
+            CallOutcome::Changed
+        } else {
+            CallOutcome::Nothing
+        }
     }
     fn summarize(&self, args: &Value) -> String {
         let action = args.get("action").and_then(Value::as_str).unwrap_or("");

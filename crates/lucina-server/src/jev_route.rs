@@ -366,10 +366,19 @@ const NO_OVERRIDE_INTO: &[&str] = &[
 /// the full planner instead of running directly (`LUCINA_JEV_DOUBT_MIN`).
 pub const DOUBT_MIN: f64 = 0.6;
 
+/// Tier-0 rules that name a side effect without parsing one: `schedule_reminder` fires on any clock
+/// time in the text and its direct plan carries neither a text nor a due date, so the rule only
+/// guesses that a time means a target time. [`doubts`] counts them as side effects, so a Jev that
+/// reads the turn as something else from [`DOUBT_MIN`] up sends them to the planner instead of the
+/// 0.9 an override needs; Jev may still route a turn into a reminder on its own. 2026-12-25: a
+/// consult message ("…shared on iOS at 13:51 today…") ran the rule and came back as a question
+/// about when to remind him.
+const DOUBTFUL_RULES: &[&str] = &["schedule_reminder"];
+
 /// Jev doubts a tier-0 rule enough that the planner should decide instead:
 /// a side-effect rule (a post, reviving Qwen, a spreadsheet write, a coding
-/// task…) Jev reads as something else, or a plain-chat rule (no tools) Jev
-/// reads as a request for an action.
+/// task…) or a rule that only guessed at one ([`DOUBTFUL_RULES`]) that Jev reads as something
+/// else, or a plain-chat rule (no tools) Jev reads as a request for an action.
 pub fn doubts(
     tier0: &lucina_intent::tier0::Classification,
     jev_intent: &str,
@@ -378,7 +387,8 @@ pub fn doubts(
     if jev_intent == tier0.intent || confidence < env_f64("LUCINA_JEV_DOUBT_MIN", DOUBT_MIN) {
         return false;
     }
-    let side_effect = NO_OVERRIDE_INTO.contains(&tier0.intent.as_str());
+    let side_effect = NO_OVERRIDE_INTO.contains(&tier0.intent.as_str())
+        || DOUBTFUL_RULES.contains(&tier0.intent.as_str());
     let chat_but_action = tier0.reply_mode == "chat"
         && !tier0.needs_tools
         && lucina_intent::tier0::default_reply_mode(jev_intent) != "chat"
@@ -1277,6 +1287,68 @@ mod tests {
             "reads stay"
         );
         assert!(!mcp_falls_back_to_chat(&rule("chat"), "cursor_task"));
+    }
+
+    /// The 2026-12-25 consult message through the non-JEV-first branch (`context.rs:311-338`, which
+    /// runs `overrides` and then `doubts` on the rule): a `schedule_reminder` regex rule no longer
+    /// needs Jev to reach the 0.9 override bar to be sent to the planner.
+    #[test]
+    fn a_reminder_rule_yields_to_a_mid_confidence_jev_chat() {
+        let s = lucina_intent::heuristics::Settings::default();
+        let rule = lucina_intent::tier0::classify_tier0("alle 18:30 in palestra", "", &s)
+            .expect("the explicit form is still a rule");
+        assert_eq!(rule.intent, "schedule_reminder");
+        assert_eq!(rule.reply_mode, "direct");
+        // The bar an override needs, and the doubt bar that now replaces it for this rule.
+        assert!(!overrides("schedule_reminder", "chat", 0.6));
+        assert!(!overrides("schedule_reminder", "chat", 0.8));
+        for confidence in [0.6, 0.7, 0.8] {
+            assert!(
+                doubts(&rule, "chat", confidence),
+                "jev chat {confidence} doubts the rule"
+            );
+        }
+        // Unsure, or agreeing: the rule runs as before.
+        assert!(!doubts(&rule, "chat", 0.55));
+        assert!(!doubts(&rule, "schedule_reminder", 0.95));
+        // Jev may still route a turn into a reminder of its own: the rule is only doubted, never
+        // fenced out of the override target list.
+        assert!(overrides("chat", "schedule_reminder", 0.95));
+    }
+
+    /// The same turn with `LUCINA_JEV_FIRST` on: `schedule_reminder` was never a deterministic
+    /// route, so an unsure Jev drops it and a sure answer of Jev's own routes the turn.
+    #[test]
+    fn a_reminder_rule_never_survives_jev_first() {
+        assert!(
+            !deterministic_intent("schedule_reminder"),
+            "the deterministic-route set does not name it"
+        );
+        let unsure = [
+            None,
+            Some(("", 0.99)),
+            Some(("unknown", 0.99)),
+            Some(("chat", 0.49)),
+            Some(("chat", 0.7)),
+        ];
+        for jev in unsure {
+            assert!(
+                jev_first_rule_from(jev, Some("schedule_reminder"), None, None, None, None)
+                    .is_err(),
+                "{jev:?}"
+            );
+        }
+        assert_eq!(
+            jev_first_rule_from(
+                Some(("chat", 0.8)),
+                Some("schedule_reminder"),
+                None,
+                None,
+                None,
+                None
+            ),
+            Ok(())
+        );
     }
 
     /// The lines logged inside `run`, captured on this thread only so a parallel test cannot fill

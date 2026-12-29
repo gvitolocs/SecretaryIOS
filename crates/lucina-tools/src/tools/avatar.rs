@@ -9,7 +9,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{schema_for, Ctx, Effect, SideEffect, Tool, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, Effect, SideEffect, Tool, ToolError, ToolResult};
 
 /// `[a-z0-9][a-z0-9_-]*`, at most 40 bytes (the server's rule).
 pub fn valid_outfit_id(id: &str) -> bool {
@@ -131,6 +131,20 @@ impl Tool for AvatarOutfitTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
+    }
+    /// Without an outfit and without hair the call only reads the wardrobe and answers with it; the
+    /// answer of a choice is `{"ok":true, …}`.
+    fn outcome(&self, args: &Value, output: &Value) -> CallOutcome {
+        let given = |k: &str| {
+            args.get(k)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        };
+        if output["ok"].as_bool() == Some(true) && (given("outfit") || given("hair")) {
+            CallOutcome::Changed
+        } else {
+            CallOutcome::Nothing
+        }
     }
     fn summarize(&self, args: &Value) -> String {
         match (args["outfit"].as_str(), args["hair"].as_str()) {

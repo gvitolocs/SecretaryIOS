@@ -1002,12 +1002,11 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
     #[tokio::test]
     async fn a_notebook_without_its_gateway_says_so_and_reaches_nothing_else() {
         let dir = tempfile::tempdir().unwrap();
-        // A gateway that is not running: an address that was free a moment ago, which is the shape of a
-        // machine whose model service is stopped.
-        let dead = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap()
-        };
+        // A gateway that is not running: an address nothing here can listen on, which is the shape of a
+        // machine whose model service is stopped. Port 1 rather than an ephemeral one "free a moment
+        // ago": the lib suite starts hundreds of mock servers, and one of them can take that number
+        // back before this read runs, so the dead gateway answers with another test's reply.
+        let dead: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
         let mistral = server("mistral answered").await;
         let paid = server("the paid host answered").await;
         let log = dir.path().join("qoder-was-run");
@@ -1188,10 +1187,9 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
     #[tokio::test]
     async fn the_apps_word_with_the_gateway_down_says_so_and_reaches_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let dead = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap()
-        };
+        // Port 1: nothing can listen on it as a non-root user, unlike a just-dropped ephemeral port,
+        // which another of this suite's mock servers can take back before the read runs.
+        let dead: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
         let mistral = server("mistral answered").await;
         let paid = named_server("the paid host answered", "deepseek-chat").await;
         let log = dir.path().join("qoder-was-run");
@@ -1538,11 +1536,9 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
             &|k| (k == "LUCINA_NOTEBOOKS_QWEN_URL").then(|| local.base_url.clone()),
             None,
         );
-        // The machine's picture model is there and does not answer: a port that was free a moment ago.
-        let dead = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap()
-        };
+        // The machine's picture model is not there to answer: still `ECONNREFUSED`, the read failing
+        // rather than the host being absent, and on a port no other test here can have taken.
+        let dead: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
         let (child, pid) = test_support::server_child();
         test_support::hold_server_at(
             &st,
@@ -1620,12 +1616,9 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
             &|k| (k == "LUCINA_NOTEBOOKS_QWEN_URL").then(|| local.base_url.clone()),
             None,
         );
-        // This machine's picture server: started under the lease, and answering nothing — a port that was free
-        // a moment ago, which is the read failing rather than the server being absent.
-        let dead = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap()
-        };
+        // This machine's picture server: started under the lease, and refusing on loopback — the read
+        // failing rather than the host being absent. Port 1 cannot be taken back by another test.
+        let dead: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
         let (child, pid) = test_support::server_child();
         test_support::hold_server_at(
             &st,

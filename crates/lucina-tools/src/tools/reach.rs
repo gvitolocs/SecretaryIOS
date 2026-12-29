@@ -62,7 +62,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::{schema_for, Ctx, SideEffect, Tool, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, SideEffect, Tool, ToolError, ToolResult};
 
 /// The reach tools (owner's turns only; never offered on Lucina MCP turns).
 pub const REACH_TOOLS: &[&str] = &[
@@ -2352,6 +2352,19 @@ fn issue_text(message: &str, i: &IssueArgs) -> String {
 
 pub struct MessageClaudeTool;
 
+/// The status words this file's sends answer with: `sent`/`answered` reached the other agent,
+/// `queued` was accepted with delivery unknown, anything else (`failed`, `error`, `refused`,
+/// `timeout`, …) says the message did not go.
+fn reached(output: &Value) -> CallOutcome {
+    match output.get("status").and_then(Value::as_str) {
+        Some("sent") | Some("answered") => CallOutcome::Changed,
+        Some("queued") => CallOutcome::Unconfirmed,
+        // An answer that is not the object this file builds proves no delivery either way.
+        _ if !output.is_object() => CallOutcome::Unconfirmed,
+        _ => CallOutcome::Nothing,
+    }
+}
+
 #[async_trait::async_trait]
 impl Tool for MessageClaudeTool {
     fn name(&self) -> &'static str {
@@ -2375,6 +2388,11 @@ this conversation later; it is not instant. Secrets and link tokens are removed 
             .or(args["issue"]["what"].as_str())
             .unwrap_or("message");
         format!("message_claude {}", clip(what, 60))
+    }
+    /// `answered` and `sent` put the message with Claude. `queued` is this file's own word for
+    /// "channel delivery unknown": accepted, not proven delivered. `failed` says itself.
+    fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+        reached(output)
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         let reach = reach_of(ctx)?;
@@ -2464,6 +2482,10 @@ same thread with `thread`. Secrets and link tokens are removed automatically."
     fn side_effect(&self) -> SideEffect {
         SideEffect::Delegate
     }
+    /// The thread's own status word says whether the report reached Mistral.
+    fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+        reached(output)
+    }
     fn summarize(&self, args: &Value) -> String {
         format!(
             "message_mistral {}",
@@ -2536,6 +2558,10 @@ wants told or asked to Grok. A quick reply comes back now; a slow one arrives in
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::Delegate
+    }
+    /// The thread's own status word says whether the message reached Grok Bot.
+    fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+        reached(output)
     }
     fn summarize(&self, args: &Value) -> String {
         format!(
@@ -2696,6 +2722,15 @@ owner's Claude chats working on a branch: `send` leaves one a message, and its a
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::Delegate
+    }
+    /// `list` and `read` look at runs that already happened. `run` and `send` answer `sent` once
+    /// agentd named the agent, `unconfirmed` when it answered 2xx without an id — the launch can be
+    /// neither reported nor ruled out — and `failed`.
+    fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+        if output["status"].as_str() == Some("unconfirmed") {
+            return CallOutcome::Unconfirmed;
+        }
+        reached(output)
     }
     fn summarize(&self, args: &Value) -> String {
         format!(
@@ -2929,6 +2964,9 @@ impl Tool for ReachThreadsTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::None
+    }
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         let reach = ctx.env.reach.clone().ok_or_else(|| {

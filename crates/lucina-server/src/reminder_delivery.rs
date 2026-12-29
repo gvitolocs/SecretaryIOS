@@ -221,16 +221,22 @@ mod tests {
     async fn read_timeout_is_failed_and_second_tick_does_not_resend() {
         let bot = MockServer::start().await;
         let app = MockServer::start().await;
+        // The read is what has to time out, so the client's bound is this test's whole budget and the
+        // delay only has to stay past it. 50 ms against a 300 ms answer was a race the *send* could
+        // lose: on a host that had not handed the request to the mock within 50 ms the client gave up
+        // before the server counted it, and the failure was wiremock's "the server did not receive any
+        // request" rather than a read timeout. The mock records a request before it applies its delay
+        // (`wiremock::mock_server::bare_server`), so `expect(1)` is met by the send, not by the answer.
         Mock::given(method("POST"))
             .respond_with(
                 ResponseTemplate::new(200)
-                    .set_delay(Duration::from_millis(300))
+                    .set_delay(Duration::from_secs(120))
                     .set_body_json(json!({"ok":true,"result":{}})),
             )
             .expect(1)
             .mount(&bot)
             .await;
-        let f = Fixture::new(&bot, &app, Duration::from_millis(50));
+        let f = Fixture::new(&bot, &app, Duration::from_secs(15));
         f.tick().await;
         f.tick().await;
         let r = f.store.list(true).unwrap().remove(0);

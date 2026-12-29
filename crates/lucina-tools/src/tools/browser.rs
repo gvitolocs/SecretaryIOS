@@ -17,7 +17,7 @@ use lucina_computer_use::browser::{
 };
 use serde_json::{json, to_value, Value};
 
-use crate::{schema_for, Ctx, SideEffect, Tool, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, SideEffect, Tool, ToolError, ToolResult};
 
 /// Added to a request's own timeout: opening the socket, and ssh logging in.
 const MARGIN_MS: u64 = 15_000;
@@ -40,6 +40,26 @@ impl Tool for BrowserTool {
 
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
+    }
+    /// Looking (`status`, `tree`, `find`, `tabs_list`, `screenshot`, `console`, `inspect`) and
+    /// standing still (`wait`) move nothing; every other answer names the action that did. Each
+    /// answer carries the action it ran, so the question is asked of the answer.
+    fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+        if matches!(
+            output.get("action").and_then(Value::as_str),
+            Some("status")
+                | Some("tree")
+                | Some("find")
+                | Some("tabs_list")
+                | Some("screenshot")
+                | Some("console")
+                | Some("inspect")
+                | Some("wait")
+        ) {
+            CallOutcome::Nothing
+        } else {
+            CallOutcome::Changed
+        }
     }
 
     /// A call waits for Lucinet's own `timeout_ms` plus the connect, and over

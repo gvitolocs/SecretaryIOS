@@ -16,7 +16,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::{schema_for, Ctx, Effect, SideEffect, Tool, ToolEnv, ToolError, ToolResult};
+use crate::{
+    schema_for, CallOutcome, Ctx, Effect, SideEffect, Tool, ToolEnv, ToolError, ToolResult,
+};
 
 pub const DEFAULT_URL: &str = "http://127.0.0.1:18211";
 pub const SOURCE: &str = "aufind";
@@ -577,6 +579,9 @@ impl Tool for AuPeopleSearchTool {
     fn side_effect(&self) -> SideEffect {
         SideEffect::None
     }
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
+    }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         let a: PeopleArgs = super::args_for("au_people_search", args)?;
         if a.query.trim().is_empty() {
@@ -615,6 +620,9 @@ impl Tool for AuBuildingTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::None
+    }
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         let a: BuildingArgs = super::args_for("au_building", args)?;
@@ -672,6 +680,9 @@ impl Tool for AuCampusMapTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::None
+    }
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         let a: MapArgs = super::args_for("au_campus_map", args)?;

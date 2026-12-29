@@ -11,7 +11,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{schema_for, Ctx, SideEffect, Tool, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, SideEffect, Tool, ToolError, ToolResult};
 
 /// Categories Lucina may use (the server also has `device_confirm` and
 /// `presence`, which come from the timeline and the server itself).
@@ -88,6 +88,15 @@ impl Tool for NotifyTool {
             "notify {}",
             args["category"].as_str().unwrap_or("lucina_message")
         )
+    }
+    /// The server's own status says it: `created` (stored, pushed) and `present` (his app is in
+    /// front, so he sees it there) reached him; `duplicate` stored nothing new and `disabled` is the
+    /// category he turned off. A refusal answers with an error, not with one of these.
+    fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+        match output["status"].as_str() {
+            Some("created") | Some("present") => CallOutcome::Changed,
+            _ => CallOutcome::Nothing,
+        }
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         let a: Args = super::args_for("notify", args)?;

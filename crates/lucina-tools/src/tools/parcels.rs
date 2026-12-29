@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use lucina_parcels::{text, Cadence, Parcel, Service};
 
-use crate::{schema_for, Ctx, SideEffect, Tool, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, SideEffect, Tool, ToolError, ToolResult};
 
 #[derive(Deserialize, JsonSchema, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -117,6 +117,21 @@ him for the carrier first."
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
+    }
+    /// `list` and `status` only answer where a parcel is, however often they re-look it up;
+    /// `add` and `remove` change what he follows.
+    /// `list` and `status` read his shelf. `add` stored a parcel unless it was already tracked
+    /// (`already_tracked: true`) or the lookup failed and nothing was kept — an unsaved add answers
+    /// with the placeholder id `pc-unsaved`. `remove` took one off the list.
+    fn outcome(&self, args: &Value, output: &Value) -> CallOutcome {
+        match args.get("action").and_then(Value::as_str) {
+            Some("add") if output["already_tracked"].as_bool() == Some(true) => {
+                CallOutcome::Nothing
+            }
+            Some("add") if output["id"].as_str() == Some("pc-unsaved") => CallOutcome::Nothing,
+            Some("add") | Some("remove") => CallOutcome::Changed,
+            _ => CallOutcome::Nothing,
+        }
     }
     fn summarize(&self, args: &Value) -> String {
         format!(

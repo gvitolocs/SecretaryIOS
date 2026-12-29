@@ -64,6 +64,9 @@ struct MiniPlayer: View {
 struct MediaPlayerScreen: View {
     @Environment(MediaPlayer.self) private var media
     @Environment(\.dismiss) private var dismiss
+    /// The screen's answer, read beside the button that asked it (the web keeps it outside the button's
+    /// guard: a press may hide the button, and the line must outlive it).
+    @State private var castNotice: CastNotice?
 
     var body: some View {
         Group {
@@ -95,6 +98,12 @@ struct MediaPlayerScreen: View {
                 .accessibilityLabel("Close")
                 .accessibilityIdentifier("closePlayer")
                 Spacer()
+                // The film from the second it is at; once a screen has answered, this player goes quiet.
+                PlayOnTvButton(item: { castItem },
+                               notice: $castNotice,
+                               positionMs: { media.castPositionMs },
+                               onCast: { _ in if media.isPlaying { media.togglePlay() } },
+                               title: media.current?.title)
                 SubtitleMenu()
             }
             .foregroundStyle(.white)
@@ -102,8 +111,24 @@ struct MediaPlayerScreen: View {
             .padding(.horizontal, 16)
             // Below AVKit's own top controls (Picture in Picture, AirPlay, volume).
             .padding(.top, 52)
+            if let castNotice {
+                castNotice.line
+                    .font(.callout)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.black.opacity(0.7), in: Capsule())
+                    .padding(.top, 108)
+                    .accessibilityIdentifier("castNotice")
+            }
         }
+        // The player's own body reads the house's screens: a queue that names no library (a chat file, a
+        // Drive preview) asks nothing at all, and shows nothing to cast.
+        .readsScreens(while: { castItem }, clearing: $castNotice)
     }
+
+    /// What a press would send from the player: the item on screen, from the library its own page came out of.
+    private var castItem: CastRequest? { media.current.flatMap { media.castSource?.request(for: $0) } }
 }
 
 private struct SubtitleMenu: View {

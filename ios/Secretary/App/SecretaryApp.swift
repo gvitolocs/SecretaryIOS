@@ -60,6 +60,7 @@ private struct AppWindow: View {
             .environment(app.notifications)
             .environment(app.media)
             .environment(app.gallery)
+            .environment(app.screens)
             .environment(app.backup)
             .task {
                 // Hosted unit tests load the app; keep it off the network.

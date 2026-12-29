@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::google::{self, DriveFile, ListQuery};
-use crate::{schema_for, Ctx, SideEffect, Tool, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, SideEffect, Tool, ToolError, ToolResult};
 
 const DEFAULT_MAX_CHARS: usize = 60_000;
 const MAX_CHARS: usize = 200_000;
@@ -220,6 +220,15 @@ impl Tool for DriveTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
+    }
+    /// `list`, `search` and `read` ask Drive for something and answer with files; a change answers
+    /// with the verb it did (`{"ok":true,"done":"moved", …}`).
+    fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+        if output["done"].as_str().is_some_and(|d| !d.is_empty()) {
+            CallOutcome::Changed
+        } else {
+            CallOutcome::Nothing
+        }
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         let a: Args = super::args_for("drive", args)?;

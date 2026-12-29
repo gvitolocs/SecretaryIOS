@@ -557,6 +557,8 @@ struct GalleryViewer: View {
     let start: GalleryItem
     @State private var current: String
     @State private var showInfo = false
+    /// What the screen answered to the last "Play on TV" press in this viewer.
+    @State private var castNotice: CastNotice?
     @State private var addToAlbum = false
     @State private var confirmTrash = false
     @State private var meter = FrameMeter()
@@ -593,6 +595,21 @@ struct GalleryViewer: View {
             .interactiveDismissDisabled(!zoomDismiss || zoomedID == current)
             // The top bar floats over a dark gradient; the bottom stays free.
             .overlay(alignment: .top) { ViewerScrim(top: true).opacity(bare ? 0 : 1) }
+            // The screen's answer, below the bar it was asked from: the web keeps it outside the
+            // button's guard, because a press may hide the button and the line must outlive it.
+            .overlay(alignment: .top) {
+                if let castNotice {
+                    castNotice.line
+                        .font(LucinaTokens.Fonts.footnote.weight(.medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.black.opacity(0.55), in: Capsule())
+                        .padding(.top, 104)
+                        .opacity(bare ? 0 : 1)
+                        .accessibilityIdentifier("castNotice")
+                }
+            }
             .clearNavigationBackground()
             .ignoresSafeArea()
             .toolbarBackground(.hidden, for: .navigationBar)
@@ -615,6 +632,9 @@ struct GalleryViewer: View {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button { showInfo = true } label: { Image(systemName: "info.circle") }
                         .accessibilityLabel("Info")
+                    // A toolbar item is no place for a request of its own: the viewer's body reads the house's
+                    // screens (below), and this only shows what they say.
+                    PlayOnTvButton(item: { castRequest(for: item) }, notice: $castNotice, title: item.title)
                     Button { toggleFavorite(item) } label: { Image(systemName: item.favorite == true ? "heart.fill" : "heart") }
                         .accessibilityLabel("Favourite")
                     Button(role: .destructive) { confirmTrash = true } label: { Image(systemName: "trash") }
@@ -679,12 +699,24 @@ struct GalleryViewer: View {
             Text("It stays on this iPhone. The server keeps it in the trash for 30 days.")
         }
         .fullScreenCover(isPresented: Binding(get: { media.presented }, set: { media.presented = $0 })) { MediaPlayerScreen() }
+        // The viewer reads the house's screens for its toolbar button, and clears the line it answered with
+        // when the owner swipes on to another photo.
+        .readsScreens(while: { castRequest(for: item) }, clearing: $castNotice)
+    }
+
+    /// The item on screen, as a screen would be asked for it (TC-C049): the ids of the Gallery's photos
+    /// and videos, in the album being browsed. The bytes never come through here — the screen fetches the
+    /// item from the media server with its own session. A Drive viewer has no library a screen can open.
+    private func castRequest(for it: GalleryItem) -> CastRequest? {
+        guard let scope = store.castScope else { return nil }
+        return CastRequest(kind: it.kind == "video" ? .video : .photo, item: it.id, scope: scope, album: store.castAlbum)
     }
 
     private func play(_ it: GalleryItem) {
         let playable = store.items.filter { $0.isVideo || $0.isAudio }
         let queue = playable.map(\.mediaItem)
-        media.play(queue, startAt: playable.firstIndex { $0.id == it.id } ?? 0)
+        let cast = store.castScope.map { CastSource(scope: $0, album: store.castAlbum) }
+        media.play(queue, startAt: playable.firstIndex { $0.id == it.id } ?? 0, cast: cast)
         media.presented = true
     }
 
@@ -789,6 +821,8 @@ struct GalleryViewer: View {
 
 private struct GalleryInfo: View {
     let item: GalleryItem
+    @Environment(GalleryStore.self) private var store
+    @State private var castNotice: CastNotice?
 
     var body: some View {
         Form {
@@ -801,10 +835,30 @@ private struct GalleryInfo: View {
             if let bytes = item.size { LabeledContent("File", value: ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)) }
             if let c = item.camera { LabeledContent("Camera", value: c) }
             if let caption = item.caption { Text(caption) }
+            if castItem != nil {
+                // The item's own page (TC-C049): what it is and where it lives is enough to ask a screen
+                // for it, and the screen's answer reads under the button.
+                Section {
+                    PlayOnTvButton(item: { castItem }, notice: $castNotice, title: item.title, showsTitle: true)
+                    if let castNotice {
+                        castNotice.line.font(LucinaTokens.Fonts.caption2).foregroundStyle(Theme.textSecondary)
+                            .accessibilityIdentifier("castNotice")
+                    }
+                }
+            }
         }
         .lucinaList()
         .navigationTitle("Info")
         .navigationBarTitleDisplayMode(.inline)
+        // The page reads the house's screens, as the viewer and every other surface does.
+        .readsScreens(while: { castItem }, clearing: $castNotice)
+    }
+
+    /// What a press here would send: this item, in the library the Gallery is showing. A Drive browser or a
+    /// Drive folder has no library a screen can open, so there is nothing to cast and nothing is asked.
+    private var castItem: CastRequest? {
+        guard let scope = store.castScope else { return nil }
+        return CastRequest(kind: item.kind == "video" ? .video : .photo, item: item.id, scope: scope, album: store.castAlbum)
     }
 }
 

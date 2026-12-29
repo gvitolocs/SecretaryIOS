@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{schema_for, Ctx, SideEffect, Tool, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, SideEffect, Tool, ToolResult};
 use lucina_discord::store::{today_events, PresenceReport};
 
 #[derive(Deserialize, JsonSchema)]
@@ -36,6 +36,9 @@ impl Tool for PresenceTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::None
+    }
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         let a: Args = super::args_for("presence", args)?;

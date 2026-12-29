@@ -12,7 +12,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{schema_for, Ctx, Origin, SideEffect, Tool, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, Origin, SideEffect, Tool, ToolError, ToolResult};
 
 /// The server's local step.
 #[async_trait::async_trait]
@@ -222,6 +222,19 @@ impl Tool for SecretKeepTool {
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
     }
+    /// With a `job` the call asks how a queued move stands, which changed nothing. Without one it
+    /// queued a job and answers with it — unless the job's own state says it `failed` or that it is
+    /// waiting on a decision, in which case no secret moved.
+    fn outcome(&self, args: &Value, output: &Value) -> CallOutcome {
+        if args.get("job").is_some_and(|v| !v.is_null())
+            || output["state"].as_str() == Some("failed")
+            || output.get("decision").is_some_and(|v| !v.is_null())
+        {
+            CallOutcome::Nothing
+        } else {
+            CallOutcome::Changed
+        }
+    }
     /// Names only.
     fn summarize(&self, args: &Value) -> String {
         format!(
@@ -337,6 +350,14 @@ impl Tool for SecretProjectTool {
     fn summarize(&self, args: &Value) -> String {
         format!("secret_project {}", args["dir"].as_str().unwrap_or(""))
     }
+    /// Without a `deposit` the call lists what a project needs and touches nothing. With one the
+    /// answer carries the jobs it queued, and an empty list means there was nothing to move.
+    fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+        match output.get("jobs") {
+            Some(Value::Array(jobs)) if !jobs.is_empty() => CallOutcome::Changed,
+            _ => CallOutcome::Nothing,
+        }
+    }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         owner_only("secret_project", ctx)?;
         if !ctx.owner_turn {
@@ -386,6 +407,9 @@ impl Tool for SecretScanTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::None
+    }
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
     }
     fn summarize(&self, _args: &Value) -> String {
         "secret_scan".to_owned()

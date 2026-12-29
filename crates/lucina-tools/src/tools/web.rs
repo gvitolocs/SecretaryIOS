@@ -10,7 +10,7 @@ use scraper::{Html, Selector};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{schema_for, Ctx, SideEffect, Tool, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, SideEffect, Tool, ToolError, ToolResult};
 
 /// Conservatively refuse special-use networks, including IPv4-in-IPv6.
 pub fn public_v4(ip: Ipv4Addr) -> bool {
@@ -123,6 +123,9 @@ impl Tool for WebSearchTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::None
+    }
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
     }
     async fn call(&self, args: Value, _ctx: &Ctx) -> ToolResult {
         let a: SearchArgs = super::args(args)?;
@@ -325,6 +328,9 @@ impl Tool for WebExtractTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::None
+    }
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
     }
     /// Each URL may take its own 15 s fetch.
     fn time_limit(&self, args: &Value) -> Duration {

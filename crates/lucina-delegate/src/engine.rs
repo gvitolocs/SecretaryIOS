@@ -142,6 +142,33 @@ impl Drop for Claim {
     }
 }
 
+/// One reserved call of an agent's daily budget, given back when the `start()` that reserved it
+/// never committed a job (review F9): the future can be cut at any await — the delegation tool now
+/// waits as long as the turn can afford, and a judge that outlives it drops `start()` mid-way —
+/// and without this the call was burned on a job that does not exist, persisted, invisible to
+/// `delegation_jobs`. [`Reservation::commit`] is the point where the job becomes real.
+struct Reservation<'a> {
+    state: &'a StateStore,
+    agent: AgentId,
+    at: DateTime<Utc>,
+    committed: bool,
+}
+
+impl Reservation<'_> {
+    /// The job is stored: the call is spent, whether or not the answer ever arrives.
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.state.release(self.agent, self.at);
+        }
+    }
+}
+
 pub struct Delegator {
     cfg: DelegateConfig,
     agents: Vec<Arc<dyn Agent>>,
@@ -288,6 +315,14 @@ impl Delegator {
             line["caller"] = json!(clip(c, 64));
         }
         self.audit.write(line);
+    }
+
+    /// The ledger line of a refusal the caller holds and no `start()` returned. The planner path's own
+    /// clock can run out while its start is still asking, which leaves the engine before it ever had a
+    /// job to audit — and an operator reading the ledger then finds nothing of a refusal the owner was
+    /// told about (review 5, finding 3).
+    pub fn note_refusal(&self, req: &Request, r: &Refusal) {
+        self.audit_refusal(req, req.to, r);
     }
 
     async fn announce_pause(&self, n: &PauseNotice, lang: &str, channel: &str) {
@@ -500,6 +535,20 @@ impl Delegator {
     /// Start a delegation. Never asks the owner: hard limits, budget and
     /// Lucina's own judgement decide.
     pub async fn start(self: &Arc<Self>, req: Request) -> StartOutcome {
+        self.start_within(req, None).await
+    }
+
+    /// `start` with the wall the caller was given (review M5). A code job clones its sandbox
+    /// *inside* here, and that clone is the one await of a start no caller bounds: a hand-over cut
+    /// by its own limit loses the job, because the store is written after the clone. Under a wall the
+    /// clone gets only what the wall still holds, and a clone that cannot fit is refused the way any
+    /// other workspace failure is. `None` — the callers that set no wall — runs exactly as before.
+    pub async fn start_within(
+        self: &Arc<Self>,
+        req: Request,
+        within: Option<Duration>,
+    ) -> StartOutcome {
+        let began = Instant::now();
         let lang =
             crate::types::answer_lang(req.lang.as_deref().unwrap_or_else(|| guess_lang(&req.task)))
                 .to_owned();
@@ -565,6 +614,13 @@ impl Delegator {
             }
             return refuse(Some(id), r);
         }
+        // Given back unless the job is stored below.
+        let mut reserved = Reservation {
+            state: &self.state,
+            agent: id,
+            at: now,
+            committed: false,
+        };
 
         // Lucina judges herself.
         let judgement = self.self_review(&req, id, &lang).await;
@@ -600,7 +656,7 @@ impl Delegator {
             undo: None,
         };
         let skip = |mut job: JobRecord, extra: Option<&str>| {
-            self.state.release(id, self.now());
+            // The reservation below gives the call back when this `start()` returns.
             job.status = JobStatus::Skipped;
             job.finished_at = Some(now_iso());
             if let (Some(e), Some(j)) = (extra, job.judgement.as_mut()) {
@@ -629,18 +685,24 @@ impl Delegator {
             Decision::Act => {}
         }
 
-        // The sandbox.
-        let ws = match sandbox::prepare(&self.cfg, &job_id, repo.as_deref()).await {
+        // The sandbox: only what the caller's wall still holds, when it gave one (review M5).
+        let ws = match self
+            .clone_sandbox(
+                within.map(|w| w.saturating_sub(began.elapsed())),
+                &job_id,
+                repo.as_deref(),
+            )
+            .await
+        {
             Ok(ws) => ws,
-            Err(e) => {
-                self.state.release(id, self.now());
+            Err((r, e)) => {
                 job.status = JobStatus::Error;
-                job.error = Some(e.clone());
+                job.error = Some(e);
                 job.finished_at = Some(now_iso());
                 self.store(&job);
                 self.post(&job);
                 self.audit(&job, "error");
-                return refuse(Some(id), Refusal::Workspace(e));
+                return refuse(Some(id), r);
             }
         };
         job.sandbox = Some(ws.dir.to_string_lossy().into_owned());
@@ -681,6 +743,8 @@ impl Delegator {
             isolation: self.cfg.isolation,
         };
         self.store(&job);
+        // From here the call is spent: the job exists, whatever its task does next.
+        reserved.commit();
         tracing::info!(job = %job.id, agent = id.as_str(), backend = %job.backend, kind = req.kind.as_str(), decision = judgement.decision.as_str(), risk = judgement.risk.as_str(), "delegation started");
 
         let (tx, rx) = watch::channel(None);
@@ -715,6 +779,39 @@ impl Delegator {
             job: started_job,
             rx,
         })
+    }
+
+    /// The clone inside what the caller's wall still holds (review M5): `None` waits as long as the
+    /// clone likes, a wall that is already spent does not start one at all — §2.4's rule for a doomed
+    /// request — and a clone that outlasts the wall is reported as what it is (review 4, finding 1):
+    /// the caller's clock running out, not a folder that is not allowed. `(refusal, the card's own
+    /// line)` — the refusal is what the owner is told, the second is what the job records.
+    async fn clone_sandbox(
+        &self,
+        left: Option<Duration>,
+        job_id: &str,
+        repo: Option<&std::path::Path>,
+    ) -> Result<Workspace, (Refusal, String)> {
+        let out_of_time = |left: Duration| {
+            let why = format!(
+                "the sandbox clone ran out of the {}s this call was given",
+                left.as_secs_f64()
+            );
+            (Refusal::OutOfTime(why.clone()), why)
+        };
+        let workspace = |e: String| (Refusal::Workspace(e.clone()), e);
+        match left {
+            None => sandbox::prepare(&self.cfg, job_id, repo)
+                .await
+                .map_err(workspace),
+            Some(left) if left.is_zero() => Err(out_of_time(left)),
+            Some(left) => {
+                match tokio::time::timeout(left, sandbox::prepare(&self.cfg, job_id, repo)).await {
+                    Ok(done) => done.map_err(workspace),
+                    Err(_) => Err(out_of_time(left)),
+                }
+            }
+        }
     }
 
     async fn run_job(
@@ -1164,4 +1261,186 @@ pub fn chat_result(job: &JobRecord) -> Value {
         "why": job.judgement.as_ref().map(|j| j.why.clone()),
         "undo": job.undo,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::AgentReply;
+
+    /// The agent exists and answers instantly: the wait this test parks in is the self-review,
+    /// which `start()` runs *after* `state.reserve` and *before* the job is stored (review F9).
+    /// `id` is whichever one the kind's preference names, since `choose` only looks there.
+    struct SlowToAnswer(AgentId);
+
+    #[async_trait::async_trait]
+    impl Agent for SlowToAnswer {
+        fn id(&self) -> AgentId {
+            self.0
+        }
+        fn supports(&self, _: Kind) -> bool {
+            true
+        }
+        async fn backend(&self) -> Result<String, String> {
+            Ok("slow".into())
+        }
+        async fn run(&self, _: &AgentJob) -> Result<AgentReply, String> {
+            unreachable!("this test never gets to run a job")
+        }
+    }
+
+    /// A judgement that never comes back: the gateway is slow, which is the state the incident
+    /// turn was in. The future waiting on it is what the hand-over's budget cuts.
+    struct SleepyJudge;
+
+    #[async_trait::async_trait]
+    impl lucina_llm::ChatModel for SleepyJudge {
+        async fn complete(
+            &self,
+            _: lucina_llm::ChatRequest,
+        ) -> Result<lucina_llm::ChatResponse, lucina_llm::LlmError> {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Err(lucina_llm::LlmError::Timeout)
+        }
+    }
+
+    fn world() -> (Arc<Delegator>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = DelegateConfig::load(None, dir.path()).unwrap();
+        cfg.sandbox_root = dir.path().join("sandboxes");
+        cfg.isolation = Isolation::None;
+        // The judge is on and never answers: the cut lands between the reservation and the job.
+        cfg.judge = true;
+        let d = Arc::new(Delegator::new(
+            cfg,
+            vec![Arc::new(SlowToAnswer(AgentId::Grok)) as Arc<dyn Agent>],
+            Some(Arc::new(SleepyJudge) as Arc<dyn ChatModel>),
+            Arc::new(NullSink),
+            chrono_tz::Europe::Rome,
+        ));
+        (d, dir)
+    }
+
+    /// Delegations counted today, as the owner's budget card and `delegation_status` read them.
+    async fn calls(d: &Delegator) -> i64 {
+        d.status().await["budget"]["totalCalls"]
+            .as_i64()
+            .unwrap_or(-1)
+    }
+
+    /// A code world (review M5): bwrap isolation, a repo under the allowed root, and a self-review
+    /// that needs no model. The repo's `.git` is a bare folder — enough for `check_repo`, and
+    /// `git clone` of it is a child process, which is the await nothing used to bound.
+    fn code_world() -> (Arc<Delegator>, tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repos/ios");
+        let mut cfg = DelegateConfig::load(None, dir.path()).unwrap();
+        cfg.sandbox_root = dir.path().join("sandboxes");
+        cfg.allowed_repo_roots = vec![dir.path().join("repos")];
+        cfg.isolation = Isolation::Bwrap;
+        cfg.judge = false;
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let d = Arc::new(Delegator::new(
+            cfg,
+            // A code job is Claude's: `policy::preference(Kind::Code)` names no one else.
+            vec![Arc::new(SlowToAnswer(AgentId::Claude)) as Arc<dyn Agent>],
+            Option::<Arc<dyn ChatModel>>::None,
+            Arc::new(NullSink),
+            chrono_tz::Europe::Rome,
+        ));
+        (d, dir, repo)
+    }
+
+    /// The reviewer's own ask: a code job on the owner's repo.
+    fn code_job(repo: &std::path::Path) -> Request {
+        Request {
+            workspace: Some(repo.to_string_lossy().into_owned()),
+            ..Request::owner(Kind::Code, "fix the flaky test in the ios repo")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_clone_with_nothing_left_of_the_calls_wall_is_refused_and_never_started() {
+        // Review M5: "ask Claude to fix the flaky test in the ios repo" from a tools loop — a 90 s
+        // turn, `budget = min(75 s, remaining)`, the self-review spends its time, and the clone that
+        // follows is the one await inside `start()` with no wall of its own. It ran to the loop's
+        // cut, and the call came back a bare TOOL_TIMEOUT with no job to report. Under a wall the
+        // clone is measured against what the wall still holds, and a clone it cannot pay for is
+        // refused where any other workspace failure is refused.
+        let (d, _dir, repo) = code_world();
+        let r = match d
+            .clone()
+            .start_within(code_job(&repo), Some(Duration::ZERO))
+            .await
+        {
+            StartOutcome::Refused(r) => r,
+            StartOutcome::Skipped(job) => panic!("the self-review skipped it: {}", job.id),
+            StartOutcome::Started(s) => panic!("a job started under a spent wall: {}", s.job.id),
+        };
+        // Review 4, finding 1: Claude was free and this repo is allowed — what stopped the hand-over
+        // is the wall the call was given, so that is the story the owner's sentence, the audit line
+        // and the API code all tell. The folder and the agents stay out of it.
+        let why = match &r {
+            Refusal::OutOfTime(why) => why.clone(),
+            other => panic!("the wall cut was reported as another refusal: {other:?}"),
+        };
+        assert!(
+            why.contains("ran out of the 0s this call was given"),
+            "the refusal names the wall that bit: {why}"
+        );
+        assert_eq!(r.code(), "out_of_time");
+        let en = r.message("en");
+        assert!(en.contains("This turn ran out of time"), "{en}");
+        assert!(en.contains("ask again"), "{en}");
+        assert!(!en.contains("folder"), "{en}");
+        // Review 5, finding 2: this arm stores and posts the job *before* it refuses, so a sentence
+        // that tells the owner nothing was started is a lie the moment the app lists a failed card.
+        // The truth of what happened is the reason's own, and the card carries the same words.
+        assert!(!en.contains("nothing was started"), "{en}");
+        let card = d
+            .recent(3)
+            .into_iter()
+            .find(|j| j.error.as_deref() == Some(why.as_str()))
+            .expect("the cut clone left the job the app lists");
+        assert_eq!(card.status, JobStatus::Error);
+        assert!(
+            !matches!(r, Refusal::Workspace(_) | Refusal::NoAgent(_)),
+            "not the folder's fault, no agent's absence: {r:?}"
+        );
+        // Without a wall nothing changed: the clone is attempted, and it is git's own answer — not
+        // a wall — that comes back, as the folder story it is.
+        let plain = d.clone().start_within(code_job(&repo), None).await;
+        if let StartOutcome::Refused(Refusal::Workspace(why)) = &plain {
+            assert!(
+                !why.contains("this call was given"),
+                "an unbounded start runs its clone: {why}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_cut_before_the_job_exists_gives_its_reserved_call_back() {
+        let (d, _dir) = world();
+        let req = Request {
+            session_id: "secretary_app".into(),
+            ..Request::owner(Kind::Question, "what is the news")
+        };
+        let me = d.clone();
+        let running = tokio::spawn(async move { me.start(req).await });
+        // Parked inside the self-review: the call is reserved, no job exists yet.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            calls(&d).await,
+            1,
+            "the reservation is taken before the wait"
+        );
+        // The hand-over's budget runs out: exactly what the delegation tool now does to this future.
+        running.abort();
+        let _ = running.await;
+        assert_eq!(
+            calls(&d).await,
+            0,
+            "a hand-over that stored no job gives back the call it reserved (review F9)"
+        );
+    }
 }

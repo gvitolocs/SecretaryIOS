@@ -6442,7 +6442,18 @@ mod tests {
             "probe",
         ] {
             let (s, h, p) = (Flaws::in_memory().unwrap(), Fake::default(), policy());
-            *h.limits.lock().unwrap() = Some(quick());
+            // At `probe` the limit is not only the size of the cut but the room the walk has after it:
+            // the first probe is parked for ever (`Fake::at`, a pause that fires once), it is cut at
+            // `probe_lane`, and the next lane must be probed inside what `probe_budget` has left
+            // (`Probes::left`, flaws.rs:571). Of 40 ms in 60 the late firing of a 40 ms timer on a busy
+            // host spent it all: `ready` came back false, `choose_step` answered None and the dispatch
+            // said `lane_out`. Ten times the room, the same ratio.
+            let mut limits = quick();
+            if point == "probe" {
+                limits.probe_lane = ms(400);
+                limits.probe_budget = ms(600);
+            }
+            *h.limits.lock().unwrap() = Some(limits);
             let f = due(&s, "emoji", Platform::Web, None);
             match point {
                 // The create errors, then the lookup by labels never answers.
