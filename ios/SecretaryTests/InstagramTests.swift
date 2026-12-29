@@ -415,7 +415,9 @@ final class InstagramTests: XCTestCase {
         let (route, query) = APIClient.splitQuery("/v1/media/items/itm%201/thumb?size=256&x=1")
         XCTAssertEqual(route, "/v1/media/items/itm%201/thumb")
         XCTAssertEqual(query, [URLQueryItem(name: "size", value: "256"), URLQueryItem(name: "x", value: "1")])
-        XCTAssertEqual(APIClient.splitQuery("/v1/instagram/s/9/x/p1"), ("/v1/instagram/s/9/x/p1", []))
+        let untouched = APIClient.splitQuery("/v1/instagram/s/9/x/p1")
+        XCTAssertEqual(untouched.path, "/v1/instagram/s/9/x/p1")
+        XCTAssertEqual(untouched.query, [])
     }
 
     /// (IGI-07) A tile reused for another picture must not be written by the answer to the one it showed before.
@@ -465,7 +467,8 @@ final class InstagramTests: XCTestCase {
         let batches = StubURLProtocol.requests(toPath: "/v1/instagram/resign", method: "POST")
         XCTAssertEqual(batches.count, 1, "a grid that expires at once makes one call, not twelve")
         XCTAssertEqual(igBodyURLs(batches[0]).count, 12)
-        XCTAssertEqual(await store.resigned(paths[0]), "/v1/instagram/s/10/tile0", "a link signed a moment ago is handed back from the map")
+        let signed = await store.resigned(paths[0])
+        XCTAssertEqual(signed, "/v1/instagram/s/10/tile0", "a link signed a moment ago is handed back from the map")
         XCTAssertEqual(StubURLProtocol.requests(toPath: "/v1/instagram/resign", method: "POST").count, 1)
 
         // A picture that stays dead: it stops, and leaves a real "Try again" behind rather than a spinner forever.
@@ -521,7 +524,8 @@ final class InstagramTests: XCTestCase {
             }
         }
         let loader = SignedImageLoader.shared
-        XCTAssertEqual(await loader.image(once)?.size, CGSize(width: 4, height: 4))
+        let first = await loader.image(once)
+        XCTAssertEqual(first?.size, CGSize(width: 4, height: 4))
         XCTAssertEqual(StubURLProtocol.requests(toPath: "/v1/instagram/s/9/once").count, 1)
         _ = await loader.image(once)
         XCTAssertEqual(StubURLProtocol.requests(toPath: "/v1/instagram/s/9/once").count, 1, "the loader kept what it decoded")
@@ -531,7 +535,8 @@ final class InstagramTests: XCTestCase {
         await waitUntil { !StubURLProtocol.requests(toPath: "/v1/instagram/s/9/shared").isEmpty }
         leaving.cancel()
         StubURLProtocol.releaseGate("shared")
-        XCTAssertEqual(await staying.value?.size, CGSize(width: 4, height: 4), "the tile that stayed gets its picture")
+        let stayed = await staying.value
+        XCTAssertEqual(stayed?.size, CGSize(width: 4, height: 4), "the tile that stayed gets its picture")
         _ = await leaving.value
     }
 
@@ -545,9 +550,11 @@ final class InstagramTests: XCTestCase {
             return .init(body: igOK([:] as [String: String]))
         }
         let store = makeStore()
-        XCTAssertEqual(await store.freshURL(for: video), store.absolute(video), "asked plainly, the link it has is used")
+        let plain = await store.freshURL(for: video)
+        XCTAssertEqual(plain, store.absolute(video), "asked plainly, the link it has is used")
         XCTAssertEqual(StubURLProtocol.requests(toPath: "/v1/instagram/resign", method: "POST").count, 0)
-        XCTAssertEqual(await store.freshURL(for: video, forceResign: true), store.absolute("/v1/instagram/s/10/video1"))
+        let resignedVideo = await store.freshURL(for: video, forceResign: true)
+        XCTAssertEqual(resignedVideo, store.absolute("/v1/instagram/s/10/video1"))
         XCTAssertEqual(StubURLProtocol.requests(toPath: "/v1/instagram/resign", method: "POST").count, 1)
         let model = InstagramVideoModel()
         await model.start(store: store, path: video, active: false)
