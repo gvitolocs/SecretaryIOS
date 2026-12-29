@@ -7,13 +7,20 @@
 //!   "abbiamo deciso …", "decision: …") is recorded, then acknowledged.
 
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use regex::Regex;
 use serde_json::json;
 
-use super::{Finish, Turn};
+use super::{asked_in_time, Finish, Turn};
+
+/// The time the ops arm keeps off the turn's clock for its acknowledgement. A reply call the turn
+/// cannot finish within `turn_left() - this` is dropped to the arm's own fixed sentence, so a cut never
+/// lands between a durable write and the line that reports it (review 6, finding 1). Below this the arm
+/// records nothing: what it cannot report, it does not do.
+const REPORT_MARGIN: Duration = Duration::from_secs(1);
 
 pub const ACTION: &str = "ops";
 /// Projects named in chat before they have records.
@@ -218,16 +225,18 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str, now: DateTime<Utc>) -> 
             "If the records do not answer the question, say so. Never invent a record.".into(),
         ]
         .join(" ");
-        let reply = st
-            .planner
-            .generate_reply(
+        let reply = asked_in_time(
+            t.turn_left().saturating_sub(REPORT_MARGIN),
+            st.planner.generate_reply(
                 &t.input(memory, t.platform_label()),
                 &extra,
                 &knowledge(&r.items, tz),
                 "reply",
-            )
-            .await
-            .unwrap_or_default();
+            ),
+        )
+        .await
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
         let reply = if reply.trim().is_empty() {
             knowledge(&r.items, tz)
         } else {
@@ -242,6 +251,12 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str, now: DateTime<Utc>) -> 
         return None;
     }
     let d = parse_decision(&t.message)?;
+    // A decision is a durable write with a sentence on top of it. When the turn cannot also report the
+    // write, record nothing: the turn falls through and says its own "ask again", which stays true
+    // (review 6, finding 1). The guard sits at the arm's head, before the write, never between them.
+    if t.turn_left() <= REPORT_MARGIN {
+        return None;
+    }
     let project = find_project(&t.message, &known)?;
     let new: lucina_ops::NewRecord = serde_json::from_value(json!({
         "kind": "decision",
@@ -268,11 +283,14 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str, now: DateTime<Utc>) -> 
         "Acknowledge it in one or two short sentences, say it is recorded, and add nothing else unless the message asks something.".into(),
     ]
     .join(" ");
-    let reply = st
-        .planner
-        .generate_reply(&t.input(memory, t.platform_label()), &extra, "", "reply")
-        .await
-        .unwrap_or_default();
+    let reply = asked_in_time(
+        t.turn_left().saturating_sub(REPORT_MARGIN),
+        st.planner
+            .generate_reply(&t.input(memory, t.platform_label()), &extra, "", "reply"),
+    )
+    .await
+    .and_then(|r| r.ok())
+    .unwrap_or_default();
     let reply = if reply.trim().is_empty() {
         format!(
             "Recorded the decision for {project} (Lucina/{}).",

@@ -13,6 +13,7 @@
 //! `LUCINA_PLANNER=tools` is the native tool loop (Rust tools, confirmation
 //! flow); it is not part of the Node parity surface.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Utc};
@@ -28,7 +29,7 @@ use lucina_store::timeline::{Meta, TimelineTurn};
 use lucina_store::timeutil::{iso_ms, now_iso, utf16_len};
 use lucina_tools::agent::{self, AgentConfig, ToolRecord};
 use lucina_tools::pending::{classify_reply, settle, Settle};
-use lucina_tools::{Ctx, Effect, Origin};
+use lucina_tools::{CallOutcome, Ctx, Effect, Origin, Registry};
 use serde_json::{json, Value};
 
 use crate::api::{optional_string, owner_reminders, ApiError, PLATFORM_LABEL, USER_LABEL};
@@ -690,6 +691,13 @@ struct Finish {
     calendar_events: Vec<Value>,
     /// A calendar question the calendar answered: the reply is its agenda (crate::agenda).
     agenda: Option<crate::agenda::Agenda>,
+    /// The agent turn ran past its own deadline (`agent::Stop::Deadline`): the
+    /// rich composer is skipped, not timed out (TC-C037 §2.10).
+    over_budget: bool,
+    /// What the agent loop that answered had left of its deadline (`None`: this reply did not come
+    /// out of a loop). An override of the turn's own clock, not the only source: see
+    /// [`composer_clock`] (TC-C037 §2.10, reviews F4, N3).
+    turn_left: Option<Duration>,
 }
 
 impl Finish {
@@ -706,6 +714,8 @@ impl Finish {
             blocks: Vec::new(),
             calendar_events: Vec::new(),
             agenda: None,
+            over_budget: false,
+            turn_left: None,
         }
     }
 
@@ -722,6 +732,128 @@ impl Finish {
     }
 }
 
+/// Who a turn's deadline is asked of: the `ShareKind` a turn carries, and the flag a test says. One
+/// question is put to either — is this message the container the server built around a file's content,
+/// whose pipeline runs before the turn's loops do — so the rule below stays written once even though
+/// round 10 turned the flag it used to be handed into the three kinds.
+trait ShareWait {
+    fn waits_for_the_share(self) -> bool;
+}
+
+impl ShareWait for bool {
+    fn waits_for_the_share(self) -> bool {
+        self
+    }
+}
+
+impl ShareWait for ShareKind {
+    fn waits_for_the_share(self) -> bool {
+        self.is_container()
+    }
+}
+
+/// What a turn was given to run under (reviews F5, N3, M2): `LUCINA_TURN_DEADLINE_MS`, or the
+/// share's own wait for a share turn, whose pipeline runs before the turn's loops do
+/// (`chat::share_turn`). The one place that rule is written, so a turn and the loop inside it
+/// cannot pick different numbers — and so a share that loses this branch is caught: its reply
+/// would be bounded by 90 s and the composer would skip a turn the owner was given eight minutes.
+fn turn_deadline(share: impl ShareWait, cfg: &crate::Config) -> Duration {
+    if share.waits_for_the_share() {
+        cfg.turn_deadline.max(share_turn::REQUEST_DEADLINE)
+    } else {
+        cfg.turn_deadline
+    }
+}
+
+/// What an agent loop started *now* still has of a budget measured from `began` (review M4): the
+/// loops run by the same clock the composer is judged by, so time spent before a loop starts —
+/// context preparation, a confirmed action, a sub-turn — counts against the loop that follows it,
+/// which is what the owner waits under. A loop and its report therefore meet at one deadline:
+/// [`loop_clock`] measures from `began` against the whole budget, this against the same instant.
+fn loop_budget(began: Instant, budget: Duration) -> Duration {
+    budget.saturating_sub(began.elapsed())
+}
+
+/// The deadline one turn runs under, shared with its sub-turns (reviews M4, M6): the turn's own
+/// [`turn_deadline`], raised once by the sub-turn whose loop may run longer than that
+/// ([`Turn::note_more_time`]) and never lowered. An atomic rather than a cell because the turn lives
+/// inside a future that is sent between threads, which needs `Sync`; milliseconds, so the number
+/// survives the round trip a duration makes on its way into a log line.
+#[derive(Debug)]
+struct TurnDeadline(AtomicU64);
+
+impl TurnDeadline {
+    fn new(deadline: Duration) -> Self {
+        Self(AtomicU64::new(Self::as_millis(deadline)))
+    }
+
+    fn get(&self) -> Duration {
+        Duration::from_millis(self.0.load(Ordering::Relaxed))
+    }
+
+    /// Carry a longer budget into the turn: what it was given, or this, whichever is the larger.
+    fn raise(&self, deadline: Duration) {
+        self.0
+            .fetch_max(Self::as_millis(deadline), Ordering::Relaxed);
+    }
+
+    fn as_millis(deadline: Duration) -> u64 {
+        u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
+/// One of the turn's model calls, inside what is left of the turn's own clock (review 4, finding 2):
+/// the same rule §2.4 gives a doomed request — a call the turn can no longer answer in the time it
+/// has is never sent, and one that runs past it is dropped here rather than on the provider's own
+/// 90 s per attempt, its retries and its wait for the GPU card (`lucina-llm`, `busy_wait`). `None` is
+/// that miss, which is what a model that refuses already gives the caller: the site's fixed sentence.
+/// This is how the planner path's answer calls join the waits the delegation's start and wait, the
+/// agent loops and the compose attempts were put inside.
+async fn asked_in_time<T>(left: Duration, call: impl std::future::Future<Output = T>) -> Option<T> {
+    if left.is_zero() {
+        tracing::warn!("turn: no time left for its model call, which is therefore not sent");
+        return None;
+    }
+    match tokio::time::timeout(left, call).await {
+        Ok(out) => Some(out),
+        Err(_) => {
+            tracing::warn!(
+                seconds = left.as_secs_f64(),
+                "turn: its model call outlasted the turn"
+            );
+            None
+        }
+    }
+}
+
+/// What an agent loop leaves for the composer, said in the one place that reads it (reviews F4,
+/// F5, N4): `over_budget` when the loop ran past its own deadline, and `turn_left` — what was still
+/// inside that same deadline — which is the ceiling of every composer attempt. A loop with a
+/// longer deadline of its own (a share turn, a media turn) therefore gets the ceiling of *its*
+/// budget, not the ordinary turn's, and a turn that has its answer never pays
+/// 2 × `rich_compose_timeout` for a richer version that runs past its time and fails
+/// (TC-C037 §2.10). The arithmetic is `crate::rich::turn_budget`, the function §2.10's tests of
+/// the rule assert, so there is one copy of it (review N4).
+fn loop_clock(f: &mut Finish, out: &agent::AgentOutcome, began: Instant, budget: Duration) {
+    let (over, left) =
+        crate::rich::turn_budget(began.elapsed(), budget, out.stop == agent::Stop::Deadline);
+    f.over_budget = over;
+    f.turn_left = Some(left);
+}
+
+/// The composer's ceiling for a reply that is settled (reviews N2, N3): one clock, the turn's own
+/// start. A loop that reported through [`loop_clock`] overrides it — it knows the deadline it ran
+/// under and whether it stopped at it. Every other reply gets what the turn has left of the
+/// deadline it was given: the live planner path, a reply after a sub-turn whose loop timed out and
+/// whose outcome the turn dropped, a deterministic answer. None of them carries a loop's `Finish`,
+/// and none of them is exempt (TC-C037 §2.10).
+fn composer_clock(f: &Finish, began: Instant, deadline: Duration) -> (bool, Duration) {
+    match f.turn_left {
+        Some(left) => (f.over_budget, left),
+        None => crate::rich::turn_budget(began.elapsed(), deadline, false),
+    }
+}
+
 /// `action` does not run for this turn: an agent's consult turn gets a plain answer in Lucina's words
 /// (what she thinks, nothing started), any other guarded turn the fixed refusal.
 async fn not_run(t: &Turn<'_>, memory: &str, action: &str) -> Finish {
@@ -733,11 +865,14 @@ async fn not_run(t: &Turn<'_>, memory: &str, action: &str) -> Finish {
         "{} The agent's message reads like a request for \"{action}\": do not claim you started, scheduled or ran anything. Answer it as a consultation, briefly.",
         t.extra_system
     );
-    let text =
+    let text = asked_in_time(
+        t.turn_left(),
         t.st.planner
-            .generate_reply(&t.input(memory, t.platform_label()), &extra, "", "reply")
-            .await
-            .unwrap_or_default();
+            .generate_reply(&t.input(memory, t.platform_label()), &extra, "", "reply"),
+    )
+    .await
+    .and_then(|r| r.ok())
+    .unwrap_or_default();
     let text = if text.trim().is_empty() {
         "I only answer agents here: I did not start anything.".to_owned()
     } else {
@@ -1051,9 +1186,88 @@ struct Turn<'a> {
     share_note: String,
     /// `None`: the Secretary app.
     origin: Option<Arc<ChannelOrigin>>,
+    /// When this turn began: one clock for the whole turn, and every place that asks "is this turn
+    /// over its budget" reads it (see [`loop_clock`], [`composer_clock`], TC-C037 §2.10, review N2).
+    began: Instant,
+    /// What this turn was given: [`turn_deadline`], or the longer budget a sub-turn's own loop runs
+    /// under once it says so through [`Turn::note_more_time`] (review M6), carried up again on the
+    /// asking to what [`crate::AppState::turn_deadline`] says the turn in flight is worth — the hard
+    /// lane's, once JEV judged it hard (TC-C038, finding 4). One shared number rather than a copied one
+    /// because the turn is handed by reference to its sub-turns, and the budget a loop may run into is
+    /// only known when that loop is built: raised, never a second clock.
+    deadline: TurnDeadline,
 }
 
 impl Turn<'_> {
+    /// The deadline of this turn *as it reads now* (TC-C038, finding 4, on review M6's rule): what it
+    /// was given, carried up to the budget `AppState` says the turn in flight has — the longer one when
+    /// JEV judged it hard and a hard lane exists. Carried in on the asking rather than stored at the
+    /// turn's start, because the verdict arrives during the turn: a loop, or a composer attempt, built
+    /// after it would else be bounded by the plain value and cancel the call the verdict bought. Raised,
+    /// never lowered, and never a second clock.
+    fn turn_clock(&self) -> Duration {
+        self.deadline.raise(self.st.turn_deadline());
+        self.deadline.get()
+    }
+
+    /// A sub-turn's loop, as one clock (reviews M4, M6): `(budget, left)` — the deadline the loop
+    /// runs under, which is this turn's own unless `cap` is shorter, and what a loop built *now*
+    /// still has of it, measured from the turn's start. A loop is built with the second and reports
+    /// back through [`Turn::note_loop`] with the first, from the same call, so the two ends of a
+    /// loop cannot read different clocks: a turn that spent time preparing gets a shorter loop, not
+    /// a fresh one, and `turn_left` says what the owner really has left.
+    pub(super) fn loop_clock_at(&self, cap: Duration) -> (Duration, Duration) {
+        let budget = self.turn_clock().min(cap);
+        let left = loop_budget(self.began, budget);
+        // A loop handed nothing is not a loop that ran short: it never ran (review 4, finding 2).
+        // Time an earlier await of the turn took — one the turn's own clock bounds but which could
+        // still have eaten the whole of it — says so here, or the journal holds nothing at all and
+        // the owner only sees the fall-through answer.
+        if left.is_zero() && !budget.is_zero() {
+            tracing::warn!(
+                budget_seconds = budget.as_secs_f64(),
+                spent_seconds = self.began.elapsed().as_secs_f64(),
+                "turn: a loop starts with nothing left of its budget"
+            );
+        }
+        (budget, left)
+    }
+
+    /// A sub-turn whose loop may run past the ordinary deadline records it here *before* it bounds
+    /// that loop (review M6): the turn then measures every reply it takes — including one whose loop
+    /// reported nothing and fell through — against the budget its loops really had, and the fallback
+    /// in [`composer_clock`] stops guessing a 90 s turn for a loop that was given seven minutes.
+    pub(super) fn note_more_time(&self, budget: Duration) {
+        self.deadline.raise(budget);
+    }
+
+    /// What this turn still has of its own deadline, from its start (review M1): for a sub-turn that
+    /// runs a bounded sequence of calls of its own rather than an agent loop — the planner path's
+    /// delegation, whose start and inline wait are planned together — this is the one number the turn
+    /// lends it. [`Turn::loop_clock_at`] is the same arithmetic for a loop, which needs the deadline
+    /// it runs under as well.
+    pub(super) fn turn_left(&self) -> Duration {
+        loop_budget(self.began, self.turn_clock())
+    }
+
+    /// The turn's own clock for the composer, after one of its agent loops (reviews F5, M4): the
+    /// loop reports through the turn, from the turn's start, against the `budget` it was built with
+    /// by [`Turn::loop_clock_at`].
+    pub(super) fn note_loop(&self, f: &mut Finish, out: &agent::AgentOutcome, budget: Duration) {
+        loop_clock(f, out, self.began, budget);
+    }
+
+    /// What the composer may still spend for this turn's settled reply (reviews N3, M6): the loop
+    /// that answered said it (`note_loop`, `loop_clock`), otherwise the turn's own clock — one
+    /// deadline, which a sub-turn with a longer one of its own has already written here
+    /// ([`Turn::note_more_time`]), and which a turn JEV judged hard carries up to the hard lane's
+    /// budget on the asking ([`Turn::turn_clock`]) — so a reply that came from the planner, or from a
+    /// loop whose outcome the turn dropped when it timed out, is bounded by the time its turn really
+    /// had. `None, false` only ever means a reply no turn's clock runs under (a job result), which is
+    /// `How::default()` at its own call site, never this one.
+    pub(super) fn composer_clock(&self, f: &Finish) -> (bool, Duration) {
+        composer_clock(f, self.began, self.turn_clock())
+    }
     /// The meta that marks this turn's items as an agent's (none for the owner's own turn).
     fn agent_mark(&self) -> Meta {
         self.mcp.as_ref().map_or_else(Meta::default, |m| Meta {
@@ -1413,6 +1627,11 @@ async fn run_turn_scoped(
         })
         .unwrap_or_default()
         .merge(device_meta);
+    // The turn's one start (review M2): taken here, before the planner mode is branched on, and
+    // passed down — to `tools_turn` as an argument and to the `Turn` below as its `began`. A clock
+    // that a path takes for itself at the point its own loop starts is the second origin §2.10's
+    // whole rule turns on, and it is what let a tools turn's preparation disappear from the ledger.
+    let turn_began = Instant::now();
     if st.cfg.planner == PlannerMode::Tools && !normal_share && origin.is_none() {
         let from_mcp = mcp_turn.is_some();
         // Tools mode has no intent step: the turn goes straight to the tool loop.
@@ -1434,6 +1653,7 @@ async fn run_turn_scoped(
                     existing,
                     reply_to,
                     turn_meta.clone(),
+                    turn_began,
                 ),
             )
             .await;
@@ -1551,6 +1771,10 @@ async fn run_turn_scoped(
         share,
         share_note,
         origin,
+        began: turn_began,
+        // The share's longer wait is the owner's wait, and it is the deadline this turn's loops run
+        // under too (`turn_deadline`, review M2).
+        deadline: TurnDeadline::new(turn_deadline(share, &st.cfg)),
     };
     // Secrets first, without the model: a fixed refusal for reveal requests
     // (MCP included), status and audit for the owner.
@@ -1722,21 +1946,29 @@ async fn run_turn_scoped(
         let reply = finish.reply.trim().to_owned();
         (None, reply.clone(), reply)
     } else {
+        // The composer's ceiling from the turn's one clock (reviews N2, N3): the loop that answered
+        // reported it, and every other reply — the live planner path above all, which is what most
+        // owner turns answer from — gets what the turn has left of its own deadline.
+        let (over_budget, turn_left) = t.composer_clock(&finish);
         rich_reply(
             &st,
             finish.reply.trim(),
             &t.message,
             &finish.action,
             &finish.action_result,
-            // Secrets replies are fixed texts, AU Find, caller and Jev yes/no answers keep their wording: no model rewrite.
-            !voice_fast_turn
-                && !finish.action.starts_with("secrets_")
-                && finish.action != au_turn::ACTION
-                && finish.action != callers_turn::ACTION
-                && finish.action != crate::jev_yesno::ACTION,
+            How {
+                // Secrets replies are fixed texts, AU Find, caller and Jev yes/no answers keep their wording: no model rewrite.
+                use_model: !voice_fast_turn
+                    && !finish.action.starts_with("secrets_")
+                    && finish.action != au_turn::ACTION
+                    && finish.action != callers_turn::ACTION
+                    && finish.action != crate::jev_yesno::ACTION,
+                over_budget,
+                mcp: is_mcp,
+                turn_left: Some(turn_left),
+            },
             &finish.calendar_events,
             finish.agenda.as_ref(),
-            is_mcp,
         )
         .await
     };
@@ -1838,15 +2070,17 @@ fn calendar_caller(t: &Turn<'_>) -> crate::bridges::CalendarCaller {
 }
 
 /// The full planner for a turn whose tier-0 plan carries no fields: `(plan, action)`, the
-/// original ones when planning fails.
+/// original ones when planning fails — or when the turn has no time left for the call, which is
+/// the same answer and the same reason (review 4, finding 2).
 async fn replan(t: &Turn<'_>, memory: &str, plan: Value, action: String) -> (Value, String) {
-    match t
-        .st
-        .planner
-        .plan_response(&t.input(memory, t.planner_platform()))
-        .await
+    match asked_in_time(
+        t.turn_left(),
+        t.st.planner
+            .plan_response(&t.input(memory, t.planner_platform())),
+    )
+    .await
     {
-        Ok(p) => {
+        Some(Ok(p)) => {
             let a = p["action"]
                 .as_str()
                 .filter(|a| !a.is_empty())
@@ -1855,8 +2089,12 @@ async fn replan(t: &Turn<'_>, memory: &str, plan: Value, action: String) -> (Val
             tracing::info!(from = %action, to = %a, "replanned a tier-0 plan without fields");
             (p, a)
         }
-        Err(e) => {
+        Some(Err(e)) => {
             tracing::warn!(error = %e, "replanning failed");
+            (plan, action)
+        }
+        None => {
+            tracing::warn!("replanning not sent: the turn has no time left");
             (plan, action)
         }
     }
@@ -1917,6 +2155,22 @@ fn calendar_finish(o: crate::bridges::Outcome) -> Finish {
     f
 }
 
+/// What the composer may do with a settled reply (review F10: named fields, never a row of
+/// positional booleans a call site can swap in silence — swapping two of them changes the
+/// owner's formatting and nothing complains).
+#[derive(Clone, Copy, Default)]
+struct How {
+    /// `false`: deterministic formatting only (a job result, a fixed wording).
+    use_model: bool,
+    /// The turn is over its budget: the composer is skipped, not timed out (TC-C037 §2.10).
+    over_budget: bool,
+    /// An MCP caller reads text: no bubbles, nothing cut.
+    mcp: bool,
+    /// What the turn had left of its own deadline: the ceiling of every compose attempt
+    /// (`None`: this reply did not come out of a turn that has one).
+    turn_left: Option<Duration>,
+}
+
 /// `LUCINA_RICH_REPLIES=true`: the reply as Lucina message format v1, plus the
 /// plain fallback text (timeline, `reply`, MCP callers, old clients) and the
 /// text to remember (without the button hints). Calendar events the reply
@@ -1929,13 +2183,12 @@ async fn rich_reply(
     user_text: &str,
     action: &str,
     action_result: &str,
-    use_model: bool,
+    how: How,
     calendar_events: &[Value],
     agenda: Option<&crate::agenda::Agenda>,
-    mcp: bool,
 ) -> (Option<lucina_store::rich::RichMessage>, String, String) {
     // An MCP client is an agent reading text: no bubbles, no buttons, nothing cut.
-    if !st.cfg.rich_replies || mcp {
+    if !st.cfg.rich_replies || how.mcp {
         return (None, reply.to_owned(), reply.to_owned());
     }
     // An agenda: one sentence and the event cards, no model rewrite, no wall of text.
@@ -1960,9 +2213,15 @@ async fn rich_reply(
         user_text,
         action,
         action_result,
-        use_model,
+        use_model: how.use_model,
+        over_budget: how.over_budget,
     };
-    match crate::rich::compose(&st.model, draft, st.cfg.rich_compose_timeout).await {
+    let composer = crate::rich::Composer {
+        timeout: st.cfg.rich_compose_timeout,
+        turn_left: how.turn_left,
+        one_attempt_over: st.cfg.rich_compose_one_attempt_over_chars,
+    };
+    match crate::rich::compose(&st.model, draft, composer).await {
         Some(mut m) => {
             let final_text = m.plain_text(false);
             crate::places::add_calendar_places(&mut m, calendar_events, &final_text);
@@ -2378,20 +2637,23 @@ async fn json_turn(
     if opens(asker, Route::SharedContent) && t.share.is_container() {
         if t.guarded {
             // Not the owner: no tools, an answer from the extracted content only.
-            let reply = match st
-                .planner
-                .generate_reply(
+            let reply = match asked_in_time(
+                t.turn_left(),
+                st.planner.generate_reply(
                     &t.input(memory, t.platform_label()),
                     &t.extra_system,
                     "",
                     "reply",
-                )
-                .await
+                ),
+            )
+            .await
             {
-                Ok(reply) => reply,
+                // The turn had no time for its answer: the fixed line, not a blame on the share.
+                None => NO_TEXT_REPLY.to_owned(),
+                Some(Ok(reply)) => reply,
                 // A failed call used to answer him with an empty string. The class of the refusal is
                 // said instead; what the provider wrote stays in the log.
-                Err(e) => {
+                Some(Err(e)) => {
                     tracing::error!(surface = "share", error = %e, "guarded share reply failed");
                     crate::planner::model_error_text_with(
                         &e,
@@ -2538,7 +2800,14 @@ async fn json_turn(
     }
 
     // New CardTrader/Pokoin expansions ("are there new pokoin sets?"): factual answers from the
-    // local snapshot, the upstream-watch state and the ops record — never a live check.
+    // local snapshot, the upstream-watch state and the ops record — never a live check. These three arms
+    // are read-only, and some of what they answer needs no model at all: the bound belongs on their
+    // `generate_reply` calls, not across the whole arm — a dispatch-level `asked_in_time` would drop the
+    // future before its model-free branch is reached and cancel the very answer the arm is for
+    // (review 6, finding 2; it undoes the placement of review 5's finding 4, whose calls now carry their
+    // own bound). `try_turn` returns the same "not mine" `None` when a message is not its own, so the
+    // fall-through is unchanged. The `gate_async` around it bounds only *who may try the route*, never how
+    // long it waits: a closed row parses nothing, and an open row runs the arm self-bounded exactly as above.
     if let Some(f) = gate_async(asker, Route::Expansions, || {
         expansions_turn::try_turn(t, memory, Utc::now())
     })
@@ -2548,6 +2817,9 @@ async fn json_turn(
     }
 
     // The ops record (crate::ops): "what happened with X" from the record; the owner's decisions recorded.
+    // Self-bounded since review 6 finding 1 (its reply calls carry the turn's clock, and a decision the
+    // turn cannot report is not written), so it is dispatched like the read-only arms around it — through
+    // the same `gate_async`, which opens or closes the route but leaves the arm's own clock bound inside.
     if let Some(f) = gate_async(asker, Route::OpsRecord, || {
         ops_turn::try_turn(t, memory, Utc::now())
     })
@@ -2556,7 +2828,9 @@ async fn json_turn(
         return f;
     }
 
-    // AU Find (Aarhus University people, buildings, campus maps): read-only, MCP turns included.
+    // AU Find (Aarhus University people, buildings, campus maps): read-only, MCP turns included. Its
+    // reply and extraction calls are bounded inside the arm (review 6, finding 2); the numbered
+    // "several matches" list and the "AU Find is down" line are model-free and stay reachable.
     if let Some(f) = gate_async(asker, Route::AuFind, || au_turn::try_turn(t, memory)).await {
         return f;
     }
@@ -2707,6 +2981,19 @@ fn with_juno_rule(rule: &str) -> String {
     format!("{base}\n{rule}").trim().to_owned()
 }
 
+/// What she says when the turn's own clock was spent before its plan could be asked (review 5,
+/// finding 1). The plan was never sent, so nothing of it got tangled and no message was misread:
+/// asking the owner to send the message again is [`crate::planner::plan_failed_text`]'s case, a plan
+/// that failed twice. English outside a turn, like that one.
+fn plan_ran_out_text() -> &'static str {
+    let line = crate::planner::turn_lang();
+    if line.starts_with("Reply language: Danish") {
+        "Den her sag tog længere tid, end jeg har til en tur; spørg mig igen."
+    } else {
+        "This one took me longer than I have for a turn; ask me again."
+    }
+}
+
 /// [`json_turn_rest`] after the Juno turn: the other skills, then the JSON planner.
 async fn json_turn_planner(
     t: &Turn<'_>,
@@ -2779,11 +3066,14 @@ async fn json_turn_planner(
             "Use only that data: never invent items, events, reminders or note content.".into(),
         ]
         .join(" ");
-        let reply = st
-            .planner
-            .generate_reply(&t.input(&context, t.platform_label()), &extra, "", "reply")
-            .await
-            .unwrap_or_default();
+        let reply = asked_in_time(
+            t.turn_left(),
+            st.planner
+                .generate_reply(&t.input(&context, t.platform_label()), &extra, "", "reply"),
+        )
+        .await
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
         let reply = match reply.trim() {
             "" => {
                 let raw: String = blocks.join("\n\n").chars().take(1500).collect();
@@ -2844,11 +3134,18 @@ async fn json_turn_planner(
                     "Say that the whole note is in the Secretary app under Notes. Never invent content that is not in the note.".into(),
                 ]
                 .join(" ");
-                reply = st
-                    .planner
-                    .generate_reply(&t.input(&context, t.platform_label()), &extra, "", "reply")
-                    .await
-                    .unwrap_or_default();
+                reply = asked_in_time(
+                    t.turn_left(),
+                    st.planner.generate_reply(
+                        &t.input(&context, t.platform_label()),
+                        &extra,
+                        "",
+                        "reply",
+                    ),
+                )
+                .await
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
                 if reply.trim().is_empty() {
                     reply = format!(
                         "{}\n\n{}",
@@ -2989,23 +3286,37 @@ async fn json_turn_planner(
     // finished), owner turns skip the casual chat shortcut (which clips the context and cannot choose actions)
     // so she reasons over the game state and can pass advice to her playing self (game_hint).
     let game_live = !t.guarded && prepared.game_live;
+    // The plan is one of the turn's calls too (review 4, finding 2): it gets what the turn has left,
+    // and a turn with nothing left does not ask at all.
     let routed = if game_live {
-        st.planner
-            .plan_response(&t.input(memory, t.planner_platform()))
-            .await
+        asked_in_time(
+            t.turn_left(),
+            st.planner
+                .plan_response(&t.input(memory, t.planner_platform())),
+        )
+        .await
     } else {
-        st.planner
-            .route_classified(
+        asked_in_time(
+            t.turn_left(),
+            st.planner.route_classified(
                 &t.input(memory, t.planner_platform()),
                 &prepared.classification,
                 &st.cfg.intent,
                 st.cfg.capability_hints,
-            )
-            .await
+            ),
+        )
+        .await
     };
     let plan = match routed {
-        Ok(p) => p,
-        Err(e) => {
+        // No time left of the turn for its plan, which was therefore never sent: the owner is told his
+        // turn ran out, not that the plan got tangled or that he should resend the message (review 5,
+        // finding 1), and the composer is judged by the same clock as always.
+        None => {
+            tracing::warn!("turn: its plan is not sent, the turn has no time left");
+            json!({"action": "reply", "text": plan_ran_out_text()})
+        }
+        Some(Ok(p)) => p,
+        Some(Err(e)) => {
             tracing::error!(surface = "secretary", error = %e, "response planning failed");
             // Planning failed twice (JSON mode, then one repair retry): say so briefly instead of a
             // tool-less guess that may answer the wrong thing. A model that refused (no credit, a
@@ -3062,19 +3373,22 @@ async fn json_turn_planner(
                     instruction,
                     memo,
                 } => {
-                    let text = match st
-                        .planner
-                        .generate_skill_reply(
+                    let text = match asked_in_time(
+                        t.turn_left(),
+                        st.planner.generate_skill_reply(
                             &t.input(memory, t.platform_label()),
                             &name,
                             &result,
                             &instruction,
-                        )
-                        .await
+                        ),
+                    )
+                    .await
                     {
-                        Ok(text) => text,
+                        // The turn had no time for the relay: its fixed line, not a blame on the tool.
+                        None => NO_TEXT_REPLY.to_owned(),
+                        Some(Ok(text)) => text,
                         // A model that refused is named by its class, whatever the action was.
-                        Err(e) => crate::planner::model_refusal_or_with(
+                        Some(Err(e)) => crate::planner::model_refusal_or_with(
                             &e,
                             NO_TEXT_REPLY,
                             crate::planner::CardHolder::read(st),
@@ -3260,11 +3574,18 @@ async fn json_turn_planner(
                     "Reply like a normal Telegram chat. One or two short sentences. No capability menus. {}",
                     t.extra_system
                 );
-                let answer =
-                    t.st.planner
-                        .generate_reply(&t.input(&memory, t.platform_label()), &extra, "", "reply")
-                        .await
-                        .unwrap_or_default();
+                let answer = asked_in_time(
+                    t.turn_left(),
+                    t.st.planner.generate_reply(
+                        &t.input(&memory, t.platform_label()),
+                        &extra,
+                        "",
+                        "reply",
+                    ),
+                )
+                .await
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
                 return Finish::reply(reminder_dead_end(&t.message, &answer), &action)
                     .with("[reminder unclear: answered the question]", None);
             }
@@ -3315,18 +3636,21 @@ async fn json_turn_planner(
         {
             Some(text) => text.to_owned(),
             // The writer call: with the model refusing, its class is what the owner hears.
-            None => match st
-                .planner
-                .generate_reply(
+            None => match asked_in_time(
+                t.turn_left(),
+                st.planner.generate_reply(
                     &t.input(memory, t.platform_label()),
                     &t.extra_system,
                     "",
                     "reply",
-                )
-                .await
+                ),
+            )
+            .await
             {
-                Ok(text) => text,
-                Err(e) => crate::planner::model_refusal_or_with(
+                // No time left of the turn for the writer call: the fixed line.
+                None => NO_TEXT_REPLY.to_owned(),
+                Some(Ok(text)) => text,
+                Some(Err(e)) => crate::planner::model_refusal_or_with(
                     &e,
                     NO_TEXT_REPLY,
                     crate::planner::CardHolder::read(st),
@@ -3362,15 +3686,19 @@ async fn json_turn_planner(
     } else {
         "I cannot do that from the app yet. Ask me on Telegram."
     };
-    let text = match st
-        .planner
-        .generate_reply(&t.input(memory, t.platform_label()), &extra, "", "reply")
-        .await
+    let text = match asked_in_time(
+        t.turn_left(),
+        st.planner
+            .generate_reply(&t.input(memory, t.platform_label()), &extra, "", "reply"),
+    )
+    .await
     {
-        Ok(text) => text,
+        // No time left of the turn to write the answer: say that, and not that the tool ran.
+        None => NO_TEXT_REPLY.to_owned(),
+        Some(Ok(text)) => text,
         // Blaming the tool here would be the wrong story: with the model refusing, nothing was written
         // at all. The class of the refusal is said, what the provider wrote goes to the log.
-        Err(e) => {
+        Some(Err(e)) => {
             tracing::error!(surface = "secretary", error = %e, "unavailable tool reply failed");
             return Finish::reply(
                 crate::planner::model_error_text_with(
@@ -3487,7 +3815,10 @@ async fn delegated_finish(
     memory: &str,
 ) -> Finish {
     use crate::delegation as dg;
-    let ran = dg::run(d, req).await;
+    // The turn's own clock goes into the run with it (review M1): on this path — the one the JSON
+    // planner runs, where a delegation is started before the planner is ever asked — nothing else
+    // ever told `start()` how long the owner was waiting.
+    let ran = dg::run(d, req, Some(t.turn_left())).await;
     let fallback = dg::plain_reply(&ran);
     let reply = match &ran.job {
         Some(job) if ran.finished && job.status == lucina_delegate::JobStatus::Done => {
@@ -3495,17 +3826,19 @@ async fn delegated_finish(
                 "Relay this answer to Giuseppe in English (Danish when he writes Danish; never Italian): 1-4 short sentences, saying it comes from {}. If it says the full answer is in Notes, say so. Do not add facts that are not in it.",
                 job.agent.label()
             );
-            t.st.planner
-                .generate_skill_reply(
+            asked_in_time(
+                t.turn_left(),
+                t.st.planner.generate_skill_reply(
                     &t.input(memory, t.platform_label()),
                     &format!("{} (asked by Lucina)", job.agent.label()),
                     &dg::answer_text(job),
                     &instruction,
-                )
-                .await
-                .ok()
-                .filter(|r| !r.trim().is_empty())
-                .unwrap_or(fallback)
+                ),
+            )
+            .await
+            .and_then(|r| r.ok())
+            .filter(|r| !r.trim().is_empty())
+            .unwrap_or(fallback)
         }
         _ => fallback,
     };
@@ -3740,9 +4073,18 @@ fn spawn_job(st: AppState, job: Job, plan: Value, message: String, memory: Strin
                 let (rich_msg, text) = if origin.is_some() {
                     (None, result.clone())
                 } else {
-                    let (rich_msg, text, _) =
-                        rich_reply(&st, &result, &message, &action, "", false, &[], None, false)
-                            .await;
+                    let (rich_msg, text, _) = rich_reply(
+                        &st,
+                        &result,
+                        &message,
+                        &action,
+                        "",
+                        // A job result keeps its wording, and no turn's clock bounds it.
+                        How::default(),
+                        &[],
+                        None,
+                    )
+                    .await;
                     (rich_msg, text)
                 };
                 let item = record(text, rich_msg.as_ref());
@@ -4050,6 +4392,131 @@ fn effects_to_finish(effects: &[Effect], reply: String) -> Finish {
     f
 }
 
+/// What a tool loop that ended without the model's own text says instead, for every arm and every
+/// ending (review 9, findings 1–3): the calls whose effect happened are the owner's whether or not a
+/// sentence about them got written, and the turn's clock bounds *waiting* — a model call, a retry, a
+/// hand-over's wait — so an ending has to be named, not fallen through.
+///
+/// Three questions, in one place, for every arm:
+/// - *was this loop cut by the clock* — `LoopEnd::ran_out`, and not the empty text: a model that
+///   answered with nothing has its time left, and a loop that used its rounds was stopped by the round
+///   limit (review 8, finding 2);
+/// - *did this call finish answering* — `ToolRecord::ok`: a tool that raised said so, and is not
+///   claimed as done (review 8, finding 1). A call the loop cut off has no answer at all: it is not known
+///   not to have run, and a class that can act is named as not confirmed (review 10, finding B2);
+/// - *what did it do* — [`lucina_tools::Tool::outcome`] with the call's own arguments and answer, not
+///   `Tool::side_effect` with its class: `drive list`, `tasks list`, `about_me lookup` and the read
+///   actions of `notes`/`memos`/`media` belong to tools whose class writes, and a read changed nothing
+///   (review 8, finding 3); a send the tool could not confirm is neither done nor undone (review 9,
+///   finding 6). Durability is asked of the tool rather than of [`Ctx::effects`] because six of these
+///   loops write through tools that report no display effect at all (`drive` move/trash, `tasks` add,
+///   `about_me` add, the reach send, `secret_tile`, the `juno_*` plays).
+///
+/// `None` means nothing of the loop changed anything and nothing of it is unconfirmed: the arm keeps
+/// its own fall-through answer. What a loop does report as an effect rides on the `Finish` built from
+/// this text, exactly as in the plan's own tool loop ([`effects_to_finish`]).
+pub(super) fn loop_answer(reg: &Registry, end: &LoopEnd) -> Option<String> {
+    let mut did = Vec::new();
+    let mut unconfirmed = Vec::new();
+    for r in end.records.iter().filter(|r| r.executed()) {
+        if !r.ok {
+            // A call the loop cut off never answered: the cut diagnostic says this point cannot tell
+            // whether it finished, so a tool whose class can act is named as not confirmed rather than
+            // skipped (review 10, finding B2). A call that raised answered, and stays not claimed; a
+            // read-only class cannot have left anything behind; a tool the arm never registered has an
+            // unknown class and stays not named.
+            if r.output["code"] == "TOOL_TIMEOUT"
+                && reg
+                    .get(&r.name)
+                    .is_some_and(|t| t.side_effect() != lucina_tools::SideEffect::None)
+            {
+                unconfirmed.push(r.summary.clone());
+            }
+            continue;
+        }
+        match reg
+            .get(&r.name)
+            .map(|tool| tool.outcome(&r.args, &r.output))
+        {
+            Some(CallOutcome::Changed) => did.push(r.summary.clone()),
+            Some(CallOutcome::Unconfirmed) => unconfirmed.push(r.summary.clone()),
+            _ => {}
+        }
+    }
+    if did.is_empty() && unconfirmed.is_empty() {
+        return None;
+    }
+    let mut said = String::new();
+    if end.ran_out {
+        said.push_str("My turn ran out before I finished. ");
+    }
+    if !did.is_empty() {
+        said.push_str(&format!("This did run: {}. ", did.join("; ")));
+    }
+    if !unconfirmed.is_empty() {
+        said.push_str(&format!(
+            "This could not be confirmed: {}. Check before asking again. ",
+            unconfirmed.join("; ")
+        ));
+    }
+    // "Nothing else of it ran" is the clock's own promise, and a call whose delivery is unknown is a
+    // call that may have run: the sentence is only kept where it stays true.
+    if end.ran_out && unconfirmed.is_empty() {
+        said.push_str("Nothing else of it ran. ");
+    }
+    if let Some(error) = end.error {
+        said.push_str(error);
+        said.push(' ');
+    }
+    Some(said.trim_end().to_owned())
+}
+
+/// What the owner hears when one of this turn's model calls failed: the provider's class in one plain
+/// sentence, today's admission for any other failure. One place, so a loop that ended on an error says
+/// the line the rest of the turn would have said for it (review 9, finding 9).
+pub(super) fn model_error_line(st: &AppState, e: &lucina_llm::LlmError) -> String {
+    match crate::planner::model_refusal_text_with(
+        e,
+        &crate::planner::turn_lang(),
+        crate::planner::CardHolder::read(st),
+    ) {
+        Some(text) => text.to_owned(),
+        None => {
+            format!("{}: I misread that turn and could not recover it. Please send the message once more.", st.cfg.persona)
+        }
+    }
+}
+
+/// How a tool loop ended, as [`loop_answer`] asks it.
+pub(super) struct LoopEnd<'a> {
+    records: &'a [ToolRecord],
+    /// The turn's clock, and nothing else, is what stopped the loop.
+    ran_out: bool,
+    /// The ending is a model error, whose own line is said last.
+    error: Option<&'a str>,
+}
+
+impl<'a> LoopEnd<'a> {
+    /// A loop that returned an outcome: only the clock's `Stop` ran it out.
+    pub fn stopped(out: &'a agent::AgentOutcome) -> Self {
+        Self {
+            records: &out.records,
+            ran_out: matches!(out.stop, agent::Stop::Deadline),
+            error: None,
+        }
+    }
+
+    /// A loop that ended on a model error: the records it made before the error are still there
+    /// (review 9, finding 9), and the error's line is its own.
+    pub fn failed(fail: &'a agent::RunFailed, error: &'a str) -> Self {
+        Self {
+            records: &fail.records,
+            ran_out: false,
+            error: Some(error),
+        }
+    }
+}
+
 fn tool_item_text(r: &ToolRecord) -> String {
     format!("🔧 {} → {}", r.summary, if r.ok { "ok" } else { "error" })
 }
@@ -4081,7 +4548,14 @@ async fn tools_turn(
     existing: Option<ShareTurn>,
     reply_to: Option<String>,
     device_meta: Meta,
+    // The turn's own start, taken by the caller before it branched on the planner mode (review M2):
+    // the loop's budget, the composer's ceiling and the `Turn` at the end all read this instant,
+    // because `tools_turn` has no `Turn` to borrow one from before its loop. It takes no instant of
+    // its own — that was the second origin.
+    began: Instant,
 ) -> Result<Value, ApiError> {
+    // The turn's one deadline (reviews M2, M4) is taken below, after the classifier: `st` is what
+    // answers it, and the classifier is where JEV's verdict lands.
     // The tool set and the origin follow the same authorization as the JSON planner: an agent's
     // consultation is guarded even when the relay itself is trusted, so trust opens the owner's own
     // apps only. Memory reads and writes follow `surface`.
@@ -4192,10 +4666,19 @@ async fn tools_turn(
             }),
         );
     };
+    // The turn's one deadline (reviews M2, M4): the budget every clock here measures from `began`
+    // against, asked of `st` now that the classifier above has said the tier. Not a share's longer
+    // wait: the caller reaches tools mode only for a turn that is not a share pipeline
+    // (`normal_share`, `origin`). Read after the verdict rather than before it, because a loop bounded
+    // to the plain 90 s cancels the very call a `hard` verdict was reached for (TC-C038, finding 4).
+    let deadline = st.turn_deadline();
     let agent_cfg = AgentConfig {
-        // The turn's own budget: longer when JEV judged it hard, so the hard lane's deadline is reachable
-        // inside the turn rather than cancelled by it (TC-C038 review, finding 4).
-        deadline: st.turn_deadline(),
+        // The turn's own deadline, minus what the turn has already taken (review M4): the loop is
+        // bounded by the clock its composer is judged by, not by a fresh 90 s of its own. And that
+        // clock is the turn's budget as it reads *here*: longer when JEV judged it hard, so the hard
+        // lane's deadline is reachable inside the turn rather than cancelled by it (TC-C038 review,
+        // finding 4).
+        deadline: loop_budget(began, deadline),
         // Owner turns only: Jev's first-tool hint (TypeSafe; off without JEV_API_KEY).
         router: if mcp {
             None
@@ -4255,20 +4738,8 @@ async fn tools_turn(
             }
         }
     }
-    // What the owner hears when one of this turn's model calls failed: the provider's class in one
-    // plain sentence, today's admission for any other failure.
-    let fallback = |e: &lucina_llm::LlmError| -> String {
-        match crate::planner::model_refusal_text_with(
-            e,
-            &crate::planner::turn_lang(),
-            crate::planner::CardHolder::read(&st),
-        ) {
-            Some(text) => text.to_owned(),
-            None => {
-                format!("{persona}: I misread that turn and could not recover it. Please send the message once more.")
-            }
-        }
-    };
+    // What the owner hears when one of this turn's model calls failed: the one line, from one place.
+    let fallback = |e: &lucina_llm::LlmError| -> String { model_error_line(&st, e) };
     // Her own computer ("explore Outlook in your sandbox"): before every other route, like the JSON turn.
     let computer = if secrets.is_none() {
         lucina_intent::computer_route::plan(&message)
@@ -4316,7 +4787,20 @@ async fn tools_turn(
     } else if let Some(o) = calendar {
         calendar_finish(o)
     } else if let Some(result) = settled {
-        let reply = st.planner.generate_skill_reply(&t, "pending action", &result, "Tell the owner what happened in one or two sentences, in English (Danish when he writes Danish; never Italian).").await.unwrap_or_else(|e| fallback(&e));
+        // The relay carries the turn's own clock (review 4, finding 2): what the loop was bounded by
+        // bounds this call too, and a turn with nothing left sends it not at all — the fixed line.
+        let reply = match asked_in_time(
+            loop_budget(began, deadline),
+            st.planner.generate_skill_reply(&t, "pending action", &result, "Tell the owner what happened in one or two sentences, in English (Danish when he writes Danish; never Italian)."),
+        )
+        .await
+        {
+            // Nothing left of the turn to write the relay with: the fixed line, the loop's bound said
+            // in the log. A model that refused still says its own class (review 4, finding 2).
+            None => NO_TEXT_REPLY.to_owned(),
+            Some(Ok(text)) => text,
+            Some(Err(e)) => fallback(&e),
+        };
         effects_to_finish(&ctx.effects(), reply)
     } else {
         let extra = format!(
@@ -4352,16 +4836,31 @@ async fn tools_turn(
         .await
         {
             Ok(out) if !out.text.is_empty() => {
-                let mut f = effects_to_finish(&ctx.effects(), out.text);
+                // `out` is read again below for the loop's clocks, so the text is cloned, not moved.
+                let mut f = effects_to_finish(&ctx.effects(), out.text.clone());
+                // What the loop's clocks say about the composer, from the one place that reads
+                // them: the turn's deadline, measured from the turn's start (TC-C037 §2.10, reviews
+                // F4, F5, M4).
+                loop_clock(&mut f, &out, began, deadline);
                 if meshy_turn::after_agent(&st, &out.records, &message).await {
                     meshy_turn::mark_pending(&st, &mut f, &message);
                 }
                 f
             }
-            Ok(_) | Err(_) => {
-                let reply = st
-                    .planner
-                    .generate_reply(
+            Ok(out) => {
+                // The loop ran out of its own time: skip the composer rather
+                // than spend its 25 s after the turn was already over budget.
+                // The answer it falls through to is the turn's last call, so it is asked under the
+                // same clock as the loop before it (review 4, finding 2): nothing left of the turn
+                // sends it not at all, and the fixed line is what a miss already gave.
+                //
+                // Review 9, finding 8: which line this arm ends with is decided by the arm the
+                // composer call took — `None` (no time left) and `Some(Err)` (the model's own
+                // failure) are the two where the turn has no answer of its own — and not by reading
+                // the reply back, which a composer that said the fixed line itself would fool.
+                let (reply, its_own_line) = match asked_in_time(
+                    loop_budget(began, deadline),
+                    st.planner.generate_reply(
                         &t,
                         &format!(
                             "{SECRETARY_EXTRA_SYSTEM} {voice_system} {}",
@@ -4369,10 +4868,59 @@ async fn tools_turn(
                         ),
                         "",
                         "reply",
+                    ),
+                )
+                .await
+                {
+                    None => (NO_TEXT_REPLY.to_owned(), true),
+                    Some(Err(e)) => (fallback(&e), true),
+                    Some(Ok(text)) => (text, false),
+                };
+                let mut f = effects_to_finish(&ctx.effects(), reply);
+                // Rule 5, on this loop too (review 8, finding 4) and for every ending it took
+                // (review 9, findings 3–4): the line above says nothing of the turn happened, and the
+                // calls did. The same rule the sub-turns ask names them, and names the clock only
+                // when the clock was what stopped the loop.
+                if its_own_line {
+                    if let Some(said) = loop_answer(&registry, &LoopEnd::stopped(&out)) {
+                        f.reply = said;
+                    }
+                }
+                loop_clock(&mut f, &out, began, deadline);
+                f
+            }
+            Err(f) => {
+                // Review 9, finding 9: a model error carries the calls the loop made before it, so a
+                // mail that went out is named before the line about the model that failed. He does not
+                // answer a doubt by sending the same mail twice, and the six tools that report no
+                // display effect are not silently back to "nothing happened".
+                let line = model_error_line(&st, &f.error);
+                if let Some(said) = loop_answer(&registry, &LoopEnd::failed(&f, &line)) {
+                    effects_to_finish(&ctx.effects(), said)
+                } else {
+                    // Nothing of the loop changed anything, so this is the turn's answer in its place:
+                    // the turn's clock, not the provider's, says how long it may take (review 4,
+                    // finding 2).
+                    let reply = match asked_in_time(
+                        loop_budget(began, deadline),
+                        st.planner.generate_reply(
+                            &t,
+                            &format!(
+                                "{SECRETARY_EXTRA_SYSTEM} {voice_system} {}",
+                                crate::capabilities::SUBLOOP_SCOPE_RULE
+                            ),
+                            "",
+                            "reply",
+                        ),
                     )
                     .await
-                    .unwrap_or_else(|e| fallback(&e));
-                effects_to_finish(&ctx.effects(), reply)
+                    {
+                        None => NO_TEXT_REPLY.to_owned(),
+                        Some(Err(e)) => fallback(&e),
+                        Some(Ok(text)) => text,
+                    };
+                    effects_to_finish(&ctx.effects(), reply)
+                }
             }
         }
     };
@@ -4383,6 +4931,10 @@ async fn tools_turn(
     };
     // LucinaVoice: settled before rich-reply (see run_turn_scoped).
     crate::voice::settle(&reply, false);
+    // The composer's ceiling, from the turn's one clock: the loop reported it when it ended in a
+    // stop or an answer, and the turn's start measures it; a loop that only errored leaves the
+    // turn's own budget minus what the turn has taken (reviews N2, N3, M2).
+    let (over_budget, turn_left) = composer_clock(&finish, began, deadline);
     let (rich_msg, reply, remembered) = rich_reply(
         &st,
         &reply,
@@ -4390,13 +4942,17 @@ async fn tools_turn(
         &finish.action,
         &finish.action_result,
         // Secrets replies are fixed texts, AU Find, caller and Jev yes/no answers keep their wording: no model rewrite.
-        !finish.action.starts_with("secrets_")
-            && finish.action != au_turn::ACTION
-            && finish.action != callers_turn::ACTION
-            && finish.action != crate::jev_yesno::ACTION,
+        How {
+            use_model: !finish.action.starts_with("secrets_")
+                && finish.action != au_turn::ACTION
+                && finish.action != callers_turn::ACTION
+                && finish.action != crate::jev_yesno::ACTION,
+            over_budget,
+            mcp,
+            turn_left: Some(turn_left),
+        },
         &finish.calendar_events,
         finish.agenda.as_ref(),
-        mcp,
     )
     .await;
     // The tools' own blocks and buttons (a Juno screenshot, an AU map), as on the JSON planner: they
@@ -4434,6 +4990,8 @@ async fn tools_turn(
         share: ShareKind::NotShare,
         share_note: String::new(),
         origin: None,
+        began,
+        deadline: TurnDeadline::new(deadline),
     };
     remember_turn(&st, &t2, &finish.action, &remembered, &finish.action_result);
     let lucina_item = turn.record_lucina(
@@ -6118,6 +6676,8 @@ mod tests {
             share: ShareKind::NotShare,
             share_note: String::new(),
             origin: None,
+            began: Instant::now(),
+            deadline: TurnDeadline::new(st.turn_deadline()),
         };
         // The app turn: no origin, no caller, not guarded.
         assert_eq!(Asker::of(&turn), Asker::OwnerApp);
@@ -6255,6 +6815,8 @@ mod tests {
             share: ShareKind::NotShare,
             share_note: String::new(),
             origin: origin.map(Arc::new),
+            began: Instant::now(),
+            deadline: TurnDeadline::new(st.turn_deadline()),
         }
     }
 
@@ -6812,6 +7374,3118 @@ mod tests {
             size <= 12 * 1024,
             "a channel handler awaits a {size}-byte future on a test thread with 2 MiB of stack: the \
              turn's big future is no longer boxed where it is created (see `run_turn_inner`)"
+        );
+    }
+}
+
+#[cfg(test)]
+/// The wiring review F6 asks for: a loop's stop, the facts it leaves on its answer, and what the
+/// composer then does. `rich_reply` itself needs a whole `AppState`, so these go from the same
+/// fields to `rich::compose` directly.
+mod composer_clock_tests {
+    use super::*;
+    use lucina_llm::{ChatModel, ScriptedModel};
+
+    fn outcome(stop: agent::Stop) -> agent::AgentOutcome {
+        agent::AgentOutcome {
+            text: String::new(),
+            rounds: 12,
+            records: Vec::new(),
+            stop,
+            messages: Vec::new(),
+        }
+    }
+
+    const DRAFT: &str = "**Canali**\n- Telegram\n- Discord";
+
+    /// A draft as the composer sees it, with the facts one loop left behind.
+    async fn composed(f: &Finish) -> usize {
+        let s = Arc::new(ScriptedModel::new());
+        s.push_text(r#"{"bubbles":["ricco"]}"#);
+        let m: Arc<dyn ChatModel> = s.clone();
+        let draft = crate::rich::Draft {
+            text: DRAFT,
+            user_text: "canali",
+            action: "reply",
+            action_result: "",
+            use_model: true,
+            over_budget: f.over_budget,
+        };
+        let composer = crate::rich::Composer {
+            timeout: Duration::from_secs(5),
+            turn_left: f.turn_left,
+            one_attempt_over: 1500,
+        };
+        assert!(
+            crate::rich::compose(&m, draft, composer).await.is_some(),
+            "the reply goes out either way"
+        );
+        s.request_count()
+    }
+
+    #[tokio::test]
+    async fn a_loop_cut_at_its_deadline_leaves_the_composer_nothing_to_spend() {
+        // The share of TC-C037 §2.10 in numbers: 210 s of its own 480 s gone, the loop stopped at
+        // its deadline. The fact travels with the answer, and the model is never asked (F4, F5, F6).
+        let mut f = Finish::reply(
+            "I read the share but couldn't produce a reply.",
+            "share_error",
+        );
+        let long_ago = Instant::now() - Duration::from_secs(210);
+        loop_clock(
+            &mut f,
+            &outcome(agent::Stop::Deadline),
+            long_ago,
+            Duration::from_secs(480),
+        );
+        assert!(f.over_budget, "a loop at its deadline is over budget");
+        let left = f.turn_left.expect("a loop always leaves its clock");
+        assert!(
+            left > Duration::from_secs(260) && left < Duration::from_secs(270),
+            "the share's own remainder, not an ordinary turn's: {left:?}"
+        );
+        assert_eq!(composed(&f).await, 0, "over budget: no composer call");
+    }
+
+    #[tokio::test]
+    async fn a_loop_that_answered_in_time_keeps_its_rich_reply() {
+        // The control that makes the test above mean something: the same draft, with time left,
+        // is still formatted.
+        let mut f = Finish::reply("Fatto.", "reply");
+        loop_clock(
+            &mut f,
+            &outcome(agent::Stop::Answered),
+            Instant::now(),
+            Duration::from_secs(90),
+        );
+        assert!(!f.over_budget);
+        assert!(f.turn_left.unwrap() > Duration::from_secs(80));
+        assert_eq!(
+            composed(&f).await,
+            1,
+            "a turn in time asks once for a short draft"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_loop_with_no_budget_left_stops_the_composer_without_a_deadline_stop() {
+        // The other way the owner runs out of time: the loop answered, but the turn's budget went
+        // with it (planner fallbacks and slow providers do this).
+        let mut f = Finish::reply("Fatto.", "reply");
+        let long_ago = Instant::now() - Duration::from_secs(91);
+        loop_clock(
+            &mut f,
+            &outcome(agent::Stop::MaxRounds),
+            long_ago,
+            Duration::from_secs(90),
+        );
+        assert!(f.over_budget);
+        assert_eq!(f.turn_left, Some(Duration::ZERO));
+        assert_eq!(composed(&f).await, 0);
+    }
+
+    /// The same settled reply, with the ceiling one site would have handed the composer.
+    fn bounded_by(f: &Finish, over: bool, left: Duration) -> Finish {
+        let mut g = Finish::reply(f.reply.clone(), f.action.as_str());
+        g.over_budget = over;
+        g.turn_left = Some(left);
+        g
+    }
+
+    #[tokio::test]
+    async fn a_reply_with_no_loops_clock_is_bounded_by_the_turn_itself() {
+        // Review N3's input: an about-me loop hits its 90 s deadline, the arm that drops an empty
+        // outcome takes the turn on to the planner, and the planner's reply carries no loop clock
+        // (`turn_left: None`, the `Finish` default). Untouched, that is §2.10 still standing: the
+        // ceiling was `None`, which `compose_with_model` reads as no ceiling, so a turn that had
+        // spent 95 s of the owner's patience paid up to 2 × 25 s more for a richer version of the
+        // answer he already had. The turn's own clock bounds it now, and every other reply that
+        // never went through a loop — the live `LUCINA_PLANNER=json` path above all — with it.
+        let began = Instant::now() - Duration::from_secs(95);
+        let f = Finish::reply("Fatto.", "reply");
+        assert_eq!(f.turn_left, None, "a planner reply reports no loop clock");
+        // What that meant at the site: no ceiling at all, so the composer asked.
+        assert_eq!(composed(&f).await, 1, "with no ceiling the ladder asks");
+        let (over, left) = composer_clock(&f, began, Duration::from_secs(90));
+        assert!(over, "the turn as a whole is over its budget");
+        assert_eq!(left, Duration::ZERO, "and has nothing of it left");
+        assert_eq!(composed(&bounded_by(&f, over, left)).await, 0);
+        // The control that makes the bound a clock and not a ban: the same reply 20 s into the
+        // same turn is still formatted, once.
+        let (over, left) = composer_clock(
+            &f,
+            Instant::now() - Duration::from_secs(20),
+            Duration::from_secs(90),
+        );
+        assert!(!over);
+        assert!(left > Duration::from_secs(60) && left < Duration::from_secs(71));
+        assert_eq!(composed(&bounded_by(&f, over, left)).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_loops_own_report_is_the_ceiling_and_the_turns_is_the_fallback() {
+        // The other half of reviews N2 and N3: the loop that answered knows the deadline it ran
+        // under — a share's 480 s, a picture's 420 — and its report wins. The turn's clock is what
+        // a reply with no report is bounded by, never a second ceiling on top of the loop's.
+        let mut f = Finish::reply("Fatto.", "reply");
+        let turn_began = Instant::now() - Duration::from_secs(300);
+        loop_clock(
+            &mut f,
+            &outcome(agent::Stop::Answered),
+            turn_began,
+            Duration::from_secs(480),
+        );
+        let (over, left) = composer_clock(&f, turn_began, Duration::from_secs(90));
+        assert!(
+            !over,
+            "the share's loop finished inside the share's own budget"
+        );
+        assert!(
+            left > Duration::from_secs(170) && left < Duration::from_secs(181),
+            "the loop's remainder of its own 480 s, not the ordinary turn's: {left:?}"
+        );
+        assert_eq!(composed(&f).await, 1);
+    }
+
+    #[test]
+    fn one_start_is_the_clock_of_every_loops_report() {
+        // Review N2: the same turn was over budget in a sub-turn, which measures from the turn's
+        // start, and in time in `tools_turn`, which measured from the start of its own loop — so a
+        // turn that spent 20 s building its context and 75 s in the loop was formatted in one mode
+        // and not in the other. One origin: the turn's start, against the deadline it was given.
+        let began = Instant::now() - Duration::from_secs(95);
+        let mut f = Finish::reply("Fatto.", "reply");
+        loop_clock(
+            &mut f,
+            &outcome(agent::Stop::Answered),
+            began,
+            Duration::from_secs(90),
+        );
+        assert!(
+            f.over_budget,
+            "a loop inside its own run does not make an over-long turn an in-time one"
+        );
+        assert_eq!(f.turn_left, Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn the_loops_report_and_the_shared_rule_agree() {
+        // Review N4: `chat::loop_clock` had its own copy of §2.10's arithmetic and
+        // `rich::turn_budget` — the function the rule's own tests assert — was dead code, so the
+        // two could drift apart in silence. One copy now; this is what keeps it one.
+        for (spent, budget, stop) in [
+            (10, 90, agent::Stop::Answered),
+            (95, 90, agent::Stop::Answered),
+            (10, 90, agent::Stop::Deadline),
+            (91, 90, agent::Stop::MaxRounds),
+            (210, 480, agent::Stop::Deadline),
+        ] {
+            let began = Instant::now() - Duration::from_secs(spent);
+            let mut f = Finish::reply("Fatto.", "reply");
+            // `loop_clock` reads the turn's elapsed time itself, so the two sides of the comparison
+            // are read moments apart: the difference between those reads is the tolerance. A fixed one
+            // (50 ms) was a bound on the host, not on the rule (review 10's second pass: these run
+            // while builds run).
+            let read_before = began.elapsed();
+            loop_clock(&mut f, &outcome(stop), began, Duration::from_secs(budget));
+            let read_after = began.elapsed();
+            let (over, left) = crate::rich::turn_budget(
+                read_before,
+                Duration::from_secs(budget),
+                stop == agent::Stop::Deadline,
+            );
+            assert_eq!(
+                f.over_budget, over,
+                "{spent}s of a {budget}s turn, {stop:?}"
+            );
+            let measured = f.turn_left.expect("a loop always leaves its clock");
+            let (a, b) = (measured.min(left), measured.max(left));
+            assert!(
+                b - a <= read_after - read_before,
+                "{spent}s of a {budget}s turn, {stop:?}: {measured:?} against {left:?}, whose reads \
+                 were {read_after:?} apart from {read_before:?}"
+            );
+        }
+    }
+
+    /// The body of one function of this file, as written.
+    fn source_body(src: &str, signature: &str) -> String {
+        let at = src
+            .find(signature)
+            .unwrap_or_else(|| panic!("chat.rs has no `{signature}`"));
+        let end = src[at..]
+            .find("\n}")
+            .unwrap_or_else(|| panic!("`{signature}` never ends"));
+        src[at..at + end].to_owned()
+    }
+
+    /// The text between two byte offsets, each one moved to the nearest character boundary: a needle's
+    /// index minus a window is not a boundary, and these files carry Danish and em-dashes.
+    fn window(s: &str, from: usize, to: usize) -> &str {
+        let mut at = from;
+        while !s.is_char_boundary(at) {
+            at += 1;
+        }
+        let mut end = to.min(s.len());
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        &s[at..end]
+    }
+
+    /// A literal or comment replaced by spaces of the same byte length, newlines kept.
+    fn blanked(out: &mut Vec<u8>, src: &[u8], from: usize, to: usize) {
+        for &b in &src[from..to] {
+            out.push(if b == b'\n' { b'\n' } else { b' ' });
+        }
+    }
+
+    /// The source with every string literal, char literal and comment blanked out, byte for byte, so an
+    /// index into the mask is an index into the file. The arms of a loop have to be read out of its
+    /// code: `{` inside `format!("… {} …")` is not a brace the code has, and prose is exactly what
+    /// satisfied the last structural test while three arms dropped the records a failed model call
+    /// carried (review 9, finding 2).
+    fn masked_code(src: &str) -> String {
+        let b = src.as_bytes();
+        let mut out: Vec<u8> = Vec::with_capacity(b.len());
+        let mut i = 0usize;
+        while i < b.len() {
+            match b[i] {
+                b'/' if b.get(i + 1) == Some(&b'/') => {
+                    let mut j = i;
+                    while j < b.len() && b[j] != b'\n' {
+                        j += 1;
+                    }
+                    blanked(&mut out, b, i, j);
+                    i = j;
+                }
+                b'/' if b.get(i + 1) == Some(&b'*') => {
+                    // Block comments nest, so one depth counter, not a search for the first `*/`.
+                    let mut depth = 1usize;
+                    let mut j = i + 2;
+                    while j < b.len() && depth > 0 {
+                        if b[j] == b'/' && b.get(j + 1) == Some(&b'*') {
+                            depth += 1;
+                            j += 2;
+                        } else if b[j] == b'*' && b.get(j + 1) == Some(&b'/') {
+                            depth -= 1;
+                            j += 2;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    blanked(&mut out, b, i, j);
+                    i = j;
+                }
+                b'r' if matches!(b.get(i + 1), Some(b'"') | Some(b'#')) => {
+                    // r"…", r#"…"#, r##"…"##; `r#dyn` is a raw identifier, which is not a string.
+                    let mut j = i + 1;
+                    let mut hashes = 0usize;
+                    while b.get(j) == Some(&b'#') {
+                        hashes += 1;
+                        j += 1;
+                    }
+                    if b.get(j) != Some(&b'"') {
+                        out.push(b[i]);
+                        i += 1;
+                        continue;
+                    }
+                    let mut k = j + 1;
+                    loop {
+                        if k >= b.len() {
+                            break;
+                        }
+                        if b[k] == b'"' {
+                            let mut end = k + 1;
+                            let mut left = hashes;
+                            while left > 0 && b.get(end) == Some(&b'#') {
+                                end += 1;
+                                left -= 1;
+                            }
+                            k = end;
+                            if left == 0 {
+                                break;
+                            }
+                        } else {
+                            k += 1;
+                        }
+                    }
+                    blanked(&mut out, b, i, k);
+                    i = k;
+                }
+                b'"' => {
+                    let mut j = i + 1;
+                    while j < b.len() {
+                        if b[j] == b'\\' {
+                            j += 2;
+                            continue;
+                        }
+                        if b[j] == b'"' {
+                            j += 1;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    blanked(&mut out, b, i, j);
+                    i = j;
+                }
+                b'\'' => {
+                    // A char literal is `'x'` or `'\n'`; any other `'` opens a lifetime, whose text is
+                    // code and stays.
+                    let close = match (b.get(i + 1), b.get(i + 2), b.get(i + 3)) {
+                        (Some(&b'\\'), Some(_), Some(&b'\'')) => Some(i + 3),
+                        (Some(c), Some(&b'\''), _) if *c != b'\'' => Some(i + 2),
+                        _ => None,
+                    };
+                    match close {
+                        Some(j) => {
+                            blanked(&mut out, b, i, j + 1);
+                            i = j + 1;
+                        }
+                        None => {
+                            out.push(b[i]);
+                            i += 1;
+                        }
+                    }
+                }
+                _ => {
+                    out.push(b[i]);
+                    i += 1;
+                }
+            }
+        }
+        String::from_utf8(out).expect("blanking whole bytes keeps the mask utf-8")
+    }
+
+    /// The `}` that closes the `{` at `open`, in a mask.
+    fn close_brace(masked: &str, open: usize) -> Option<usize> {
+        let b = masked.as_bytes();
+        let mut depth = 0usize;
+        let mut i = open;
+        while i < b.len() {
+            match b[i] {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// One arm of a block: its pattern, and its body as written (in the mask, so no prose and no
+    /// string can stand in for the code).
+    struct Arm {
+        pattern: String,
+        body: String,
+    }
+
+    /// Where the arms of the block between `open` and `close` end: an arm ends at a comma the block holds
+    /// at its own depth, and also at the `}` that closes a body block, because rustfmt writes no comma
+    /// after an arm whose body is a block. Reading only the commas makes a whole `match` look like one
+    /// arm, whose text then holds the `loop_answer(` written for some later arm.
+    fn parts_of(masked: &str, open: usize, close: usize) -> Vec<(usize, usize)> {
+        let b = masked.as_bytes();
+        let mut parts: Vec<(usize, usize)> = Vec::new();
+        let mut depth = 0usize;
+        let mut start = open + 1;
+        let mut i = open + 1;
+        while i < close {
+            match b[i] {
+                b'{' | b'(' | b'[' => depth += 1,
+                b'}' | b')' | b']' => {
+                    assert!(
+                        depth > 0,
+                        "the mask is unbalanced at line {}: a closer with nothing open, so this reader \
+                         and the file disagree about what is code",
+                        masked[..i].matches('\n').count() + 1
+                    );
+                    depth -= 1;
+                }
+                b',' if depth == 0 => {
+                    if !masked[start..i].trim().is_empty() {
+                        parts.push((start, i));
+                    }
+                    start = i + 1;
+                }
+                _ => {}
+            }
+            if depth == 0 && b[i] == b'}' {
+                parts.push((start, i + 1));
+                start = i + 1;
+            }
+            i += 1;
+        }
+        if !masked[start..close].trim().is_empty() {
+            parts.push((start, close));
+        }
+        parts
+    }
+
+    /// One arm of a block: its pattern, and its body as written (in the mask, so no prose and no
+    /// string can stand in for the code). `None` when the part is not `pattern => body` at all, which is
+    /// how a block of fields or of arguments is told from a block of arms.
+    fn arm_of(masked: &str, s: usize, e: usize) -> Option<Arm> {
+        let b = masked.as_bytes();
+        let mut depth = 0usize;
+        let mut j = s;
+        while j < e {
+            match b[j] {
+                b'{' | b'(' | b'[' => depth += 1,
+                b'}' | b')' | b']' => depth -= 1,
+                b'=' if depth == 0 && b.get(j + 1) == Some(&b'>') => {
+                    return Some(Arm {
+                        pattern: masked[s..j].trim().to_owned(),
+                        body: masked[j + 2..e].trim().to_owned(),
+                    });
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        None
+    }
+
+    /// The arms of a block that is a match of arms: every part of it an arm, or this is not the block
+    /// that handled the loop's result and the caller is told so.
+    fn match_arms(masked: &str, open: usize, close: usize) -> Vec<Arm> {
+        let parts = parts_of(masked, open, close);
+        parts
+            .into_iter()
+            .filter_map(|(s, e)| arm_of(masked, s, e))
+            .collect()
+    }
+
+    /// The `#[cfg(test)]` items of a masked file blanked out, byte for byte: an arm of a match in the
+    /// file's own tests is not an arm of its loop. The cut is made by braces and by what the attribute
+    /// carries, because nothing may assume the attribute opens the tests — `chat/meshy_turn.rs` has one
+    /// on a helper at line 72 and its loop at line 348.
+    fn strip_tests(masked: &str) -> String {
+        let mut out = masked.as_bytes().to_vec();
+        const AT: &str = "#[cfg(test)]";
+        let mut i = 0usize;
+        while let Some(rel) = masked[i..].find(AT) {
+            let at = i + rel;
+            i = at + 1;
+            if out[at] != b'#' {
+                // Already blanked: this one sits inside an item dropped earlier.
+                continue;
+            }
+            let after = &masked[at + AT.len()..];
+            let raw = &after[after.len() - after.trim_start().len()..];
+            let kw = raw
+                .strip_prefix("pub ")
+                .or_else(|| raw.strip_prefix("pub(crate) "))
+                .unwrap_or(raw);
+            let kw = kw.strip_prefix("async ").unwrap_or(kw);
+            if !(kw.starts_with("mod ") || kw.starts_with("fn ")) {
+                continue;
+            }
+            let item_at = at + AT.len() + (raw.len() - kw.len());
+            let Some(rel_open) = kw.find('{') else {
+                continue;
+            };
+            let open = item_at + rel_open;
+            let Some(close) = close_brace(masked, open) else {
+                continue;
+            };
+            for b in &mut out[at..=close] {
+                if *b != b'\n' {
+                    *b = b' ';
+                }
+            }
+        }
+        String::from_utf8(out).expect("blanking whole bytes keeps the mask utf-8")
+    }
+
+    /// The block that hands the loop's result to the arm: the first `{` after the call, no further than
+    /// the call's own `match` can be, whose parts are all `pattern => body` and whose patterns are all
+    /// patterns of that result. Both shapes the tree uses open this way — `match agent::run(…).await
+    /// {` and a held `let run = …await;` followed by `match run {`. A block of fields or of arguments is
+    /// not one, and a loop whose result is handled in a shape this does not read panics rather than
+    /// being skipped.
+    fn result_block(masked: &str, run_at: usize, file: &str) -> (usize, usize) {
+        let mut at = run_at;
+        while let Some(open) = masked[at..].find('{').map(|x| at + x) {
+            at = open + 1;
+            // The call, its arguments, the `)` and the `.await` are all that lie between the match and
+            // its block; a block a page further is some other code, not this loop's ending.
+            if masked[run_at..open].matches('\n').count() > 40 {
+                break;
+            }
+            let Some(close) = close_brace(masked, open) else {
+                continue;
+            };
+            let parts = parts_of(masked, open, close);
+            let arms: Vec<Arm> = parts
+                .iter()
+                .filter_map(|(s, e)| arm_of(masked, *s, *e))
+                .collect();
+            if arms.len() < 2 || arms.len() != parts.len() {
+                continue;
+            }
+            let shapes = arms.iter().all(|a| {
+                a.pattern.starts_with("Ok(")
+                    || a.pattern.starts_with("Err(")
+                    || a.pattern.starts_with('_')
+            }) && arms.iter().any(|a| a.pattern.starts_with("Ok("));
+            if shapes {
+                return (open, close);
+            }
+        }
+        panic!("{file}: the loop's result is not handled by any `Ok(`/`Err(` block after its call — a \
+                new shape, or a loop whose endings go somewhere else; read it and say so here")
+    }
+
+    /// The files that run a tool loop, read from the tree rather than from a list kept by hand, so a new
+    /// arm file is this test's business the day it is written (review 10, note 7). A file counts when its
+    /// masked, test-stripped code runs `agent::run` at least once — the same reading the test below does.
+    fn loop_arm_files(src: &std::path::Path) -> Vec<String> {
+        let mut files = vec!["chat.rs".to_string()];
+        for e in std::fs::read_dir(src.join("chat")).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().and_then(|x| x.to_str()) == Some("rs") {
+                files.push(format!("chat/{}", p.file_name().unwrap().to_str().unwrap()));
+            }
+        }
+        files
+            .into_iter()
+            .filter(|f| {
+                let text = std::fs::read_to_string(src.join(f)).unwrap();
+                strip_tests(&masked_code(&text)).contains("agent::run(")
+            })
+            .collect()
+    }
+
+    /// Review 9, finding 2, read rather than searched: every arm of a loop hands its ending to the one
+    /// rule. For each file that runs `agent::run`, the block that handles the result is found by its
+    /// braces, and each of its arms owes this:
+    /// - the guarded arm, where the model did answer, speaks the model's own text and asks the rule
+    ///   nothing (an answer that arrived is not an ending to report);
+    /// - an unguarded `Ok(` arm, where the loop ended with no sentence, asks the rule with
+    ///   `LoopEnd::stopped`, so its calls are named and the clock's words are only said when the clock
+    ///   was what stopped the loop;
+    /// - an `Err(` arm asks it with `LoopEnd::failed`, which is the records the failed call carried —
+    ///   the half that was dropped while this was a needle in a comment.
+    ///
+    /// The rule itself is read too, for review 9, finding 3: it holds no `.await` and asks no model, so
+    /// no arm's answer can spend a call of its own.
+    ///
+    /// What this cannot say is which endings *deserve* a name; that is the driven tests below, and
+    /// review 8, finding 2 in particular.
+    #[test]
+    fn every_arm_of_a_loop_hands_its_ending_to_the_rule() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        // The one loop that does not ask the rule. The exemption `every_tool_loop_answers_with_the_rule`
+        // carries is re-read here rather than trusted: its reason is a needle in the exempt file, and
+        // the file's fall-through must be the bare `None` the reason argues for.
+        let exempt: &[(&str, &str)] = &[("chat/meshy_turn.rs", "MeshyTool::needs_confirmation")];
+        let files = loop_arm_files(&src);
+        assert!(
+            files.len() >= 11,
+            "only {} files run a tool loop; the tree walk is wrong",
+            files.len()
+        );
+        assert!(
+            files.iter().any(|f| f.as_str() == exempt[0].0),
+            "the exempt arm is not in the walked files: it no longer runs a loop"
+        );
+        let mut named = 0;
+        for file in &files {
+            let text =
+                std::fs::read_to_string(src.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+            let masked = strip_tests(&masked_code(&text));
+            // Every loop the file runs, not its first: a second one is this test's business too. The
+            // file's own `#[cfg(test)]` items are blanked first, because an arm of a match inside a test
+            // is not an arm of the loop it is read for.
+            let mut runs: Vec<usize> = Vec::new();
+            let mut at = 0usize;
+            while let Some(rel) = masked[at..].find("agent::run(") {
+                runs.push(at + rel);
+                at = at + rel + "agent::run(".len();
+            }
+            assert!(
+                !runs.is_empty(),
+                "{file} runs no loop outside its own tests, so the tree walk is wrong"
+            );
+            let free = exempt.iter().find(|(n, _)| *n == file.as_str());
+            let mut read = 0;
+            for run_at in &runs {
+                let (open, close) = result_block(&masked, *run_at, file);
+                for arm in match_arms(&masked, open, close) {
+                    let guarded = arm.pattern.contains(" if ");
+                    if !arm.pattern.starts_with("Ok(") && !arm.pattern.starts_with("Err(") {
+                        continue;
+                    }
+                    if guarded {
+                        assert!(
+                            arm.body.contains("out.text") || arm.body.contains(".text"),
+                            "{file}: its guarded arm does not answer with the model's own text: {}",
+                            window(&arm.body, 0, arm.body.len().min(200))
+                        );
+                        assert!(
+                        !arm.body.contains("loop_answer("),
+                        "{file}: the arm where the model did answer asks the rule anyway, so his \
+                         sentence is replaced by a list of calls"
+                    );
+                        continue;
+                    }
+                    if let Some((_, needle)) = free {
+                        assert!(
+                            arm.body.trim_end().ends_with("None") || arm.body.contains("=> None"),
+                            "{file}: an exempt arm does more than fall through: {}",
+                            window(&arm.body, 0, arm.body.len().min(200))
+                        );
+                        assert!(
+                            text.contains(needle),
+                            "{file} is exempt because of {needle:?}, which is no longer in it"
+                        );
+                        named += 1;
+                        read += 1;
+                        continue;
+                    }
+                    assert!(
+                        arm.body.contains("loop_answer("),
+                        "{file}: an arm of the loop answers its ending without the rule: {}",
+                        window(&arm.body, 0, arm.body.len().min(200))
+                    );
+                    let how = if arm.pattern.starts_with("Ok(") {
+                        "LoopEnd::stopped("
+                    } else {
+                        "LoopEnd::failed("
+                    };
+                    assert!(
+                    arm.body.contains(how),
+                    "{file}: the {} arm asks the rule but not as the ending it is ({how} is missing)",
+                    if arm.pattern.starts_with("Ok(") {
+                        "no-sentence"
+                    } else {
+                        "error"
+                    }
+                );
+                    named += 1;
+                    read += 1;
+                }
+            }
+            assert!(
+                read > 0,
+                "{file}: none of its {} loop(s) has an arm this test read",
+                runs.len()
+            );
+        }
+        assert!(
+            named >= 20,
+            "only {named} arms of the loops were read: the block finder stopped short"
+        );
+        // Review 9, finding 3: the rule asks nothing. A fix that names the calls by running one more
+        // model is a new timeout and a new line of cost, not an answer.
+        let chat =
+            masked_code(&std::fs::read_to_string(src.join("chat.rs")).expect("chat.rs reads"));
+        let rule = source_body(&chat, "fn loop_answer(");
+        for forbidden in [
+            ".await",
+            "asked_in_time(",
+            "generate_reply(",
+            "complete(",
+            "st.model",
+        ] {
+            assert!(
+                !rule.contains(forbidden),
+                "the rule asks something of its own ({forbidden}), so an arm's answer is another call \
+                 the owner waits for"
+            );
+        }
+    }
+
+    #[test]
+    fn the_turn_takes_one_instant_and_no_path_another() {
+        // Review M2, and the lead's rule for it: a test must fail if a second origin is introduced.
+        // No type and no runtime assertion can catch `let began = Instant::now()` moved back to just
+        // before a loop — that is exactly what sat at `83a6abaa`, and the suite was green over it — so
+        // this reads the file it lives in: one instant, taken before the planner mode is branched on,
+        // handed to `tools_turn` and to the `Turn` alike.
+        let src = include_str!("chat.rs");
+        let scoped = source_body(src, "async fn run_turn_scoped(");
+        assert_eq!(
+            scoped.matches("Instant::now()").count(),
+            1,
+            "run_turn_scoped takes one start for the turn: {scoped}"
+        );
+        assert!(
+            scoped.contains("let turn_began = Instant::now();"),
+            "and it is the turn's own: {scoped}"
+        );
+        // Before the branch, so the tools path cannot take a later one of its own.
+        let at_began = scoped
+            .find("let turn_began = Instant::now();")
+            .expect("turn_began");
+        let at_branch = scoped
+            .find("PlannerMode::Tools && !normal_share")
+            .expect("the planner-mode branch");
+        assert!(
+            at_began < at_branch,
+            "the start is taken before the planner mode is branched on"
+        );
+        assert!(
+            scoped.contains("turn_meta.clone(),\n                    turn_began,"),
+            "and it is passed down into tools_turn: {scoped}"
+        );
+        assert!(
+            scoped.contains("began: turn_began,"),
+            "and it is the `Turn`'s: {scoped}"
+        );
+        let tools = source_body(src, "async fn tools_turn(");
+        assert!(
+            !tools.contains("Instant::now()"),
+            "tools_turn takes no instant of its own: {tools}"
+        );
+    }
+
+    #[test]
+    fn only_a_share_turn_is_given_the_shares_wait() {
+        // Review M2's second regression: the share branch of `Turn::deadline` deleted left a share
+        // reply that no loop timed bounded by 90 s, so the §2.10 skip fired on a turn the owner was
+        // given eight minutes. The rule is one function now, and this is its test.
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::Config::for_data_dir(dir.path());
+        cfg.turn_deadline = Duration::from_secs(90);
+        assert_eq!(turn_deadline(false, &cfg), Duration::from_secs(90));
+        assert_eq!(
+            turn_deadline(true, &cfg),
+            Duration::from_secs(480),
+            "a share gets the share's own wait, not the ordinary turn's"
+        );
+        // A host that waits longer than the share's own ceiling keeps its number: a max, not a
+        // literal that would shorten the owner's wait behind his back.
+        cfg.turn_deadline = Duration::from_secs(600);
+        assert_eq!(turn_deadline(true, &cfg), Duration::from_secs(600));
+        assert_eq!(turn_deadline(false, &cfg), Duration::from_secs(600));
+        // And the two ends of the turn agree: the `Turn` is built from this function alone.
+        let src = include_str!("chat.rs");
+        assert!(
+            source_body(src, "async fn run_turn_scoped(")
+                .contains("TurnDeadline::new(turn_deadline(share, &st.cfg))"),
+            "the literal no longer picks a deadline for itself"
+        );
+    }
+
+    #[test]
+    fn a_loop_started_late_is_given_what_the_turn_has_left() {
+        // Review M4: 50 s of context preparation and a confirmed action inside a 90 s turn, then a
+        // 45 s loop that answered. The loop used to be handed a fresh 90 s and the composer was
+        // judged from the turn's start, so the turn was over budget on a rule nothing had violated.
+        // One clock now: the loop is bounded by the same deadline it is reported against.
+        let began = Instant::now() - Duration::from_secs(50);
+        let turn = Duration::from_secs(90);
+        let left = loop_budget(began, turn);
+        assert!(
+            left > Duration::from_secs(39) && left < Duration::from_secs(41),
+            "the loop gets the turn's remainder, not a fresh 90 s: {left:?}"
+        );
+        assert!(left < turn, "and the two ends cannot both be 90 s");
+        // A turn that is already over has no loop left in it: 0, never a negative budget a
+        // `tokio::time::timeout` would panic on.
+        assert_eq!(loop_budget(began, Duration::from_secs(30)), Duration::ZERO);
+        // The report and the bound meet: a loop given `left` and answered in 30 s of it is inside
+        // the turn's deadline, with the same remainder the turn itself says.
+        let mut f = Finish::reply("Fatto.", "reply");
+        loop_clock(
+            &mut f,
+            &outcome(agent::Stop::Answered),
+            began,
+            loop_budget(began, turn) + Duration::from_secs(30),
+        );
+        assert!(!f.over_budget);
+        // Wiring: every loop of a tools turn is bounded through `loop_budget`, and reports against
+        // the turn's deadline — one instant, one deadline (review M4).
+        let src = include_str!("chat.rs");
+        let tools = source_body(src, "async fn tools_turn(");
+        assert!(
+            tools.contains("deadline: loop_budget(began, deadline)"),
+            "the tools loop starts from the turn's clock: {tools}"
+        );
+        assert_eq!(
+            tools
+                .matches("loop_clock(&mut f, &out, began, deadline)")
+                .count(),
+            2,
+            "and both of its reports measure from it too"
+        );
+        assert!(
+            tools.contains("composer_clock(&finish, began, deadline)"),
+            "with the same deadline the composer is judged by"
+        );
+        for (site, body, loops) in [
+            ("about_turn", include_str!("chat/about_turn.rs"), 1),
+            ("drive_turn", include_str!("chat/drive_turn.rs"), 1),
+            ("memo_turn", include_str!("chat/memo_turn.rs"), 1),
+            ("meshy_turn", include_str!("chat/meshy_turn.rs"), 1),
+            ("plugin_turn", include_str!("chat/plugin_turn.rs"), 1),
+            ("reach_turn", include_str!("chat/reach_turn.rs"), 1),
+            ("secret_turn", include_str!("chat/secret_turn.rs"), 1),
+            ("media_turn", include_str!("chat/media_turn.rs"), 1),
+            // The share's two arms: the asked one waits on the share, the other does not, and both
+            // loops are the turn's.
+            ("share_turn", include_str!("chat/share_turn.rs"), 2),
+        ] {
+            // The shape of one clock, not the spelling of one call (review 4, finding 3), and counted
+            // by what a broken rule would look like (review 5, note 6): the destructure binds the pair
+            // once and nothing named `left` is bound by hand beside it, so no shadowing `let left = …`
+            // of the site's own can stand in for the turn's remainder, and the bound is written
+            // `deadline: left,` — the comma, so `deadline: left.max(REQUEST_DEADLINE)` at
+            // `share_turn.rs:302` fails the count instead of keeping it. The needles this replaces only
+            // checked that a name was typed, so writing `deadline: t.st.cfg.turn_deadline.max(…)` back
+            // there kept `t.loop_clock_at(` where it stood, matched nothing, and stayed green.
+            assert_eq!(
+                body.matches("let (budget, left)").count(),
+                1,
+                "{site} takes both ends of its loop's clock from the turn, once"
+            );
+            assert_eq!(
+                body.matches("t.loop_clock_at(").count(),
+                loops,
+                "{site} asks the turn for one clock per loop it can start"
+            );
+            assert_eq!(
+                body.matches("left =").count() + body.matches("left=").count(),
+                0,
+                "{site} binds a `left` of its own, so the loop is bounded by something other than the turn"
+            );
+            assert_eq!(
+                body.matches("deadline: left,").count(),
+                loops,
+                "{site} bounds {loops} loop(s) with what the turn has left"
+            );
+            assert_eq!(
+                body.matches("deadline: ").count(),
+                loops,
+                "{site} leaves no loop config to a budget of its own"
+            );
+            // Every way the file hands an outcome of its loop to the owner reports the loop's clock:
+            // the answer, and the cut that says what ran instead of one (review 7, finding 1). Counting
+            // the arms of the loop rather than the loops keeps the equality sharp either way: an answer
+            // path added without `note_loop` — a cut arm that returns `None` on a call that acted — breaks
+            // it, and so does a report on an outcome the file never answers from.
+            assert_eq!(
+                body.matches("Ok(out").count(),
+                body.matches("note_loop(&mut f, &out, budget)").count(),
+                "{site} answers its loop without the loop's clock, or reports a clock it did not answer from"
+            );
+        }
+        // Juno builds its config through a helper of its own, so its remainder goes in as the
+        // argument; the one `deadline:` of that file is the helper's own parameter.
+        let juno = include_str!("chat/juno_turn.rs");
+        assert_eq!(
+            juno.matches("let (budget, left)").count(),
+            1,
+            "juno takes both ends of its loop's clock from the turn, once"
+        );
+        assert_eq!(
+            juno.matches("t.loop_clock_at(").count(),
+            1,
+            "and asks the turn for the one clock of its one loop"
+        );
+        assert_eq!(
+            juno.matches("left =").count() + juno.matches("left=").count(),
+            0,
+            "with no `left` of its own to bound the loop instead of the turn's"
+        );
+        assert_eq!(
+            juno.matches("loop_config(left)").count(),
+            1,
+            "and hands its loop what the turn has left"
+        );
+        // Two reports for its one loop: the answer, and the cut that says what ran instead of it
+        // (review 7, finding 1). The file's third `Ok(out` is `keep_loop`, which carries messages and
+        // answers nobody.
+        assert_eq!(
+            juno.matches("note_loop(&mut f, &out, budget)").count(),
+            2,
+            "juno reports the loop's clock on both of the answers it gives from it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_turn_carries_the_budget_its_longest_loop_may_run_under() {
+        // Review M6: the picture loop is allowed 420 s, and the arm that drops its outcome reports
+        // nothing, so the turn measured the whole media run against the ordinary 90 s and the reply
+        // lost its formatting — the same question answered in 10 s got bubbles. The turn's one
+        // deadline now carries the longest budget a loop of it may run under.
+        let (st, _dir) = state();
+        let t = turn(&st);
+        let f = Finish::reply("Fatto.", "reply");
+        let (over, left) = t.composer_clock(&f);
+        assert!(!over);
+        assert!(
+            left < Duration::from_secs(90),
+            "an ordinary turn is bounded by its own deadline: {left:?}"
+        );
+        // What `media_turn` does before it bounds its loop.
+        t.note_more_time(Duration::from_secs(420));
+        let (over, left) = t.composer_clock(&f);
+        assert!(
+            !over,
+            "a reply of a turn given seven minutes is not over budget"
+        );
+        assert!(
+            left > Duration::from_secs(419) && left < Duration::from_secs(421),
+            "the fallback reads the loop's own wait: {left:?}"
+        );
+        // And a loop of it is given what is left of that, not of 90 s (review M4).
+        let (budget, loop_left) = t.loop_clock_at(Duration::from_secs(420));
+        assert_eq!(budget, Duration::from_secs(420));
+        assert!(loop_left > Duration::from_secs(419));
+        // The media turn really calls it, before its loop is built.
+        let media = include_str!("chat/media_turn.rs");
+        let at_note = media
+            .find("t.note_more_time(")
+            .expect("media_turn records its loop's budget on the turn");
+        let at_cfg = media
+            .find("let cfg = AgentConfig")
+            .expect("media_turn's loop config");
+        assert!(at_note < at_cfg, "the budget is carried before it is spent");
+    }
+
+    /// TC-C045 on top of TC-C038's growing budget: one clock per turn, read as it stands when it is
+    /// asked. A turn JEV judged hard *after* it began has the hard lane's longer time, so the loop
+    /// built on the far side of the verdict runs inside it instead of being capped at the plain
+    /// deadline the `Turn` was stored with — and the composer of that same turn is judged by that same
+    /// number, which is the whole point of the one clock (reviews M4, M6).
+    #[tokio::test]
+    async fn a_turn_judged_hard_after_it_began_gives_its_loops_the_hard_clock() {
+        let (st, _dir) = state_with_a_hard_lane();
+        let t = turn(&st);
+        let plain = st.cfg.turn_deadline;
+        let hard = st.cfg.qoder.hard_timeout;
+        assert!(
+            hard > plain,
+            "the fixture has to be the case the finding is about: {plain:?} plain, {hard:?} hard"
+        );
+        // The turn was built before anyone knew, which is the case: its stored deadline is the plain
+        // one, and the verdict that outgrew it arrives during the turn.
+        assert_eq!(t.deadline.get(), plain);
+        let (budget, left, over, compose) =
+            lucina_llm::with_turn_tier(judged(lucina_llm::Tier::Hard), async {
+                // (a) what a sub-turn's loop is handed after the verdict, as `juno_turn` asks for it.
+                let (budget, left) = t.loop_clock_at(st.turn_deadline());
+                // (b) what the same turn's composer may still spend, on the same deadline.
+                let (over, compose) = t.composer_clock(&Finish::reply("Fatto.", "reply"));
+                (budget, left, over, compose)
+            })
+            .await;
+        assert_eq!(
+            budget, hard,
+            "a loop started after the verdict is capped at the plain deadline it was given at the \
+             turn's start, which cancels the call the verdict was reached for"
+        );
+        assert!(
+            left > hard - Duration::from_secs(1),
+            "and it is given what is left of that clock, not of 90 s: {left:?}"
+        );
+        assert!(
+            !over,
+            "a turn carried up to the hard lane's budget is not over it"
+        );
+        assert!(
+            compose > hard - Duration::from_secs(1),
+            "the composer is judged by the deadline its loop ran under: {compose:?}"
+        );
+        // Raised once and never lowered (review M6): the verdict stands for the turn that got it, so
+        // the plain budget read outside a turn's scope does not take the longer clock back.
+        let (over, after) = t.composer_clock(&Finish::reply("Fatto.", "reply"));
+        assert!(!over);
+        assert!(
+            after > hard - Duration::from_secs(1),
+            "the turn's clock went up and stayed up: {after:?}"
+        );
+    }
+
+    /// The same clock for a turn that is not judged hard, or for a state with no hard lane: exactly
+    /// what this branch gave it — the longer budget is reachable only through the verdict that bought
+    /// it (TC-C038, finding 2), and an ask grows nothing.
+    #[tokio::test]
+    async fn a_turn_nobody_judged_hard_keeps_the_clock_it_was_given() {
+        let (st, _dir) = state_with_a_hard_lane();
+        let t = turn(&st);
+        let plain = st.cfg.turn_deadline;
+        let hard = st.cfg.qoder.hard_timeout;
+        assert!(st.turn_hard_model.is_some());
+        assert_eq!(
+            st.turn_deadline(),
+            plain,
+            "outside a turn there is no tier to price"
+        );
+        let (budget, left, compose) =
+            lucina_llm::with_turn_tier(lucina_llm::TurnTier::new(), async {
+                let (budget, left) = t.loop_clock_at(st.turn_deadline());
+                let (_, compose) = t.composer_clock(&Finish::reply("Fatto.", "reply"));
+                (budget, left, compose)
+            })
+            .await;
+        assert_eq!(
+            budget, plain,
+            "a turn that was never judged hard keeps the deadline the config set"
+        );
+        assert!(
+            left > plain - Duration::from_secs(1) && left <= plain,
+            "the remainder of that same deadline: {left:?}"
+        );
+        assert!(
+            compose < hard,
+            "and no ask widens it to a lane the turn never ran: {compose:?}"
+        );
+        assert_eq!(t.deadline.get(), plain, "asking raised nothing");
+        // `standard` is not `hard`: the same turn judged on the plain lane keeps the plain clock.
+        let (budget, _) = lucina_llm::with_turn_tier(judged(lucina_llm::Tier::Standard), async {
+            t.loop_clock_at(st.turn_deadline())
+        })
+        .await;
+        assert_eq!(budget, plain);
+        // A state with no Qoder leg grows on nobody's account, verdict or no verdict: it has no hard
+        // lane to be widened for.
+        let (nost, _ndir) = state();
+        assert_eq!(nost.turn_hard_model, None);
+        let nt = turn(&nost);
+        let (budget, _) = lucina_llm::with_turn_tier(judged(lucina_llm::Tier::Hard), async {
+            nt.loop_clock_at(nost.turn_deadline())
+        })
+        .await;
+        assert_eq!(
+            budget, nost.cfg.turn_deadline,
+            "no hard lane, and so no longer clock"
+        );
+    }
+
+    #[test]
+    fn the_planner_paths_delegation_is_lent_the_turns_clock() {
+        // Review M1's wiring: on the planner mode this host runs, a delegation is started by
+        // `delegated_finish`, which no tool loop and no `AgentConfig` ever passes. A constant where
+        // `t.turn_left()` is now would keep every clock of this turn to itself and leave the
+        // delegation running under no clock at all, so the hand of it is asserted here.
+        let src = include_str!("chat.rs");
+        let finish = source_body(src, "async fn delegated_finish(");
+        assert!(
+            finish.contains("dg::run(d, req, Some(t.turn_left()))"),
+            "the run is given what the turn has left: {finish}"
+        );
+        assert!(
+            !finish.contains("dg::run(d, req)"),
+            "the call that took no clock is gone"
+        );
+    }
+
+    /// Review 4, finding 2, with the reviewer's input: a 20 s turn whose job answers inside the wait,
+    /// so the turn writes its own relay — a model call on a busy card, which `lucina-llm` bounds at
+    /// 90 s per attempt with three retries and up to 45 s of waiting for the GPU card in front of it.
+    /// The owner's turn answered past two minutes. The turn's clock bounds the call now, and a call
+    /// the turn can no longer answer is never sent.
+    #[tokio::test]
+    async fn a_turn_with_no_time_left_sends_no_answer_call() {
+        let (st, _dir) = state();
+        let mut t = turn(&st);
+        // The reviewer's late turn: the deadline is gone before the relay would be asked.
+        t.began = Instant::now() - st.cfg.turn_deadline - Duration::from_secs(1);
+        assert_eq!(
+            t.turn_left(),
+            Duration::ZERO,
+            "the turn has nothing of itself left"
+        );
+        let sent = std::rc::Rc::new(std::cell::Cell::new(false));
+        let was_sent = sent.clone();
+        let out = asked_in_time(t.turn_left(), async move {
+            was_sent.set(true);
+            Ok::<&str, lucina_llm::LlmError>("the relay")
+        })
+        .await;
+        assert!(out.is_none(), "a turn with no time left gets no answer");
+        assert!(
+            !sent.get(),
+            "the call that could not be answered in the time left is not sent"
+        );
+        // A call that outlasts what the turn has is dropped at the turn's bound, not at the
+        // provider's: 200 ms of a turn, a call that never returns.
+        let began = Instant::now();
+        let out = asked_in_time(
+            Duration::from_millis(200),
+            std::future::pending::<Result<&str, lucina_llm::LlmError>>(),
+        )
+        .await;
+        assert!(
+            out.is_none(),
+            "a call past the turn's bound is the caller's miss"
+        );
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "the bound was the turn's, not the client's: {:?}",
+            began.elapsed()
+        );
+    }
+
+    /// Review 5, finding 1, with the reviewer's input: a 90 s turn whose local model is held by a
+    /// picture job, so the intent call busy-waits its 45 s and the context and a sub-turn take the rest
+    /// — the plan is reached with nothing left and is never sent. The owner read *"Sorry, I got tangled
+    /// up working out how to handle that message. Could you send it again?"*, which is the line for a
+    /// plan that failed twice (`planner.rs:159-161`) and an ask to resend a message nothing misread; the
+    /// warn four lines above it says the plan was not sent, and the comment below it says that asking
+    /// the owner to send the message again "would be a lie". The cut arm says its own event now.
+    #[tokio::test]
+    async fn a_cut_plan_is_said_as_the_turn_running_out_and_not_a_tangled_plan() {
+        let src = include_str!("chat.rs");
+        let body = source_body(src, "async fn json_turn_planner(");
+        let at = body
+            .find("let plan = match routed {")
+            .expect("the arm of a plan the turn did not ask");
+        let cut = &body[at..at
+            + body[at..]
+                .find("Some(Ok(")
+                .expect("the arm of the asked plan follows")];
+        assert!(cut.contains("plan_ran_out_text()"), "{cut}");
+        assert!(!cut.contains("plan_failed_text()"), "{cut}");
+        // What the owner reads is that sentence, and it says only what happened here: her turn ran out.
+        let en = plan_ran_out_text();
+        assert!(en.contains("longer than I have for a turn"), "{en}");
+        assert!(!en.contains("tangled"), "{en}");
+        assert!(!en.contains("send it again"), "{en}");
+        let da = crate::planner::TURN_LANG
+            .scope(
+                lucina_intent::lang::language_line(lucina_intent::lang::Lang::Da),
+                async { plan_ran_out_text() },
+            )
+            .await;
+        assert!(da.contains("end jeg har til en tur"), "{da}");
+        assert!(!da.contains("viklet"), "{da}");
+    }
+
+    /// Review 6, finding 1, with the reviewer's sequence: the turn runs out after the durable ops
+    /// write but before its acknowledgement. Then the decision is in the store and on the project page
+    /// while the owner reads "ask me again" and the ledger holds nothing of the write — a sentence about
+    /// a message the turn really did act on. The fix is the rule both r5/1 and r5/3 already follow: the
+    /// clock bounds the model call, never the write-then-report. So the ack is asked under
+    /// `t.turn_left()`, and on the miss the arm returns its own deterministic "Recorded the decision"
+    /// line with its `[ops record: decision <id>]` memo; and nothing is written when the turn cannot
+    /// report it. The arm needs the ops service and a live model to run, so this reads its source for
+    /// the shape (as the review's other cut tests do), then the deterministic line the cut returns.
+    #[test]
+    fn a_recorded_ops_decision_is_always_acknowledged_after_the_turn_runs_out() {
+        let body = source_body(include_str!("chat/ops_turn.rs"), "async fn try_turn(");
+        // Every reply call of the arm is asked under the turn's own clock, not left to run past it.
+        for name in [".generate_reply(", ".generate_skill_reply("] {
+            let mut from = 0;
+            while let Some(h) = body[from..].find(name) {
+                let at = from + h;
+                from = at + name.len();
+                let before = window(&body, at.saturating_sub(200), at);
+                assert!(
+                    before.contains("asked_in_time(") && before.contains("t.turn_left()"),
+                    "the ops reply call at byte {at} is not asked through the turn's clock: {before}"
+                );
+            }
+        }
+        // A decision writes at ops.record and is acknowledged after it; before the write the arm checks
+        // it can still report it, and after it the arm keeps a deterministic line so the miss says the
+        // truth rather than falling through to "ask again".
+        let decide = body.find("parse_decision(").expect("the decision match");
+        let record = body.find("ops.record(").expect("the durable write");
+        assert!(
+            body[decide..record].contains("t.turn_left()")
+                && body[decide..record].contains("return None"),
+            "the decision arm writes before it checks it can report the write"
+        );
+        assert!(
+            body[record..].contains("Recorded the decision for"),
+            "a recorded decision has no deterministic acknowledgement"
+        );
+        assert!(
+            body[record..].contains("[ops record: decision"),
+            "a recorded decision has no ledger memo after the write"
+        );
+    }
+
+    /// The wiring of the same finding: every answer and plan call the turn makes is asked *through*
+    /// the turn's clock, and the bound it is asked under is the turn's own number — not a constant
+    /// that would keep the spelling and drop the rule.
+    ///
+    /// Review 5, note 7, for the two holes in the first version of it: it walked a list of named
+    /// bodies, so a model call added anywhere else on the turn's path stayed green, and it counted the
+    /// wrappers as `wrapped >= 14`, which a file holding exactly 14 proved nothing about. The scan is
+    /// the whole of this file above its tests, and the count is an equality between the model calls
+    /// found and the wrappers found.
+    #[test]
+    fn the_turns_answer_and_plan_calls_ask_through_its_clock() {
+        let src = include_str!("chat.rs");
+        // Only the code above the tests is scanned: what a test passes to the helper proves nothing
+        // about a turn.
+        let stop = src.find("#[cfg(test)]").expect("the first test module");
+        let head = &src[..stop];
+        let names = [
+            ".generate_reply(",
+            ".generate_skill_reply(",
+            ".plan_response(",
+            ".route_classified(",
+        ];
+        let mut calls = 0;
+        for name in names {
+            let mut from = 0;
+            while let Some(h) = head[from..].find(name) {
+                let at = from + h;
+                from = at + name.len();
+                calls += 1;
+                assert!(
+                    window(head, at.saturating_sub(400), at).contains("asked_in_time("),
+                    "the turn's {name}, at byte {at} of itself, is a model call outside the turn's clock"
+                );
+            }
+        }
+        // The two relays of a confirmed action, each in its sub-turn's file, where this scan is blind.
+        for (site, body) in [
+            (
+                "juno_turn::try_turn",
+                source_body(include_str!("chat/juno_turn.rs"), "async fn try_turn("),
+            ),
+            (
+                "meshy_turn::try_turn",
+                source_body(include_str!("chat/meshy_turn.rs"), "async fn try_turn("),
+            ),
+        ] {
+            for name in names {
+                let mut from = 0;
+                while let Some(h) = body[from..].find(name) {
+                    let at = from + h;
+                    from = at + name.len();
+                    assert!(
+                        window(&body, at.saturating_sub(400), at).contains("asked_in_time("),
+                        "{site}'s {name} is a turn model call outside the turn's clock"
+                    );
+                }
+            }
+        }
+        // The bound each wrapper hands over is read from the turn: its own remainder, or the loop's
+        // (`tools_turn` has no `Turn` before its loop, review M2). A literal here would bound the
+        // call with someone else's clock.
+        let helper = head.find("async fn asked_in_time").expect("the helper");
+        let mut from = helper;
+        let mut wrapped = 0;
+        while let Some(h) = head[from..].find("asked_in_time(") {
+            let at = from + h;
+            from = at + 1;
+            let arg = window(head, at, at + 90);
+            assert!(
+                arg.contains("t.turn_left()") || arg.contains("loop_budget(began, deadline)"),
+                "a turn model call bounded by something other than the turn's clock: {arg}"
+            );
+            wrapped += 1;
+        }
+        // One wrapper per model call of this file, and nothing else: not_run, replan, the guarded share,
+        // the two read-out replies, the plan and its classifier, the skill relay, the writer, the
+        // unavailable tool, the hand-over relay, the tools loop and its two fall-through answers. The
+        // three sub-turn dispatches are no longer counted here — review 6 moved their bound off the
+        // whole `try_turn` and onto the reply calls inside each arm, which is what
+        // `a_sub_turn_answer_is_asked_through_the_turns_clock` now checks in their own files.
+        assert_eq!(
+            wrapped,
+            calls,
+            "{wrapped} wrappers for {calls} model calls of the turn: the planner path's answer calls \
+             are bounded one per call, and a call without its bound is what this equality catches"
+        );
+        // The two relays of a confirmed action are the same helper, and their only clock is the
+        // turn's: they have no loop budget of their own to borrow.
+        let mut relays = 0;
+        for (name, code) in [
+            ("juno_turn.rs", include_str!("chat/juno_turn.rs")),
+            ("meshy_turn.rs", include_str!("chat/meshy_turn.rs")),
+        ] {
+            let mut from = 0;
+            while let Some(h) = code[from..].find("asked_in_time(") {
+                let at = from + h;
+                from = at + 1;
+                let arg = &code[at..code.len().min(at + 90)];
+                assert!(
+                    arg.contains("t.turn_left()"),
+                    "{name} bounds its relay with something other than the turn's clock: {arg}"
+                );
+                relays += 1;
+            }
+        }
+        assert_eq!(relays, 2, "one relay of a confirmed action per file");
+    }
+
+    /// Review 5, finding 4, moved by review 6, finding 2. The three read-only arms (`expansions`, `ops`,
+    /// `au`) hold `generate_reply` calls that must not spend the turn's clock and leave nothing for its
+    /// plan — so each of those calls is asked under `t.turn_left()`. But the bound belongs on the call,
+    /// not across the whole `try_turn`: these arms answer some questions with no model at all (the
+    /// "no snapshot, no records" line, "I have nothing in my record about X", AU's numbered "several
+    /// matches" list and its "AU Find is down" line), and a dispatch-level `asked_in_time` drops the
+    /// future before those branches run, cancelling the answer that was reachable without a model. So
+    /// the dispatch awaits them bare, and each arm carries its own bound in its own file — which is what
+    /// a dispatch-level wrap could not tell apart.
+    #[test]
+    fn a_sub_turn_answer_is_asked_through_the_turns_clock() {
+        let json_turn = source_body(include_str!("chat.rs"), "async fn json_turn(");
+        let reply_calls = [".generate_reply(", ".generate_skill_reply("];
+        for (site, file) in [
+            ("expansions_turn", include_str!("chat/expansions_turn.rs")),
+            ("ops_turn", include_str!("chat/ops_turn.rs")),
+            ("au_turn", include_str!("chat/au_turn.rs")),
+        ] {
+            // The arm is dispatched bare: no whole-arm `asked_in_time`, no `.flatten()`, so its
+            // model-free answers are polled even when the turn's clock is spent.
+            let at = json_turn
+                .find(&format!("{site}::try_turn("))
+                .unwrap_or_else(|| panic!("{site} is dispatched by json_turn, at one line"));
+            let before = window(&json_turn, at.saturating_sub(120), at);
+            assert!(
+                !before.contains("asked_in_time("),
+                "{site} is still bounded as a whole arm, which cancels its model-free answers: {before}"
+            );
+            let after = window(&json_turn, at, at + 80);
+            assert!(
+                after.contains(".await") && !after.contains(".flatten()"),
+                "{site} is not awaited bare, so a cut drops it where a model-free answer was owed: {after}"
+            );
+
+            // Inside the arm, every reply call is asked under the turn's own clock (its own number, not
+            // a constant), so the arm cannot spend past the deadline on a model that is not answered.
+            let head = &file[..file.find("#[cfg(test)]").expect("the arm's own tests")];
+            for name in reply_calls {
+                let mut from = 0;
+                while let Some(h) = head[from..].find(name) {
+                    let call = from + h;
+                    from = call + name.len();
+                    let windowed = window(head, call.saturating_sub(200), call);
+                    assert!(
+                        windowed.contains("asked_in_time(") && windowed.contains("t.turn_left()"),
+                        "{site}'s reply call at byte {call} is a model call outside the turn's clock"
+                    );
+                }
+            }
+            // The arm still answers with the shape its fall-through expects.
+            assert!(
+                head.contains("-> Option<Finish>"),
+                "{site} no longer answers with the shape its dispatch falls through: {head}"
+            );
+        }
+    }
+
+    /// Review 6, finding 2: an answer an arm can give without a model is given even when the turn's
+    /// clock has run out. The mechanism has two halves, and this test reads both.
+    ///
+    /// A model call the turn has no time for is not sent — `asked_in_time` returns `None` for it, proven
+    /// here directly with no server and no network — and each read-only arm maps that miss to its own
+    /// fixed model-free sentence. Because those sentences are produced from the arm's reads (a snapshot,
+    /// an ops search, an AU status page) and not from a model, removing the dispatch-level wrap (which
+    /// dropped the whole `try_turn` before any of it ran, cancelling the very answer the arm exists for)
+    /// is what lets them reach the owner; the reply calls that *do* need a model carry their own bound
+    /// now, so bounding them no longer bounds the arm.
+    ///
+    /// Review 7, finding 3: the structural half is read against each arm's `try_turn` body rather than
+    /// against the file, and the driven test below runs an arm to the limit.
+    #[tokio::test]
+    async fn a_model_free_sub_turn_answer_survives_the_turn_running_out() {
+        // (1) A bounded call with nothing left is the miss — the arm's "not answered by the model".
+        let miss = asked_in_time(Duration::ZERO, async {
+            Result::<String, ()>::Ok("the model answered".to_owned())
+        })
+        .await;
+        assert_eq!(miss, None, "a call asked with no time left must not run");
+        let routed = miss
+            .and_then(|r| r.ok())
+            .unwrap_or_else(|| "model-free".to_owned());
+        assert_eq!(
+            routed, "model-free",
+            "the miss is what routes to the arm's fixed line"
+        );
+
+        // (2) Each arm returns its model-free answer from inside its own `try_turn`: ahead of the first
+        // call the arm bounds, handed back, and with no look at the clock on the way (review 7, finding
+        // 3 — the file's byte order is not the rule, so these are read against the arm's body).
+        model_free_answer_is_returned_before_the_bound(
+            include_str!("chat/expansions_turn.rs"),
+            "expansions",
+            "No CardTrader expansion check has run yet",
+        );
+        model_free_answer_is_returned_before_the_bound(
+            include_str!("chat/ops_turn.rs"),
+            "ops",
+            "I have nothing in my record about",
+        );
+
+        // au: several matches are answered by `render_people`'s numbered list, with no model asked at
+        // all, and the arm takes that branch before it reaches the reply model that only phrases it.
+        let au = include_str!("chat/au_turn.rs");
+        let body = source_body(au, "async fn try_turn(");
+        let ambiguous = body
+            .find("r.status == Status::Ambiguous")
+            .expect("au no longer answers several-matches without a model, inside try_turn");
+        assert!(
+            window(&body, ambiguous, ambiguous + 90).contains("fallback"),
+            "au's several-matches branch does not take the model-free line: {}",
+            window(&body, ambiguous, ambiguous + 220)
+        );
+        let phrased = body
+            .find("write_reply(")
+            .expect("au's try_turn no longer asks a reply model");
+        assert!(
+            ambiguous < phrased,
+            "au reaches its reply model before it can take the model-free list"
+        );
+        let wr = source_body(au, "async fn write_reply(");
+        let bound = wr.find("asked_in_time(").expect(
+            "au's reply model is not bounded where it is asked, so the arm is bounded again",
+        );
+        assert!(
+            window(&wr, bound, bound + 60).contains("t.turn_left()"),
+            "au's reply call is bounded by something other than the turn's clock: {}",
+            window(&wr, bound, bound + 120)
+        );
+        assert!(
+            window(&wr, bound, wr.len()).contains("_ => fallback"),
+            "au's bounded reply does not hand the miss back to the model-free line it was given"
+        );
+        // The AU-Find-is-down line is deterministic where it lives: the renderer, not behind a model.
+        let render = source_body(au, "fn render_people(");
+        assert!(
+            render.contains("Status::Unavailable => w.down"),
+            "au's AU-Find-is-down answer is no longer a model-free line of the renderer"
+        );
+    }
+
+    /// An arm's answer that needs no model, read where it is given: built and handed back inside
+    /// `try_turn`, before the first call the arm bounds with the turn's clock, with no clock check on
+    /// the way to it. Whole-file needles cannot say this — a comment satisfies them, and they held while
+    /// the answer sat behind a `return None` on the turn's time (review 7, finding 3).
+    fn model_free_answer_is_returned_before_the_bound(src: &str, site: &str, answer: &str) {
+        let body = source_body(src, "async fn try_turn(");
+        let at = body.find(answer).unwrap_or_else(|| {
+            panic!("{site}: {answer:?} is not inside try_turn, so it is not the arm's own answer")
+        });
+        let bound = body.find("asked_in_time(").unwrap_or_else(|| {
+            panic!("{site}: try_turn bounds no model call of its own, so the bound sits on its dispatch")
+        });
+        assert!(
+            at < bound,
+            "{site}: its model-free answer sits after the arm's first bounded call, so a turn out of \
+             time never reaches it"
+        );
+        assert!(
+            window(&body, at, at + 400).contains("return Some("),
+            "{site}: the model-free answer is built but never handed back"
+        );
+        assert!(
+            !window(&body, 0, at).contains("turn_left()"),
+            "{site}: a clock check stands between the arm's start and its model-free answer, which is \
+             what made it unreachable late in a turn"
+        );
+    }
+
+    /// Review 7, finding 3, driven: the half no needle could see. A turn whose clock is spent still gets
+    /// the arm's model-free answer — the arm runs, and nothing is asked of a model, which is what the
+    /// dispatch-level `asked_in_time` around `try_turn` used to cancel. This executes the arm.
+    #[tokio::test]
+    async fn an_arm_that_needs_no_model_answers_a_turn_that_has_no_time_left() {
+        let m = Arc::<NoCall>::default();
+        let (st, _d) = cut_state(m.clone());
+        let mut t = turn_saying(&st, "any new pokoin expansions?");
+        t.began = t
+            .began
+            .checked_sub(Duration::from_secs(600))
+            .expect("a turn start six minutes back");
+        assert_eq!(
+            t.turn_left(),
+            Duration::ZERO,
+            "this turn is not at the limit its arm is tested at"
+        );
+        let f = expansions_turn::try_turn(&t, "", chrono::Utc::now())
+            .await
+            .expect("the arm falls through instead of answering what it can say without a model");
+        assert_eq!(
+            m.asked.load(Ordering::SeqCst),
+            0,
+            "an answer the arm can give with no model asked for one anyway"
+        );
+        assert!(!f.reply.trim().is_empty(), "the arm answered with nothing");
+        assert_eq!(f.action, expansions_turn::ACTION);
+        assert!(
+            !f.reply.contains(plan_ran_out_text()),
+            "the turn's ran-out line stands over an answer the arm had: {:?}",
+            f.reply
+        );
+    }
+
+    // ---- review 7, finding 1: a sub-turn tool loop that ends with no sentence of its own ----
+
+    use lucina_llm::{ChatRequest, ChatResponse, FunctionCall, LlmError, Role, ToolCall};
+    use lucina_tools::pending::PendingAction;
+    use lucina_tools::SideEffect;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// What the model of these tests does after its one tool call. `Silence` is never answered again,
+    /// so the loop ends where the owner's clock ends it; `Empty` answers the next round with no text —
+    /// the same empty outcome, for the one loop whose own budget (media's 420 s) is longer than a test
+    /// can wait out; `Rounds` keeps calling until the loop's own round limit, which is an ending the
+    /// clock had nothing to do with; `Fail` answers the next round with a provider error, which is the
+    /// ending that carries the call it made first (review 9, finding 9).
+    enum After {
+        Silence,
+        Empty,
+        Rounds,
+        Fail,
+    }
+
+    /// Round 1 is one tool call, round 2 is [`After`]. Nothing here reaches a provider: this is
+    /// the `ChatModel` the arm's loop talks to, with tools that run on a temp dir or a loopback stub.
+    struct OneCallThen {
+        tool: &'static str,
+        args: Value,
+        after: After,
+        asked: AtomicUsize,
+    }
+
+    impl OneCallThen {
+        fn silence(tool: &'static str, args: Value) -> Arc<Self> {
+            Arc::new(Self {
+                tool,
+                args,
+                after: After::Silence,
+                asked: AtomicUsize::new(0),
+            })
+        }
+        fn empty(tool: &'static str, args: Value) -> Arc<Self> {
+            Arc::new(Self {
+                tool,
+                args,
+                after: After::Empty,
+                asked: AtomicUsize::new(0),
+            })
+        }
+        fn rounds(tool: &'static str, args: Value) -> Arc<Self> {
+            Arc::new(Self {
+                tool,
+                args,
+                after: After::Rounds,
+                asked: AtomicUsize::new(0),
+            })
+        }
+        fn failing(tool: &'static str, args: Value) -> Arc<Self> {
+            Arc::new(Self {
+                tool,
+                args,
+                after: After::Fail,
+                asked: AtomicUsize::new(0),
+            })
+        }
+
+        fn call(&self) -> ChatResponse {
+            ChatResponse {
+                message: Message {
+                    role: Role::Assistant,
+                    content: None,
+                    tool_calls: Some(vec![ToolCall {
+                        id: "call_1".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: self.tool.into(),
+                            arguments: self.args.to_string(),
+                        },
+                    }]),
+                    tool_call_id: None,
+                    reasoning_content: None,
+                },
+                finish_reason: Some("tool_calls".into()),
+                usage: None,
+                model: "one-call".into(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ChatModel for OneCallThen {
+        async fn complete(&self, req: ChatRequest) -> Result<ChatResponse, LlmError> {
+            let round = self.asked.fetch_add(1, Ordering::SeqCst);
+            if round == 0 {
+                return Ok(self.call());
+            }
+            match self.after {
+                After::Silence => std::future::pending().await,
+                After::Empty => Ok(answer("")),
+                // The loop's last request is the one without tools, which asks for the answer from
+                // what the calls said; answering it with nothing is the round limit with no sentence.
+                After::Rounds if req.tool_choice.as_deref() == Some("none") => Ok(answer("")),
+                After::Rounds => Ok(self.call()),
+                // Not retryable, so this is one error and the records the loop made before it.
+                After::Fail => Err(LlmError::Status {
+                    status: 400,
+                    body: "the lane refused this request".into(),
+                }),
+            }
+        }
+    }
+
+    fn answer(text: &str) -> ChatResponse {
+        ChatResponse {
+            message: Message::assistant(text),
+            finish_reason: Some("stop".into()),
+            usage: None,
+            model: "one-call".into(),
+        }
+    }
+
+    /// A model that neither answers nor calls anything: the loop ends with no records, so the arm's
+    /// fall-through is the honest one (the mirror of every cut below). It counts its rounds, so a test
+    /// can say an answer cost no model call at all.
+    #[derive(Default)]
+    struct NoCall {
+        asked: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ChatModel for NoCall {
+        async fn complete(&self, _: ChatRequest) -> Result<ChatResponse, LlmError> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            Ok(answer(""))
+        }
+    }
+
+    /// A model whose very first request fails: the loop ends on an error with no record, the true
+    /// "nothing of it ran" ending the share error arm answers for. Not retryable, so this is one error.
+    struct FailNow;
+
+    #[async_trait::async_trait]
+    impl ChatModel for FailNow {
+        async fn complete(&self, _: ChatRequest) -> Result<ChatResponse, LlmError> {
+            Err(LlmError::Status {
+                status: 400,
+                body: "the lane refused this request".into(),
+            })
+        }
+    }
+
+    /// What a cut of this group is worth in real time: everything a loop has to finish *before* the step
+    /// that is meant to be cut (its context, the stand-in model's first round, the real tool call that
+    /// writes) runs inside the turn's own budget, so that budget is what a busy host has to fit in
+    /// (review 10's second pass: the merge gate runs the unit tests while other builds run, and a turn
+    /// of 1200 ms lost the call outright there). The step meant to be cut then takes the rest of it,
+    /// which is why every test here waits about this long: the wait is the turn's own deadline, never a
+    /// sleep of its own. Where an arm lends its loop more than the turn has, the test spends the
+    /// difference off the turn's start instead of widening this (the media test).
+    const CUT_TIME: Duration = Duration::from_secs(15);
+
+    /// A state on a temp dir with this test's model, on a turn long enough that everything before the
+    /// cut fits whatever the host is doing and short enough that a loop of it is still cut by the clock.
+    fn cut_state(model: Arc<dyn ChatModel>) -> (AppState, tempfile::TempDir) {
+        cut_state_with(model, |_, _| {})
+    }
+
+    fn cut_state_with(
+        model: Arc<dyn ChatModel>,
+        setup: impl FnOnce(&mut crate::Config, &std::path::Path),
+    ) -> (AppState, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::Config::for_data_dir(dir.path());
+        cfg.memory_mode = lucina_memory::MemoryMode::Off;
+        cfg.about.enabled = true;
+        cfg.turn_deadline = CUT_TIME;
+        setup(&mut cfg, dir.path());
+        (AppState::build(cfg, Some(model)).unwrap(), dir)
+    }
+
+    fn turn_saying<'a>(st: &'a AppState, message: &str) -> Turn<'a> {
+        let mut t = turn(st);
+        t.message = message.to_owned();
+        t
+    }
+
+    /// What every arm owes the owner when its loop ends with no sentence: the call that ran named, the
+    /// turn's own ran-out line absent, and the ledger filled (`action`, its memo, the loop's clock).
+    fn assert_tells_what_ran(f: &Finish, action: &str, ran: &str) {
+        assert!(
+            f.reply.contains(ran),
+            "the answer does not name the call that ran: {:?}",
+            f.reply
+        );
+        let ran_out = plan_ran_out_text();
+        assert!(
+            !f.reply.contains(ran_out) && !f.reply.contains("ask me again"),
+            "the arm answers {:?} over a turn that did act: {:?}",
+            ran_out,
+            f.reply
+        );
+        assert_eq!(f.action, action, "the answer is not ledged to its arm");
+        assert!(
+            !f.action_result.is_empty(),
+            "the answer carries no ledger memo: {:?}",
+            f.action_result
+        );
+        assert!(
+            f.turn_left.is_some(),
+            "the answer of a cut loop does not carry the loop's clock, so the composer is given its \
+             timeout after the fact"
+        );
+    }
+
+    /// The one rule, as every arm of a loop calls it (review 9, decision 3).
+    fn said_of(reg: &Registry, out: &agent::AgentOutcome) -> Option<String> {
+        loop_answer(reg, &LoopEnd::stopped(out))
+    }
+
+    /// The rule of the nine loops, on the shapes a loop can hand it (review 7, finding 1): a call that
+    /// ran and acts is named; a read, a call that failed, a call deferred for his yes, a call of a tool
+    /// the arm never registered and no call at all are not — those arms fall through as before. The
+    /// ran-out words are the clock's alone (review 8, finding 2), which is what the last block below
+    /// pins: the calls of an ending that was not the clock are still named, because they are the
+    /// owner's either way (review 9, finding 7).
+    #[test]
+    fn the_cut_answer_names_only_a_call_that_ran_and_acted() {
+        struct Fake {
+            name: &'static str,
+            /// What the tool's class declares, and (for all but `mixed`) what every call of it does.
+            writes: bool,
+        }
+
+        /// What the answer of a send looks like when the send did not go: the same words the tools of
+        /// `lucina-tools` read in their own `outcome` (review 8, finding 1, kept here as the fake's
+        /// answer because the rule no longer reads a status list of its own).
+        const NOT_DONE: [&str; 6] = [
+            "failed",
+            "error",
+            "refused",
+            "timeout",
+            "no_connection",
+            "declined",
+        ];
+
+        #[async_trait::async_trait]
+        impl lucina_tools::Tool for Fake {
+            fn name(&self) -> &'static str {
+                self.name
+            }
+            fn description(&self) -> &'static str {
+                "a test tool"
+            }
+            fn parameters(&self) -> Value {
+                json!({"type": "object"})
+            }
+            fn side_effect(&self) -> SideEffect {
+                if self.writes {
+                    SideEffect::Local
+                } else {
+                    SideEffect::None
+                }
+            }
+            /// The shape of `drive`, `tasks`, `about_me`, `notes` and `memos`: the class writes for every
+            /// call, and only the action says whether this one did (review 8, finding 3). The answer of
+            /// a `{"unconfirmed": true}` call says the tool cannot tell whether it went (review 9,
+            /// finding 6).
+            fn outcome(&self, args: &Value, output: &Value) -> CallOutcome {
+                if output.get("unconfirmed") == Some(&json!(true)) {
+                    return CallOutcome::Unconfirmed;
+                }
+                if output
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| NOT_DONE.contains(&s))
+                {
+                    return CallOutcome::Nothing;
+                }
+                if self.name == "mixed" {
+                    if args["action"] == "lookup" {
+                        CallOutcome::Nothing
+                    } else {
+                        CallOutcome::Changed
+                    }
+                } else if self.writes {
+                    CallOutcome::Changed
+                } else {
+                    CallOutcome::Nothing
+                }
+            }
+            fn summarize(&self, _: &Value) -> String {
+                self.name.into()
+            }
+            async fn call(&self, _: Value, _: &Ctx) -> lucina_tools::ToolResult {
+                Ok(json!({}))
+            }
+        }
+
+        let mut reg = Registry::new();
+        reg.register(Arc::new(Fake {
+            name: "wrote",
+            writes: true,
+        }))
+        .unwrap();
+        reg.register(Arc::new(Fake {
+            name: "read",
+            writes: false,
+        }))
+        .unwrap();
+        reg.register(Arc::new(Fake {
+            name: "mixed",
+            writes: true,
+        }))
+        .unwrap();
+
+        let rec = |name: &str, ok: bool, deferred: bool| agent::ToolRecord {
+            call_id: "c1".into(),
+            name: name.into(),
+            args: json!({}),
+            ok,
+            output: json!({}),
+            summary: format!("{name} the thing"),
+            pending: deferred.then(|| PendingAction {
+                id: "p1".into(),
+                session_id: "secretary_app".into(),
+                tool: name.into(),
+                args: json!({}),
+                summary: format!("{name} the thing"),
+                created_at: String::new(),
+                expires_at: String::new(),
+            }),
+            ms: 1,
+        };
+        let stopped_at = |stop: agent::Stop, records: Vec<agent::ToolRecord>| agent::AgentOutcome {
+            text: String::new(),
+            rounds: 2,
+            records,
+            stop,
+            messages: Vec::new(),
+        };
+        let ended = |records: Vec<agent::ToolRecord>| stopped_at(agent::Stop::Deadline, records);
+        // The same record with the arguments of a real call, for the per-call question below.
+        let called = |name: &str, action: &str| agent::ToolRecord {
+            args: json!({"action": action}),
+            summary: format!("{name} {action} the thing"),
+            ..rec(name, true, false)
+        };
+
+        let said = said_of(&reg, &ended(vec![rec("wrote", true, false)]))
+            .expect("a call that ran and acted is said");
+        assert!(said.contains("wrote the thing"), "{said}");
+        assert!(
+            !said.contains(plan_ran_out_text()),
+            "the cut answer is the turn's ran-out line: {said}"
+        );
+        assert!(
+            said_of(&reg, &ended(vec![rec("read", true, false)])).is_none(),
+            "a read is nothing to report"
+        );
+        // Review 8, finding 3: the class of a tool is not what its call did. `mixed` is `drive`,
+        // `tasks`, `about_me`, `notes`: a class that writes, called with a read.
+        assert!(
+            said_of(&reg, &ended(vec![called("mixed", "lookup")])).is_none(),
+            "a read of a tool that can also write is told to the owner as a call that ran"
+        );
+        assert!(
+            said_of(&reg, &ended(vec![called("mixed", "add")])).is_some(),
+            "and a write of that same tool is not nothing"
+        );
+        assert!(
+            said_of(&reg, &ended(vec![rec("wrote", false, false)])).is_none(),
+            "a call that failed changed nothing"
+        );
+        // Review 8, finding 1: the same call as the tool of `reach.rs` reports it — the tool answered,
+        // so `ok` is true, and what it answered with is that the send did not go out.
+        let mut refused = rec("wrote", true, false);
+        refused.output = json!({"status": "failed", "error": "the gateway is down"});
+        assert!(
+            said_of(&reg, &ended(vec![refused])).is_none(),
+            "a call that reported its own failure did not run"
+        );
+        for status in ["error", "refused", "timeout", "no_connection", "declined"] {
+            let mut s = rec("wrote", true, false);
+            s.output = json!({"status": status});
+            assert!(
+                said_of(&reg, &ended(vec![s])).is_none(),
+                "a call whose recorded status is {status} is not one that ran"
+            );
+        }
+        // The mirror of it: a call that succeeded and whose text happens to carry the word is said.
+        let mut said_ok = rec("wrote", true, false);
+        said_ok.output = json!({"status": "sent", "report": "nothing failed, it all worked"});
+        assert!(
+            said_of(&reg, &ended(vec![said_ok])).is_some(),
+            "the words of a successful output are not its result"
+        );
+        assert!(
+            said_of(&reg, &ended(vec![rec("wrote", true, true)])).is_none(),
+            "a call deferred for his yes has not run"
+        );
+        assert!(
+            said_of(&reg, &ended(vec![rec("elsewhere", true, false)])).is_none(),
+            "a call of a tool this arm never registered is not its write"
+        );
+        assert!(
+            said_of(&reg, &ended(Vec::new())).is_none(),
+            "a loop that called nothing has nothing to say"
+        );
+        // Review 8, finding 2, held through review 9, finding 7: a loop that used its rounds or answered
+        // with nothing still has its time, so the ran-out words are not said for it — and the call that
+        // acted is named all the same, because the arm that fell through to the planner, which never
+        // saw the record, could make it a second time.
+        for stop in [agent::Stop::MaxRounds, agent::Stop::Answered] {
+            let said = said_of(&reg, &stopped_at(stop, vec![rec("wrote", true, false)]))
+                .expect("a call that acted is named for every ending of the loop");
+            assert!(said.contains("wrote the thing"), "{said}");
+            assert!(
+                !said.contains("My turn ran out"),
+                "the ran-out words are the clock's, not the {stop:?}'s: {said}"
+            );
+        }
+        // Review 9, finding 6: a call whose own answer cannot tell whether it went is named as
+        // unconfirmed — not as one that ran, and not left out.
+        let mut maybe = rec("wrote", true, false);
+        maybe.output = json!({"unconfirmed": true});
+        let said = said_of(&reg, &ended(vec![maybe])).expect("an unconfirmed call is named");
+        assert!(
+            said.contains("This could not be confirmed: wrote the thing.")
+                && said.contains("Check before asking again."),
+            "{said}"
+        );
+        assert!(!said.contains("This did run"), "{said}");
+        assert!(
+            !said.contains("Nothing else of it ran"),
+            "a call whose delivery is unknown may have run: {said}"
+        );
+        // Both kinds in one loop, and the clock's own words first (decision 3).
+        let both = vec![rec("wrote", true, false), {
+            let mut m = rec("wrote", true, false);
+            m.output = json!({"unconfirmed": true});
+            m.summary = "sent him a message".into();
+            m
+        }];
+        let said = said_of(&reg, &ended(both)).expect("both kinds are named");
+        assert!(
+            said.starts_with(
+                "My turn ran out before I finished. This did run: wrote the thing. \
+             This could not be confirmed: sent him a message. Check before asking again."
+            ),
+            "{said}"
+        );
+        // Nothing of the loop changed anything and nothing of it is unconfirmed: the rule answers
+        // nothing, and the arm's own line stands.
+        assert!(
+            said_of(&reg, &ended(vec![rec("read", true, false)])).is_none(),
+            "a loop of reads has nothing to report"
+        );
+    }
+
+    // ---- review 10, finding B2: a call the loop cut off, driven through the real loop ----
+
+    /// How a `CutTool` answers, if it answers at all. `Ran` returns at once and did its work; `Hang`
+    /// never answers, so the loop's own deadline is what ends it and the real loop records its
+    /// `TOOL_TIMEOUT` (a true cut); `Raise` answers at once with its own error, which is not a cut.
+    enum CutBehaviour {
+        Ran,
+        Hang,
+        Raise,
+    }
+
+    /// A stand-in tool for finding B2. `acts` says its class (`Local` can act, `None` cannot); the
+    /// name doubles as its one-line summary, so a test points at the call it means by that name.
+    struct CutTool {
+        name: &'static str,
+        acts: bool,
+        behaviour: CutBehaviour,
+    }
+
+    #[async_trait::async_trait]
+    impl lucina_tools::Tool for CutTool {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn description(&self) -> &'static str {
+            "a stand-in for a call the loop cuts off"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn side_effect(&self) -> SideEffect {
+            if self.acts {
+                SideEffect::Local
+            } else {
+                SideEffect::None
+            }
+        }
+        fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+            if self.acts && output.get("ran") == Some(&json!(true)) {
+                CallOutcome::Changed
+            } else {
+                CallOutcome::Nothing
+            }
+        }
+        fn summarize(&self, _: &Value) -> String {
+            self.name.into()
+        }
+        fn time_limit(&self, _: &Value) -> Duration {
+            Duration::from_secs(30)
+        }
+        async fn call(&self, _: Value, _: &Ctx) -> lucina_tools::ToolResult {
+            match self.behaviour {
+                CutBehaviour::Ran => Ok(json!({"ran": true})),
+                // Never returns: the loop's own [`CUT_TIME`] is what ends it, so the wait is bounded by
+                // the deadline the test set rather than by a sleep of its own.
+                CutBehaviour::Hang => std::future::pending::<lucina_tools::ToolResult>().await,
+                CutBehaviour::Raise => Err(lucina_tools::ToolError::diag(
+                    "UPSTREAM_ERROR",
+                    "the call answered with its own failure",
+                )),
+            }
+        }
+    }
+
+    /// The `ChatModel` these tests drive the loop with: the first round asks for every call at once,
+    /// then it never answers again, so the loop ends where its own clock ends it — the cut call spent
+    /// that clock. Nothing here reaches a provider.
+    struct ThenCut {
+        calls: Vec<(&'static str, Value)>,
+        asked: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ChatModel for ThenCut {
+        async fn complete(&self, _: ChatRequest) -> Result<ChatResponse, LlmError> {
+            if self.asked.fetch_add(1, Ordering::SeqCst) > 0 {
+                return std::future::pending().await;
+            }
+            let tool_calls = self
+                .calls
+                .iter()
+                .enumerate()
+                .map(|(i, (name, args))| ToolCall {
+                    id: format!("call_{i}"),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: (*name).into(),
+                        arguments: args.to_string(),
+                    },
+                })
+                .collect();
+            Ok(ChatResponse {
+                message: Message {
+                    role: Role::Assistant,
+                    content: None,
+                    tool_calls: Some(tool_calls),
+                    tool_call_id: None,
+                    reasoning_content: None,
+                },
+                finish_reason: Some("tool_calls".into()),
+                usage: None,
+                model: "then-cut".into(),
+            })
+        }
+    }
+
+    /// Runs the real `agent::run` over `tools` with a model that asks for `calls` then falls silent, on
+    /// the group's [`CUT_TIME`] — the call that is meant to run has all of it, and the one that is meant
+    /// to be cut spends the rest of it, so the loop ends where its own clock ends it. Hands the ending
+    /// to the one rule every arm calls. A `Some` here is the arm answering; `None` is its fall-through
+    /// to the planner (the gate the arms key on), so a test of the rule tests the fall-through too.
+    async fn cut_through_the_loop(
+        tools: Vec<CutTool>,
+        calls: Vec<(&'static str, Value)>,
+    ) -> (agent::AgentOutcome, Option<String>) {
+        let mut reg = Registry::new();
+        for t in tools {
+            reg.register(Arc::new(t)).unwrap();
+        }
+        let env = lucina_tools::ToolEnv::new(std::env::temp_dir(), chrono_tz::Europe::Copenhagen);
+        let ctx = Ctx::new(Arc::new(env), "ios", "cut-loop").with_origin(Origin::Owner);
+        let pending =
+            lucina_tools::pending::PendingStore::memory(lucina_tools::pending::DEFAULT_TTL);
+        let model = ThenCut {
+            calls,
+            asked: AtomicUsize::new(0),
+        };
+        let cfg = AgentConfig {
+            deadline: CUT_TIME,
+            max_rounds: 3,
+            ..AgentConfig::default()
+        };
+        let out = agent::run(
+            &model,
+            &reg,
+            vec![Message::system("sys"), Message::user("do the thing")],
+            &ctx,
+            &pending,
+            &cfg,
+            &|_| {},
+        )
+        .await
+        .expect("the loop ends on its clock, not on a model error");
+        let said = loop_answer(&reg, &LoopEnd::stopped(&out));
+        (out, said)
+    }
+
+    /// The review's worked example (a): the first call ran and acted, the second was cut off mid-flight.
+    /// The first is named as one that ran; the cut one is named as *could not be confirmed*, and the
+    /// clock's own "Nothing else of it ran." is dropped, because it is the false half.
+    #[tokio::test]
+    async fn a_real_cut_of_an_acting_call_is_named_after_a_call_that_ran() {
+        let (out, said) = cut_through_the_loop(
+            vec![
+                CutTool {
+                    name: "made the folder",
+                    acts: true,
+                    behaviour: CutBehaviour::Ran,
+                },
+                CutTool {
+                    name: "deleted the old one",
+                    acts: true,
+                    behaviour: CutBehaviour::Hang,
+                },
+            ],
+            vec![
+                ("made the folder", json!({})),
+                ("deleted the old one", json!({})),
+            ],
+        )
+        .await;
+        let cut = out
+            .records
+            .iter()
+            .find(|r| r.name == "deleted the old one")
+            .expect("the cut call made a record");
+        assert!(
+            !cut.ok,
+            "the call the loop lost answered, after all: {cut:?}"
+        );
+        assert_eq!(cut.output["code"], "TOOL_TIMEOUT", "{:?}", cut.output);
+        assert!(
+            matches!(out.stop, agent::Stop::Deadline),
+            "the sentence it denies is not the clock's: {:?}",
+            out.stop
+        );
+        let said = said.expect("a cut call that can act is not left unnamed");
+        assert!(said.contains("This did run: made the folder."), "{said}");
+        assert!(
+            said.contains("This could not be confirmed: deleted the old one."),
+            "{said}"
+        );
+        assert!(said.contains("Check before asking again."), "{said}");
+        assert!(
+            !said.contains("Nothing else of it ran"),
+            "the sentence denies the very call it is about: {said}"
+        );
+    }
+
+    /// (b): one call, cut. It can act, so the rule answers with the *could not be confirmed* part —
+    /// the arm's `.map` yields a `Finish` and the turn is never handed to the planner, which is where a
+    /// planner's stand-in would be asked. No "This did run" (it never answered), no "Nothing else."
+    #[tokio::test]
+    async fn a_lone_cut_acting_call_answers_rather_than_falling_through() {
+        let (out, said) = cut_through_the_loop(
+            vec![CutTool {
+                name: "sent it",
+                acts: true,
+                behaviour: CutBehaviour::Hang,
+            }],
+            vec![("sent it", json!({}))],
+        )
+        .await;
+        assert_eq!(out.records.len(), 1, "{:?}", out.records);
+        assert!(!out.records[0].ok);
+        assert_eq!(out.records[0].output["code"], "TOOL_TIMEOUT");
+        assert!(
+            matches!(out.stop, agent::Stop::Deadline),
+            "the cut that answers here is not the clock's: {:?}",
+            out.stop
+        );
+        let said =
+            said.expect("a cut acting call answers, so the arm does not fall through to a planner");
+        assert!(
+            said.contains("This could not be confirmed: sent it."),
+            "{said}"
+        );
+        assert!(!said.contains("This did run"), "{said}");
+        assert!(
+            !said.contains("Nothing else of it ran"),
+            "the sentence denies the cut call it names: {said}"
+        );
+    }
+
+    /// (c): the same lone cut, but the tool's class is `None` (read-only). It cannot have left anything
+    /// behind, so it is not named and the rule falls through exactly as before.
+    #[tokio::test]
+    async fn a_lone_cut_readonly_call_is_not_named_and_falls_through() {
+        let (out, said) = cut_through_the_loop(
+            vec![CutTool {
+                name: "read the list",
+                acts: false,
+                behaviour: CutBehaviour::Hang,
+            }],
+            vec![("read the list", json!({}))],
+        )
+        .await;
+        assert!(
+            out.records
+                .iter()
+                .any(|r| !r.ok && r.output["code"] == "TOOL_TIMEOUT"),
+            "the read call was not actually cut: {:?}",
+            out.records
+        );
+        assert!(
+            said.is_none(),
+            "a read-only class cannot have left anything, so a cut of it is nothing to name: {said:?}"
+        );
+    }
+
+    /// (d): a call that raised with its own error answer. That is not the loop's cut — it answered, and
+    /// said it did not finish — so it is not named as one that may have run.
+    #[tokio::test]
+    async fn a_call_that_raised_with_its_own_error_is_not_named() {
+        let (out, said) = cut_through_the_loop(
+            vec![CutTool {
+                name: "asked and failed",
+                acts: true,
+                behaviour: CutBehaviour::Raise,
+            }],
+            vec![("asked and failed", json!({}))],
+        )
+        .await;
+        assert_eq!(out.records.len(), 1, "{:?}", out.records);
+        assert!(!out.records[0].ok);
+        assert_ne!(
+            out.records[0].output["code"], "TOOL_TIMEOUT",
+            "a raised call must not look like a cut one to the rule"
+        );
+        assert!(
+            said.is_none(),
+            "a call that answered with its own failure is not one that may have run: {said:?}"
+        );
+    }
+
+    /// Review 7, finding 1, driven: the about loop stores his fact, then the turn's clock cuts its next
+    /// round. He is told what was stored — and the store really holds it — instead of reading "ask me
+    /// again" and repeating himself.
+    #[tokio::test]
+    async fn a_cut_about_loop_says_the_fact_it_stored() {
+        let m = OneCallThen::silence(
+            "about_me",
+            json!({"action": "add", "text": "He starts at Novo in January.", "category": "work"}),
+        );
+        let (st, _d) = cut_state(m.clone());
+        let t = turn_saying(&st, "Remember that I start at Novo in January");
+        let f = about_turn::try_turn(&t, "")
+            .await
+            .expect("a stored fact is told, not asked again");
+        assert_tells_what_ran(&f, about_turn::ACTION, "about_me add");
+        assert_eq!(f.action_result, "[about me: 1 call(s)]");
+        assert_eq!(
+            f.meta.as_ref().and_then(|m| m.kind.as_deref()),
+            Some("about_turn")
+        );
+        assert!(f.over_budget, "the turn ran past its own deadline");
+        assert_eq!(
+            m.asked.load(Ordering::SeqCst),
+            2,
+            "the call, then the cut round"
+        );
+        assert!(
+            st.about
+                .facts_for(&t.session)
+                .iter()
+                .any(|x| x.text.contains("Novo")),
+            "the arm reports a fact the memory does not hold"
+        );
+    }
+
+    /// The mirror, same arm: the loop acted on nothing, so the arm still falls through to the turn.
+    #[tokio::test]
+    async fn a_cut_about_loop_that_stored_nothing_falls_through() {
+        let (st, _d) = cut_state(Arc::<NoCall>::default());
+        let t = turn_saying(&st, "Remember that I start at Novo in January");
+        assert!(
+            about_turn::try_turn(&t, "").await.is_none(),
+            "an empty loop with no call has nothing to report"
+        );
+        assert!(st.about.facts_for(&t.session).is_empty());
+    }
+
+    /// Review 7, finding 1, driven: the secret loop opens his card, then the clock cuts it. The card is
+    /// under his message now, so the arm says so.
+    #[tokio::test]
+    async fn a_cut_secret_loop_says_the_card_it_opened() {
+        let m = OneCallThen::silence(
+            "secret_tile",
+            json!({"name": "HOME_WIFI_PSK", "project": "home", "environment": "prod", "path": "/"}),
+        );
+        let (st, _d) = cut_state(m);
+        let t = turn_saying(&st, "Here's my wifi password");
+        let f = secret_turn::try_turn(&t, "")
+            .await
+            .expect("an open card is told, not asked again");
+        assert_tells_what_ran(&f, secret_turn::ACTION, "secret_tile HOME_WIFI_PSK");
+        assert_eq!(f.action_result, "[secret request: 1 call(s)]");
+        assert!(
+            st.secret_cards
+                .queue(&t.session)
+                .open_requests()
+                .iter()
+                .any(|(name, ..)| name.as_str() == "HOME_WIFI_PSK"),
+            "the arm reports a card the queue does not hold"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cut_secret_loop_that_opened_nothing_falls_through() {
+        let (st, _d) = cut_state(Arc::<NoCall>::default());
+        let t = turn_saying(&st, "Here's my wifi password");
+        assert!(secret_turn::try_turn(&t, "").await.is_none());
+        assert!(st.secret_cards.queue(&t.session).open_requests().is_empty());
+    }
+
+    /// Review 7, finding 1, driven: the reading note the media loop saved is in his Notes, and the
+    /// answer carries the note's own meta (the button and the slug), which is the effect the turn used
+    /// to drop on the floor. Media lends its loop 420 s, so the cut here is made the way the owner's is:
+    /// all but [`CUT_TIME`] of that budget is spent off the turn's start, which leaves the note's write
+    /// the whole of [`CUT_TIME`] and the cut the rest of it.
+    #[tokio::test]
+    async fn a_cut_media_loop_says_the_note_it_saved() {
+        let m = OneCallThen::silence(
+            "save_reading_note",
+            json!({"title": "Lecture 7: file carving", "content": "The slides list the carve depths."}),
+        );
+        let (st, _d) = cut_state(m);
+        let mut t = turn_saying(&st, "What did the pdf say?");
+        t.began = Instant::now() - (Duration::from_secs(420) - CUT_TIME);
+        let f = media_turn::try_turn(&t, "")
+            .await
+            .expect("a saved note is told, not asked again");
+        assert_tells_what_ran(&f, "media", "save_reading_note");
+        assert!(
+            f.reply.contains("Lecture 7: file carving"),
+            "the answer does not say which note it saved: {:?}",
+            f.reply
+        );
+        assert_eq!(f.action_result, "[media 0 call(s)]");
+        let saved = std::fs::read_dir(_d.path().join("notes"))
+            .map(|d| d.filter_map(|x| x.ok()).collect::<Vec<_>>())
+            .unwrap_or_default();
+        assert!(
+            !saved.is_empty(),
+            "the arm reports a note the store does not have"
+        );
+    }
+
+    /// Review 8, finding 2, driven on the same arm: the note was saved and the model then answered with
+    /// nothing of its own. The loop kept its time — it was the model that had no sentence, not the clock
+    /// that had no more — so the ran-out words are not this ending's to borrow (review 8, finding 2),
+    /// and the note is named all the same: the arm that fell through here handed the turn to a planner
+    /// that never saw the record and could save the note a second time (review 9, finding 7, decision 4).
+    #[tokio::test]
+    async fn a_media_loop_that_answered_with_nothing_says_no_ran_out() {
+        let m = OneCallThen::empty(
+            "save_reading_note",
+            json!({"title": "Lecture 7: file carving", "content": "The slides list the carve depths."}),
+        );
+        let (st, _d) = cut_state(m.clone());
+        let t = turn_saying(&st, "What did the pdf say?");
+        let f = media_turn::try_turn(&t, "")
+            .await
+            .expect("a note the loop saved is not left behind because the model had no sentence");
+        assert!(
+            f.reply.contains("Lecture 7: file carving"),
+            "the answer does not say which note it saved: {:?}",
+            f.reply
+        );
+        assert!(
+            !f.reply.contains("My turn ran out"),
+            "the loop kept its time; it was the model that ran out of text: {:?}",
+            f.reply
+        );
+        // Review 9, finding 3: the answer cost no model of its own — these are the loop's two rounds,
+        // the call and the empty one, and nothing after them.
+        assert_eq!(
+            m.asked.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "naming what ran asked another round of the model"
+        );
+    }
+
+    /// Review 8, finding 2, driven: the loop kept calling until the round limit ended it, and its last
+    /// request had no sentence in it. The calls it made are durable — `about_me` wrote the fact — so the
+    /// arm names them (review 9, finding 7, decision 4: the calls are the owner's whatever ended the
+    /// loop) and the turn is not handed to a planner that could ask for the same write again. What the
+    /// arm must not do is borrow the clock's words: the round limit is the loop's own ending, and
+    /// nothing of this turn ran out of time.
+    #[tokio::test]
+    async fn a_loop_that_used_its_rounds_says_no_ran_out() {
+        let m = OneCallThen::rounds(
+            "about_me",
+            json!({"action": "add", "text": "He starts at Novo in January.", "category": "work"}),
+        );
+        let (st, _d) = cut_state(m.clone());
+        let t = turn_saying(&st, "Remember that I start at Novo in January");
+        let f = about_turn::try_turn(&t, "")
+            .await
+            .expect("a fact the loop stored is told even when its rounds, not its clock, ran out");
+        assert!(
+            f.reply.contains("about_me add"),
+            "the answer does not name the calls that ran: {:?}",
+            f.reply
+        );
+        assert!(
+            !f.reply.contains("My turn ran out"),
+            "a loop that stopped on its round limit is told to the owner as one the clock cut: {:?}",
+            f.reply
+        );
+        assert_eq!(f.action, about_turn::ACTION);
+        assert!(
+            st.about
+                .facts_for(&t.session)
+                .iter()
+                .any(|x| x.text.contains("Novo")),
+            "the arm reports a fact the memory does not hold"
+        );
+    }
+
+    /// Review 9, finding 9, driven through an arm of a loop rather than the rule alone: the about loop
+    /// stores his fact, and the model then fails. The fact is in his memory and `RunFailed` carries the
+    /// records the loop made, so the arm names them and the error's own line stands with them. The
+    /// answer was the error line alone, which left him to tell the same correction twice.
+    #[tokio::test]
+    async fn a_model_error_after_a_write_names_the_write_and_the_error() {
+        let m = OneCallThen::failing(
+            "about_me",
+            json!({"action": "add", "text": "He lives in Aarhus now.", "category": "home"}),
+        );
+        let (st, _d) = cut_state(m);
+        let t = turn_saying(&st, "Remember that I live in Aarhus now");
+        let f = about_turn::try_turn(&t, "")
+            .await
+            .expect("a stored fact is told even when the model fails after it");
+        assert!(
+            f.reply.contains("This did run: about_me add"),
+            "the error's answer says nothing of the fact that was stored: {:?}",
+            f.reply
+        );
+        let line = model_error_line(
+            &st,
+            &lucina_llm::LlmError::Status {
+                status: 400,
+                body: "the lane refused this request".into(),
+            },
+        );
+        assert!(
+            !line.is_empty() && f.reply.contains(&line),
+            "the error's own line is not in the answer: {:?}",
+            f.reply
+        );
+        assert!(
+            !f.reply.contains("My turn ran out"),
+            "a model that failed is told to the owner as the clock running out: {:?}",
+            f.reply
+        );
+        assert_eq!(f.action, about_turn::ACTION);
+        assert!(
+            st.about
+                .facts_for(&t.session)
+                .iter()
+                .any(|x| x.text.contains("Aarhus")),
+            "the answer names a fact the memory does not hold"
+        );
+    }
+
+    /// Review 9, finding 4, driven: durability is asked of the tool, not of the display ledger.
+    /// `about_me` writes through the turn's own memory and reports no `Effect` at all, so the finish
+    /// this arm gives carries the arm's memo of the call — a count, not an invented rendering — and the
+    /// fact it names is the store's. The plan loop's note tests cover the other half, where an effect
+    /// does ride and the button is kept.
+    #[tokio::test]
+    async fn a_durable_write_is_named_though_the_ledger_holds_no_effect() {
+        let m = OneCallThen::silence(
+            "about_me",
+            json!({"action": "add", "text": "He starts at Novo in January.", "category": "work"}),
+        );
+        let (st, _d) = cut_state(m);
+        let t = turn_saying(&st, "Remember that I start at Novo in January");
+        let f = about_turn::try_turn(&t, "")
+            .await
+            .expect("a stored fact is told, not asked again");
+        assert!(
+            f.reply.contains("This did run: about_me add"),
+            "a write that reports no display effect is not named: {:?}",
+            f.reply
+        );
+        assert_eq!(
+            f.action_result,
+            "[about me: 1 call(s)]",
+            "the ledger of a loop whose tool reported nothing to render says how many calls ran, which \
+             is the honest form"
+        );
+        assert_eq!(
+            f.meta.as_ref().and_then(|m| m.kind.as_deref()),
+            Some("about_turn"),
+            "the answer of a write with no effect is given an effect it did not have"
+        );
+        assert!(
+            st.about
+                .facts_for(&t.session)
+                .iter()
+                .any(|x| x.text.contains("Novo")),
+            "the answer names a fact the memory does not hold"
+        );
+    }
+
+    /// The tools-mode path, as the caller runs it: an owner turn from the web channel, started now, and
+    /// the reply the turn gave. `tools_turn` is the plan loop these tests are about — the path the JSON
+    /// planner falls back to, with its own loop and its own fall-through line.
+    async fn plan_turn_reply(st: &AppState, message: &str) -> String {
+        let surface = crate::surface::chat_surface(
+            &st.cfg,
+            Some(crate::surface::BearerVerified::checked()),
+            "web",
+            None,
+        );
+        let out = tools_turn(
+            st.clone(),
+            message.to_owned(),
+            "secretary_app".into(),
+            None,
+            "web".into(),
+            surface,
+            false,
+            false,
+            None,
+            None,
+            Meta::default(),
+            Instant::now(),
+        )
+        .await
+        .expect("the tools turn answers");
+        out["reply"]
+            .as_str()
+            .expect("a tools turn carries its reply")
+            .to_owned()
+    }
+
+    /// Review 8, finding 3, driven: the about loop answered his question by looking a fact up, and the
+    /// clock fell before it wrote the sentence. `about_me` declares `SideEffect::Local` for every call,
+    /// so the class alone reports a lookup as something that ran — he reads "This did run: about_me
+    /// lookup …" about a turn that changed nothing, and his own fact is never stored. The arm falls
+    /// through, as it did before any of this.
+    #[tokio::test]
+    async fn a_cut_about_loop_that_only_looked_up_falls_through() {
+        let m = OneCallThen::silence(
+            "about_me",
+            json!({"action": "lookup", "query": "January start"}),
+        );
+        let (st, _d) = cut_state(m);
+        let t = turn_saying(
+            &st,
+            "What do you know about me, and about my January start?",
+        );
+        assert!(
+            about_turn::try_turn(&t, "").await.is_none(),
+            "a lookup is reported to the owner as a fact she stored"
+        );
+        assert!(
+            st.about.facts_for(&t.session).is_empty(),
+            "and the store says something was kept after all"
+        );
+    }
+
+    /// Review 8, finding 4, driven on the tools-mode plan loop itself (rule 5): the loop wrote his note,
+    /// the clock cut it before it had a sentence, and what this arm had for him was the turn's fixed
+    /// line — a sentence that says nothing happened, over a note that is in his Notes. It now says which
+    /// note, and nothing else.
+    #[tokio::test]
+    async fn a_cut_plan_loop_says_the_note_it_wrote() {
+        let m = OneCallThen::silence(
+            "notes",
+            json!({"action": "create", "title": "Carving depths", "content": "The slides list them."}),
+        );
+        // The composer would rewrite the sentence with a model of its own, and these tests are about
+        // what the loop hands it.
+        let (st, _d) = cut_state_with(m, |cfg, _| cfg.rich_replies = false);
+        let v = plan_turn_reply(&st, "keep the carving depths of these slides as a note").await;
+        assert!(
+            v.contains("notes create Carving depths"),
+            "the plan loop hides the note it wrote: {v}"
+        );
+        assert_ne!(v, NO_TEXT_REPLY, "the fixed line still stands over a note");
+        let ran_out = plan_ran_out_text();
+        assert!(
+            !v.contains(ran_out) && !v.contains("couldn't produce a reply"),
+            "the cut plan loop answers with a line that claims it did nothing: {v}"
+        );
+        assert!(
+            std::fs::read_dir(_d.path().join("notes"))
+                .map(|d| d.filter_map(|x| x.ok()).count())
+                .unwrap_or(0)
+                > 0,
+            "the loop reports a note the store does not have"
+        );
+    }
+
+    /// The mirror, same arm: a loop that called nothing has no write to name, so the turn's fixed line is
+    /// true and stands.
+    #[tokio::test]
+    async fn a_plan_loop_that_called_nothing_keeps_the_fixed_line() {
+        let (st, _d) = cut_state_with(Arc::<NoCall>::default(), |cfg, _| cfg.rich_replies = false);
+        let v = plan_turn_reply(&st, "what shall we do about the balcony plants").await;
+        assert_eq!(
+            v, NO_TEXT_REPLY,
+            "a loop that did nothing is told as one that did: {v}"
+        );
+    }
+
+    /// Review 7, finding 1, driven, on the tool whose write goes to another service: the plugin loop
+    /// put an account on his watchlist (the stub saw the call), then the clock cut it.
+    #[tokio::test]
+    async fn a_cut_plugin_loop_says_the_account_it_watched() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/v1/instagram/watch/nordiskdesign"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"watching": true})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let m = OneCallThen::silence("instagram_watch", json!({"username": "@nordiskdesign"}));
+        let (st, _d) = cut_state_with(m, |cfg, dir| {
+            let secret = dir.join("instagram-gateway.key");
+            std::fs::write(&secret, "a-gateway-key\n").unwrap();
+            cfg.plugins.instagram_url = Some(server.uri());
+            cfg.plugins.instagram_secret_file = Some(secret);
+        });
+        let t = turn_saying(&st, "Add nordiskdesign to my instagram watchlist");
+        let f = plugin_turn::try_turn(&t, "")
+            .await
+            .expect("a watchlist change is told, not asked again");
+        assert_tells_what_ran(&f, PRIVATE_ACTION, "instagram_watch");
+        assert_eq!(f.action_result, "[plugins 1 call(s)]");
+    }
+
+    /// The same arm when the call ran and was refused: a write that did not happen is not one the
+    /// owner is told about, so the turn falls through as it did before.
+    #[tokio::test]
+    async fn a_cut_plugin_loop_whose_call_was_refused_falls_through() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/v1/instagram/watch/nordiskdesign"))
+            .respond_with(
+                ResponseTemplate::new(500)
+                    .set_body_json(json!({"error": {"message": "plugin is down"}})),
+            )
+            .mount(&server)
+            .await;
+        let m = OneCallThen::silence("instagram_watch", json!({"username": "@nordiskdesign"}));
+        let (st, _d) = cut_state_with(m, |cfg, dir| {
+            let secret = dir.join("instagram-gateway.key");
+            std::fs::write(&secret, "a-gateway-key\n").unwrap();
+            cfg.plugins.instagram_url = Some(server.uri());
+            cfg.plugins.instagram_secret_file = Some(secret);
+        });
+        let t = turn_saying(&st, "Add nordiskdesign to my instagram watchlist");
+        assert!(
+            plugin_turn::try_turn(&t, "").await.is_none(),
+            "a refused write is not reported as one that ran"
+        );
+    }
+
+    /// Review 7, finding 1, driven, on the loop of a shared file: his note asked for a note to be kept,
+    /// the note was kept, and the clock cut the loop before it wrote a sentence. The owner is told which
+    /// note, and (review 8, finding 5) the job is ledged as the share that did what he asked, not as one
+    /// that failed.
+    #[tokio::test]
+    async fn a_cut_share_loop_says_the_note_it_kept() {
+        let m = OneCallThen::silence(
+            "notes",
+            json!({"action": "create", "title": "File carving", "content": "The slides list the depths."}),
+        );
+        let (st, _d) = cut_state(m);
+        let mut t = turn_saying(&st, "keep these slides as a note");
+        t.share_note = "Keep the slides of this lecture as a note".to_owned();
+        let f = share_turn::run(&t, "").await;
+        assert!(
+            f.reply.contains("notes create File carving"),
+            "the share's cut loop hides the note it wrote: {:?}",
+            f.reply
+        );
+        let ran_out = plan_ran_out_text();
+        assert!(
+            !f.reply.contains(ran_out) && !f.reply.contains("couldn't produce a reply"),
+            "the share answers its cut loop with a line that claims it did nothing: {:?}",
+            f.reply
+        );
+        assert_eq!(
+            f.action, "reply",
+            "a share whose note was kept is ledged as one that failed"
+        );
+        assert!(
+            f.turn_left.is_some(),
+            "the cut loop leaves the composer no clock"
+        );
+        let kept = std::fs::read_dir(_d.path().join("notes"))
+            .map(|d| {
+                d.filter_map(|x| x.ok())
+                    .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        assert!(
+            kept.iter()
+                .any(|s| s.contains("The slides list the depths.")),
+            "the share reports a note its store does not have: {kept:?}"
+        );
+    }
+
+    /// The mirror, same arm: the loop kept nothing, so the share's own sentence and its error tag are
+    /// both true and stay.
+    #[tokio::test]
+    async fn a_share_loop_that_kept_nothing_is_still_an_error() {
+        let (st, _d) = cut_state(Arc::<NoCall>::default());
+        let mut t = turn_saying(&st, "keep these slides as a note");
+        t.share_note = "Keep the slides of this lecture as a note".to_owned();
+        let f = share_turn::run(&t, "").await;
+        assert_eq!(f.action, "share_error");
+        assert!(
+            f.reply.contains("couldn't produce a reply"),
+            "a share that kept nothing lost its own sentence: {:?}",
+            f.reply
+        );
+        assert!(
+            std::fs::read_dir(_d.path().join("notes"))
+                .map(|d| d.filter_map(|x| x.ok()).count())
+                .unwrap_or(0)
+                == 0,
+            "the error tag names a note the store does have"
+        );
+    }
+
+    /// Review 10, note 5, driven: the share loop kept his note, and the model then failed. The error arm
+    /// names the note the rule found, so the share is ledged as the one that was kept — not with the
+    /// `share_error` tag, which `share/mod.rs` turns into a job recorded as an error. The reply is true
+    /// either way; the tag is what said so.
+    #[tokio::test]
+    async fn a_share_note_kept_before_a_model_error_is_recorded_as_kept() {
+        let m = OneCallThen::failing(
+            "notes",
+            json!({"action": "create", "title": "File carving", "content": "The slides list the depths."}),
+        );
+        let (st, _d) = cut_state(m);
+        let mut t = turn_saying(&st, "keep these slides as a note");
+        t.share_note = "Keep the slides of this lecture as a note".to_owned();
+        let f = share_turn::run(&t, "").await;
+        assert!(
+            f.reply.contains("notes create File carving"),
+            "the error's answer says nothing of the note that was kept: {:?}",
+            f.reply
+        );
+        assert_eq!(
+            f.action, "reply",
+            "a share whose note was kept before the model failed is tagged as an error: {:?}",
+            f.action
+        );
+        let kept = std::fs::read_dir(_d.path().join("notes"))
+            .map(|d| {
+                d.filter_map(|x| x.ok())
+                    .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        assert!(
+            kept.iter()
+                .any(|s| s.contains("The slides list the depths.")),
+            "the answer names a note its store does not have: {kept:?}"
+        );
+    }
+
+    /// The mirror, same arm: the model failed on its very first request and nothing ran, so the rule
+    /// named nothing and both the error's own line and its `share_error` tag stay true.
+    #[tokio::test]
+    async fn a_share_error_that_named_nothing_keeps_its_error_tag() {
+        let (st, _d) = cut_state(Arc::new(FailNow));
+        let mut t = turn_saying(&st, "keep these slides as a note");
+        t.share_note = "Keep the slides of this lecture as a note".to_owned();
+        let f = share_turn::run(&t, "").await;
+        assert_eq!(
+            f.action, "share_error",
+            "a share that ran nothing lost the tag that says so: {:?}",
+            f.action
+        );
+        assert!(
+            std::fs::read_dir(_d.path().join("notes"))
+                .map(|d| d.filter_map(|x| x.ok()).count())
+                .unwrap_or(0)
+                == 0,
+            "the error tag names a note the store does have"
+        );
+    }
+
+    /// Review 8, finding 1, driven: the reach loop writes to a Mistral thread that is not there, so the
+    /// tool answers with `{"status": "failed"}` inside its `Ok`, and the clock then cuts the loop. The
+    /// send did not go out, so the arm does not say it did: it falls through as it did before.
+    #[tokio::test]
+    async fn a_cut_reach_loop_whose_send_failed_does_not_say_it_was_sent() {
+        let m = OneCallThen::silence(
+            "message_mistral",
+            json!({"message": "Read the report on the build script.", "thread": "rt-ffffffffffff"}),
+        );
+        let (st, _d) = cut_state(m);
+        assert!(
+            st.tool_env.reach.is_some(),
+            "this host runs with LUCINA_REACH=off, so the reach arm answers no turn at all"
+        );
+        let t = turn_saying(&st, "ask Mistral to read the build-script report");
+        assert!(
+            reach_turn::try_turn(&t, "", "", "").await.is_none(),
+            "a send the tool reported as failed is told to the owner as one that ran"
+        );
+    }
+
+    /// Review 9, findings 2–5, driven through the one rule with the production tools and the answers
+    /// their own `call` builds: an answer that says the asked thing was not done is never in the
+    /// sentence, and an answer that says the tool cannot tell is in it as unconfirmed. The records are
+    /// what a cut loop hands the arm, so this is the sentence the owner reads, not a table row.
+    fn one_call(name: &str, args: Value, output: Value) -> agent::AgentOutcome {
+        agent::AgentOutcome {
+            text: String::new(),
+            rounds: 1,
+            records: vec![agent::ToolRecord {
+                call_id: "c1".into(),
+                name: name.into(),
+                args,
+                ok: true,
+                output,
+                summary: name.into(),
+                pending: None,
+                ms: 1,
+            }],
+            stop: agent::Stop::Deadline,
+            messages: Vec::new(),
+        }
+    }
+
+    /// Review 9, finding 2: agentd answered 2xx and named no agent (reach.rs:2899), so the launch can be
+    /// neither reported nor ruled out. He is told it could not be confirmed and to check before asking
+    /// again — and it is not said to have run, which is the sentence that makes a second run likely.
+    #[test]
+    fn an_agents_send_that_agentd_never_named_is_told_as_unconfirmed() {
+        use lucina_tools::tools::reach::LucinaAgentsTool;
+        let mut reg = Registry::new();
+        reg.register(Arc::new(LucinaAgentsTool)).unwrap();
+        let out = one_call(
+            "lucina_agents",
+            json!({"action": "run", "task": "fix the login"}),
+            json!({"status": "unconfirmed", "thread": "t1", "confirmed": false}),
+        );
+        let said = said_of(&reg, &out).expect("an unconfirmed call is told");
+        assert!(
+            said.contains("This could not be confirmed: ")
+                && said.contains("Check before asking again."),
+            "{said}"
+        );
+        assert!(!said.contains("This did run: "), "{said}");
+    }
+
+    /// Review 9, finding 3: the job was already past the point of cancelling (delegate.rs:531), so
+    /// nothing was stopped. The arm falls through as it did before this branch.
+    #[test]
+    fn a_cancel_that_cancelled_nothing_is_not_told_as_done() {
+        use lucina_tools::tools::delegate::DelegationCancelTool;
+        let mut reg = Registry::new();
+        reg.register(Arc::new(DelegationCancelTool)).unwrap();
+        let out = one_call(
+            "delegation_cancel",
+            json!({"job": "dl-42f0"}),
+            json!({"status": "not_cancelled", "result": "Delegation dl-42f0 was not stopped: it is done"}),
+        );
+        assert_eq!(
+            said_of(&reg, &out),
+            None,
+            "a cancel that stopped nothing is announced"
+        );
+    }
+
+    /// Review 9, finding 4: the self-review decided not to delegate (engine.rs:658), so no agent was
+    /// asked and no process started.
+    #[test]
+    fn a_hand_over_the_self_review_skipped_is_not_told_as_done() {
+        use lucina_tools::tools::delegate::AskClaudeTool;
+        let mut reg = Registry::new();
+        reg.register(Arc::new(AskClaudeTool)).unwrap();
+        let out = one_call(
+            "ask_claude",
+            json!({"task": "fix the login"}),
+            json!({"status": "skipped", "jobId": "j1", "why": "you can answer this yourself"}),
+        );
+        assert_eq!(
+            said_of(&reg, &out),
+            None,
+            "a hand-over nobody was asked for is announced"
+        );
+    }
+
+    /// Review 9, finding 5: the event went to Secretary → Links as a proposal (calendar.rs:590) and is
+    /// not in his calendar, so the call is not told as one that created it.
+    #[test]
+    fn a_calendar_proposal_is_not_told_as_a_created_event() {
+        use lucina_tools::tools::calendar::CalendarTool;
+        let mut reg = Registry::new();
+        reg.register(Arc::new(CalendarTool)).unwrap();
+        let out = one_call(
+            "calendar",
+            json!({"action": "create", "title": "dentist Friday 9"}),
+            json!({"created": false, "proposed": true, "proposalId": "p1"}),
+        );
+        assert_eq!(
+            said_of(&reg, &out),
+            None,
+            "a proposal is announced to him as a created event"
+        );
+    }
+
+    /// A state on a temp dir, and a turn built the way `run_turn_scoped` builds one: enough for the
+    /// clocks, which are the only thing here that reads it (the composer itself needs the whole
+    /// server, which is why the tests above go from the same fields to `rich::compose` directly).
+    fn state() -> (AppState, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::Config::for_data_dir(dir.path());
+        cfg.memory_mode = lucina_memory::MemoryMode::Off;
+        (AppState::build(cfg, None).unwrap(), dir)
+    }
+
+    /// The same state with a hard lane: `AppState::turn_deadline` grows for a turn JEV judged hard
+    /// only when the chain has the Qoder leg to grow into (TC-C038, finding 2), so the leg is there
+    /// and the CLI is the stand-in both sides' tests write — it answers with `ok` and is never called
+    /// here, because nothing but its presence decides the lane.
+    fn state_with_a_hard_lane() -> (AppState, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::Config::for_data_dir(dir.path());
+        cfg.memory_mode = lucina_memory::MemoryMode::Off;
+        cfg.turn_deadline = Duration::from_secs(90);
+        cfg.qoder.enabled = true;
+        cfg.qoder.bin = {
+            crate::fake::write_exec(
+                &dir.path().join("qodercli"),
+                "#!/bin/sh\ncat >/dev/null; echo '{\"result\":\"ok\",\"is_error\":false,\"total_credits\":0}'\n",
+            );
+            dir.path().join("qodercli")
+        };
+        cfg.qoder.cwd = dir.path().to_path_buf();
+        cfg.qoder.hard_timeout = Duration::from_secs(180);
+        let st = AppState::build(cfg, None).unwrap();
+        assert!(
+            st.turn_hard_model.is_some(),
+            "the fixture is a state with a hard lane to be widened for"
+        );
+        (st, dir)
+    }
+
+    /// The tier cell of a turn whose classifier said `tier` (`context::classify` writes the same cell
+    /// on the turn in flight, TC-C038).
+    fn judged(tier: lucina_llm::Tier) -> lucina_llm::TurnTier {
+        let cell = lucina_llm::TurnTier::new();
+        cell.set(tier);
+        cell
+    }
+
+    fn turn(st: &AppState) -> Turn<'_> {
+        Turn {
+            st,
+            began: Instant::now(),
+            deadline: TurnDeadline::new(turn_deadline(false, &st.cfg)),
+            message: String::new(),
+            session: "secretary_app".into(),
+            channel: "web".into(),
+            mcp: None,
+            surface: crate::surface::chat_surface(
+                &st.cfg,
+                Some(crate::surface::BearerVerified::checked()),
+                "web",
+                None,
+            ),
+            guarded: false,
+            consult: false,
+            user_label: USER_LABEL.into(),
+            extra_system: String::new(),
+            share: ShareKind::NotShare,
+            share_note: String::new(),
+            origin: None,
+        }
+    }
+
+    /// Fix 9, decision 7: every chat file that runs a tool loop answers its endings through the one
+    /// rule. A loop that falls through to the planner, or answers a silence with "ask me again", is
+    /// found here rather than in his chat.
+    #[test]
+    fn every_tool_loop_answers_with_the_rule() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        // The one file that runs a loop without the rule, and the reason it may: it is pinned by
+        // `a_meshy_spend_never_runs_without_the_owner_yes` below.
+        let exempt: &[(&str, &str)] = &[(
+            "chat/meshy_turn.rs",
+            "its loop spends nothing: `MeshyTool::needs_confirmation` defers a spending call to \
+             Giuseppe's yes, and that yes is served by the pending arm at the head of `try_turn`, \
+             which bounds its own relay and has a fixed sentence of its own",
+        )];
+        let mut files = vec!["chat.rs".to_string()];
+        for e in std::fs::read_dir(src.join("chat")).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().and_then(|x| x.to_str()) == Some("rs") {
+                files.push(format!("chat/{}", p.file_name().unwrap().to_str().unwrap()));
+            }
+        }
+        let mut loops = 0;
+        let mut sites = 0usize;
+        for f in &files {
+            let text = std::fs::read_to_string(src.join(f)).unwrap();
+            // Masked and with this file's own tests stripped: a `LoopEnd::` or `agent::run(` that lives
+            // only in a comment, a string or a test is not what this arm runs (review 10, note 7).
+            let masked = strip_tests(&masked_code(&text));
+            let mut here = 0usize;
+            let mut at = 0usize;
+            while let Some(rel) = masked[at..].find("agent::run(") {
+                here += 1;
+                at = at + rel + "agent::run(".len();
+            }
+            if here == 0 {
+                continue;
+            }
+            loops += 1;
+            sites += here;
+            if masked.contains("LoopEnd::") {
+                continue;
+            }
+            let why = exempt
+                .iter()
+                .find(|(n, _)| *n == f.as_str())
+                .map(|(_, w)| *w);
+            assert!(
+                why.is_some(),
+                "{f} runs {here} tool loop(s) and never asks the rule (decision 7)"
+            );
+        }
+        // The exemption is a name that still means something, not one that drifted out of use.
+        for (name, _) in exempt {
+            assert!(
+                files.iter().any(|f| f == name),
+                "exempt file is gone: {name}"
+            );
+            let masked = strip_tests(&masked_code(
+                &std::fs::read_to_string(src.join(name)).unwrap(),
+            ));
+            assert!(
+                masked.contains("agent::run("),
+                "exempt file runs no loop outside its own tests: {name}"
+            );
+        }
+        // `sites` is what the first test must find a rule-ending for in each of these files: a loop that
+        // only the raw-text match counted would leave a real one unchecked.
+        assert!(loops >= 10, "only {loops} files run a tool loop");
+        assert!(
+            sites >= loops,
+            "{loops} files run a loop but only {sites} loop sites were counted: the mask lost one"
         );
     }
 }

@@ -39,7 +39,7 @@ use lucina_tools::pending::{classify_reply, Reply};
 use lucina_tools::tools::juno::{device_of_session, fetch_lists, known_lists, BROWSER, NAMES};
 use lucina_tools::{Ctx, Origin, Registry};
 
-use super::{effects_to_finish, Finish, Turn, JUNO_SYSTEM};
+use super::{asked_in_time, effects_to_finish, Finish, Turn, JUNO_SYSTEM};
 use crate::api::{PLATFORM_LABEL, USER_LABEL};
 use crate::jev_route::TopTool;
 use crate::planner::TurnInput;
@@ -466,11 +466,16 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
                     platform: PLATFORM_LABEL,
                     device: "",
                 };
-                let reply = st
-                    .planner
-                    .generate_skill_reply(&input, "Juno", &result, "Tell the owner what happened on his laptop in one or two sentences, in English (Danish when he writes Danish; never Italian).")
-                    .await
-                    .unwrap_or_else(|_| if ok { format!("Done: {summary}.") } else { format!("That did not work: {summary}.") });
+                // The relay of what the confirmed action did is one of the turn's model calls, so it
+                // gets what the turn has left and not a 90 s attempt of its own (review 4, finding 2);
+                // a miss is the fixed sentence this arm already fell back to.
+                let reply = asked_in_time(
+                    t.turn_left(),
+                    st.planner.generate_skill_reply(&input, "Juno", &result, "Tell the owner what happened on his laptop in one or two sentences, in English (Danish when he writes Danish; never Italian)."),
+                )
+                .await
+                .and_then(|r| r.ok())
+                .unwrap_or_else(|| if ok { format!("Done: {summary}.") } else { format!("That did not work: {summary}.") });
                 return Some(effects_to_finish(&ctx.effects(), reply));
             }
             Reply::No => {
@@ -556,7 +561,11 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
         Prompts::user_block(&t.user_label, memory, &t.message),
     );
     let opening = msgs.len();
-    let cfg = loop_config(st.turn_deadline());
+    // The turn's clock, not a fresh one (review M4) — and the turn's budget as it reads *here*: longer
+    // once JEV judged the turn hard, so this loop is bounded by the time that verdict bought rather
+    // than cancelling inside it (TC-C038 review, finding 4).
+    let (budget, left) = t.loop_clock_at(st.turn_deadline());
+    let cfg = loop_config(left);
     let calls = Mutex::new(Vec::new());
     let on_tool = |r: &ToolRecord| {
         calls
@@ -583,8 +592,32 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
     remember(&t.session, Some(turn), now);
     keep_loop(&t.session, &t.message, opening, &run);
     match run {
-        Ok(out) if !out.text.is_empty() => Some(effects_to_finish(&ctx.effects(), out.text)),
-        _ => None,
+        Ok(out) if !out.text.is_empty() => {
+            let mut f = effects_to_finish(&ctx.effects(), out.text.clone());
+            t.note_loop(&mut f, &out, budget);
+            Some(f)
+        }
+        Ok(out) => {
+            // The loop ended without a sentence of its own (review 7, finding 1; review 9, findings
+            // 3–4): a play that ran on his laptop ran whatever ended the loop — his clock, its round
+            // limit, or a model that answered with nothing — so the arm says what did run, on the same
+            // finish its answer uses, instead of letting the turn answer "ask me again". A call parked
+            // on a decision card changed nothing and is not named (finding 1). Nothing that changed
+            // something ran: the fall-through is honest.
+            let text = super::loop_answer(&reg, &super::LoopEnd::stopped(&out))?;
+            let mut f = effects_to_finish(&ctx.effects(), text);
+            t.note_loop(&mut f, &out, budget);
+            Some(f)
+        }
+        Err(e) => {
+            // A model error carries the calls that ran before it (review 9, finding 9): the play that
+            // went is named, then the error's own line. Nothing ran: the fall-through this arm always
+            // had.
+            let line = super::model_error_line(t.st, &e.error);
+            let text = super::loop_answer(&reg, &super::LoopEnd::failed(&e, &line))?;
+            let f = effects_to_finish(&ctx.effects(), text);
+            Some(f)
+        }
     }
 }
 
@@ -608,7 +641,7 @@ fn keep_loop(
     session: &str,
     message: &str,
     opening: usize,
-    run: &Result<AgentOutcome, lucina_llm::LlmError>,
+    run: &Result<AgentOutcome, agent::RunFailed>,
 ) {
     match run {
         Ok(out) => carry::remember(
@@ -729,6 +762,9 @@ mod tests {
         }
         fn side_effect(&self) -> lucina_tools::SideEffect {
             lucina_tools::SideEffect::None
+        }
+        fn outcome(&self, _: &Value, _: &Value) -> lucina_tools::CallOutcome {
+            lucina_tools::CallOutcome::Nothing
         }
         async fn call(&self, _: Value, _: &Ctx) -> lucina_tools::ToolResult {
             Ok(json!({}))
@@ -1046,7 +1082,12 @@ mod tests {
             2
         );
         // A failed loop leaves nothing to carry.
-        keep_loop(session, "x", 2, &Err(lucina_llm::LlmError::Timeout));
+        keep_loop(
+            session,
+            "x",
+            2,
+            &Err(agent::RunFailed::from(lucina_llm::LlmError::Timeout)),
+        );
         assert_eq!(loop_messages(session, "sys".into(), "go".into()).len(), 2);
     }
 
@@ -1124,6 +1165,122 @@ mod tests {
             2
         );
     }
+
+    /// Review 9, finding 1, driven: a risky `juno_call` parks on a decision card, and the answer it
+    /// gives the loop carries `tool`, `decision_id` and the waiting text — no `status`, which is the
+    /// field an outcome written from the answer's status shape would have read as nothing-happened.
+    /// The real `JunoCallTool` on a real loop, asked of the real rule: for either ending, nothing that
+    /// touched the laptop is claimed as run, because the call is waiting on Giuseppe's Go.
+    #[tokio::test]
+    async fn a_parked_juno_call_is_not_told_as_one_that_ran() {
+        use lucina_tools::tools::juno::{Ask, CallOpts, EventQuery, JunoLink};
+
+        /// A bridge that asks for a decision and is never reached by the driver call itself.
+        #[derive(Default)]
+        struct Parking {
+            ran: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl JunoLink for Parking {
+            async fn call(
+                &self,
+                _: Option<String>,
+                _: &str,
+                _: Value,
+                _: Duration,
+                _: &CallOpts,
+            ) -> Result<Value, String> {
+                self.ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err("the driver must not be reached: the call is parked".into())
+            }
+            fn status(&self) -> Value {
+                json!({"devices": [{"id": "juno-dev", "name": "Juno"}]})
+            }
+            async fn ask(&self, _: Ask) -> Result<String, String> {
+                Ok("dc-9".into())
+            }
+            fn decided(&self, _: &str, _: &str) -> Result<(), String> {
+                Err("nothing is decided here".into())
+            }
+            fn events(&self, _: Option<&str>, _: &EventQuery) -> Value {
+                json!({"events": []})
+            }
+        }
+
+        let parking = Arc::new(Parking::default());
+        let mut env =
+            lucina_tools::ToolEnv::new(std::env::temp_dir(), chrono_tz::Europe::Copenhagen);
+        env.juno = Some(parking.clone());
+        let ctx = Ctx::new(Arc::new(env), "ios", "secretary_juno-dev_parked_outcome")
+            .with_origin(Origin::Owner);
+        let mut reg = Registry::new();
+        reg.register(Arc::new(lucina_tools::tools::juno::JunoCallTool))
+            .unwrap();
+        let model = lucina_llm::ScriptedModel::new();
+        model.push_calls(&[("juno_call", json!({"tool": "reboot", "arguments": {}}))]);
+        // The round limit ends the tool rounds, and the loop's one summary request is what answers after
+        // it, so the ending has a sentence to be without: the calls are reported with none.
+        model.push_text("");
+        model.push_text("");
+        let cfg = AgentConfig {
+            max_rounds: 1,
+            ..AgentConfig::default()
+        };
+        let pending =
+            lucina_tools::pending::PendingStore::memory(lucina_tools::pending::DEFAULT_TTL);
+        let out = agent::run(
+            &model,
+            &reg,
+            loop_messages("parked", "sys".into(), "reboot the laptop".into()),
+            &ctx,
+            &pending,
+            &cfg,
+            &|_| {},
+        )
+        .await
+        .expect("the loop ends on its round limit");
+        assert_eq!(out.records.len(), 1, "one call, parked");
+        let rec = &out.records[0];
+        assert!(rec.ok, "a parked call is not a failure: {:?}", rec.output);
+        assert!(
+            !parking.ran.load(std::sync::atomic::Ordering::SeqCst),
+            "a call parked on a decision reached the laptop"
+        );
+        assert!(
+            rec.output.get("decision_id").is_some(),
+            "this is not the parked answer: {:?}",
+            rec.output
+        );
+        assert!(
+            rec.output.get("status").is_none(),
+            "the parked answer grew the field the outcome used to read: {:?}",
+            rec.output
+        );
+        // The ending the loop had: no sentence, its rounds used up.
+        assert_eq!(
+            super::super::loop_answer(&reg, &super::super::LoopEnd::stopped(&out)),
+            None,
+            "a call that only asked for a decision is told to Giuseppe as one that ran"
+        );
+        // And the same call as the ending he cannot see coming: the model failed after it.
+        let fail = agent::RunFailed {
+            error: lucina_llm::LlmError::Status {
+                status: 400,
+                body: "the lane refused this request".into(),
+            },
+            records: out.records.clone(),
+            rounds: out.rounds,
+        };
+        assert_eq!(
+            super::super::loop_answer(
+                &reg,
+                &super::super::LoopEnd::failed(&fail, "the model lane is busy.")
+            ),
+            None,
+            "an error after a parked call leaves Giuseppe with a This did run line"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1146,6 +1303,9 @@ mod browser_tests {
         }
         fn side_effect(&self) -> lucina_tools::SideEffect {
             lucina_tools::SideEffect::None
+        }
+        fn outcome(&self, _: &Value, _: &Value) -> lucina_tools::CallOutcome {
+            lucina_tools::CallOutcome::Nothing
         }
         async fn call(&self, _: Value, _: &Ctx) -> lucina_tools::ToolResult {
             Ok(json!({}))

@@ -17,7 +17,9 @@ use super::{Finish, Turn};
 use crate::prompts::Prompts;
 
 /// A share with a request may use her computer (a task runs for minutes): it is a background job.
-const REQUEST_DEADLINE: Duration = Duration::from_secs(480);
+/// The turn itself is built under this deadline too, so its composer is bounded by it and not by
+/// the ordinary 90 s (`Turn::deadline`, review N3).
+pub(super) const REQUEST_DEADLINE: Duration = Duration::from_secs(480);
 /// Her calendar, her computer and a few direct steps fit; the focused set keeps its 6.
 const REQUEST_ROUNDS: usize = 12;
 
@@ -288,9 +290,18 @@ pub(super) async fn run(t: &Turn<'_>, memory: &str) -> Finish {
         Message::system(system),
         Message::user(Prompts::user_block(&t.user_label, memory, &t.message)),
     ];
+    // Whichever loop this is, it runs on the turn's clock (review M4): the share's own wait when he
+    // asked something of the file, the ordinary turn's cap when the file is only read — and both are
+    // the turn's budget as it reads now, so a turn JEV judged hard is not cut at the plain value
+    // (TC-C038, finding 4).
+    let (budget, left) = if asked {
+        t.loop_clock_at(t.st.turn_deadline().max(REQUEST_DEADLINE))
+    } else {
+        t.loop_clock_at(t.st.turn_deadline())
+    };
     let cfg = if asked {
         AgentConfig {
-            deadline: t.st.cfg.turn_deadline.max(REQUEST_DEADLINE),
+            deadline: left,
             max_rounds: REQUEST_ROUNDS,
             router: crate::jev_route::tool_router(),
             // The router reads what he wrote, not the file's text.
@@ -299,7 +310,7 @@ pub(super) async fn run(t: &Turn<'_>, memory: &str) -> Finish {
         }
     } else {
         AgentConfig {
-            deadline: t.st.cfg.turn_deadline,
+            deadline: left,
             max_rounds: 6,
             ..AgentConfig::default()
         }
@@ -318,37 +329,84 @@ pub(super) async fn run(t: &Turn<'_>, memory: &str) -> Finish {
     )
     .await
     {
-        Ok(out) if !out.text.trim().is_empty() => super::effects_to_finish(
-            &ctx.effects(),
-            with_secret_sentence(&t.share_note, &lang, &out.text),
-        ),
-        Ok(_) => Finish::reply(
-            with_secret_sentence(
-                &t.share_note,
-                &lang,
-                "I read the share but couldn't produce a reply.",
-            ),
-            "share_error",
-        ),
+        Ok(out) if !out.text.trim().is_empty() => {
+            let mut f = super::effects_to_finish(
+                &ctx.effects(),
+                with_secret_sentence(&t.share_note, &lang, &out.text),
+            );
+            // The composer's ceiling is this loop's own remaining budget: a share turn runs far
+            // longer than an ordinary one, so it is not bounded by `turn_deadline` (review F5).
+            t.note_loop(&mut f, &out, budget);
+            f
+        }
+        Ok(out) => {
+            // The empty-text outcome is where the agent's own deadline lands
+            // (a cut loop returns no text): mark the turn over budget so the
+            // composer is skipped rather than given its 25 s after the fact.
+            // What the cut loop did is said and carried, as when it answers: a call that acted before
+            // the turn was over is the owner's whether the clock, the loop's own round limit, or a model
+            // that answered with nothing ended it (review 9, findings 3–4), and its effects (a reminder,
+            // a note, a gallery) go out with the line (review 7, finding 1).
+            //
+            // The share's own sentence and the `share_error` tag belong to the case where nothing of
+            // the loop ran (review 8, finding 5): a share whose note was kept is a share that was kept,
+            // and `share/mod.rs` turns this tag into `job.status = "error"` for a job that did what he
+            // asked. The tag goes with the fall-through, not after the rule has named what ran.
+            let said = super::loop_answer(&registry, &super::LoopEnd::stopped(&out));
+            let mut f = match said {
+                Some(said) => super::effects_to_finish(
+                    &ctx.effects(),
+                    with_secret_sentence(&t.share_note, &lang, &said),
+                ),
+                None => {
+                    let mut f = super::effects_to_finish(
+                        &ctx.effects(),
+                        with_secret_sentence(
+                            &t.share_note,
+                            &lang,
+                            "I read the share but couldn't produce a reply.",
+                        ),
+                    );
+                    if f.action == "reply" {
+                        f.action = "share_error".into();
+                    }
+                    f
+                }
+            };
+            t.note_loop(&mut f, &out, budget);
+            f
+        }
         Err(e) => {
             // What the provider wrote stays in the log: the owner is told the class of the failure, or
             // the one plain sentence for a failure that is not a known class. With the gateway's busy
             // answer his own note is answered as well: nothing of it ran (LA-C066, TURN-15).
             tracing::error!(surface = "share", error = %e, "share turn failed");
-            let said = crate::planner::model_error_text_with(
-                &e,
+            let line = crate::planner::model_error_text_with(
+                &e.error,
                 &lang,
                 crate::planner::CardHolder::read(t.st),
             );
-            let said = if crate::busy_wait::gpu_is_busy(&e) {
-                with_instruction_sentence(&t.share_note, &lang, said)
+            let line = if crate::busy_wait::gpu_is_busy(&e.error) {
+                with_instruction_sentence(&t.share_note, &lang, line)
             } else {
-                said.to_owned()
+                line.to_owned()
             };
-            Finish::reply(
-                with_secret_sentence(&t.share_note, &lang, &said),
-                "share_error",
-            )
+            // The model error carries the calls that ran before it (review 9, finding 9), and the one
+            // rule names them ahead of the line: a share whose loop saved a note or set a reminder did
+            // that, and the failure of the next request does not take it back.
+            //
+            // The `share_error` tag belongs to the nothing-ran case only, exactly as the empty-text arm
+            // above keeps it (review 8, finding 5): `share/mod.rs` turns this tag into
+            // `job.status = "error"`, so a share whose note the rule just named as kept must not be
+            // recorded as an error. The reply stays true either way; the tag is what said so.
+            let named = super::loop_answer(&registry, &super::LoopEnd::failed(&e, &line));
+            let action = if named.is_some() {
+                "reply"
+            } else {
+                "share_error"
+            };
+            let said = named.unwrap_or(line);
+            Finish::reply(with_secret_sentence(&t.share_note, &lang, &said), action)
         }
     }
 }
@@ -403,6 +461,13 @@ mod tests {
         }
         fn side_effect(&self) -> lucina_tools::SideEffect {
             lucina_tools::SideEffect::None
+        }
+        fn outcome(
+            &self,
+            _: &serde_json::Value,
+            _: &serde_json::Value,
+        ) -> lucina_tools::CallOutcome {
+            lucina_tools::CallOutcome::Nothing
         }
         async fn call(&self, _: serde_json::Value, _: &Ctx) -> lucina_tools::ToolResult {
             Ok(serde_json::json!({}))

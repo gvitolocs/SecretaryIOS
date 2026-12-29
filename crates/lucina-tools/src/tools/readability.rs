@@ -1,5 +1,5 @@
 //! Shared local draft review. This tool has no mailbox capability.
-use crate::{schema_for, Ctx, SideEffect, Tool, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, SideEffect, Tool, ToolError, ToolResult};
 use serde_json::Value;
 
 pub use lucina_readability::DRAFT_GUIDE;
@@ -19,6 +19,9 @@ impl Tool for ReadabilityTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::None
+    }
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
     }
     fn summarize(&self, _: &Value) -> String {
         // The default summary includes the draft and sample in the chat timeline.

@@ -22,7 +22,7 @@ use lucina_tools::pending::{classify_reply, PendingAction, Reply};
 use lucina_tools::{Ctx, Origin, Registry};
 use serde_json::{json, Value};
 
-use super::{Finish, Turn};
+use super::{asked_in_time, Finish, Turn};
 use crate::api::{PLATFORM_LABEL, USER_LABEL};
 use crate::planner::TurnInput;
 use crate::prompts::Prompts;
@@ -274,11 +274,16 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
                     platform: PLATFORM_LABEL,
                     device: "",
                 };
-                let reply = st
-                    .planner
-                    .generate_skill_reply(&input, "Meshy 3D", &result, "Say in one or two sentences that the 3D job started (or why not), that it runs in the background and that he will be notified. Reply in English, or in Danish when he writes Danish; never Italian.")
-                    .await
-                    .unwrap_or_else(|_| if ok { "Started: I'll tell you when the 3D model is ready.".into() } else { "I couldn't start it.".into() });
+                // The same relay as Juno's: one of the turn's model calls, under the turn's clock,
+                // and the fixed sentence it already falls back to when it is not answered
+                // (review 4, finding 2).
+                let reply = asked_in_time(
+                    t.turn_left(),
+                    st.planner.generate_skill_reply(&input, "Meshy 3D", &result, "Say in one or two sentences that the 3D job started (or why not), that it runs in the background and that he will be notified. Reply in English, or in Danish when he writes Danish; never Italian."),
+                )
+                .await
+                .and_then(|r| r.ok())
+                .unwrap_or_else(|| if ok { "Started: I'll tell you when the 3D model is ready.".into() } else { "I couldn't start it.".into() });
                 let mut f = Finish::reply(reply, "meshy");
                 f.action_result = format!("[meshy {}]", if ok { "started" } else { "refused" });
                 if let Some(job) = output["jobId"].as_str() {
@@ -321,8 +326,10 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
         Message::system(system),
         Message::user(Prompts::user_block(&t.user_label, memory, &t.message)),
     ];
+    // The turn's clock, not a fresh one (review M4).
+    let (budget, left) = t.loop_clock_at(st.turn_deadline());
     let cfg = AgentConfig {
-        deadline: st.cfg.turn_deadline,
+        deadline: left,
         max_rounds: 4,
         ..AgentConfig::default()
     };
@@ -351,11 +358,19 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
     {
         Ok(out) if !out.text.is_empty() => {
             let mut f = Finish::reply(out.text.clone(), "meshy");
+            t.note_loop(&mut f, &out, budget);
             if after_agent(st, &out.records, &t.message).await {
                 mark_pending(st, &mut f, &t.message);
             }
             Some(f)
         }
+        // Nothing durable can fall between this clock and a sentence about it. A spending action of
+        // this loop is never run by it: `MeshyTool::needs_confirmation` defers it for the owner's yes,
+        // and that yes is served by the pending arm at the head of this function, which bounds its own
+        // relay and answers with a fixed sentence when the model is cut. What runs here is `plan`,
+        // `status` and `list`, which spend nothing, or a call over the credit limits, which `call`
+        // refuses without spending — so the one rule has nothing to name, for any ending: an outcome
+        // whose clock fell or rounds ran out, or an error that carries the reads it made first.
         Ok(_) | Err(_) => None,
     }
 }
@@ -384,5 +399,69 @@ mod tests {
         }
         assert!(italian("fammi un modello di un forziere"));
         assert!(!italian("make me a model of a chest"));
+    }
+
+    /// The reason this file is the one exempt from the rule (`chat.rs`'s
+    /// `every_tool_loop_answers_with_the_rule`): a loop of the `meshy` tool spends nothing, because a
+    /// spending call is refused until Giuseppe's yes, and that yes is run outside the loop. So the
+    /// empty-text arm that answers `None` hides no effect: the only calls the loop can have made are
+    /// the reads, which no sentence of the rule may call a change.
+    #[tokio::test]
+    async fn a_meshy_spend_never_runs_without_the_owner_yes() {
+        use lucina_meshy::key::{Secret, StaticKey};
+        use lucina_meshy::mock::{self, MockConfig};
+        use lucina_meshy::{MeshyConfig, MeshyService};
+        use lucina_store::{JobStore, TimelineStore};
+        use lucina_tools::tools::meshy::MeshyTool;
+        use lucina_tools::{Tool, ToolEnv};
+
+        let dir = tempfile::tempdir().unwrap();
+        let m = mock::spawn(MockConfig {
+            assets: dir.path().to_owned(),
+            polls_to_finish: 1,
+            ..MockConfig::default()
+        })
+        .await
+        .unwrap();
+        let get = |k: &str| (k == "LUCINA_MESHY").then(|| "true".to_owned());
+        let mut cfg =
+            MeshyConfig::from_lookup(&get, dir.path(), chrono_tz::Europe::Rome, None, None);
+        cfg.api_base = m.api_base();
+        cfg.poll = Duration::from_millis(5);
+        cfg.poll_min = Duration::from_millis(1);
+        cfg.preview.enabled = false;
+        let svc = MeshyService::new(
+            cfg,
+            Arc::new(StaticKey(Secret::new("msy_server_test_key_000"))),
+            Arc::new(JobStore::new(dir.path().join("jobs.json"))),
+            Arc::new(TimelineStore::new(
+                dir.path().join("timeline.jsonl"),
+                1 << 20,
+                true,
+            )),
+        );
+        let tool = MeshyTool::new(Arc::new(svc));
+        let env = Arc::new(ToolEnv::new(dir.path(), chrono_tz::Europe::Rome));
+        let ctx = Ctx::new(env, "web", "secretary_app");
+        let spend = json!({"action": "text_to_3d", "prompt": "a knight"});
+        // The tool defers it, so `agent::run` turns it into a pending action and never calls it.
+        assert!(tool.needs_confirmation(&spend));
+        let e = tool.call(spend.clone(), &ctx).await.unwrap_err();
+        assert_eq!(e.code(), "CONFIRMATION_REQUIRED", "{e}");
+        assert_eq!(m.creates("/openapi/v2/text-to-3d"), 0, "credits were spent");
+        // What the loop can answer with, unasked: its own reads.
+        assert_eq!(
+            tool.outcome(&json!({"action": "plan"}), &json!({"plan": {}, "spent": 0})),
+            lucina_tools::CallOutcome::Nothing
+        );
+        // And the answer of a confirmed run, which this loop never makes, does name the change: the
+        // exemption is about who runs it, not about what the answer says.
+        assert_eq!(
+            tool.outcome(
+                &spend,
+                &json!({"status": "started", "jobId": "j1", "plan": {}})
+            ),
+            lucina_tools::CallOutcome::Changed
+        );
     }
 }

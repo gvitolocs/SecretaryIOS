@@ -101,8 +101,10 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
         Message::system(system),
         Message::user(Prompts::user_block(&t.user_label, memory, &t.message)),
     ];
+    // The turn's clock, not a fresh one (review M4).
+    let (budget, left) = t.loop_clock_at(st.turn_deadline());
     let cfg = AgentConfig {
-        deadline: st.cfg.turn_deadline,
+        deadline: left,
         max_rounds: 5,
         ..AgentConfig::default()
     };
@@ -131,12 +133,44 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
     {
         Ok(out) if !out.text.is_empty() => {
             let used = out.records.iter().filter(|r| r.name == "drive").count();
-            Some(Finish::reply(out.text, "drive").with(
+            let mut f = Finish::reply(out.text.clone(), "drive").with(
                 format!("[drive: {used} call(s)]"),
                 Some(Meta::kind("drive")),
-            ))
+            );
+            t.note_loop(&mut f, &out, budget);
+            Some(f)
         }
-        Ok(_) | Err(_) => None,
+        Ok(out) => {
+            // The loop ended without a sentence of its own (review 7, finding 1; review 9, findings
+            // 3–4): a `move` or a `trash` that already ran is not un-done by his clock, by the loop's own
+            // round limit, or by a model that answered with nothing, so the arm says what did run instead
+            // of letting the turn answer "ask me again" for work that is done. Nothing that changed
+            // something ran, and the fall-through stands.
+            let text = super::loop_answer(&reg, &super::LoopEnd::stopped(&out))?;
+            let used = out.records.iter().filter(|r| r.name == "drive").count();
+            let mut f = super::effects_to_finish(&ctx.effects(), text).with(
+                format!("[drive: {used} call(s)]"),
+                Some(Meta::kind("drive")),
+            );
+            f.action = "drive".into();
+            t.note_loop(&mut f, &out, budget);
+            Some(f)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "drive turn failed");
+            // A model error carries the calls that ran before it (review 9, finding 9): the file she
+            // moved is named, then the error's own line, instead of a failure that reads as nothing
+            // having happened. Nothing ran: the fall-through this arm always had.
+            let line = super::model_error_line(t.st, &e.error);
+            let text = super::loop_answer(&reg, &super::LoopEnd::failed(&e, &line))?;
+            let used = e.records.iter().filter(|r| r.name == "drive").count();
+            let mut f = super::effects_to_finish(&ctx.effects(), text).with(
+                format!("[drive: {used} call(s)]"),
+                Some(Meta::kind("drive")),
+            );
+            f.action = "drive".into();
+            Some(f)
+        }
     }
 }
 

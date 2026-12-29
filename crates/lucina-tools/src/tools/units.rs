@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::calculator::format_number;
-use crate::{schema_for, Ctx, SideEffect, Tool, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, SideEffect, Tool, ToolError, ToolResult};
 
 /// `(category, factor to the base unit, names)`. Temperature is special.
 const UNITS: &[(&str, f64, &[&str])] = &[
@@ -398,6 +398,9 @@ impl Tool for UnitConvertTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::None
+    }
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
     }
     async fn call(&self, args: Value, _ctx: &Ctx) -> ToolResult {
         let a: Args = super::args_for("unit_convert", args)?;

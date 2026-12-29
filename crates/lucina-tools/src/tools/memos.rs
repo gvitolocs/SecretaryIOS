@@ -20,7 +20,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{schema_for, Ctx, SideEffect, Tool, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, SideEffect, Tool, ToolError, ToolResult};
 
 /// Transcript characters a `read` returns.
 const READ_CHARS: usize = 14_000;
@@ -157,6 +157,15 @@ impl Tool for MemosTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
+    }
+    /// `list`, `search` and `read` ask the memos what they hold; `resummarize` answers that the new
+    /// summary was `queued`, which is a job started.
+    fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+        if output["queued"].as_bool() == Some(true) {
+            CallOutcome::Changed
+        } else {
+            CallOutcome::Nothing
+        }
     }
     fn summarize(&self, args: &Value) -> String {
         format!(

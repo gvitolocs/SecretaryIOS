@@ -9,7 +9,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{schema_for, Ctx, SideEffect, Tool, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, SideEffect, Tool, ToolError, ToolResult};
 
 /// Where a request goes: the server's queue of cards.
 #[async_trait::async_trait]
@@ -145,6 +145,15 @@ impl Tool for SecretRequestTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
+    }
+    /// The queue's own status: `asked` put the card in his chat and `queued` lined it up behind the
+    /// one he has open, so a card of his now exists. `already_asked` says the card was there before
+    /// this call, which asked nothing new.
+    fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+        match output["status"].as_str() {
+            Some("asked") | Some("queued") => CallOutcome::Changed,
+            _ => CallOutcome::Nothing,
+        }
     }
     /// Names only.
     fn summarize(&self, args: &Value) -> String {

@@ -16,7 +16,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{schema_for, Ctx, SideEffect, Tool, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, SideEffect, Tool, ToolError, ToolResult};
 
 /// Log characters `get` returns.
 const LOG_CHARS: usize = 6_000;
@@ -200,6 +200,9 @@ impl Tool for DiagnosticsTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::None
+    }
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
     }
     fn summarize(&self, args: &Value) -> String {
         format!(

@@ -39,7 +39,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use crate::{schema_for, Ctx, Effect, Origin, SideEffect, Tool, ToolError, ToolResult};
+use crate::{
+    schema_for, CallOutcome, Ctx, Effect, Origin, SideEffect, Tool, ToolError, ToolResult,
+};
 
 /// Items of a list a result keeps (the model sees no more).
 const MAX_ITEMS: usize = 24;
@@ -436,6 +438,9 @@ impl Tool for InstagramProfileTool {
     fn side_effect(&self) -> SideEffect {
         SideEffect::None
     }
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
+    }
     fn summarize(&self, _: &Value) -> String {
         self.name().into()
     }
@@ -475,6 +480,9 @@ impl Tool for InstagramStoriesTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::None
+    }
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
     }
     fn summarize(&self, _: &Value) -> String {
         self.name().into()
@@ -536,6 +544,9 @@ impl Tool for InstagramWatchlistTool {
     fn side_effect(&self) -> SideEffect {
         SideEffect::None
     }
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
+    }
     fn summarize(&self, _: &Value) -> String {
         self.name().into()
     }
@@ -596,6 +607,14 @@ impl Tool for InstagramWatchTool {
     fn summarize(&self, _: &Value) -> String {
         self.name().into()
     }
+    /// The answer says the account is on the list now.
+    fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+        if output.get("watching").is_some() {
+            CallOutcome::Changed
+        } else {
+            CallOutcome::Nothing
+        }
+    }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         owner_only(ctx)?;
         let a: WatchArgs = super::args_for(self.name(), args)?;
@@ -639,6 +658,14 @@ impl Tool for InstagramUnwatchTool {
     fn summarize(&self, _: &Value) -> String {
         self.name().into()
     }
+    /// The answer says the account is off the list now.
+    fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+        if output.get("watching").is_some() {
+            CallOutcome::Changed
+        } else {
+            CallOutcome::Nothing
+        }
+    }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         owner_only(ctx)?;
         let a: UserArgs = super::args_for(self.name(), args)?;
@@ -674,6 +701,9 @@ impl Tool for InstagramNewTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::None
+    }
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
     }
     fn summarize(&self, _: &Value) -> String {
         self.name().into()
@@ -729,6 +759,16 @@ fn newest(mut items: Vec<Remembered>) -> Option<Remembered> {
 
 pub struct InstagramSaveLatestTool;
 
+/// A save counts by its own answer: `saved` is how many items went into his Gallery, and the ones
+/// that were already there or failed to write are counted out of it.
+fn gallery_saved(output: &Value) -> CallOutcome {
+    if output["saved"].as_u64().unwrap_or(0) > 0 {
+        CallOutcome::Changed
+    } else {
+        CallOutcome::Nothing
+    }
+}
+
 #[async_trait::async_trait]
 impl Tool for InstagramSaveLatestTool {
     fn name(&self) -> &'static str {
@@ -743,6 +783,10 @@ impl Tool for InstagramSaveLatestTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
+    }
+    /// An item already in the Gallery, or one that failed to write, saved nothing.
+    fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+        gallery_saved(output)
     }
     fn summarize(&self, _: &Value) -> String {
         self.name().into()
@@ -862,6 +906,9 @@ impl Tool for PixivSearchTool {
     fn side_effect(&self) -> SideEffect {
         SideEffect::None
     }
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
+    }
     fn summarize(&self, _: &Value) -> String {
         self.name().into()
     }
@@ -949,6 +996,9 @@ impl Tool for PixivRankingTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::None
+    }
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
     }
     fn summarize(&self, _: &Value) -> String {
         self.name().into()
@@ -1050,6 +1100,11 @@ impl Tool for SaveToGalleryTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
+    }
+    /// The answer's own count: everything already in the Gallery, or refused by the plugin, saved
+    /// nothing.
+    fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+        gallery_saved(output)
     }
     fn summarize(&self, args: &Value) -> String {
         format!("save_to_gallery {}", args["source"].as_str().unwrap_or(""))

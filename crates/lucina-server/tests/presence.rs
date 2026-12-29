@@ -18,7 +18,13 @@ const OWNER: &str = "649020113026023475";
 /// Owner online on desktop + Spotify since 30 minutes ago; someone else in
 /// the same guild with a game.
 fn seed(data_dir: &std::path::Path) {
-    let start = Utc::now() - chrono::Duration::minutes(30);
+    // 30 minutes back, but never earlier than the owner's local day began: `today_events` keys the
+    // history to `day_start` in the configured zone (Europe/Rome), so during the half hour after
+    // local midnight a fixed backdate seeds events that read as yesterday's and the history
+    // assertions below find nothing (reproduced at 23:17 UTC, when Rome was 00:17).
+    let now = Utc::now();
+    let today = day_start(now, "Europe/Rome".parse().unwrap());
+    let start = (now - chrono::Duration::minutes(30)).max(today + chrono::Duration::seconds(1));
     let mut e = Engine::start(
         OWNER,
         PresenceStore::for_data_dir(data_dir, 90),

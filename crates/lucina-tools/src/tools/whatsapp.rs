@@ -16,7 +16,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::{schema_for, Ctx, SideEffect, Tool, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, SideEffect, Tool, ToolError, ToolResult};
 
 /// Longest message the WhatsApp path sends (matches the responder's own cap).
 const TEXT_MAX: usize = 1500;
@@ -209,6 +209,15 @@ The text is secret-redacted before it leaves. Only the owner's turns get this to
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::External
+    }
+    /// `status`, `contacts` and `recent` ask the bridge what it holds; only a send answers
+    /// `sent: true`.
+    fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+        if output["sent"].as_bool() == Some(true) {
+            CallOutcome::Changed
+        } else {
+            CallOutcome::Nothing
+        }
     }
     fn needs_confirmation(&self, _args: &Value) -> bool {
         false

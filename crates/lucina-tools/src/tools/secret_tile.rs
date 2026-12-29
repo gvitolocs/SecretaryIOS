@@ -9,7 +9,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{schema_for, Ctx, Origin, SideEffect, Tool, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, Origin, SideEffect, Tool, ToolError, ToolResult};
 
 /// The server's queue of cards, for the owner's own requests.
 #[async_trait::async_trait]
@@ -112,6 +112,11 @@ impl Tool for SecretCardTool {
             args["project"].as_str().unwrap_or(""),
             args["environment"].as_str().unwrap_or("")
         )
+    }
+    /// Every answer of this call is an open card in his chat: a refusal (a card is already open,
+    /// the cards are off, too many) comes back as an error and is never asked.
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Changed
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         if ctx.origin != Origin::Owner {

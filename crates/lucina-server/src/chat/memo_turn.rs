@@ -81,8 +81,10 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
         Message::system(system),
         Message::user(Prompts::user_block(&t.user_label, memory, &t.message)),
     ];
+    // The turn's clock, not a fresh one (review M4).
+    let (budget, left) = t.loop_clock_at(st.turn_deadline());
     let cfg = AgentConfig {
-        deadline: st.cfg.turn_deadline,
+        deadline: left,
         max_rounds: 5,
         ..AgentConfig::default()
     };
@@ -111,11 +113,39 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
     {
         Ok(out) if !out.text.is_empty() => {
             let mut f = Finish::reply(out.text.clone(), "memos");
+            t.note_loop(&mut f, &out, budget);
             let calls = out.records.iter().filter(|r| r.name == "memos").count();
             f.action_result = format!("[memos {calls} call(s)]");
             Some(f)
         }
-        Ok(_) | Err(_) => None,
+        Ok(out) => {
+            // The loop ended without a sentence of its own (review 7, finding 1; review 9, findings
+            // 3–4): a `tasks add` that already ran is a task he now has, whether his clock cut the loop,
+            // its round limit did, or the model answered with nothing. The arm says what did run rather
+            // than letting the turn answer "ask me again" and him asking for the task twice — which is
+            // what the planner handed back, and the planner never saw the record. Nothing writable ran:
+            // fall through.
+            let text = super::loop_answer(&reg, &super::LoopEnd::stopped(&out))?;
+            let mut f = super::effects_to_finish(&ctx.effects(), text);
+            f.action = "memos".into();
+            t.note_loop(&mut f, &out, budget);
+            let calls = out.records.iter().filter(|r| r.name == "tasks").count();
+            f.action_result = format!("[memos cut: {calls} task call(s)]");
+            Some(f)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "memo turn failed");
+            // A model error carries the calls that ran before it (review 9, finding 9): the task that
+            // is in his list is named, then the error's own line. Nothing ran: the fall-through this
+            // arm always had.
+            let line = super::model_error_line(t.st, &e.error);
+            let text = super::loop_answer(&reg, &super::LoopEnd::failed(&e, &line))?;
+            let mut f = super::effects_to_finish(&ctx.effects(), text);
+            f.action = "memos".into();
+            let calls = e.records.iter().filter(|r| r.name == "tasks").count();
+            f.action_result = format!("[memos cut: {calls} task call(s)]");
+            Some(f)
+        }
     }
 }
 

@@ -11,7 +11,7 @@ use lucina_flaws::{
     TargetStatus, TargetUpdate,
 };
 
-use crate::{schema_for, Ctx, SideEffect, Tool, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, SideEffect, Tool, ToolError, ToolResult};
 
 #[derive(Deserialize, JsonSchema, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -185,6 +185,15 @@ from an installed build: never say something is fixed or verified unless status 
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
+    }
+    /// `search`, `status` and `matrix` read the board; `report` files a flaw and `update` changes a
+    /// row, both only on an answer (every failure raises). The answers of a report and of a status
+    /// both carry an `id`, so the action asked is what tells them apart.
+    fn outcome(&self, args: &Value, _: &Value) -> CallOutcome {
+        match args.get("action").and_then(Value::as_str) {
+            Some("search") | Some("status") | Some("matrix") => CallOutcome::Nothing,
+            _ => CallOutcome::Changed,
+        }
     }
     fn summarize(&self, args: &Value) -> String {
         format!(

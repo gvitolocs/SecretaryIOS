@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::calendar::server_of;
-use crate::{schema_for, Ctx, SideEffect, Tool, ToolEnv, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, SideEffect, Tool, ToolEnv, ToolError, ToolResult};
 
 #[derive(Deserialize, JsonSchema, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -330,6 +330,20 @@ impl Tool for TasksTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
+    }
+    /// `list` only reads his tasks; add, complete, reschedule and delete each answer with the doing
+    /// of it (`added`, `completed`, `rescheduled`, `deleted` — every failure raises). The sweep of
+    /// everything overdue answers with its words instead of a flag, and moved them all.
+    fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+        let done = |k: &str| output[k].as_bool() == Some(true);
+        let swept = output["rescheduled"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty());
+        if done("added") || done("completed") || done("rescheduled") || swept || done("deleted") {
+            CallOutcome::Changed
+        } else {
+            CallOutcome::Nothing
+        }
     }
     fn needs_confirmation(&self, args: &Value) -> bool {
         args.get("action").and_then(Value::as_str) == Some("delete")

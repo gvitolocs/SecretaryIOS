@@ -25,6 +25,11 @@ use crate::api::PLATFORM_LABEL;
 use crate::prompts::Prompts;
 use crate::share::library::LibraryReader;
 
+/// How long a picture turn's loop may run: looking at a photo can wait for the GPU and a cold model
+/// load, so it is given more than an ordinary turn (`LUCINA_TURN_DEADLINE_MS`) and the turn carries
+/// that budget for everything it answers with (review M6).
+const MEDIA_LOOP_SECS: u64 = 420;
+
 const GUIDE: &str = "Giuseppe's photos, videos, audio and files are in his own library, reachable with the media tool, in three places: \
 the Gallery (scope gallery, the default: what his phones backed up), Films (scope films) and the Drive (scope drive: his folders of files: \
 documents, PDFs, spreadsheets, code and projects such as Tracer, old archives, audio, and his university lectures in the folder Lezioni, one subfolder per course). \
@@ -227,6 +232,18 @@ impl lucina_tools::Tool for SaveReadingNote {
     fn side_effect(&self) -> lucina_tools::SideEffect {
         lucina_tools::SideEffect::Local
     }
+    fn outcome(
+        &self,
+        _: &serde_json::Value,
+        output: &serde_json::Value,
+    ) -> lucina_tools::CallOutcome {
+        // Its answer is the `notes` create answer it forwards: `saved` is the note.
+        if output["saved"].as_bool() == Some(true) {
+            lucina_tools::CallOutcome::Changed
+        } else {
+            lucina_tools::CallOutcome::Nothing
+        }
+    }
     async fn call(&self, args: serde_json::Value, ctx: &Ctx) -> lucina_tools::ToolResult {
         let a: SaveReadingArgs = serde_json::from_value(args)
             .map_err(|e| lucina_tools::ToolError::new(e.to_string()))?;
@@ -272,12 +289,17 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
         Message::user(Prompts::user_block(&t.user_label, memory, &t.message)),
     ];
     // search, maybe a second search, read, answer; a read shows up to 12 000 characters.
+    let media_budget = st
+        .turn_deadline()
+        .max(std::time::Duration::from_secs(MEDIA_LOOP_SECS));
+    // The turn carries this loop's own budget before the loop is built (review M6): every reply the
+    // turn takes from here — including the one this loop's fall-through arm drops on the floor — is
+    // then measured against the seven minutes the loop really had, not against a 90 s guess.
+    t.note_more_time(media_budget);
+    // And the loop runs on that one clock, from the turn's start (review M4).
+    let (budget, left) = t.loop_clock_at(media_budget);
     let cfg = AgentConfig {
-        // Looking at a photo can wait for the GPU and a cold model load.
-        deadline: st
-            .cfg
-            .turn_deadline
-            .max(std::time::Duration::from_secs(420)),
+        deadline: left,
         max_rounds: 5,
         max_tool_output_chars: 20_000,
         ..AgentConfig::default()
@@ -307,6 +329,9 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
     {
         Ok(out) if !out.text.is_empty() => {
             let mut f = Finish::reply(out.text.clone(), "media");
+            // The picture turn runs longer than an ordinary one: its composer's ceiling is this
+            // loop's own remaining budget (review F5).
+            t.note_loop(&mut f, &out, budget);
             let found = out.records.iter().filter(|r| r.name == "media").count();
             f.action_result = format!("[media {found} call(s)]");
             let lang = crate::rich::guess_language(&out.text, &t.message);
@@ -318,7 +343,33 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
             }
             Some(f)
         }
-        Ok(_) | Err(_) => None,
+        Ok(out) => {
+            // The loop ended without a sentence of its own (review 7, finding 1; review 9, findings
+            // 3–4): a reading note it saved is in his Notes now, whatever ended the loop — his clock, its
+            // round limit, or a model that answered with nothing — so the arm says what ran (with the
+            // gallery the search found, which is what `effects_to_finish` carries) instead of the turn
+            // answering "ask me again". Nothing that changed something ran: the fall-through is honest.
+            let text = super::loop_answer(&reg, &super::LoopEnd::stopped(&out))?;
+            let mut f = super::effects_to_finish(&ctx.effects(), text);
+            f.action = "media".into();
+            t.note_loop(&mut f, &out, budget);
+            let done = out.records.iter().filter(|r| r.name == "media").count();
+            f.action_result = format!("[media {done} call(s)]");
+            Some(f)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "media turn failed");
+            // A model error carries the calls that ran before it (review 9, finding 9): the note that is
+            // saved is named, then the error's own line. Nothing ran: the fall-through this arm always
+            // had.
+            let line = super::model_error_line(t.st, &e.error);
+            let text = super::loop_answer(&reg, &super::LoopEnd::failed(&e, &line))?;
+            let mut f = super::effects_to_finish(&ctx.effects(), text);
+            f.action = "media".into();
+            let done = e.records.iter().filter(|r| r.name == "media").count();
+            f.action_result = format!("[media {done} call(s)]");
+            Some(f)
+        }
     }
 }
 
@@ -405,6 +456,35 @@ mod tests {
                 "tasks: {q}"
             );
             assert!(!super::super::memo_turn::is_memo_request(q), "memo: {q}");
+        }
+    }
+
+    /// Decision 8, for this server-side tool: its class is `Local`, so its answer is asked and tabled.
+    /// Its `call` builds exactly one shape, the `notes(action="create")` answer it forwards
+    /// (media_turn.rs:246), so that row is read from there; the other rows are what the rule sees when
+    /// the forwarded answer is not a saved note.
+    #[test]
+    fn save_reading_note_outcome_table() {
+        use lucina_tools::{CallOutcome, Tool};
+        // notes.rs:967 — the create answer: the note exists.
+        let saved = serde_json::json!(
+            {"saved": true, "title": "The lecture", "slug": "the-lecture", "chars": 900, "stored": "secretary"}
+        );
+        assert_eq!(
+            SaveReadingNote.outcome(&serde_json::json!({}), &saved),
+            CallOutcome::Changed
+        );
+        // notes.rs:1548 reads the same field: without it nothing was filed, and a `false` is not a note.
+        for not_a_note in [
+            serde_json::json!({}),
+            serde_json::json!({"saved": false}),
+            serde_json::json!({"notes": ["an old one"]}),
+        ] {
+            assert_eq!(
+                SaveReadingNote.outcome(&serde_json::json!({}), &not_a_note),
+                CallOutcome::Nothing,
+                "{not_a_note}"
+            );
         }
     }
 }

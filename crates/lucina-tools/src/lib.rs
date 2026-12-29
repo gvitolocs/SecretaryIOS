@@ -362,6 +362,22 @@ pub struct Ctx {
     /// only then; otherwise they become proposals in Links. Off unless the caller says so.
     pub owner_turn: bool,
     effects: Mutex<Vec<Effect>>,
+    /// The call [`agent::execute`] is running now: the budget it was given, and what it
+    /// started that outlives it. `None` outside a loop call.
+    call: Mutex<CallState>,
+}
+
+/// What the tool loop tells a call, and what the call leaves behind for the cut path.
+#[derive(Default)]
+struct CallState {
+    budget: Option<Duration>,
+    /// What the turn had left when this call started: the loop's remaining time for it, which is
+    /// usually less than the call's own limit. A call that waits plans against this too, not only
+    /// against its own budget (TC-C037 §2.4, review N6).
+    turn_left: Option<Duration>,
+    /// A hand-over this call started (a delegation's job id): work that runs on after the
+    /// call itself is cut, and the only thing the cut path can report from the job store.
+    handover: Option<String>,
 }
 
 impl Ctx {
@@ -375,6 +391,7 @@ impl Ctx {
             confirmed: false,
             owner_turn: false,
             effects: Mutex::new(Vec::new()),
+            call: Mutex::new(CallState::default()),
         }
     }
 
@@ -393,6 +410,47 @@ impl Ctx {
     pub fn with_origin(mut self, origin: Origin) -> Self {
         self.origin = origin;
         self
+    }
+
+    /// [`agent::execute`] is starting a call: this is the time it was actually given, and what the
+    /// turn had left of its own deadline for it. Anything the previous call left behind stops
+    /// counting (TC-C037 §2.4, review N6).
+    pub(crate) fn begin_call(&self, budget: Duration, turn_left: Duration) {
+        *self.call.lock().unwrap_or_else(|e| e.into_inner()) = CallState {
+            budget: Some(budget),
+            turn_left: Some(turn_left),
+            handover: None,
+        };
+    }
+
+    /// The time the tool loop gave the call in flight. `None`: this call was not made
+    /// through [`agent::execute`], so nothing shorter that it must fit is known.
+    pub fn call_budget(&self) -> Option<Duration> {
+        self.call.lock().unwrap_or_else(|e| e.into_inner()).budget
+    }
+
+    /// What the turn had left when this call began, which a call that waits shares with the rounds
+    /// that come after it. `None` with the same meaning as [`Ctx::call_budget`].
+    pub fn call_turn_left(&self) -> Option<Duration> {
+        self.call
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .turn_left
+    }
+
+    /// This call started work that outlives it (a delegation's job id), so a path that lost
+    /// the call can report the work from the job store instead of from prose.
+    pub fn note_handover(&self, job_id: &str) {
+        self.call.lock().unwrap_or_else(|e| e.into_inner()).handover = Some(job_id.to_owned());
+    }
+
+    /// The hand-over of the call in flight, if it started one.
+    pub fn handover(&self) -> Option<String> {
+        self.call
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .handover
+            .clone()
     }
 
     pub fn push_effect(&self, e: Effect) {
@@ -447,6 +505,21 @@ impl Ctx {
     }
 }
 
+/// What one call of a tool did, asked of the tool itself with the call's arguments and its own
+/// answer. A call that raised with an answer (`ok == false`) is never asked: its answer says it did not
+/// finish. A call the loop cut off never answered, so it is not known not to have run — see
+/// [`Tool::time_limit`]; the chat loop names such a call of a class that can act as unconfirmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallOutcome {
+    /// The call did what it was asked and something was changed, sent, stored, deleted, started or
+    /// spent.
+    Changed,
+    /// The call only read, or its own answer says the asked thing was not done.
+    Nothing,
+    /// The tool cannot tell whether it went through.
+    Unconfirmed,
+}
+
 /// A tool plugin.
 #[async_trait::async_trait]
 pub trait Tool: Send + Sync {
@@ -455,6 +528,10 @@ pub trait Tool: Send + Sync {
     /// JSON Schema (an object schema) for the arguments.
     fn parameters(&self) -> Value;
     fn side_effect(&self) -> SideEffect;
+    /// What did *this call* do? Asked once, with the arguments and the tool's own answer, and it has
+    /// no default body: a new tool does not compile until someone has said what its calls do. An
+    /// implementation reads the fields its own `call` builds, never prose.
+    fn outcome(&self, args: &Value, output: &Value) -> CallOutcome;
     /// Always ask the owner first.
     fn confirm(&self) -> bool {
         false
@@ -468,6 +545,18 @@ pub trait Tool: Send + Sync {
     /// machine, so a tool whose work takes minutes says so.
     fn time_limit(&self, _args: &Value) -> std::time::Duration {
         agent::PER_TOOL_TIMEOUT
+    }
+    /// The same limit, with the turn in hand: a tool whose work is bounded by live
+    /// configuration (the delegation engine) overrides this one instead of a constant.
+    fn call_time_limit(&self, args: &Value, _ctx: &Ctx) -> std::time::Duration {
+        self.time_limit(args)
+    }
+    /// The loop cut this call off. A tool that started work outliving the call reports it
+    /// here from the store it owns — `Some` is what the model gets instead of the cut, and
+    /// only for work this call really started. `None` (the default): nothing is known, so
+    /// the cut is said as a cut.
+    async fn after_cut(&self, _ctx: &Ctx) -> Option<Value> {
+        None
     }
     /// Declared money movement: such a tool is refused by the registry.
     fn moves_money(&self) -> bool {
@@ -795,6 +884,9 @@ mod tests {
         }
         fn side_effect(&self) -> SideEffect {
             SideEffect::External
+        }
+        fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+            CallOutcome::Changed
         }
         async fn call(&self, _: Value, _: &Ctx) -> ToolResult {
             unreachable!()

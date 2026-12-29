@@ -17,7 +17,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{schema_for, Ctx, Effect, SideEffect, Tool, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, Effect, SideEffect, Tool, ToolError, ToolResult};
 
 const PICKS_ALBUM: &str = "sys-lucina";
 const MAX_LIST: usize = 30;
@@ -1034,6 +1034,24 @@ impl Tool for MediaTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::Local
+    }
+    /// Searching, reading, listing albums and the digest ask the library; only the two album
+    /// actions change it.
+    /// The reads (`search`, `read`, `albums`, `summary`) answer with what the library already holds.
+    /// `create_album` answers with the album it made; `add_to_album` answers with how many items it
+    /// actually added — an album that already held them changed nothing.
+    fn outcome(&self, _: &Value, output: &Value) -> CallOutcome {
+        if output["album"].is_object() {
+            CallOutcome::Changed
+        } else if output.get("album_id").is_some_and(|v| !v.is_null()) {
+            if output["added"].as_u64().unwrap_or(0) > 0 {
+                CallOutcome::Changed
+            } else {
+                CallOutcome::Nothing
+            }
+        } else {
+            CallOutcome::Nothing
+        }
     }
     fn summarize(&self, args: &Value) -> String {
         let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");

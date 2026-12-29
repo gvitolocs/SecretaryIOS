@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{schema_for, Ctx, SideEffect, Tool, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, SideEffect, Tool, ToolError, ToolResult};
 
 const NOT_CONFIGURED: &str =
     "secrets are not configured on this host (LUCINA_SECRETS_CONFIG is not set)";
@@ -85,6 +85,9 @@ impl Tool for SecretsStatusTool {
     fn side_effect(&self) -> SideEffect {
         SideEffect::None
     }
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
+    }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         let _: StatusArgs = super::args_for("secrets_status", args)?;
         let store = ctx.env.secrets.as_ref().ok_or_else(|| {
@@ -133,6 +136,9 @@ impl Tool for SecretsAuditTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::None
+    }
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         let a: AuditArgs = super::args_for("secrets_audit", args)?;

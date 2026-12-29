@@ -800,6 +800,20 @@ mod tests {
         assert!(waiter.await.unwrap() >= Duration::from_millis(55));
     }
 
+    /// The next frame that is not an idle ping, or `None` once the pump reports the end. `Pump::next`
+    /// is a `tokio::select!` over the event and a due ping with no `biased`, so when both are ready it
+    /// picks at random: a host that lets the interval lapse between this test's steps puts pings in
+    /// front of the frame waited for. Stepping over them asserts on the events, not on the branch.
+    async fn next_frame(pump: &mut Pump, every: Duration) -> Option<(Bytes, bool)> {
+        for _ in 0..256 {
+            let (frame, last) = pump.next(every).await?;
+            if !frame.starts_with(b": ping\n\n") {
+                return Some((frame, last));
+            }
+        }
+        panic!("the pump did nothing but ping");
+    }
+
     #[tokio::test]
     async fn the_body_opens_with_a_comment_and_pings_while_idle() {
         let (tx, rx) = unbounded_channel();
@@ -816,11 +830,11 @@ mod tests {
         assert_eq!((&ping[..], last), (&b": ping\n\n"[..], false));
         assert!(started.elapsed() >= Duration::from_millis(25));
         tx.send(VoiceEvent::Done(json!({"ok": true}))).unwrap();
-        let (done, last) = pump.next(every).await.unwrap();
+        let (done, last) = next_frame(&mut pump, every).await.expect("the Done frame");
         assert!(done.starts_with(b"event: done\n"));
         assert!(last);
         drop(tx);
-        assert!(pump.next(every).await.is_none());
+        assert!(next_frame(&mut pump, every).await.is_none());
     }
 
     #[tokio::test]

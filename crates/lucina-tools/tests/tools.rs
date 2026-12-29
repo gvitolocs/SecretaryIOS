@@ -9,7 +9,8 @@ use lucina_tools::agent::{self, AgentConfig, Stop};
 use lucina_tools::pending::{PendingStore, DEFAULT_TTL};
 use lucina_tools::reminder_writer::{LocalWriter, NodeForwarder};
 use lucina_tools::{
-    Ctx, Effect, Endpoints, Registry, SideEffect, Tool, ToolEnv, ToolResult, ToolSelection,
+    CallOutcome, Ctx, Effect, Endpoints, Registry, SideEffect, Tool, ToolEnv, ToolResult,
+    ToolSelection,
 };
 use serde_json::{json, Value};
 use wiremock::matchers::{body_json, header, header_regex, method, path, query_param};
@@ -850,6 +851,9 @@ impl Tool for FixedTool {
     fn side_effect(&self) -> SideEffect {
         SideEffect::None
     }
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
+    }
     async fn call(&self, _args: Value, _ctx: &Ctx) -> ToolResult {
         Ok(json!({"body": self.body}))
     }
@@ -1121,6 +1125,9 @@ impl Tool for EchoArgsTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::None
+    }
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
     }
     async fn call(&self, args: Value, _ctx: &Ctx) -> ToolResult {
         *self.seen.lock().unwrap() = Some(args.clone());

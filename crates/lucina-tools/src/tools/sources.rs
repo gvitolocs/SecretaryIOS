@@ -51,7 +51,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::tools::web::{html_text, public_ip};
-use crate::{schema_for, Ctx, SideEffect, Tool, ToolError, ToolResult};
+use crate::{schema_for, CallOutcome, Ctx, SideEffect, Tool, ToolError, ToolResult};
 
 /// The only hosts this tool will ever contact: the repository host's public API,
 /// the model hub's public API, and the two paper registries. This single list is
@@ -436,6 +436,9 @@ impl Tool for ResolveSourceTool {
 
     fn side_effect(&self) -> SideEffect {
         SideEffect::None
+    }
+    fn outcome(&self, _: &Value, _: &Value) -> CallOutcome {
+        CallOutcome::Nothing
     }
 
     /// 20 s: under `PER_TOOL_TIMEOUT`, so the loop still has room for retries.
