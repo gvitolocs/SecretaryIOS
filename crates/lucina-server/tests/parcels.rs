@@ -99,17 +99,22 @@ fn scanned() -> Value {
 }
 
 /// A `/v1/track` result of a parcel that is out for delivery: close to its destination.
+/// Only the carrier's word (`last_update`) is made fresh, the rest of the result is a fixed one: a
+/// `near_destination` parcel whose last word has gone stale de-escalates to daily
+/// (`lucina_parcels::policy`'s `NEAR_STALE_DAYS`), so this fixture's word has to stay current.
 fn out_for_delivery() -> Value {
+    let at = (chrono::Utc::now() - chrono::Duration::hours(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     json!({
         "carrier": "poste-italiane", "source": "poste-italiane", "attempts": [],
         "result": {
             "current_stage": "out_for_delivery",
             "last_status_text": "The delivery of the shipment item is in progress.",
-            "last_update": "2026-09-29T07:30:00Z",
+            "last_update": at,
             "expected_delivery": "2026-09-29",
             "destination_country": "DK",
             "events": [
-                {"time": "2026-09-29T07:30:00Z", "description": "Out for delivery", "location": "AARHUS", "stage": "out_for_delivery", "instant": "2026-09-29T07:30:00Z"}
+                {"time": at, "description": "Out for delivery", "location": "AARHUS", "stage": "out_for_delivery", "instant": at}
             ]
         }
     })

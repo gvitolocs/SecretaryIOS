@@ -286,14 +286,7 @@ async fn check(cfg: Config, secrets: Secrets) -> Result<()> {
         Err(e) => println!("timeline: {e}"),
     }
     println!("presence: {:?}", parts.presence.at(now));
-    println!(
-        "deepseek: {}",
-        if parts.model.is_some() {
-            "key available"
-        } else {
-            "no key: templates"
-        }
-    );
+    println!("model: {}", setup::model_check(&cfg, &secrets));
     println!(
         "telegram: {}",
         if parts.telegram.is_some() && secrets.owner_chat_id.is_some() {

@@ -1,7 +1,9 @@
-//! Writing the message. DeepSeek (`lucina-llm`, `deepseek-flash`) is called
-//! only here, for candidates that already passed the gate, with Lucina's
-//! persona and only the event's facts; templates when it is off, has no
-//! key or fails. Also the "resolved / still open" judge for open threads.
+//! Writing the message. A model is called only here, for candidates that already
+//! passed the gate, with Lucina's persona and only the event's facts; templates
+//! when it is off, nothing answers, or the reply is unusable. Which model is the
+//! chain [`crate::setup`] builds (free by default) — the request carries no model
+//! name unless the owner set `compose.model`. Also the "resolved / still open"
+//! judge for open threads.
 
 use std::sync::Arc;
 
@@ -214,6 +216,10 @@ pub fn prep_template(req: &ComposeRequest) -> String {
 
 pub struct LlmComposer {
     pub model: Arc<dyn lucina_llm::ChatModel>,
+    /// `compose.model`: an explicit model name, sent only when the owner set one. `None` (the default)
+    /// lets each model in the chain answer with its own — a name written for one provider must not
+    /// reach another.
+    pub model_name: Option<String>,
     pub persona: String,
     pub max_chars: usize,
     /// The owner's time zone: every timestamp in the facts is shown in it, never in UTC.
@@ -342,6 +348,9 @@ impl Composer for LlmComposer {
             o.insert("wantPrep".into(), json!(req.want_prep));
         }
         let request = lucina_llm::ChatRequest {
+            // No hardcoded provider: `compose.model` is sent only when the owner set it, so the free
+            // chain (which nulls the name per leg) and a paid primary each answer on their own terms.
+            model: self.model_name.clone(),
             messages: vec![
                 lucina_llm::Message::system(format!("{}\n\n{rules}", self.persona.trim())),
                 lucina_llm::Message::user(serde_json::to_string(&facts).unwrap_or_default()),
@@ -391,6 +400,8 @@ impl Composer for TemplateComposer {
 
 pub struct LlmJudge {
     pub model: Arc<dyn lucina_llm::ChatModel>,
+    /// `compose.model`, sent only when set — the same rule as [`LlmComposer`].
+    pub model_name: Option<String>,
     pub language: String,
 }
 
@@ -406,6 +417,7 @@ sentence in {LANG}, without quoting private details beyond what is needed\"}";
 impl Judge for LlmJudge {
     async fn judge(&self, facts: &Value) -> Option<Judgement> {
         let request = lucina_llm::ChatRequest {
+            model: self.model_name.clone(),
             messages: vec![
                 lucina_llm::Message::system(JUDGE.replace("{LANG}", lang_name(&self.language))),
                 lucina_llm::Message::user(serde_json::to_string(facts).ok()?),
@@ -451,6 +463,7 @@ mod tests {
         m.push_text("MESSAGE:\nTherese zoom è tra un'ora, alle 12:00.\nPREP:\nNONE");
         let c = LlmComposer {
             model: m.clone(),
+            model_name: None,
             persona: PERSONA_DEFAULT.into(),
             max_chars: 700,
             tz: chrono_tz::Europe::Copenhagen,
@@ -519,6 +532,7 @@ mod tests {
         m.push_text("not json at all");
         let c = LlmComposer {
             model: m.clone(),
+            model_name: None,
             persona: PERSONA_DEFAULT.into(),
             max_chars: 700,
             tz: chrono_tz::Europe::Copenhagen,
@@ -542,9 +556,44 @@ mod tests {
         m.push_text("{\"status\": \"maybe\", \"confidence\": 0.8, \"summary\": \"?\"}");
         let j = LlmJudge {
             model: m,
+            model_name: None,
             language: "it".into(),
         };
         assert_eq!(j.judge(&json!({})).await.unwrap().status, "resolved");
         assert!(j.judge(&json!({})).await.is_none());
+    }
+
+    // `compose.model` unset means the request carries no model name: the free chain picks its own per
+    // leg, and a name written for one provider never reaches another. Only an explicit override is sent.
+    #[tokio::test]
+    async fn the_request_names_a_model_only_when_the_owner_set_one() {
+        let f = json!({"event": {"title": "CRAFT", "startsInMinutes": 60}, "notes": []});
+
+        let m = Arc::new(lucina_llm::ScriptedModel::new());
+        m.push_text("MESSAGE:\nx");
+        let none = LlmComposer {
+            model: m.clone(),
+            model_name: None,
+            persona: PERSONA_DEFAULT.into(),
+            max_chars: 700,
+            tz: chrono_tz::Europe::Copenhagen,
+        };
+        none.compose(&req(Kind::MeetingPrep, "en", f.clone())).await;
+        assert_eq!(m.requests.lock().unwrap()[0].model, None);
+
+        let m2 = Arc::new(lucina_llm::ScriptedModel::new());
+        m2.push_text("MESSAGE:\nx");
+        let paid = LlmComposer {
+            model: m2.clone(),
+            model_name: Some("deepseek-flash".into()),
+            persona: PERSONA_DEFAULT.into(),
+            max_chars: 700,
+            tz: chrono_tz::Europe::Copenhagen,
+        };
+        paid.compose(&req(Kind::MeetingPrep, "en", f)).await;
+        assert_eq!(
+            m2.requests.lock().unwrap()[0].model.as_deref(),
+            Some("deepseek-flash")
+        );
     }
 }

@@ -359,7 +359,7 @@ pub async fn run(cfg: Config, secrets: &Secrets, opts: ReplayOptions) -> Result<
     parts.probe = frozen.clone();
     parts.telegram = None;
     let composer = if opts.llm && parts.model.is_some() {
-        "deepseek"
+        "model"
     } else {
         "template"
     }

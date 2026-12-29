@@ -17,7 +17,10 @@ use lucina_intent::policy::{self, Policy};
 use lucina_intent::presence;
 use lucina_intent::tier0::{self, Classification};
 use lucina_memory::{Scope, Surface, TurnSurface};
+use lucina_parcels::{Cadence, ParcelState};
 use lucina_store::reminders::delivered_context;
+use lucina_store::timeline::ConversationFilter;
+use lucina_store::timeutil::parse_js_date;
 
 use crate::planner::TurnInput;
 use crate::AppState;
@@ -35,6 +38,18 @@ pub struct Prepared {
     /// The run is playing right now (`GameContext::running`): only then do owner turns skip the cheap
     /// router and take the full planner with the game rules. A paused run keeps `game` as information.
     pub game_live: bool,
+}
+
+impl Prepared {
+    /// The turn Jev could not place (`context::classify`'s unsure branch): a plain chat intent that
+    /// was still sent to the full planner. It is the one signature the unsure branch writes — an
+    /// acting intent that a guard moved to the planner keeps its own intent, not `chat` — so it names
+    /// the tool-less fallback without matching any keyword. `chat.rs` gives such an owner turn the
+    /// real tool loop instead of a single tool-less plan, so a "stop updating me on that parcel" can
+    /// call the mutating tool rather than only talk about it.
+    pub fn is_unsure_plan(&self) -> bool {
+        self.classification.intent == "chat" && self.classification.reply_mode == "full_plan"
+    }
 }
 
 /// Node's `clipRecentTurns`: keep the header and the newest turns.
@@ -317,10 +332,13 @@ pub async fn classify(
                 // Jev only (owner, 2026-11-01). At the planner's confidence the chat stays chat.
                 let confidence = s.confidence_min.max(crate::planner::INTENT_CONFIDENCE_MIN);
                 if unsure_plan(mcp, deterministic, owner_turn) {
-                    // The words Jev could not place may still ask for something done, so the turn goes
-                    // to the JSON planner (`plan_response`): one plan, then that plan's action, under
-                    // the guards and confirmations of any other planner turn. It does not get the tool
-                    // registry, and nothing here starts a side effect by itself.
+                    // The words Jev could not place may still ask for something done, so this turn is not
+                    // answered from words alone. His own app turn goes to the real tool loop
+                    // (`chat::unsure_tools_finish`): the owner registry, and a change only a tool that ran
+                    // on this turn may report. Every other one (an MCP delegate, a guarded or channel turn)
+                    // goes to the tool-less JSON planner (`plan_response`): one plan, then that plan's
+                    // action, under the guards and confirmations of any other planner turn. Neither route
+                    // starts a side effect from this classification alone.
                     tracing::info!(target: "lucina_jev::route", event = "unsure_plan", reason,
                         jev = ?pick.map(|p| p.0), confidence = ?pick.map(|p| p.1));
                     let mut c = chat(confidence);
@@ -388,8 +406,8 @@ pub async fn classify(
 }
 
 /// `LUCINA_UNSURE_PLAN` (on unless off): a turn Jev was unsure of. Only the owner's own turn with no
-/// deterministic route to run and no agent behind it goes to the JSON planner; every other is
-/// answered as before. Pure: [`unsure_plan`] reads the environment.
+/// deterministic route to run and no agent behind it goes on to be worked (the tool loop, or the planner
+/// that follows it); every other is answered as before. Pure: [`unsure_plan`] reads the environment.
 pub fn unsure_plan_from(
     mcp: bool,
     deterministic: bool,
@@ -583,6 +601,158 @@ that is not RUNNING cannot be stopped because it has already ended.",
     )
 }
 
+/// The kinds Lucina sends him unprompted: an update he would otherwise be told twice, or believe she
+/// never gave. Anything else in the timeline is a chat turn, a tool result, or a delegate's — not this.
+pub const NOTIFY_KINDS: &[&str] = &[
+    "parcel_update",
+    "proactive",
+    "deal_alert",
+    "morning_brief",
+    "caller_digest",
+];
+
+/// The longest carrier's last word shown for a parcel (see [`carrier_word`]).
+const CARRIER_WORD_CHARS: usize = 160;
+
+/// The owner's active parcels, live: what each is, the carrier's last word, and how often it is
+/// checked. Grounds a "any news on the package?" and the "stop updating me on that" turn in the real
+/// tracked set, so she names the parcel she means and acts on it rather than asserting. Empty when
+/// nothing is active (or the tracker is off). The instruction to change one is only there when the turn
+/// has the tool to change it with.
+pub fn parcels_block(st: &AppState, surface: &TurnSurface, now: chrono::DateTime<Utc>) -> String {
+    let Some(svc) = st.tool_env.parcels.as_ref() else {
+        return String::new();
+    };
+    let key = |p: &lucina_parcels::Parcel| p.last_change.or(p.last_checked).unwrap_or(p.added_at);
+    let mut active: Vec<_> = svc
+        .store
+        .list()
+        .into_iter()
+        .filter(|p| p.state == ParcelState::Active)
+        .collect();
+    if active.is_empty() {
+        return String::new();
+    }
+    // Most recently heard-from first: the one he is asking about is usually the freshest.
+    active.sort_by_key(|p| std::cmp::Reverse(key(p)));
+    let cadence = |c: Cadence| match c {
+        Cadence::Hourly => "hourly",
+        Cadence::Daily => "daily",
+        Cadence::Stopped => "stopped",
+    };
+    let lines: Vec<String> = active
+        .iter()
+        .take(10)
+        .map(|p| {
+            let last = match p.status.as_ref() {
+                Some(s) => s
+                    .text
+                    .as_deref()
+                    .filter(|t| !t.trim().is_empty())
+                    .map(carrier_word)
+                    .unwrap_or_else(|| s.stage.as_str().replace('_', " ")),
+                None => "no status yet".to_owned(),
+            };
+            format!(
+                "- [{}] {} ({}): {} (cadence: {})",
+                p.id,
+                lucina_parcels::text::name(p),
+                p.number,
+                last,
+                cadence(svc.cadence_of(p, now))
+            )
+        })
+        .collect();
+    // Telling the turn to call `parcel(action="remove")` only makes sense where that tool is registered:
+    // the owner's own surface. A trusted delegate's turn reads the same parcels but may not change them.
+    let change = if matches!(surface.surface(), Surface::OwnerDirect) {
+        "\nIf he asks to stop, remove, cancel or mute one, use parcel(action=\"remove\") — never say you \
+did unless that tool actually ran and returned ok."
+    } else {
+        ""
+    };
+    format!(
+        "ACTIVE PARCELS you are tracking for him (live state now):\n{}{change}",
+        lines.join("\n")
+    )
+}
+
+/// The carrier's last word, as one line of at most [`CARRIER_WORD_CHARS`]: it is third-party text about
+/// to be interpolated into the owner's system prompt, where a newline would fake another parcel row and
+/// an unbounded report is size, and instruction, nobody vouched for.
+fn carrier_word(text: &str) -> String {
+    let flat = text.trim().replace(['\n', '\r'], " ");
+    let clipped: String = flat.chars().take(CARRIER_WORD_CHARS).collect();
+    if flat.chars().count() > CARRIER_WORD_CHARS {
+        format!("{clipped}\u{2026}")
+    } else {
+        clipped
+    }
+}
+
+/// The last 24 h of what Lucina already told him on her own (parcel updates, deal alerts, briefs),
+/// newest first: the ground truth so a proactive follow-up never repeats something already sent. Empty
+/// when she said nothing of these kinds recently.
+pub fn recent_notifications_block(st: &AppState, now: chrono::DateTime<Utc>) -> String {
+    let tz = st.cfg.time_zone;
+    let Ok(page) = st.timeline.page(None, None, 60, &ConversationFilter::All) else {
+        return String::new();
+    };
+    let since = now - chrono::Duration::hours(24);
+    let mut lines: Vec<String> = Vec::new();
+    // The page is newest first already; keep the five freshest of these kinds inside the day.
+    for item in &page.items {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&item.raw) else {
+            continue;
+        };
+        if v["role"].as_str() != Some("lucina") {
+            continue;
+        }
+        let Some(kind) = v["meta"]["kind"]
+            .as_str()
+            .filter(|k| NOTIFY_KINDS.contains(k))
+        else {
+            continue;
+        };
+        let Some(at) = v["ts"]
+            .as_str()
+            .and_then(parse_js_date)
+            .filter(|t| *t >= since)
+        else {
+            continue;
+        };
+        let text = v["text"].as_str().unwrap_or("").trim();
+        if text.is_empty() {
+            continue;
+        }
+        let clipped: String = text.chars().take(220).collect();
+        let clipped = if text.chars().count() > 220 {
+            format!("{clipped}\u{2026}")
+        } else {
+            clipped
+        };
+        let local = at.with_timezone(&tz);
+        // A clock time alone reads as today's: a notice from another day is stamped with its date too.
+        let stamp = if local.date_naive() == now.with_timezone(&tz).date_naive() {
+            local.format("%H:%M").to_string()
+        } else {
+            local.format("%d %b %H:%M").to_string()
+        };
+        lines.push(format!("- {stamp} [{kind}]: {clipped}"));
+        if lines.len() == 5 {
+            break;
+        }
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!(
+        "WHAT YOU ALREADY TOLD HIM in the last 24 h (your own proactive messages, newest first): do not \
+repeat these — refer to them as already sent.\n{}",
+        lines.join("\n")
+    )
+}
+
 /// [`prepare_with`] for any channel. `channel_owner`: a channel turn's own verdict on whether the
 /// owner himself wrote it ([`crate::chat::ChannelOrigin::owner`]); `None` on the Secretary path,
 /// which has no origin.
@@ -758,6 +928,26 @@ pub async fn prepare_keyed(
         }
         _ => String::new(),
     };
+    // His parcels, live, and what she already sent him. Shown on the same turns as the other live
+    // state, and — because she must never lose track of a parcel — on every owner turn when one is
+    // active, even a PersonaOnly one (LS-C042).
+    let has_active_parcel = st.tool_env.parcels.as_ref().is_some_and(|s| {
+        s.store
+            .list()
+            .iter()
+            .any(|p| p.state == ParcelState::Active)
+    });
+    let show_live = owner && (policy != Policy::PersonaOnly || has_active_parcel);
+    let parcels = if show_live {
+        parcels_block(st, surface, now)
+    } else {
+        String::new()
+    };
+    let notifications = if show_live {
+        recent_notifications_block(st, now)
+    } else {
+        String::new()
+    };
     let honcho = if owner && policy.uses_honcho() {
         let ctx = tokio::time::timeout(
             std::time::Duration::from_secs(12),
@@ -799,6 +989,8 @@ pub async fn prepare_keyed(
         shopping,
         reminders,
         delegations,
+        parcels,
+        notifications,
         recent,
         honcho,
     ]
@@ -857,5 +1049,31 @@ mod tests {
         // Unset is on.
         assert!(unsure_plan_from(false, false, true, None));
         assert!(!unsure_plan_from(false, false, false, None));
+    }
+
+    fn prepared(intent: &str, reply_mode: &str) -> Prepared {
+        let mut classification = Classification::fallback();
+        classification.intent = intent.into();
+        classification.reply_mode = reply_mode.into();
+        Prepared {
+            memory_context: String::new(),
+            recent_context: String::new(),
+            classification,
+            policy: Policy::PersonaOnly,
+            game: String::new(),
+            game_live: false,
+        }
+    }
+
+    /// The signature the unsure branch writes — a plain `chat` intent that was still sent to the full
+    /// planner — and nothing else, so `chat.rs` routes exactly those turns to the tool loop.
+    #[test]
+    fn the_unsure_turn_is_a_chat_intent_the_planner_was_asked_to_run() {
+        assert!(prepared("chat", "full_plan").is_unsure_plan());
+        // A direct chat answer, or an acting intent that only a guard moved to the planner: not unsure.
+        assert!(!prepared("chat", "chat").is_unsure_plan());
+        assert!(!prepared("chat", "direct").is_unsure_plan());
+        assert!(!prepared("parcel_track", "full_plan").is_unsure_plan());
+        assert!(!prepared("reminder", "after_tool").is_unsure_plan());
     }
 }

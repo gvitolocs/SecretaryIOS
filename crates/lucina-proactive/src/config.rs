@@ -12,7 +12,11 @@
 //!   `LUCINA_SECRETARY_SERVICE_TOKEN_FILE`, `TELEGRAM_BOT_TOKEN_LUCINA`,
 //!   `LUCINA_OPERATOR_CHAT_ID` (else `LUCINA_GMAIL_LEARN_CHAT_ID`, else the
 //!   first of `TELEGRAM_ALLOWED_CHAT_IDS`), `DEEPSEEK_API_KEY` /
-//!   `DEEPSEEK_KEY_FILE`, `HONCHO_*`. Values are never logged.
+//!   `DEEPSEEK_KEY_FILE`, `MISTRAL_*`, `RAFFY_*`, `LUCINA_QODER_*`, `HONCHO_*`.
+//!   Values are never logged.
+//! - `LUCINA_PROACTIVE_MODEL_PROVIDER`: `deepseek` or `mistral` to put a paid model first
+//!   (the free chain still stands behind it); unset or `free`/`qoder` runs on the free chain
+//!   alone. See [`ModelProvider`].
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -21,6 +25,49 @@ use chrono_tz::Tz;
 use lucina_llm::DeepSeekConfig;
 use lucina_memory::HonchoConfig;
 use serde::Deserialize;
+
+/// Which model writes a proactive message (`LUCINA_PROACTIVE_MODEL_PROVIDER`). The free chain —
+/// Qoder CLI, then Mistral, then the tailnet llama-server, each only when configured — is the default
+/// and costs nothing. A paid provider named here is only the primary of a fallback that keeps that
+/// same free chain behind it, so a `402 Insufficient Balance` (seen live for 12+ hours) never silences
+/// the engine: it shares `lucina-rs`' 24-hour payment-hold file instead of retrying a dead key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModelProvider {
+    /// The free models answer (no paid primary). The default.
+    #[default]
+    Free,
+    /// DeepSeek is the paid primary, the free chain stands behind it.
+    DeepSeek,
+    /// Mistral is the paid primary, the free chain (minus Mistral) stands behind it.
+    Mistral,
+}
+
+impl ModelProvider {
+    /// The word the log uses for it (`LUCINA_PROACTIVE_MODEL_PROVIDER`'s value).
+    pub fn label(self) -> &'static str {
+        match self {
+            ModelProvider::Free => "free",
+            ModelProvider::DeepSeek => "deepseek",
+            ModelProvider::Mistral => "mistral",
+        }
+    }
+
+    /// Parse the setting; an unknown word is the free chain (never routes to a provider by mistake).
+    pub fn parse(v: Option<&str>) -> Self {
+        match v.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("deepseek") => ModelProvider::DeepSeek,
+            Some("mistral") => ModelProvider::Mistral,
+            Some("qoder") | Some("free") | Some("") | None => ModelProvider::Free,
+            Some(other) => {
+                tracing::warn!(
+                    value = other,
+                    "LUCINA_PROACTIVE_MODEL_PROVIDER is not free|deepseek|mistral: the free chain answers"
+                );
+                ModelProvider::Free
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -569,6 +616,15 @@ pub struct Secrets {
     pub telegram_token: Option<String>,
     pub owner_chat_id: Option<String>,
     pub deepseek: DeepSeekConfig,
+    /// Mistral (free tier): a leg of the chain unless it is the named primary.
+    pub mistral: DeepSeekConfig,
+    /// The tailnet llama-server: `RAFFY_BASE_URL`, `RAFFY_MODEL`, and a key of its own
+    /// (`RAFFY_API_KEY`, else `RAFFY_KEY_FILE`). A leg is only built when its key is present, so an
+    /// owner who sets the URL alone gets no raffy leg.
+    pub raffy: DeepSeekConfig,
+    pub qoder: lucina_llm::QoderConfig,
+    /// Who answers by default; a paid provider is only a fallback's primary over the free chain.
+    pub model_provider: ModelProvider,
     pub honcho: Option<HonchoConfig>,
     /// `url_env` health targets resolved: name → URL.
     pub env_urls: BTreeMap<String, String>,
@@ -583,7 +639,11 @@ impl std::fmt::Debug for Secrets {
             .field("service_token_file", &self.service_token_file)
             .field("telegram_token", &set(self.telegram_token.is_some()))
             .field("owner_chat_id", &set(self.owner_chat_id.is_some()))
-            .field("deepseek", &self.deepseek)
+            .field("deepseek", &self.deepseek.key_present())
+            .field("mistral", &self.mistral.key_present())
+            .field("raffy", &self.raffy.key_present())
+            .field("qoder", &self.qoder.is_available())
+            .field("model_provider", &self.model_provider.label())
             .field("honcho", &self.honcho.as_ref().map(|h| h.base_url.clone()))
             .finish()
     }
@@ -608,6 +668,11 @@ impl Secrets {
         if let Some(m) = &cfg.compose.model {
             deepseek.model = m.clone();
         }
+        let model_provider =
+            ModelProvider::parse(get("LUCINA_PROACTIVE_MODEL_PROVIDER").as_deref());
+        let mistral = DeepSeekConfig::mistral_from_lookup(get);
+        let raffy = DeepSeekConfig::raffy_from_lookup(get);
+        let qoder = lucina_llm::QoderConfig::from_lookup(&get);
         let honcho = get("HONCHO_URL").map(|_| HonchoConfig::from_lookup(get));
         let env_urls = cfg
             .health
@@ -631,6 +696,10 @@ impl Secrets {
                 .or_else(|| get("LUCINA_GMAIL_LEARN_CHAT_ID"))
                 .or_else(|| get("TELEGRAM_ALLOWED_CHAT_IDS").and_then(|v| first_csv(&v))),
             deepseek,
+            mistral,
+            raffy,
+            qoder,
+            model_provider,
             honcho,
             env_urls,
         }
@@ -647,12 +716,33 @@ pub const ENV_NAMES: &[&str] = &[
     "LUCINA_OPERATOR_CHAT_ID",
     "LUCINA_GMAIL_LEARN_CHAT_ID",
     "TELEGRAM_ALLOWED_CHAT_IDS",
+    "LUCINA_PROACTIVE_MODEL_PROVIDER",
     "DEEPSEEK_API_KEY",
     "DEEPSEEK_KEY_FILE",
     "DEEPSEEK_BASE_URL",
     "DEEPSEEK_MODEL",
     "DEEPSEEK_TIMEOUT_MS",
     "DEEPSEEK_MAX_RETRIES",
+    "MISTRAL_API_KEY",
+    "MISTRAL_KEY_FILE",
+    "MISTRAL_BASE_URL",
+    "MISTRAL_MODEL",
+    "MISTRAL_TIMEOUT_MS",
+    "MISTRAL_MAX_RETRIES",
+    "RAFFY_API_KEY",
+    "RAFFY_KEY_FILE",
+    "RAFFY_BASE_URL",
+    "RAFFY_MODEL",
+    "RAFFY_TIMEOUT_MS",
+    "RAFFY_MAX_RETRIES",
+    "LUCINA_QODER_FALLBACK",
+    "LUCINA_QODER_BIN",
+    "LUCINA_QODER_MODEL",
+    "LUCINA_QODER_MODEL_FILE",
+    "LUCINA_QODER_TIMEOUT_SECS",
+    "LUCINA_QODER_HARD_TIMEOUT_SECS",
+    "LUCINA_QODER_FREE_MODELS",
+    "LUCINA_QODER_HARD_MODEL",
     "HONCHO_URL",
     "HONCHO_API_KEY",
     "HONCHO_WORKSPACE_ID",
@@ -721,5 +811,38 @@ mod tests {
         // Unset means dry-run.
         let c = Config::load(Some(PathBuf::from("/nonexistent.toml")), |_| None).unwrap();
         assert!(c.dry_run);
+    }
+
+    #[test]
+    fn a_provider_is_named_by_env_and_unknown_words_stay_free() {
+        assert_eq!(ModelProvider::default(), ModelProvider::Free);
+        assert_eq!(
+            ModelProvider::parse(Some("deepseek")),
+            ModelProvider::DeepSeek
+        );
+        assert_eq!(
+            ModelProvider::parse(Some(" Mistral ")),
+            ModelProvider::Mistral
+        );
+        assert_eq!(ModelProvider::parse(Some("qoder")), ModelProvider::Free);
+        assert_eq!(ModelProvider::parse(Some("free")), ModelProvider::Free);
+        assert_eq!(ModelProvider::parse(None), ModelProvider::Free);
+        // A typo must not route to a paid provider by surprise.
+        assert_eq!(ModelProvider::parse(Some("gpt")), ModelProvider::Free);
+
+        let env = |k: &str| match k {
+            "LUCINA_PROACTIVE_MODEL_PROVIDER" => Some("deepseek".to_owned()),
+            "MISTRAL_API_KEY" => Some("mk".to_owned()),
+            "RAFFY_API_KEY" => Some("rk".to_owned()),
+            _ => None,
+        };
+        let c = Config::load(Some(PathBuf::from("/nonexistent.toml")), env).unwrap();
+        let s = Secrets::from_lookup(&c, env);
+        assert_eq!(s.model_provider, ModelProvider::DeepSeek);
+        assert!(s.mistral.key_present());
+        assert!(s.raffy.key_present());
+        // The key values never reach Debug.
+        let dbg = format!("{s:?}");
+        assert!(!dbg.contains("mk") && !dbg.contains("rk"));
     }
 }

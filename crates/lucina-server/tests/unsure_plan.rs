@@ -1,14 +1,14 @@
-//! CO-C005 (TURN-02): of the turns Jev could not place, only the owner's own go to the JSON
-//! planner — one plan, then the one action that plan names. The same words from an agent, from a
-//! surface that is not his own (`Direct`, a group, a delegate, background work), or with
-//! `LUCINA_UNSURE_PLAN` off are answered with words, as before.
+//! CO-C005 (TURN-02) + LS-C042: of the turns Jev could not place, only the owner's own go on to be
+//! *worked*, and everything else is answered with words. LS-C042 changed what "worked" means on the
+//! owner's own app turn: no longer one tool-less plan, but the real tool loop (`chat::unsure_tools_finish`),
+//! so an unsure turn that still asks for something done ("stop updating me on that parcel") can run
+//! the mutating tool rather than only describe it. The same words from an agent, from a surface that
+//! is not his own (`Direct`, a group, a delegate, background work), from a channel relay (which keeps
+//! its own planner), or with `LUCINA_UNSURE_PLAN` off are still answered with words or the single plan
+//! they always were.
 //!
-//! The other planner mode — the native loop, the one `LUCINA_PLANNER=tools` selects — is not what
-//! an unsure turn can be given: it works the registry over as many calls as it likes, where the
-//! finding asks for the turn to be planned once and that plan's one action to run, and it never
-//! asks the classifier at all. A model request of the JSON planner also carries no action list to
-//! read back. So a turn is checked twice: in the classification `POST /jev/route` returns, and in
-//! the model calls a real turn makes — a plan, or a plain chat answer.
+//! A turn is checked twice: in the classification `POST /jev/route` returns, and in the model calls a
+//! real turn makes — the tool loop's agent request, the channel planner's one plan, or a plain chat answer.
 
 mod common;
 
@@ -143,6 +143,7 @@ async fn only_the_owners_own_unsure_turn_goes_to_the_planner() {
     std::env::set_var("LUCINA_UNSURE_PLAN", "on");
     let h = harness(
         script(json!({"rules": [
+            {"kind": "agent", "content": "I will sort out the trays."},
             {"kind": "plan", "content": "{\"action\":\"reply\",\"text\":\"I will sort out the trays.\"}"},
             {"kind": "reply", "content": "Nice plan."}
         ]})),
@@ -176,14 +177,19 @@ async fn only_the_owners_own_unsure_turn_goes_to_the_planner() {
         );
     }
 
-    // 3. A real turn of his own, through the app: one plan call, and no plain chat answer.
+    // 3. A real turn of his own, through the app: the tool loop (an agent request), not a tool-less
+    //    plan and not a plain chat answer (LS-C042 killed that dead-end).
     let n = h.fake.requests().len();
     let d = h.chat(SAYING).await;
     let ks = kinds(&h, n);
+    assert!(
+        count(&ks, "agent") >= 1,
+        "the unsure owner turn never reached the tool loop: {ks:?} {d}"
+    );
     assert_eq!(
         count(&ks, "plan"),
-        1,
-        "the planner never saw the turn: {ks:?} {d}"
+        0,
+        "the unsure owner turn still ran the tool-less planner: {ks:?}"
     );
     assert_eq!(
         count(&ks, "reply"),
@@ -191,7 +197,7 @@ async fn only_the_owners_own_unsure_turn_goes_to_the_planner() {
         "the turn was answered as a plain chat: {ks:?}"
     );
 
-    // 4. The same two shapes on a channel, where the turn brings its own surface: the owner's
+    // 4. The same two shapes on a channel, where the turn brings its own origin: the owner's
     //    private chat goes to the planner like his app does.
     let n = h.fake.requests().len();
     bot.clone().handle(text_update(5, OWNER_CHAT, SAYING)).await;

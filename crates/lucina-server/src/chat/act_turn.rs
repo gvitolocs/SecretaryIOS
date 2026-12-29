@@ -199,6 +199,8 @@ mod tests {
             consult: false,
             user_label: "Giuseppe".into(),
             extra_system: String::new(),
+            base_system: String::new(),
+            reply_meta: None,
             share: crate::chat::ShareKind::NotShare,
             share_note: String::new(),
             origin: None,

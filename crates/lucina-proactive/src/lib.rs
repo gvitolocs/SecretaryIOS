@@ -11,7 +11,7 @@
 //!                                                                      (quiet hours, presence,
 //!                                                                       cooldown, daily budget)
 //!                                                                         │
-//!                                                     compose (DeepSeek, persona) ─▶ send
+//!                                                     compose (model chain, persona) ─▶ send
 //!                                                     (app timeline + push, Telegram) ─▶ record
 //! ```
 //!
@@ -21,8 +21,8 @@
 //!   presence (no interruptions while gaming or on DND), per-kind cooldowns,
 //!   "Not now" and "Stop this kind" feedback, the daily budget.
 //! - [`pulse`]: the Daily Pulse, silent when nothing is new.
-//! - [`compose`]: DeepSeek writes the final text only for what passed the
-//!   gate (and judges a few open threads); templates when it is unavailable.
+//! - [`compose`]: the model chain writes the final text only for what passed the
+//!   gate (and judges a few open threads); templates when nothing answers.
 //! - [`channels`]: the Secretary app (timeline item + `POST /v1/notify`) and
 //!   Telegram (Bot API `sendMessage` with a deep link). Dry-run records what
 //!   would have been sent and touches nothing outside the engine's own store.
