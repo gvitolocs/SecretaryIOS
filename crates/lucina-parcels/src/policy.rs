@@ -91,6 +91,11 @@ pub struct Status {
 /// The longest history kept per parcel.
 pub const MAX_EVENTS: usize = 50;
 
+/// The longest silence from the carrier that still earns an hourly look (days). Past this the parcel
+/// is not "near" whatever its stage says: it drops back to the daily digest until the carrier speaks.
+/// A hand-off that stopped reporting used to stay hourly for the whole retention window (45 days).
+pub const NEAR_STALE_DAYS: i64 = 7;
+
 /// Where the owner lives.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Home {
@@ -131,8 +136,15 @@ fn has_word(haystack: &str, city: &str) -> bool {
 pub fn near_destination(s: &Status, today: NaiveDate, tz: Tz, home: &Home) -> bool {
     match s.stage {
         Stage::Delivered | Stage::Returned => return false,
-        Stage::OutForDelivery | Stage::ReadyForPickup | Stage::FailedAttempt => return true,
+        // A carrier that stopped reporting is not "near": silence past [`NEAR_STALE_DAYS`] days drops
+        // the parcel back to the daily digest, so a stuck hand-off is not polled hourly for weeks.
+        Stage::OutForDelivery | Stage::ReadyForPickup | Stage::FailedAttempt => {
+            return !last_update_stale(s, today, tz)
+        }
         _ => {}
+    }
+    if last_update_stale(s, today, tz) {
+        return false;
     }
     if s.expected_delivery
         .as_deref()
@@ -148,6 +160,15 @@ pub fn near_destination(s: &Status, today: NaiveDate, tz: Tz, home: &Home) -> bo
         }
 }
 
+/// The carrier has said nothing about the parcel for more than [`NEAR_STALE_DAYS`] days. No parseable
+/// `last_update` is not stale (freshness unknown: keep following it closely).
+fn last_update_stale(s: &Status, today: NaiveDate, tz: Tz) -> bool {
+    s.last_update
+        .as_deref()
+        .and_then(|u| expected_date(u, tz))
+        .is_some_and(|d| (today - d).num_days() > NEAR_STALE_DAYS)
+}
+
 pub fn cadence(status: Option<&Status>, today: NaiveDate, tz: Tz, home: &Home) -> Cadence {
     match status {
         Some(s) if s.stage.is_final() => Cadence::Stopped,
@@ -161,4 +182,55 @@ pub fn changed(old: Option<&Status>, new: &Status) -> bool {
     old.is_none_or(|o| {
         o.stage != new.stage || o.text != new.text || o.last_update != new.last_update
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono_tz::Europe::Copenhagen;
+
+    fn status_at(stage: Stage, last_update: &str) -> Status {
+        Status {
+            carrier: "postnord".into(),
+            stage,
+            text: Some("at the pickup point".into()),
+            last_update: Some(last_update.into()),
+            expected_delivery: None,
+            location: None,
+            destination_country: None,
+            events: Vec::new(),
+        }
+    }
+
+    fn cadence_at(s: &Status, today: NaiveDate) -> Cadence {
+        cadence(Some(s), today, Copenhagen, &Home::default())
+    }
+
+    // A parcel the carrier reported on days ago is no longer worth an hourly look: it drops to the
+    // daily digest. The ORLEN hand-off to Vinted stuck on Hourly (2026-12-10, seen 2026-12-28).
+    #[test]
+    fn a_ready_for_pickup_parcel_de_escalates_once_its_word_is_stale() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
+        let fresh = status_at(Stage::ReadyForPickup, "2026-12-25T09:00:00Z");
+        assert_eq!(cadence_at(&fresh, today), Cadence::Hourly);
+
+        let stale = status_at(Stage::ReadyForPickup, "2026-12-10T18:00:00Z");
+        assert!(!near_destination(&stale, today, Copenhagen, &Home::default()));
+        assert_eq!(cadence_at(&stale, today), Cadence::Daily);
+
+        let on_the_bound = status_at(Stage::ReadyForPickup, "2026-12-21T09:00:00Z");
+        assert_eq!(cadence_at(&on_the_bound, today), Cadence::Hourly);
+    }
+
+    // A parcel still moving that went quiet (or carries no parseable time) is followed as before:
+    // only a silence past the window takes the hourly look away.
+    #[test]
+    fn no_parseable_last_update_is_not_stale() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
+        let none = status_at(Stage::OutForDelivery, "");
+        assert!(near_destination(&none, today, Copenhagen, &Home::default()));
+        let mut s = status_at(Stage::ReadyForPickup, "sometime");
+        s.last_update = None;
+        assert!(near_destination(&s, today, Copenhagen, &Home::default()));
+    }
 }
