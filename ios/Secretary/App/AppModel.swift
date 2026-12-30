@@ -55,6 +55,8 @@ final class AppModel {
     var showAgents = false
     /// The Server plugin: hosts, what needs attention, services, incidents and deploys (/v1/system/overview).
     var showServer = false
+    /// The Pokoin ops plugin: dumps, CM fleet, servers and users (/v1/pokoin/overview).
+    var showPokoin = false
     /// Scan a QR sign-in code and approve it (Features/Login/QrSignIn.swift), a sheet from Plugins.
     var showQrSignIn = false
     /// The Countdown plugin (pinned events for the countdown widget, `/countdowns`).
@@ -136,6 +138,8 @@ final class AppModel {
     let agents: AgentsStore
     /// The homelab's status (/v1/system/overview), for the Server plugin and its widget.
     let server: ServerStore
+    /// Pokoin operations status (/v1/pokoin/overview), for the Pokoin plugin.
+    let pokoin: PokoinStore
     /// "Who called?": the Call Directory label list and the lookup (/v1/callers).
     let callers: CallersStore
     /// The parcels Lucina tracks (/v1/parcels).
@@ -230,6 +234,7 @@ final class AppModel {
         tasks = PerfLog.measure("tasks") { TasksStore(api: { TasksAPI(client: client) }) }
         agents = PerfLog.measure("agents") { AgentsStore(api: { client.accessKey?.isEmpty == false ? AgentsAPI(client: client) : nil }) }
         server = ServerStore(api: { client.accessKey?.isEmpty == false ? ServerAPI(client: client) : nil })
+        pokoin = PokoinStore(api: { client.accessKey?.isEmpty == false ? PokoinAPI(client: client) : nil })
         callers = CallersStore(api: { client.accessKey?.isEmpty == false ? CallersAPI(client: client) : nil }, manager: SystemCallDirectory())
         parcels = ParcelsStore(api: { client.accessKey?.isEmpty == false ? ParcelsAPI(client: client) : nil })
         mail = MailStore(api: { client.accessKey?.isEmpty == false ? MailAPI(client: client) : nil })
@@ -550,6 +555,8 @@ final class AppModel {
         showAgents = false
         server.reset()
         showServer = false
+        pokoin.reset()
+        showPokoin = false
         callers.reset()
         showCallers = false
         parcels.reset()

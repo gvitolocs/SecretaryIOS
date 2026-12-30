@@ -93,6 +93,7 @@ export const PLUGINS: Plugin[] = [
     },
   },
   { id: "server", icon: PulseIcon, title: () => t("plugins.server"), href: "/server-health" },
+  { id: "pokoin", icon: StoreIcon, title: () => t("plugins.pokoin"), href: "/pokoin" },
   // The LucinaVoice ESP32 speaker: status, latency, power (views/Voice.tsx).
   { id: "voice", icon: SpeakerIcon, title: () => t("voice.title"), href: "/voice" },
   { id: "instagram", icon: InstagramIcon, title: () => t("instagram.title"), href: "/instagram", badge: () => instagramBadges().total },

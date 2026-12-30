@@ -1,0 +1,226 @@
+/* Pokoin ops dashboard (/pokoin): built on the Secretary page system and server-health tokens. */
+
+.pk-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--pg-gap);
+}
+
+.pk-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(155px, 1fr));
+  gap: 12px;
+}
+
+.pk-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 14px 16px;
+  border: 1px solid var(--pg-border);
+  border-radius: 14px;
+  background: var(--pg-surface);
+}
+
+.pk-kpi-label {
+  color: var(--pg-muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.pk-kpi-value {
+  color: var(--pg-text);
+  font-size: 22px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
+}
+
+.pk-kpi-sub {
+  color: var(--pg-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.pk-attention-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.pk-attention-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--pg-border);
+  border-radius: 12px;
+  background: var(--pg-fill);
+}
+
+.pk-attention-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.pk-attention-title {
+  color: var(--pg-text);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.pk-attention-summary {
+  color: var(--pg-muted);
+  font-size: 13px;
+  margin-top: 2px;
+}
+
+.pk-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 14px;
+}
+
+.pk-dump-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border: 1px solid var(--pg-border);
+  border-radius: 12px;
+  background: var(--pg-fill);
+}
+
+.pk-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pk-row-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--pg-text);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.pk-meta-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  color: var(--pg-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.pk-progress {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--pg-border) 70%, transparent);
+  overflow: hidden;
+}
+
+.pk-progress-bar {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--pg-accent, var(--sh-ok));
+  transition: width 240ms ease;
+}
+
+.pk-progress-bar[data-state="warn"] {
+  background: var(--sh-warn);
+}
+
+.pk-progress-bar[data-state="crit"] {
+  background: var(--sh-crit);
+}
+
+.pk-worker-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px;
+  border: 1px solid var(--pg-border);
+  border-radius: 14px;
+  background: var(--pg-fill);
+}
+
+.pk-worker-reason {
+  color: var(--sh-warn);
+  font-size: 12px;
+  word-break: break-word;
+}
+
+.pk-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--pg-surface);
+  border: 1px solid var(--pg-border);
+  color: var(--pg-muted);
+}
+
+.pk-pill[data-state="ok"] {
+  color: var(--sh-ok);
+}
+
+.pk-pill[data-state="warn"] {
+  color: var(--sh-warn);
+}
+
+.pk-pill[data-state="crit"] {
+  color: var(--sh-crit);
+}
+
+.pk-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pk-search-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  background: var(--pg-fill);
+  border: 1px solid var(--pg-border);
+  color: var(--pg-text);
+  font-size: 13px;
+}
+
+.pk-search-chip span {
+  color: var(--pg-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.pk-calm {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  border: 1px solid var(--pg-border);
+  border-radius: 14px;
+  background: var(--pg-surface);
+  color: var(--pg-text);
+  font-weight: 600;
+  font-size: 14px;
+}

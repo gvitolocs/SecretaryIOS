@@ -156,6 +156,8 @@ pub struct Config {
     pub todoist: crate::todoist::TodoistConfig,
     /// `/v1/agents/*`: the MCP's and the broker's tokens, the MCP's devices.
     pub agents: crate::agents::AgentsConfig,
+    /// `/v1/pokoin/overview`: Pokoin API & Cardmarket fleet hub endpoints and tokens.
+    pub pokoin: crate::pokoin_overview::PokoinConfig,
 }
 
 impl std::fmt::Debug for Config {
@@ -227,6 +229,7 @@ impl Config {
             ics_allow_local: false,
             todoist: crate::todoist::TodoistConfig::default(),
             agents: crate::agents::AgentsConfig::default(),
+            pokoin: crate::pokoin_overview::PokoinConfig::default(),
         }
     }
 
@@ -356,6 +359,25 @@ impl Config {
             }
             (None, None) => {}
             _ => bail!("set both SECRETARY_GOOGLE_CLIENT_ID_FILE and SECRETARY_GOOGLE_CLIENT_SECRET_FILE, or neither"),
+        }
+        if let Some(u) = get("SECRETARY_POKOIN_API_URL") {
+            if !(u.starts_with("https://") || u.starts_with("http://")) {
+                bail!("SECRETARY_POKOIN_API_URL={u}: expected an http(s) origin");
+            }
+            cfg.pokoin.api_url = u.trim_end_matches('/').to_owned();
+        }
+        if let Some(p) = get("SECRETARY_POKOIN_API_TOKEN_FILE") {
+            cfg.pokoin.api_token = Some(read_secret_file(&p, "SECRETARY_POKOIN_API_TOKEN_FILE")?);
+        }
+        if let Some(u) = get("SECRETARY_POKOIN_CM_HUB_URL") {
+            if !(u.starts_with("https://") || u.starts_with("http://")) {
+                bail!("SECRETARY_POKOIN_CM_HUB_URL={u}: expected an http(s) origin");
+            }
+            cfg.pokoin.cm_hub_url = u.trim_end_matches('/').to_owned();
+        }
+        if let Some(p) = get("SECRETARY_POKOIN_CM_HUB_TOKEN_FILE") {
+            cfg.pokoin.cm_hub_token =
+                Some(read_secret_file(&p, "SECRETARY_POKOIN_CM_HUB_TOKEN_FILE")?);
         }
         cfg.maps.web = get("SECRETARY_GOOGLE_MAPS_WEB_KEY_FILE")
             .map(|p| read_secret_file(&p, "SECRETARY_GOOGLE_MAPS_WEB_KEY_FILE"))

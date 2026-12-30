@@ -81,6 +81,9 @@ struct Plugin: Identifiable {
             Plugin(id: "server", icon: "server.rack", title: "Server",
                    badge: Self.count(app.server.overview?.needCount),
                    isActive: app.server.overview?.overall == .crit) { app.showServer = true },
+            Plugin(id: "pokoin", icon: "chart.bar.doc.horizontal", title: "Pokoin",
+                   badge: Self.count(app.pokoin.overview?.needCount),
+                   isActive: app.pokoin.overview?.overall == .crit) { app.showPokoin = true },
             Plugin(id: "countdown", icon: "hourglass", title: "Countdown") { app.showCountdowns = true },
             Plugin(id: "wardrobe", icon: "tshirt", title: "Wardrobe") { app.wardrobe.presented = true },
         ]
@@ -149,6 +152,7 @@ struct PluginsView: View {
         .modifier(ConfirmPluginRemoval(removing: $removing) { removeNow($0) })
         // The Server tile's badge ("2 need attention"): one look when the tab first shows.
         .task { if app.server.overview == nil, !AppModel.isUnitTestHost { await app.server.load() } }
+        .task { if app.pokoin.overview == nil, !AppModel.isUnitTestHost { await app.pokoin.load() } }
         .navigationDestination(isPresented: $app.showGallery) { GalleryScreen() }
         .navigationDestination(isPresented: $app.showDrive) { DriveScreen().environment(app.drive).environment(app.driveNav) }
         .navigationDestination(isPresented: $app.showMemos) { MemosView().environment(app.memos) }
@@ -159,6 +163,7 @@ struct PluginsView: View {
         .navigationDestination(isPresented: $app.showTasks) { TasksView() }
         .navigationDestination(isPresented: $app.showAgents) { AgentsView() }
         .navigationDestination(isPresented: $app.showServer) { ServerView() }
+        .navigationDestination(isPresented: $app.showPokoin) { PokoinView() }
         .navigationDestination(isPresented: $app.showCountdowns) { CountdownsView() }
         .navigationDestination(isPresented: $app.showPokemon) { PokemonView() }
         .navigationDestination(isPresented: $app.showAllChats) { AllChatsView() }

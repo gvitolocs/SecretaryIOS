@@ -43,6 +43,7 @@ pub mod owner;
 pub mod owner_secrets;
 pub mod parcels;
 pub mod plugins;
+pub mod pokoin_overview;
 pub mod proactive;
 pub mod qr_login;
 pub mod ratelimit;
@@ -215,6 +216,10 @@ pub struct Inner {
     pub system_health: Arc<system_health::HealthStore>,
     /// The last `GET /v1/system/overview` (30 s).
     pub system_overview: system_overview::Cache,
+    /// `/v1/pokoin/overview`: config, HTTP client, and 30 s coalesced cache.
+    pub pokoin: pokoin_overview::PokoinConfig,
+    pub pokoin_http: reqwest::Client,
+    pub pokoin_overview: pokoin_overview::Cache,
     /// Signs the owner grants of "Add secret" (`secret-grant.key`).
     pub grant_signer: owner_secrets::GrantSigner,
     /// Owner approvals: requests, grants, audit (`/v1/approvals*`).
@@ -306,6 +311,11 @@ impl AppState {
             tasks: Arc::new(tasks::TasksHub::open(&cfg.data_dir, cfg.todoist.clone())?),
             system_health: system_health::store(&cfg.data_dir),
             system_overview: tokio::sync::Mutex::new(None),
+            pokoin: cfg.pokoin.clone(),
+            pokoin_http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(12))
+                .build()?,
+            pokoin_overview: tokio::sync::Mutex::new(None),
             grant_signer: owner_secrets::GrantSigner::new(&cfg.data_dir),
             approvals: Arc::new(approvals::Approvals::open(
                 &cfg.data_dir,
@@ -391,6 +401,7 @@ pub fn app(state: AppState) -> Router {
         .merge(todoist::routes())
         .merge(system_health::routes())
         .merge(system_overview::routes())
+        .merge(pokoin_overview::routes())
         .merge(computer::routes())
         .merge(mail::routes())
         .merge(ops::routes())
