@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# mac-signing-unlock: the nezopt half of Lucina's Mac signing keychain unlocker, started by secret_run.
+#
+#   secret_run  name=MACAARHUS_SIGNING_KEYCHAIN_KEY  project=lucina  environment=prod
+#               run=["/home/nez/.local/bin/mac-signing-unlock", "--host=MacAarhus", "--verify"]
+#
+# secret_run places the dedicated signing keychain passphrase in $LUCINA_SECRET for this process
+# only. This script reads it, unsets LUCINA_SECRET from the environment, validates flags against a
+# fixed allowlist, and pipes the passphrase strictly on stdin to /usr/local/bin/mac-signing-unlock-remote
+# over ssh (never in argv, never in ssh env, never in stdout/stderr).
+set -euo pipefail
+
+REMOTE="/usr/local/bin/mac-signing-unlock-remote"
+SSH_BIN="${MAC_SIGNING_SSH_BIN:-ssh}"
+HOST="MacAarhus"
+MODE="--verify"
+STATUS_ONLY=0
+
+SECRET_VALUE="${LUCINA_SECRET:-}"
+unset LUCINA_SECRET
+
+emit_err() {
+  local err="$1"
+  local why="$2"
+  local code="${3:-1}"
+  printf '{"error":"%s","host":"%s","ok":false,"why":"%s"}\n' "$err" "$HOST" "$why"
+  exit "$code"
+}
+
+for arg in "$@"; do
+  case "$arg" in
+    --verify)
+      MODE="--verify"
+      STATUS_ONLY=0
+      ;;
+    --no-verify)
+      MODE="--no-verify"
+      STATUS_ONLY=0
+      ;;
+    --status)
+      MODE="--status"
+      STATUS_ONLY=1
+      ;;
+    --host=MacAarhus|--host=macaarhus)
+      HOST="MacAarhus"
+      ;;
+    --host=*)
+      emit_err "bad_args" "unsupported --host; allowed: MacAarhus" 2
+      ;;
+    *)
+      emit_err "bad_args" "use [--host=MacAarhus] [--verify|--no-verify] [--status]" 2
+      ;;
+  esac
+done
+
+if [[ "$STATUS_ONLY" -eq 0 && -z "$SECRET_VALUE" ]]; then
+  emit_err "no_value" "start this through Lucina secrets (secret_run)" 2
+fi
+
+set +e
+if [[ "$STATUS_ONLY" -eq 1 ]]; then
+  OUT="$(env -u LUCINA_SECRET "$SSH_BIN" -T -o BatchMode=yes -o ConnectTimeout=8 "$HOST" "$REMOTE $MODE" </dev/null 2>/dev/null)"
+  RC=$?
+else
+  OUT="$(printf '%s\n' "$SECRET_VALUE" | env -u LUCINA_SECRET "$SSH_BIN" -T -o BatchMode=yes -o ConnectTimeout=8 "$HOST" "$REMOTE $MODE" 2>/dev/null)"
+  RC=$?
+fi
+set -e
+SECRET_VALUE=""
+unset SECRET_VALUE
+
+JSON_LINE="$(printf '%s\n' "$OUT" | grep -E '^\{.*\}$' | tail -n 1 || true)"
+if [[ -z "$JSON_LINE" ]]; then
+  emit_err "no_reply" "$HOST helper gave no answer (ssh exit $RC)" 1
+fi
+
+printf '%s\n' "$JSON_LINE"
+if printf '%s' "$JSON_LINE" | grep -q '"ok"[[:space:]]*:[[:space:]]*true'; then
+  exit 0
+fi
+exit 1

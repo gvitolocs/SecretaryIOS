@@ -356,6 +356,21 @@ mod tests {
         .is_err());
     }
 
+    #[test]
+    fn the_mac_signing_unlock_helper_is_accepted_by_secret_run() {
+        check_run(&[
+            "/home/nez/.local/bin/mac-signing-unlock".into(),
+            "--host=MacAarhus".into(),
+            "--verify".into(),
+        ])
+        .unwrap();
+        assert!(check_run(&[
+            "/home/nez/.local/bin/mac-signing-unlock".into(),
+            "--host=MacAarhus; id".into(),
+        ])
+        .is_err());
+    }
+
     /// Every shape `computer_lucina_secret` builds for `lucinet-fill`
     /// (crates/secretary-mcp/src/computer.rs): both targets, the window title
     /// as URL-safe base64 without padding, an optional click, and the two
