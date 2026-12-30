@@ -978,4 +978,52 @@ final class MailTests: XCTestCase {
         XCTAssertEqual(MailCompose.indented("a\nb", with: "> "), "> a\n> b")
         XCTAssertEqual(MailCompose.indented("", with: "> "), "")
     }
+
+    // MARK: - Performance and sync state
+
+    func testUnifiedInboxCacheTracksCountAndStaysSortedAcrossRefreshes() async {
+        let store = makeStore(mailReply)
+        XCTAssertEqual(store.allInboxCount, 0)
+        XCTAssertFalse(store.isSyncingAny)
+
+        await store.load()
+        XCTAssertEqual(store.allInboxCount, 5)
+        XCTAssertEqual(store.allInboxMessages().count, 5)
+        XCTAssertEqual(store.allInboxMessages().map(\.subject),
+                       ["One newer", "Two news", "One order", "One older", "Two old"])
+        XCTAssertFalse(store.isSyncingAny, "syncing flags clear once load completes")
+        XCTAssertEqual(store.syncingAccountsCount, 0)
+
+        // Cached store restores unifiedInbox immediately on init without any network call.
+        let reopened = makeStore { _ in notFound }
+        XCTAssertEqual(reopened.allInboxCount, 5)
+        XCTAssertEqual(reopened.allInboxMessages().map(\.subject),
+                       ["One newer", "Two news", "One order", "One older", "Two old"])
+    }
+
+    func testSortedByDateWithManyRowsAndRepeatedFormattingIsFast() {
+        let dates = [
+            "Mon, 7 Dec 2026 09:00:00 +0100",
+            "2026-12-06T10:00:00Z",
+            "Fri, 4 Dec 2026 14:30:00 +0100 (CET)",
+            "2025-11-11 08:00:00",
+            "Ven, 6 Dec 2024 12:00:00 +0000",
+        ]
+        let rows: [MailMessage] = (0..<300).map { i in
+            MailMessage(
+                uid: UInt64(i + 1),
+                date: dates[i % dates.count],
+                from: "Sender \(i) <s\(i)@example.com>",
+                subject: "Subject \(i)",
+                account: "a\(i % 9)@test"
+            )
+        }
+        let start = CFAbsoluteTimeGetCurrent()
+        let sorted = MailStore.sortedByDate(rows)
+        let formatted = sorted.map { MailFormatting.conciseDate(from: $0.date) }
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+        XCTAssertEqual(sorted.count, 300)
+        XCTAssertEqual(formatted.count, 300)
+        XCTAssertLessThan(elapsed, 0.5, "sorting + formatting 300 rows must stay sub-500ms (was \(elapsed)s)")
+    }
 }

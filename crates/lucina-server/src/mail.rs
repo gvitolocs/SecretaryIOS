@@ -24,15 +24,172 @@
 //! Microsoft Graph string in an Outlook or university one, where `since_uid`
 //! cannot order the rows and every letter of the folder comes back.
 
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
 use axum::body::Body;
 use axum::http::Method;
 use axum::response::Response;
-use lucina_tools::mail::{self, Entity, Folder, Listed, Mailbox};
+use lucina_tools::mail::{self, Cap, Entity, Folder, Listed, Mailbox};
 use serde_json::{json, Value};
 
 use crate::api::{ok, read_json, ApiError};
 
 const BODY_BYTES: usize = 64 * 1024;
+const CAPS_TTL: Duration = Duration::from_secs(60);
+const ENTITIES_TTL: Duration = Duration::from_secs(60);
+const FOLDERS_TTL: Duration = Duration::from_secs(300);
+const MAX_CACHED_BODIES: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct MailboxKey {
+    bin: PathBuf,
+    dir: PathBuf,
+    ssh_host: Option<String>,
+}
+
+impl MailboxKey {
+    fn of(box_: &Mailbox) -> Self {
+        Self {
+            bin: box_.bin.clone(),
+            dir: box_.dir.clone(),
+            ssh_host: box_.ssh_host.clone(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct MailCache {
+    caps: HashMap<MailboxKey, (Instant, Vec<Cap>)>,
+    entities: HashMap<MailboxKey, (Instant, Vec<Entity>)>,
+    folders: HashMap<(MailboxKey, String), (Instant, Vec<Folder>)>,
+    bodies: HashMap<(MailboxKey, String, String, String), mail::Body>,
+    body_order: VecDeque<(MailboxKey, String, String, String)>,
+}
+
+impl MailCache {
+    fn invalidate_mailbox(&mut self, key: &MailboxKey) {
+        self.caps.remove(key);
+        self.entities.remove(key);
+        self.folders.retain(|(mk, _), _| mk != key);
+    }
+
+    fn insert_body(&mut self, k: (MailboxKey, String, String, String), body: mail::Body) {
+        if !self.bodies.contains_key(&k) {
+            self.body_order.push_back(k.clone());
+        }
+        self.bodies.insert(k, body);
+        while self.bodies.len() > MAX_CACHED_BODIES {
+            if let Some(oldest) = self.body_order.pop_front() {
+                self.bodies.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn cache() -> &'static Mutex<MailCache> {
+    static CACHE: OnceLock<Mutex<MailCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(MailCache::default()))
+}
+
+fn cached_capabilities(box_: &Mailbox) -> Result<(Vec<Cap>, bool), String> {
+    let key = MailboxKey::of(box_);
+    if let Ok(guard) = cache().lock() {
+        if let Some((at, caps)) = guard.caps.get(&key) {
+            if at.elapsed() < CAPS_TTL {
+                return Ok((caps.clone(), true));
+            }
+        }
+    }
+    let fresh = box_.capabilities()?;
+    if let Ok(mut guard) = cache().lock() {
+        guard.caps.insert(key, (Instant::now(), fresh.clone()));
+    }
+    Ok((fresh, false))
+}
+
+fn refresh_capabilities(box_: &Mailbox) -> Result<Vec<Cap>, String> {
+    let fresh = box_.capabilities()?;
+    if let Ok(mut guard) = cache().lock() {
+        guard
+            .caps
+            .insert(MailboxKey::of(box_), (Instant::now(), fresh.clone()));
+    }
+    Ok(fresh)
+}
+
+fn resolve_cached(box_: &Mailbox, requested: Option<&str>, tool: &str) -> Result<String, String> {
+    let (caps, from_cache) = cached_capabilities(box_)?;
+    match mail::pick(&caps, requested, tool) {
+        Ok(name) => Ok(name),
+        Err(err) if from_cache => {
+            // Re-check live once before refusing so a newly added account or grant works immediately.
+            let fresh = refresh_capabilities(box_)?;
+            mail::pick(&fresh, requested, tool).or(Err(err))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn cached_entities(box_: &Mailbox) -> Result<Vec<Entity>, String> {
+    let key = MailboxKey::of(box_);
+    if let Ok(guard) = cache().lock() {
+        if let Some((at, entities)) = guard.entities.get(&key) {
+            if at.elapsed() < ENTITIES_TTL {
+                return Ok(entities.clone());
+            }
+        }
+    }
+    let fresh = box_.entities()?;
+    if let Ok(mut guard) = cache().lock() {
+        guard.entities.insert(key, (Instant::now(), fresh.clone()));
+    }
+    Ok(fresh)
+}
+
+fn cached_folders(box_: &Mailbox, account: &str) -> Vec<Folder> {
+    let key = (MailboxKey::of(box_), account.to_string());
+    if let Ok(guard) = cache().lock() {
+        if let Some((at, folders)) = guard.folders.get(&key) {
+            if at.elapsed() < FOLDERS_TTL {
+                return folders.clone();
+            }
+        }
+    }
+    let fresh = box_.folder_list(account);
+    if let Ok(mut guard) = cache().lock() {
+        guard.folders.insert(key, (Instant::now(), fresh.clone()));
+    }
+    fresh
+}
+
+fn cached_read_body(
+    box_: &Mailbox,
+    account: &str,
+    id: &str,
+    folder: &str,
+) -> Result<mail::Body, String> {
+    let key = (
+        MailboxKey::of(box_),
+        account.to_string(),
+        folder.to_string(),
+        id.to_string(),
+    );
+    if let Ok(guard) = cache().lock() {
+        if let Some(body) = guard.bodies.get(&key) {
+            return Ok(body.clone());
+        }
+    }
+    let fresh = box_.read_body(account, id, folder)?;
+    if let Ok(mut guard) = cache().lock() {
+        guard.insert_body(key, fresh.clone());
+    }
+    Ok(fresh)
+}
 
 pub async fn route(
     _st: &crate::AppState,
@@ -267,7 +424,7 @@ fn run(box_: &Mailbox, action: &str, body: &Value) -> Result<Value, String> {
         };
         // A registration names no account: the desk is not asked who it is for.
         if !tool.is_empty() {
-            if let Ok(caps) = box_.capabilities() {
+            if let Ok((caps, _)) = cached_capabilities(box_) {
                 requested = sender_mentioned(body, &caps, tool);
             }
         }
@@ -275,7 +432,7 @@ fn run(box_: &Mailbox, action: &str, body: &Value) -> Result<Value, String> {
     let requested = requested.as_deref();
     match action {
         "accounts" => {
-            let caps = box_.capabilities()?;
+            let (caps, _) = cached_capabilities(box_)?;
             Ok(json!({
                 "addresses": caps.iter().map(|c| json!({
                     "address": c.address,
@@ -292,7 +449,7 @@ fn run(box_: &Mailbox, action: &str, body: &Value) -> Result<Value, String> {
             }
             let folder = folder_of(body)?;
             let since_uid = since_uid_of(body)?;
-            let name = box_.resolve(requested, "mail_list")?;
+            let name = resolve_cached(box_, requested, "mail_list")?;
             let rows = box_.list_in(&name, count as u32, &folder)?;
             Ok(json!({
                 "account": name,
@@ -303,23 +460,23 @@ fn run(box_: &Mailbox, action: &str, body: &Value) -> Result<Value, String> {
         "read" => {
             let id = message_id_of(body)?;
             let folder = folder_of(body)?;
-            let name = box_.resolve(requested, "mail_read")?;
-            let letter = box_.read_body(&name, &id, &folder)?;
+            let name = resolve_cached(box_, requested, "mail_read")?;
+            let letter = cached_read_body(box_, &name, &id, &folder)?;
             Ok(letter_json(&name, &id, &folder, &letter))
         }
         "folders" => {
             let name = resolve_any(box_, requested, &["mail_folders", "mail_list"])?;
             Ok(json!({
                 "account": name,
-                "folders": folders_json(&box_.folder_list(&name)),
+                "folders": folders_json(&cached_folders(box_, &name)),
             }))
         }
-        "entities" => Ok(json!({ "entities": entities_json(&box_.entities()?) })),
+        "entities" => Ok(json!({ "entities": entities_json(&cached_entities(box_)?) })),
         "send" => {
             let to = text_field(body, "to")?;
             let subject = text_field(body, "subject")?;
             let text = text_field(body, "text")?;
-            let name = box_.resolve(requested, "mail_send")?;
+            let name = resolve_cached(box_, requested, "mail_send")?;
             box_.send(&name, to, subject, text)?;
             Ok(json!({ "sent": true, "account": name, "to": to }))
         }
@@ -331,13 +488,25 @@ fn run(box_: &Mailbox, action: &str, body: &Value) -> Result<Value, String> {
         }
         "register/finish" => {
             let id = text_field(body, "registration_id")?;
-            box_.register_finish(id)
+            let res = box_.register_finish(id);
+            if res.is_ok() {
+                if let Ok(mut guard) = cache().lock() {
+                    guard.invalidate_mailbox(&MailboxKey::of(box_));
+                }
+            }
+            res
         }
         // The secret is read into the request and written to the program's
         // stdin; nothing here quotes a field of the body back.
         "register/account" => {
             let req = mail::RegisterAccountRequest::from_json(body)?;
-            box_.register_account(&req)
+            let res = box_.register_account(&req);
+            if res.is_ok() {
+                if let Ok(mut guard) = cache().lock() {
+                    guard.invalidate_mailbox(&MailboxKey::of(box_));
+                }
+            }
+            res
         }
         _ => Err("unknown mail route".into()),
     }
@@ -398,7 +567,7 @@ fn message_id_of(body: &Value) -> Result<String, String> {
 fn resolve_any(box_: &Mailbox, requested: Option<&str>, tools: &[&str]) -> Result<String, String> {
     let mut last = Err("that address is not one of the LuciMail addresses".to_string());
     for tool in tools {
-        last = box_.resolve(requested, tool);
+        last = resolve_cached(box_, requested, tool);
         if last.is_ok() {
             return last;
         }
@@ -909,5 +1078,76 @@ mod tests {
         };
         let e = mail_error(run(&box_, "register", &json!({})).unwrap_err());
         assert_eq!(e.status.as_u16(), 404);
+    }
+
+    #[test]
+    fn mail_cache_reuses_capabilities_folders_entities_and_bodies_and_invalidates_on_register() {
+        let dir = std::env::temp_dir().join(format!("lucimail-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("fake-lucimail");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$LUCIMAIL_DIR/calls\"\ncase \"$1\" in\n  capabilities) printf 'ada@example.com\\tada\\tconnected\\tmail_list mail_read mail_folders\\n';;\n  entities) printf 'Personal\\t1\\n';;\n  entity) printf 'ada@example.com\\tlist read\\n';;\n  folders) printf 'INBOX\\tInbox\\tinbox\\n';;\n  list) printf '7\\t2026-12-29T10:00:00Z\\tbob@example.com\\tHello\\n';;\n  read-json) printf '{\"text\":\"Body 7\",\"html\":\"<p>Body 7</p>\"}';;\n  register-finish) printf '{\"added\":\"gmail\"}';;\n  *) exit 1;;\nesac\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&bin).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(&bin, p).unwrap();
+        }
+        let box_ = Mailbox {
+            bin,
+            dir: dir.clone(),
+            ssh_host: None,
+        };
+        // First pass populates caches.
+        let _ = run(&box_, "accounts", &json!({})).unwrap();
+        let _ = run(&box_, "entities", &json!({})).unwrap();
+        let _ = run(&box_, "folders", &json!({"account": "ada@example.com"})).unwrap();
+        let _ = run(&box_, "list", &json!({"account": "ada@example.com"})).unwrap();
+        let _ = run(
+            &box_,
+            "read",
+            &json!({"id": "7", "account": "ada@example.com"}),
+        )
+        .unwrap();
+        // Second pass hits capabilities, entities, folders, and body caches; only `list` runs live.
+        let _ = run(&box_, "accounts", &json!({})).unwrap();
+        let _ = run(&box_, "entities", &json!({})).unwrap();
+        let _ = run(&box_, "folders", &json!({"account": "ada@example.com"})).unwrap();
+        let _ = run(&box_, "list", &json!({"account": "ada@example.com"})).unwrap();
+        let _ = run(
+            &box_,
+            "read",
+            &json!({"id": "7", "account": "ada@example.com"}),
+        )
+        .unwrap();
+
+        let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
+        let count = |name: &str| calls.lines().filter(|l| *l == name).count();
+        assert_eq!(count("capabilities"), 1, "capabilities cached: {calls}");
+        assert_eq!(count("entities"), 1, "entities cached: {calls}");
+        assert_eq!(count("folders"), 1, "folders cached: {calls}");
+        assert_eq!(count("read-json"), 1, "read body cached: {calls}");
+        assert_eq!(count("list"), 2, "list always fetches fresh: {calls}");
+
+        // Registering invalidates capabilities/entities/folders caches.
+        let _ = run(
+            &box_,
+            "register/finish",
+            &json!({"registration_id": "reg-1"}),
+        )
+        .unwrap();
+        let _ = run(&box_, "accounts", &json!({})).unwrap();
+        let calls_after = std::fs::read_to_string(dir.join("calls")).unwrap();
+        assert_eq!(
+            calls_after.lines().filter(|l| *l == "capabilities").count(),
+            2,
+            "register/finish must invalidate capabilities cache: {calls_after}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

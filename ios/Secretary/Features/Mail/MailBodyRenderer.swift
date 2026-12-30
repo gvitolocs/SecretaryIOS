@@ -41,11 +41,11 @@ enum MailFormatting {
         guard let parsed = parseDate(raw) else { return fallback }
         let calendar = Calendar.current
         if calendar.isDateInToday(parsed.date) {
-            return parsed.hasTime ? english("HH:mm", parsed.date) : english("MMM d", parsed.date)
+            return parsed.hasTime ? formatCached(.timeOnly, parsed.date) : formatCached(.monthDay, parsed.date)
         }
         return calendar.isDate(parsed.date, equalTo: Date(), toGranularity: .year)
-            ? english("MMM d", parsed.date)
-            : english("MMM d, yyyy", parsed.date)
+            ? formatCached(.monthDay, parsed.date)
+            : formatCached(.monthDayYear, parsed.date)
     }
 
     /// The whole stamp, for the message screen.
@@ -53,8 +53,8 @@ enum MailFormatting {
         let fallback = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let parsed = parseDate(raw) else { return fallback }
         return parsed.hasTime
-            ? english("MMM d, yyyy 'at' HH:mm", parsed.date)
-            : english("MMM d, yyyy", parsed.date)
+            ? formatCached(.fullWithTime, parsed.date)
+            : formatCached(.monthDayYear, parsed.date)
     }
 
     /// The instant a stamp means, for putting a list in order. Nil when nothing can be read in it.
@@ -65,76 +65,143 @@ enum MailFormatting {
         var hasTime: Bool
     }
 
+    private enum DisplayFormat: CaseIterable {
+        case timeOnly, monthDay, monthDayYear, fullWithTime
+
+        var pattern: String {
+            switch self {
+            case .timeOnly: return "HH:mm"
+            case .monthDay: return "MMM d"
+            case .monthDayYear: return "MMM d, yyyy"
+            case .fullWithTime: return "MMM d, yyyy 'at' HH:mm"
+            }
+        }
+    }
+
+    /// Reusable formatters and a bounded parse cache behind one lock. `DateFormatter` and
+    /// `ISO8601DateFormatter` are expensive to construct (~0.5–2 ms each) and not thread-safe;
+    /// building them once turns sorting and list rendering from seconds of main-thread stalls
+    /// into sub-millisecond lookups.
+    private final class FormatterPool: @unchecked Sendable {
+        static let shared = FormatterPool()
+
+        private let lock = NSLock()
+        private let isoFormatters: [(ISO8601DateFormatter, Bool)]
+        private let parseFormatters: [(DateFormatter, Bool)]
+        private let displayFormatters: [DisplayFormat: DateFormatter]
+        private var parsedCache: [String: ParsedDate?] = [:]
+        private static let maxCacheEntries = 2048
+
+        private init() {
+            let isoSpecs: [(ISO8601DateFormatter.Options, Bool)] = [
+                ([.withInternetDateTime, .withFractionalSeconds], true),
+                ([.withInternetDateTime], true),
+                ([.withFullDate], false),
+            ]
+            isoFormatters = isoSpecs.map { options, hasTime in
+                let f = ISO8601DateFormatter()
+                f.formatOptions = options
+                return (f, hasTime)
+            }
+            let parseSpecs: [(String, Bool)] = [
+                ("EEE, d MMM yyyy HH:mm:ss Z", true),
+                ("EEE, d MMM yyyy HH:mm:ss zzz", true),
+                ("EEE, d MMM yyyy HH:mm:ss", true),
+                ("EEE, d MMM yyyy HH:mm Z", true),
+                ("EEE, d MMM yyyy HH:mm zzz", true),
+                ("d MMM yyyy HH:mm:ss Z", true),
+                ("d MMM yyyy HH:mm Z", true),
+                ("yyyy-MM-dd HH:mm:ss Z", true),
+                ("yyyy-MM-dd HH:mm:ssXXXXX", true),
+                ("yyyy-MM-dd'T'HH:mm:ssXXXXX", true),
+                ("yyyy-MM-dd'T'HH:mm:ss", true),
+                ("yyyy-MM-dd'T'HH:mm", true),
+                ("yyyy-MM-dd HH:mm:ss", true),
+                ("yyyy-MM-dd HH:mm", true),
+                ("EEE, d MMM yyyy", false),
+                ("d MMM yyyy", false),
+                ("MMM d, yyyy", false),
+                ("yyyy-MM-dd", false),
+            ]
+            parseFormatters = parseSpecs.map { pattern, hasTime in
+                (Self.makeEnglishFormatter(pattern), hasTime)
+            }
+            var displays: [DisplayFormat: DateFormatter] = [:]
+            for kind in DisplayFormat.allCases {
+                displays[kind] = Self.makeEnglishFormatter(kind.pattern)
+            }
+            displayFormatters = displays
+        }
+
+        private static func makeEnglishFormatter(_ format: String) -> DateFormatter {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.calendar = Calendar(identifier: .gregorian)
+            formatter.timeZone = .autoupdatingCurrent
+            formatter.dateFormat = format
+            return formatter
+        }
+
+        func parse(_ raw: String) -> ParsedDate? {
+            lock.lock()
+            defer { lock.unlock() }
+            if let hit = parsedCache[raw] { return hit }
+            let result = parseUnlocked(raw)
+            if parsedCache.count >= Self.maxCacheEntries {
+                parsedCache.removeAll(keepingCapacity: true)
+            }
+            parsedCache[raw] = result
+            return result
+        }
+
+        func format(_ kind: DisplayFormat, date: Date) -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let formatter = displayFormatters[kind] else { return "" }
+            let current = TimeZone.current
+            if formatter.timeZone != current { formatter.timeZone = current }
+            return formatter.string(from: date)
+        }
+
+        private func parseUnlocked(_ raw: String) -> ParsedDate? {
+            var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            // RFC-2822 allows a comment after the zone: "… +0100 (CET)".
+            if let paren = text.firstIndex(of: "(") {
+                text = String(text[..<paren]).trimmingCharacters(in: .whitespaces)
+            }
+            if let parsed = parseTextUnlocked(text) { return parsed }
+            // A weekday Lucina's server did not write in English ("Ven, 6 dic 2026 …"): drop it and try again.
+            if let comma = text.firstIndex(of: ",") {
+                let rest = String(text[text.index(after: comma)...]).trimmingCharacters(in: .whitespaces)
+                return parseTextUnlocked(rest)
+            }
+            return nil
+        }
+
+        private func parseTextUnlocked(_ text: String) -> ParsedDate? {
+            guard !text.isEmpty else { return nil }
+            for (iso, hasTime) in isoFormatters {
+                if let date = iso.date(from: text) {
+                    return ParsedDate(date: date, hasTime: hasTime ? text.count > 10 : false)
+                }
+            }
+            let current = TimeZone.current
+            for (formatter, hasTime) in parseFormatters {
+                if formatter.timeZone != current { formatter.timeZone = current }
+                if let date = formatter.date(from: text) {
+                    return ParsedDate(date: date, hasTime: hasTime)
+                }
+            }
+            return nil
+        }
+    }
+
     private static func parseDate(_ raw: String) -> ParsedDate? {
-        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        // RFC-2822 allows a comment after the zone: "… +0100 (CET)".
-        if let paren = text.firstIndex(of: "(") {
-            text = String(text[..<paren]).trimmingCharacters(in: .whitespaces)
-        }
-        if let parsed = parseDateText(text) { return parsed }
-        // A weekday Lucina's server did not write in English ("Ven, 6 dic 2026 …"): drop it and try again.
-        if let comma = text.firstIndex(of: ",") {
-            let rest = String(text[text.index(after: comma)...]).trimmingCharacters(in: .whitespaces)
-            return parseDateText(rest)
-        }
-        return nil
+        FormatterPool.shared.parse(raw)
     }
 
-    private static func parseDateText(_ text: String) -> ParsedDate? {
-        guard !text.isEmpty else { return nil }
-        let iso = ISO8601DateFormatter()
-        let optionSets: [ISO8601DateFormatter.Options] = [
-            [.withInternetDateTime, .withFractionalSeconds],
-            [.withInternetDateTime],
-        ]
-        for options in optionSets {
-            iso.formatOptions = options
-            if let date = iso.date(from: text) {
-                return ParsedDate(date: date, hasTime: text.count > 10)
-            }
-        }
-        iso.formatOptions = [.withFullDate]
-        if let date = iso.date(from: text) { return ParsedDate(date: date, hasTime: false) }
-        let formats: [(String, Bool)] = [
-            ("EEE, d MMM yyyy HH:mm:ss Z", true),
-            ("EEE, d MMM yyyy HH:mm:ss zzz", true),
-            ("EEE, d MMM yyyy HH:mm:ss", true),
-            ("EEE, d MMM yyyy HH:mm Z", true),
-            ("EEE, d MMM yyyy HH:mm zzz", true),
-            ("d MMM yyyy HH:mm:ss Z", true),
-            ("d MMM yyyy HH:mm Z", true),
-            ("yyyy-MM-dd HH:mm:ss Z", true),
-            ("yyyy-MM-dd HH:mm:ssXXXXX", true),
-            ("yyyy-MM-dd'T'HH:mm:ssXXXXX", true),
-            ("yyyy-MM-dd'T'HH:mm:ss", true),
-            ("yyyy-MM-dd'T'HH:mm", true),
-            ("yyyy-MM-dd HH:mm:ss", true),
-            ("yyyy-MM-dd HH:mm", true),
-            ("EEE, d MMM yyyy", false),
-            ("d MMM yyyy", false),
-            ("MMM d, yyyy", false),
-            ("yyyy-MM-dd", false),
-        ]
-        for (format, hasTime) in formats {
-            if let date = englishFormatter(format).date(from: text) {
-                return ParsedDate(date: date, hasTime: hasTime)
-            }
-        }
-        return nil
-    }
-
-    /// Dates are always formatted in English: a mail header is not the app's own text.
-    private static func englishFormatter(_ format: String) -> DateFormatter {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.timeZone = .current
-        formatter.dateFormat = format
-        return formatter
-    }
-
-    private static func english(_ format: String, _ date: Date) -> String {
-        englishFormatter(format).string(from: date)
+    private static func formatCached(_ kind: DisplayFormat, _ date: Date) -> String {
+        FormatterPool.shared.format(kind, date: date)
     }
 }
 
@@ -402,7 +469,7 @@ enum MailBodyRenderer {
     }
 
     private static func matches(in text: String, pattern: String) -> [(Range<String.Index>, String)] {
-        guard let expression = try? NSRegularExpression(pattern: pattern) else { return [] }
+        guard let expression = cachedRegex(pattern) else { return [] }
         let full = NSRange(text.startIndex..<text.endIndex, in: text)
         var out: [(Range<String.Index>, String)] = []
         for match in expression.matches(in: text, range: full) {
@@ -464,7 +531,7 @@ enum MailBodyRenderer {
     /// for the benefit of programs that could not parse CSS. WebKit reads the rules as broken instead,
     /// so the wrappers come off and the rules inside them stay.
     private static func unwrappingStyleComments(in text: String) -> String {
-        guard let expression = try? NSRegularExpression(pattern: #"(?is)<style\b[^>]*>.*?</style>"#) else { return text }
+        guard let expression = cachedRegex(#"(?is)<style\b[^>]*>.*?</style>"#) else { return text }
         let full = NSRange(text.startIndex..<text.endIndex, in: text)
         var out = ""
         var cursor = text.startIndex
@@ -538,7 +605,7 @@ enum MailBodyRenderer {
     }
 
     private static func endOfTag(matching pattern: String, in text: String) -> String.Index? {
-        guard let expression = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+        guard let expression = cachedRegex(pattern, options: [.caseInsensitive]),
               let match = expression.firstMatch(in: text, options: [], range: NSRange(text.startIndex..<text.endIndex, in: text)),
               let range = Range(match.range, in: text)
         else { return nil }
@@ -546,7 +613,29 @@ enum MailBodyRenderer {
     }
 
     private static func replacing(in text: String, _ pattern: String, with replacement: String) -> String {
-        text.replacingOccurrences(of: pattern, with: replacement, options: [.regularExpression, .caseInsensitive])
+        guard let expression = cachedRegex(pattern, options: [.caseInsensitive]) else { return text }
+        let full = NSRange(text.startIndex..<text.endIndex, in: text)
+        return expression.stringByReplacingMatches(in: text, options: [], range: full, withTemplate: NSRegularExpression.escapedTemplate(for: replacement))
+    }
+
+    private final class RegexCache: @unchecked Sendable {
+        static let shared = RegexCache()
+        private let lock = NSLock()
+        private var cache: [String: NSRegularExpression] = [:]
+
+        func regex(_ pattern: String, options: NSRegularExpression.Options) -> NSRegularExpression? {
+            let key = "\(options.rawValue):\(pattern)"
+            lock.lock()
+            defer { lock.unlock() }
+            if let existing = cache[key] { return existing }
+            guard let compiled = try? NSRegularExpression(pattern: pattern, options: options) else { return nil }
+            cache[key] = compiled
+            return compiled
+        }
+    }
+
+    private static func cachedRegex(_ pattern: String, options: NSRegularExpression.Options = []) -> NSRegularExpression? {
+        RegexCache.shared.regex(pattern, options: options)
     }
 
     /// Without a viewport a mail page is laid out for a desk and shrunk to a stamp.
@@ -606,6 +695,7 @@ enum MailBodyRenderer {
 /// empty white rectangle. Its own scroller keeps the page painted; the header stays above it.
 struct MailBodyWebView: UIViewRepresentable {
     var document: String
+    var onLoadingChange: ((Bool) -> Void)?
 
     /// A letter's own pictures are written the way a web page writes them: `//cdn.example.com/a.png`,
     /// a root-relative `/x.png`, a source with no scheme at all. Those are answered against the page
@@ -613,7 +703,7 @@ struct MailBodyWebView: UIViewRepresentable {
     /// the letter arrives with holes where its images were.
     static let pageBase = URL(string: "https://mail.getsecretary.tech/")
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeCoordinator() -> Coordinator { Coordinator(onLoadingChange: onLoadingChange) }
 
     func makeUIView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
@@ -633,14 +723,18 @@ struct MailBodyWebView: UIViewRepresentable {
         view.scrollView.isScrollEnabled = true
         view.scrollView.alwaysBounceVertical = true
         view.scrollView.contentInsetAdjustmentBehavior = .never
+        context.coordinator.onLoadingChange = onLoadingChange
+        context.coordinator.notifyLoading(true)
         view.loadHTMLString(document, baseURL: Self.pageBase)
         context.coordinator.loaded = document
         return view
     }
 
     func updateUIView(_ view: WKWebView, context: Context) {
+        context.coordinator.onLoadingChange = onLoadingChange
         guard context.coordinator.loaded != document else { return }
         context.coordinator.loaded = document
+        context.coordinator.notifyLoading(true)
         view.loadHTMLString(document, baseURL: Self.pageBase)
     }
 
@@ -652,8 +746,19 @@ struct MailBodyWebView: UIViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate {
         var loaded: String?
+        var onLoadingChange: ((Bool) -> Void)?
+
+        init(onLoadingChange: ((Bool) -> Void)?) {
+            self.onLoadingChange = onLoadingChange
+        }
+
+        func notifyLoading(_ loading: Bool) {
+            let callback = onLoadingChange
+            DispatchQueue.main.async { callback?(loading) }
+        }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            notifyLoading(false)
             // Outlook lays a letter out in its own pass rather than trusting the page: a fixed table
             // that carries colspan cells cannot honour its column widths, and a table or a block wider
             // than the phone has to be scaled or clamped. The pass runs in an isolated content world,
@@ -667,6 +772,14 @@ struct MailBodyWebView: UIViewRepresentable {
                 return
             }
             runLayoutPass(on: webView)
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            notifyLoading(false)
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            notifyLoading(false)
         }
 
         /// A view with no width cannot be scaled to it: such a letter is left exactly as WebKit laid it
