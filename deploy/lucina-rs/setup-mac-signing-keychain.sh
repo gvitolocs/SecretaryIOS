@@ -14,7 +14,7 @@ HOST="${1:-MacAarhus}"
 echo "==> 1/4 Installing /usr/local/bin/mac-signing-unlock-remote and /usr/local/bin/mac-sign-exec on $HOST..."
 if [[ -f "$REPO/deploy/lucina-rs/mac-signing-unlock-remote.c" && -f "$REPO/deploy/lucina-rs/mac-sign-exec" ]]; then
   ssh "$HOST" 'sudo install -d -m 0755 /usr/local/bin'
-  ssh "$HOST" 'cat > /tmp/mac-signing-unlock-remote.c && clang -O2 -Wall -Wextra -framework Security -framework CoreFoundation -o /tmp/mac-signing-unlock-remote /tmp/mac-signing-unlock-remote.c && sudo install -o root -g wheel -m 0755 /tmp/mac-signing-unlock-remote /usr/local/bin/mac-signing-unlock-remote && rm -f /tmp/mac-signing-unlock-remote /tmp/mac-signing-unlock-remote.c' < "$REPO/deploy/lucina-rs/mac-signing-unlock-remote.c"
+  ssh "$HOST" 'd=$(mktemp -d); trap "rm -rf -- \"$d\"" EXIT; cat > "$d/u.c" && clang -O2 -Wall -Wextra -framework Security -framework CoreFoundation -o "$d/u" "$d/u.c" && sudo install -o root -g wheel -m 0755 "$d/u" /usr/local/bin/mac-signing-unlock-remote' < "$REPO/deploy/lucina-rs/mac-signing-unlock-remote.c"
   ssh "$HOST" 'sudo tee /usr/local/bin/mac-sign-exec >/dev/null && sudo chown root:wheel /usr/local/bin/mac-sign-exec && sudo chmod 0755 /usr/local/bin/mac-sign-exec' < "$REPO/deploy/lucina-rs/mac-sign-exec"
 else
   ssh "$HOST" 'test -x /usr/local/bin/mac-signing-unlock-remote && test -x /usr/local/bin/mac-sign-exec'
