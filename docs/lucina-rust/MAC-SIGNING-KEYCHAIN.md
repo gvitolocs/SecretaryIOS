@@ -21,10 +21,11 @@ following the same two-half `secret_run` model as [BROWSER-SECRET-FILL.md](BROWS
 2. **Lucina `secret_run` helper (`deploy/lucina-rs/mac-signing-unlock` → `~/.local/bin/mac-signing-unlock`)**:
    - Invoked by any agent via Lucina MCP `secret_run` — the passphrase never enters prompts, logs, argv, or replies.
    - Pipes `LUCINA_SECRET` strictly over SSH stdin to `/usr/local/bin/mac-signing-unlock-remote` on `MacAarhus`.
-3. **Remote unlocker (`deploy/lucina-rs/mac-signing-unlock-remote` → `/usr/local/bin/mac-signing-unlock-remote`)**:
+3. **Native macOS remote unlocker (`deploy/lucina-rs/mac-signing-unlock-remote.c` → `/usr/local/bin/mac-signing-unlock-remote`)**:
+   - Compiled with `clang -O2 -framework Security -framework CoreFoundation` (`root:wheel 0755`).
    - Re-execs inside `user/502`'s persistent `launchd` security session (`launchctl asuser 502`).
-   - Calls `Security.framework`'s `SecKeychainOpen` + `SecKeychainUnlock` in-process via `ctypes` (zero `ps` argv exposure).
-   - Verifies real `codesign` execution with `--verify` and returns one filtered JSON line.
+   - Calls `Security.framework`'s `SecKeychainOpen` + `SecKeychainUnlock` natively in C and scrubs the stack buffer with `memset_s()` (zero `ps` argv exposure).
+   - Verifies real `codesign` execution with `--verify` and returns one JSON line.
 4. **Signing runner (`deploy/lucina-rs/mac-sign-exec` → `/usr/local/bin/mac-sign-exec`)**:
    - Runs `xcodebuild` / `codesign` inside `user/502`'s persistent `launchd` session so every SSH call shares the unlocked keychain.
    - If the keychain is locked (e.g. after reboot), exits `75` with `SIGNING_KEYCHAIN_LOCKED`.

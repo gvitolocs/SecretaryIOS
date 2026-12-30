@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # One-time interactive bootstrap to migrate ONLY the Apple Development signing identity on MacAarhus
-# out of login.keychain-db into a dedicated ~/Library/Keychains/ios-signing.keychain-db, install
-# /usr/local/bin/mac-signing-unlock-remote and /usr/local/bin/mac-sign-exec on MacAarhus, unlock the
-# new keychain in user/502's persistent security session, and verify codesign works across SSH calls.
+# out of login.keychain-db into a dedicated ~/Library/Keychains/ios-signing.keychain-db, compile and
+# install /usr/local/bin/mac-signing-unlock-remote and /usr/local/bin/mac-sign-exec on MacAarhus,
+# unlock the new keychain in user/502's persistent security session, and verify codesign works.
 #
 # Run once from your Linux workstation (macos):
 #   bash deploy/lucina-rs/setup-mac-signing-keychain.sh
@@ -12,12 +12,16 @@ REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 HOST="${1:-MacAarhus}"
 
 echo "==> 1/4 Installing /usr/local/bin/mac-signing-unlock-remote and /usr/local/bin/mac-sign-exec on $HOST..."
-ssh "$HOST" 'sudo install -d -m 0755 /usr/local/bin'
-ssh "$HOST" 'sudo tee /usr/local/bin/mac-signing-unlock-remote >/dev/null && sudo chown root:wheel /usr/local/bin/mac-signing-unlock-remote && sudo chmod 0755 /usr/local/bin/mac-signing-unlock-remote' < "$REPO/deploy/lucina-rs/mac-signing-unlock-remote"
-ssh "$HOST" 'sudo tee /usr/local/bin/mac-sign-exec >/dev/null && sudo chown root:wheel /usr/local/bin/mac-sign-exec && sudo chmod 0755 /usr/local/bin/mac-sign-exec' < "$REPO/deploy/lucina-rs/mac-sign-exec"
+if [[ -f "$REPO/deploy/lucina-rs/mac-signing-unlock-remote.c" && -f "$REPO/deploy/lucina-rs/mac-sign-exec" ]]; then
+  ssh "$HOST" 'sudo install -d -m 0755 /usr/local/bin'
+  ssh "$HOST" 'cat > /tmp/mac-signing-unlock-remote.c && clang -O2 -Wall -Wextra -framework Security -framework CoreFoundation -o /tmp/mac-signing-unlock-remote /tmp/mac-signing-unlock-remote.c && sudo install -o root -g wheel -m 0755 /tmp/mac-signing-unlock-remote /usr/local/bin/mac-signing-unlock-remote && rm -f /tmp/mac-signing-unlock-remote /tmp/mac-signing-unlock-remote.c' < "$REPO/deploy/lucina-rs/mac-signing-unlock-remote.c"
+  ssh "$HOST" 'sudo tee /usr/local/bin/mac-sign-exec >/dev/null && sudo chown root:wheel /usr/local/bin/mac-sign-exec && sudo chmod 0755 /usr/local/bin/mac-sign-exec' < "$REPO/deploy/lucina-rs/mac-sign-exec"
+else
+  ssh "$HOST" 'test -x /usr/local/bin/mac-signing-unlock-remote && test -x /usr/local/bin/mac-sign-exec'
+fi
 
 echo "==> 2/4 Generating a dedicated 32-character passphrase for ios-signing.keychain-db..."
-SIGN_PASS="$(python3 -c 'import secrets, string; alpha = string.ascii_letters + string.digits + "-_"; print("".join(secrets.choice(alpha) for _ in range(32)))')"
+SIGN_PASS="$(openssl rand -base64 24 | tr '+/' '-_' | tr -d '=')"
 
 echo "==> 3/4 Migrating ONLY the Apple Development identity out of login.keychain-db into ios-signing.keychain-db..."
 echo "    (You will be prompted ONCE for MacAarhus's login.keychain-db password to export the signing cert.)"
@@ -25,7 +29,6 @@ remote="$(ssh "$HOST" 'mktemp -d /tmp/mac-sign-bootstrap.XXXXXXXX')"
 [[ "$remote" =~ ^/tmp/mac-sign-bootstrap\.[a-zA-Z0-9]+$ ]]
 trap 'ssh "$HOST" "rm -rf -- $remote" >/dev/null 2>&1 || true' EXIT
 
-# Deliver the new dedicated keychain passphrase to a 0600 file inside the temp dir (never in argv).
 printf '%s\n' "$SIGN_PASS" | ssh "$HOST" "umask 077 && cat > $remote/sign.pass"
 
 ssh "$HOST" "cat > $remote/bootstrap.sh" <<'MAC'
@@ -36,7 +39,7 @@ LOGIN_KC="$HOME/Library/Keychains/login.keychain-db"
 SIGN_KC="$HOME/Library/Keychains/ios-signing.keychain-db"
 SIGN_PASS="$(cat "$TMPDIR_BOOT/sign.pass")"
 P12="$TMPDIR_BOOT/apple-dev.p12"
-P12_PASS="$(/usr/bin/python3 -c 'import secrets; print(secrets.token_hex(24))')"
+P12_PASS="$(openssl rand -hex 24)"
 
 if ! security show-keychain-info "$LOGIN_KC" >/dev/null 2>&1; then
   security unlock-keychain "$LOGIN_KC"
@@ -67,12 +70,11 @@ ssh -t "$HOST" "bash $remote/bootstrap.sh '$remote'"
 echo "==> 4/4 Verifying cross-SSH signing works WITHOUT any password..."
 ssh "$HOST" 'mac-sign-exec /usr/bin/security find-identity -v -p codesigning ~/Library/Keychains/ios-signing.keychain-db'
 
+COPIED=""
 if command -v wl-copy >/dev/null 2>&1; then
-  printf '%s' "$SIGN_PASS" | wl-copy && COPIED=" (also copied to clipboard via wl-copy)" || COPIED=""
+  if printf '%s' "$SIGN_PASS" | wl-copy; then COPIED=" (also copied to clipboard via wl-copy)"; fi
 elif command -v xclip >/dev/null 2>&1; then
-  printf '%s' "$SIGN_PASS" | xclip -selection clipboard && COPIED=" (also copied to clipboard via xclip)" || COPIED=""
-else
-  COPIED=""
+  if printf '%s' "$SIGN_PASS" | xclip -selection clipboard; then COPIED=" (also copied to clipboard via xclip)"; fi
 fi
 
 cat <<EOF
