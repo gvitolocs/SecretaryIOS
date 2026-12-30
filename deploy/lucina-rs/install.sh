@@ -51,6 +51,7 @@ install -m 0644 "$REPO/deploy/lucina-rs.service" "$REPO/deploy/lucina-rs-health.
 # The watchdog and the maintenance marker are part of this deploy too: nezopt runs the copies in
 # ~/.local/bin and nothing else installs them.
 install -m 0755 "$REPO/deploy/lucina-rs/health-check.sh" "$HOME/.local/bin/lucina-rs-health-check"
+install -m 0755 "$REPO/deploy/lucina-rs/mac-signing-unlock" "$HOME/.local/bin/mac-signing-unlock"
 install -m 0755 "$REPO/deploy/lucina-maint" "$HOME/.local/bin/lucina-maint"
 # The upstream watch (docs/upstream-watch.md): `lucina-rs upstream check` weekly, `reconcile` hourly.
 install -m 0644 "$REPO"/crates/lucina-upstream/deploy/lucina-upstream-{watch,reconcile}.{service,timer} "$UNITS/"

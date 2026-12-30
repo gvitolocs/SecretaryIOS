@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# mac-sign-exec: run a build/signing command on MacAarhus inside user/502's persistent launchd
+# security session where ~/Library/Keychains/ios-signing.keychain-db stays unlocked across SSH calls.
+#
+# Installed root:wheel 0755 at /usr/local/bin/mac-sign-exec on MacAarhus.
+#
+# Usage:
+#   mac-sign-exec [--cwd <dir>] [--] <command> [args...]
+#
+# If ios-signing.keychain-db is locked (e.g. after a MacAarhus reboot), exits 75 with
+# SIGNING_KEYCHAIN_LOCKED so callers/agents unlock it via Lucina `secret_run`
+# (`/home/nez/.local/bin/mac-signing-unlock --host=MacAarhus --verify`) and retry.
+set -euo pipefail
+
+TARGET_USER="macos"
+TARGET_UID="$(id -u "$TARGET_USER")"
+TARGET_HOME="/Users/$TARGET_USER"
+KEYCHAIN="$TARGET_HOME/Library/Keychains/ios-signing.keychain-db"
+
+CWD=""
+if [[ "${1:-}" == "--cwd" ]]; then
+  CWD="${2:?--cwd requires a directory}"
+  shift 2
+fi
+if [[ "${1:-}" == "--" ]]; then
+  shift
+fi
+if [[ $# -eq 0 ]]; then
+  echo "usage: mac-sign-exec [--cwd <dir>] [--] <command> [args...]" >&2
+  exit 2
+fi
+
+if [[ "${MAC_SIGN_EXEC_IN_SESSION:-0}" != "1" ]]; then
+  if [[ -z "$CWD" ]]; then
+    CWD="$(pwd)"
+  fi
+  exec /usr/bin/sudo -n /bin/launchctl asuser "$TARGET_UID" \
+    /usr/bin/sudo -n -u "$TARGET_USER" \
+    /usr/bin/env \
+      HOME="$TARGET_HOME" \
+      USER="$TARGET_USER" \
+      LOGNAME="$TARGET_USER" \
+      PATH="$TARGET_HOME/.local/bin:$TARGET_HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+      MAC_SIGN_EXEC_IN_SESSION=1 \
+    /usr/local/bin/mac-sign-exec --cwd "$CWD" -- "$@"
+fi
+
+if [[ ! -f "$KEYCHAIN" ]]; then
+  echo "SIGNING_KEYCHAIN_MISSING: $KEYCHAIN does not exist; run setup-mac-signing-keychain.sh once." >&2
+  exit 75
+fi
+
+if ! /usr/bin/security show-keychain-info "$KEYCHAIN" >/dev/null 2>&1; then
+  echo "SIGNING_KEYCHAIN_LOCKED: unlock via Lucina secret_run (/home/nez/.local/bin/mac-signing-unlock --host=MacAarhus --verify)." >&2
+  exit 75
+fi
+
+if [[ -n "$CWD" ]]; then
+  cd "$CWD"
+fi
+exec "$@"
