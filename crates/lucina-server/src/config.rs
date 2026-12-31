@@ -167,6 +167,11 @@ pub struct Config {
     /// answer the composer asks once; a shorter one keeps the retry
     /// (TC-C037 §2.10, reviews F4, N1). Every attempt is capped by what the turn has left.
     pub rich_compose_one_attempt_over_chars: usize,
+    /// `LUCINA_RICH_FAST_REPLY_MS` (2000): how long the reply waits for the composer after its text
+    /// exists (TC-C068 §1). Past it the plain bubbles the fallback makes are delivered, and a composed
+    /// answer only replaces that one timeline item. The composer's own wall
+    /// (`rich_compose_timeout`) still bounds the attempt it is waiting for.
+    pub rich_fast_reply: Duration,
     /// `LUCINA_VOICE_FAST_MIN` (0.85): Jev's confidence from which a voice turn takes a fast intent
     /// (`chat::voice_fast`, docs/lucinavoice-protocol.md section 6).
     pub voice_fast_min: f64,
@@ -621,6 +626,7 @@ impl Config {
                 1500,
             )
             .max(1) as usize,
+            rich_fast_reply: Duration::from_millis(num("LUCINA_RICH_FAST_REPLY_MS", 2_000)),
             voice_fast_min: get("LUCINA_VOICE_FAST_MIN")
                 .and_then(|v| v.trim().parse::<f64>().ok())
                 .filter(|v| (0.0..=1.0).contains(v))

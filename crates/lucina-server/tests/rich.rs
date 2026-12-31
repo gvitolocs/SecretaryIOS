@@ -5,7 +5,8 @@
 mod common;
 
 use common::{harness, script};
-use serde_json::json;
+use serde_json::{json, Value};
+use std::time::{Duration, Instant};
 
 const QUESTION: &str = "Mi serve SOLO un inventario fattuale e breve di ciò che la tua app/backend supporta ORA. Distingui presente da ipotesi.";
 
@@ -136,4 +137,123 @@ async fn style_rules_reach_the_prompts_when_on() {
         .unwrap();
     let system = reply_req["messages"][0]["content"].as_str().unwrap();
     assert!(system.contains("How you talk (every channel)"), "{system}");
+}
+
+/// The composer's answer, `delayMs` after the plain bubbles were already delivered (TC-C068 §1).
+fn slow_composer(delay_ms: u64) -> lucina_server::fake::Script {
+    script(json!({ "rules": [
+        {"kind": "intent", "content": "{\"intent\":\"chat\",\"confidence\":0.95,\"reply_mode\":\"chat\",\"needs_tools\":false}"},
+        {"kind": "reply", "content": wall()},
+        {"kind": "rich", "content": deepseek_json(), "delayMs": delay_ms},
+    ] }))
+}
+
+/// A block list as a client tells its widgets apart: type and title. The whole JSON of a block is not the
+/// comparison — an unchecked item arrives without the `done: false` the composer wrote.
+fn shape(blocks: &Value) -> Vec<(String, String)> {
+    blocks
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| {
+            (
+                b["type"].as_str().unwrap_or_default().to_owned(),
+                b["title"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_composer_that_answers_late_replaces_that_one_item() {
+    const DELAY_MS: u64 = 4_000;
+    let composed: Value = serde_json::from_str(&deepseek_json()).unwrap();
+    let first = composed["bubbles"][0].clone();
+    let h = harness(slow_composer(DELAY_MS), |c| {
+        c.rich_replies = true;
+        c.rich_fast_reply = Duration::from_millis(50);
+    })
+    .await;
+    let asked = Instant::now();
+    let (s, b) = h
+        .post(
+            "/chat",
+            json!({"message": QUESTION, "clientMessageId": "late-1"}),
+        )
+        .await;
+    assert_eq!(s, 200, "{b}");
+    assert!(
+        asked.elapsed() < Duration::from_millis(DELAY_MS),
+        "the reply was held {} for a composer that had not answered",
+        asked.elapsed().as_secs_f32()
+    );
+    let d = &b["data"];
+    assert_eq!(d["format"], "v1");
+    let id = d["lucinaItemId"].as_str().unwrap().to_owned();
+    assert_ne!(
+        d["bubbles"][0], first,
+        "he was answered with the composed bubbles of a composer that had not answered"
+    );
+    let before = h.timeline_lines();
+    assert_eq!(
+        before.iter().filter(|l| l["id"] == id).count(),
+        1,
+        "the plain reply is one item"
+    );
+    assert_eq!(
+        before.iter().filter(|l| l["role"] == "lucina").count(),
+        1,
+        "one reply of his question: {before:?}"
+    );
+
+    // The answer arrives where he is already reading: the same item, rewritten.
+    let until = Instant::now() + Duration::from_secs(30);
+    let item = loop {
+        let lines = h.timeline_lines();
+        let found = lines
+            .iter()
+            .find(|l| l["id"] == id && l["meta"]["bubbles"].get(0) == Some(&first))
+            .cloned();
+        if let Some(item) = found {
+            break item;
+        }
+        assert!(
+            Instant::now() < until,
+            "the composer's answer never reached the item {id}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(item["meta"]["bubbles"], composed["bubbles"]);
+    assert_eq!(shape(&item["meta"]["blocks"]), shape(&composed["blocks"]));
+    assert_ne!(
+        item["text"],
+        json!(d["reply"].as_str().unwrap()),
+        "the item still says what the plain bubbles said: it was never replaced"
+    );
+    let after = h.timeline_lines();
+    assert_eq!(
+        after.len(),
+        before.len(),
+        "the late answer appended a timeline line of its own"
+    );
+    assert_eq!(
+        after.iter().filter(|l| l["id"] == id).count(),
+        1,
+        "the item he was answered with is the one that was rewritten"
+    );
+    assert_eq!(
+        after.iter().filter(|l| l["role"] == "lucina").count(),
+        1,
+        "a reply is shown once: {after:?}"
+    );
+    // DeepSeek was asked once for the composition, however late it answered.
+    assert_eq!(
+        h.fake
+            .requests()
+            .iter()
+            .filter(|r| lucina_server::fake::kind_of(r) == "rich")
+            .count(),
+        1,
+        "the composer was asked twice for one reply"
+    );
 }

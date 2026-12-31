@@ -386,9 +386,33 @@ impl ShareTiming {
         self.inner.write(name, ms, outcome, sizes);
     }
 
+    /// A phase that ran from the share's own beginning to now: what the owner waited for, counted from
+    /// the first step the share has. The reply's wait is the one that matters (TC-C068 §5), and the
+    /// summary line reads it as milliseconds like every other phase.
+    pub(crate) fn since_start(&self, name: &str, outcome: Outcome, sizes: Sizes) {
+        let started = self.inner.started;
+        self.record(name, started, Instant::now(), outcome, sizes);
+    }
+
     /// The one summary line of this share, unless it has been written already.
     pub(crate) fn log_total(&self, outcome: Outcome) {
         self.inner.log_total(outcome);
+    }
+
+    /// The innermost phase running right now, in the words its timing line will show: the last one begun
+    /// that has not ended. TC-C068 §3 asks it what a wait that goes past five seconds is waiting on, so
+    /// the word he sees is the wait the lead reads in the log — and nothing is measured twice for it. A
+    /// timing that collects nothing (a pipeline call outside a share) has no answer, which is honest:
+    /// nobody would have seen the wait either.
+    pub(crate) fn waiting_on(&self) -> Option<String> {
+        self.inner
+            .phases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .rev()
+            .find(|p| p.ended.is_none())
+            .map(|p| p.name.clone())
     }
 }
 
@@ -770,5 +794,39 @@ mod tests {
         let totals = lines_of(&lines, "total");
         assert_eq!(totals.len(), 1, "{lines:?}");
         assert_eq!(field(totals[0], "outcome"), "error");
+    }
+
+    /// TC-C068 §3: the wait a share is in is the phase it began and has not ended, and the innermost one is
+    /// what it is in — a phase that waits on another began after it. A collector that writes nothing has no
+    /// answer to give, which is the truth about a read nobody is watching.
+    #[test]
+    fn it_says_which_phase_is_running_now() {
+        let timing = ShareTiming::new("open-phase");
+        assert_eq!(timing.waiting_on(), None, "nothing has begun yet");
+        let read = timing.begin("read", true);
+        assert_eq!(timing.waiting_on().as_deref(), Some("read"));
+        let lease = timing.begin("gpu_lease", true);
+        assert_eq!(
+            timing.waiting_on().as_deref(),
+            Some("gpu_lease"),
+            "the wait inside the wait is the one being waited on"
+        );
+        lease.finish(Outcome::Ok, Sizes::NONE);
+        assert_eq!(
+            timing.waiting_on().as_deref(),
+            Some("read"),
+            "and back to what holds it"
+        );
+        read.finish(Outcome::Ok, Sizes::NONE);
+        assert_eq!(
+            timing.waiting_on(),
+            None,
+            "a share that stopped waiting waits on nothing"
+        );
+        assert_eq!(
+            ShareTiming::silent().waiting_on(),
+            None,
+            "a collector outside a share collects nothing"
+        );
     }
 }
