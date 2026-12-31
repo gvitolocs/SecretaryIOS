@@ -52,7 +52,7 @@ mod workspaces;
 pub use breaker::{parse_reset, Breaker, CapsConfig, QueueConfig, Trip, CALLER_LABEL};
 pub use gate::{GateConfig, GateRequest, CONFIG_FILE};
 pub use handoff::{
-    CONTINUED_FROM_LABEL, CONTINUED_ON_LABEL, CONTINUED_PROVIDER_LABEL, HANDOFF_LABEL,
+    carry_mode, CONTINUED_FROM_LABEL, CONTINUED_ON_LABEL, CONTINUED_PROVIDER_LABEL, HANDOFF_LABEL,
 };
 pub use ids::{ImportIds, NewId, StateId};
 pub use orch::{Caller, DEPTH_LABEL, MAX_DEPTH, MCP_TOKEN_LABEL, ORIGIN_LABEL, PEERS_LABEL};

@@ -20,6 +20,13 @@ path = "tests/support/fake_acp.rs"
 test = false
 doc = false
 
+# Test support only (tests/antigravity_accounts.rs): a stand-in `agy` CLI. Never installed.
+[[bin]]
+name = "lucina-fake-agy"
+path = "tests/support/fake_agy.rs"
+test = false
+doc = false
+
 [dependencies]
 lucina-agents = { path = "../lucina-agents" }
 lucina-approvals = { path = "../lucina-approvals" }
