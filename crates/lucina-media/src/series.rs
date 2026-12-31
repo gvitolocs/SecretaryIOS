@@ -67,6 +67,16 @@ pub fn film_of(cfg: &Config, title: &str) -> FilmOut {
     resolve(title, overlay_of(cfg).as_deref())
 }
 
+/// The `film` of an item in a film album, taking into account its parsed episode info (when it is a
+/// video that reads as an episode) and the library's own corrections.
+pub fn film_for(
+    cfg: &Config,
+    title: &str,
+    episode: Option<&crate::episodes::SeriesInfo>,
+) -> FilmOut {
+    resolve_item(title, episode, overlay_of(cfg).as_deref())
+}
+
 // ---- the table --------------------------------------------------------------------------------
 
 /// A series. A `loose` word names the series on its own: a film whose name says nothing but that word
@@ -641,6 +651,127 @@ pub fn resolve(title: &str, ov: Option<&Overlay>) -> FilmOut {
     }
 }
 
+/// The `film` object of an item in a film album: an episode when `episode` carries an episode
+/// number, otherwise a film. The owner's corrections (`ov`) win over both.
+pub fn resolve_item(
+    title: &str,
+    episode: Option<&crate::episodes::SeriesInfo>,
+    ov: Option<&Overlay>,
+) -> FilmOut {
+    if let Some(ep) = episode {
+        if let Some(ep_num) = ep.episode {
+            return resolve_episode(title, ep, ep_num, ov);
+        }
+    }
+    resolve(title, ov)
+}
+
+/// The series id of a show: its slug, disambiguated if it would collide with a built-in film series
+/// so an episode never joins Harry Potter, Pokémon or Disney by its show name.
+fn show_id(show: &str) -> String {
+    let s = slug(show);
+    if series_of(&s).is_some() {
+        format!("{s}-show")
+    } else {
+        s
+    }
+}
+
+/// Splits an episode title into its base part and optional edition, the same way a film splits on
+/// ` - ` / ` – ` / ` — `, except dashes before the episode marker (`Test Show - S01E02`) belong to
+/// the episode name, not to an edition.
+fn episode_split(title: &str) -> (&str, Option<String>) {
+    let title = title.trim();
+    let after = crate::episodes::marker_end(title).unwrap_or(0);
+    let tail = &title[after..];
+    let last_cut = [" - ", " – ", " — "]
+        .iter()
+        .filter_map(|p| tail.rfind(p).map(|i| (after + i, p.len())))
+        .max_by_key(|&(i, _)| i);
+    if let Some((i, len)) = last_cut {
+        let head = title[..i].trim();
+        let edition = title[i + len..].trim();
+        if !head.is_empty() && !edition.is_empty() {
+            return (head, Some(edition.to_string()));
+        }
+    }
+    (title, None)
+}
+
+/// An episode rendered as a `FilmOut`, so apps that only know films and series show a show as one
+/// ordered row. Season 1 (and shows without a season) keeps orders 1, 2, 3 and `"Episode N"`;
+/// season 2+ uses `season * 100 + ep` and `"Season S, episode N"`.
+fn resolve_episode(
+    title: &str,
+    ep: &crate::episodes::SeriesInfo,
+    ep_num: u32,
+    ov: Option<&Overlay>,
+) -> FilmOut {
+    let (base, edition) = episode_split(title);
+    let base_name = read_name(base);
+    let o = ov.and_then(|o| o.film(&base_name, title));
+
+    let season = ep.season.unwrap_or(1);
+    let default_id = show_id(&ep.show);
+    let (default_name, default_order) = if season >= 2 {
+        (
+            format!("Season {season}, episode {ep_num}"),
+            season * 100 + ep_num,
+        )
+    } else {
+        (format!("Episode {ep_num}"), ep_num)
+    };
+
+    let (sid, order, series_changed) = match (
+        o.and_then(|o| o.series.as_deref()),
+        o.and_then(|o| o.order),
+    ) {
+        (Some(s), Some(order)) => (s.to_string(), Some(order), true),
+        (Some(s), None) => {
+            let same = s == default_id;
+            let order = if same { Some(default_order) } else { None };
+            (s.to_string(), order, !same)
+        }
+        (None, Some(order)) => (default_id.clone(), Some(order), true),
+        (None, None) => (default_id.clone(), Some(default_order), false),
+    };
+
+    let name = o.and_then(|o| o.name.clone()).unwrap_or(default_name);
+    let year = o.and_then(|o| o.year);
+    let sname = ov
+        .and_then(|o| o.series_name(&sid))
+        .or_else(|| series_of(&sid).map(|s| s.name.to_string()))
+        .unwrap_or_else(|| {
+            if sid == default_id {
+                ep.show.clone()
+            } else {
+                sid.clone()
+            }
+        });
+    let key = if !series_changed {
+        format!("{sid}-s{season:02}e{ep_num:02}")
+    } else {
+        match order {
+            Some(ord) => format!("{sid}-{ord}"),
+            None => match year {
+                Some(y) => format!("{}-{y}", slug(&name)),
+                None => slug(&name),
+            },
+        }
+    };
+    FilmOut {
+        key,
+        name,
+        year,
+        edition,
+        series: Some(SeriesOut {
+            id: sid,
+            name: sname,
+            order,
+        }),
+    }
+}
+
 /// The name and the edition a file name holds. The edition is what stands after the dash the owner's
 /// names use (`<Title> (<Year>) - <edition>`); when the half before the last dash says no film, the
 /// name is read from the first dash, and then from no dash at all, so `Jirachi – Wish Maker` is
@@ -846,9 +977,17 @@ pub fn series_ids(ov: Option<&Overlay>) -> Vec<String> {
     ids
 }
 
-/// `GET /v1/media/series`: the series of the films in the catalog, in the order of the table, with
-/// how many different films and how many files each holds. A series with no film is left out, and the
-/// counts are the ones the items themselves answer with.
+fn has_column(c: &Connection, table: &str, col: &str) -> rusqlite::Result<bool> {
+    let mut st = c.prepare(&format!(
+        "SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"
+    ))?;
+    st.exists([col])
+}
+
+/// `GET /v1/media/series`: the series of the films and shows in the catalog — film series first in
+/// the order of the table (and owner's file), then shows sorted by name — with how many different
+/// films/episodes and how many files each holds. A series with no item is left out, and the counts
+/// use the same reading the items themselves answer with.
 pub fn counts(
     c: &Connection,
     films: &[String],
@@ -857,29 +996,97 @@ pub fn counts(
     let mut args: Vec<rusqlite::types::Value> = Vec::new();
     let cond =
         db::scope_condition(Some("films"), films, &mut args).expect("films always has a condition");
-    let mut st = c.prepare_cached(&format!(
-        "SELECT i.title FROM items i WHERE i.trashed_at IS NULL AND {cond}"
-    ))?;
+    let album_subquery = format!(
+        "(SELECT a.title FROM album_items ai JOIN albums a ON a.id = ai.album_id \
+          WHERE ai.item_id = i.id AND {} ORDER BY a.system_key IS NOT NULL, ai.added_at LIMIT 1)",
+        db::not_share_album("a")
+    );
+    let full_schema = has_column(c, "items", "origin_folder")?;
+    let sql = if full_schema {
+        format!(
+            "SELECT i.title, i.kind, i.source, i.origin_name, i.origin_folder, i.origin_root, {album_subquery} \
+             FROM items i \
+             WHERE i.trashed_at IS NULL AND i.hidden = 0 AND i.archived = 0 AND {} AND {cond}",
+            db::NOT_HIDDEN_FOLDER_SQL
+        )
+    } else {
+        format!(
+            "SELECT i.title, i.kind, i.source, NULL, NULL, NULL, {album_subquery} \
+             FROM items i WHERE i.trashed_at IS NULL AND {cond}"
+        )
+    };
+    let mut st = c.prepare(&sql)?;
     let rows = st.query_map(rusqlite::params_from_iter(args.iter()), |r| {
-        r.get::<_, String>(0)
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, Option<String>>(6)?,
+        ))
     })?;
     let mut items: HashMap<String, usize> = HashMap::new();
     let mut keys: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut names: HashMap<String, String> = HashMap::new();
     for row in rows {
-        let film = resolve(&row?, ov);
+        let (title, kind, source, origin_name, origin_folder, origin_root, album) = row?;
+        let cols = crate::gallery::OriginCols {
+            name: origin_name,
+            folder: origin_folder,
+            root: origin_root,
+        };
+        let origin = crate::gallery::origin_of(&cols, &title, &source, None);
+        let ep = (kind == "video")
+            .then(|| {
+                crate::episodes::parse_series_info(
+                    album.as_deref(),
+                    origin.folder.as_deref(),
+                    &title,
+                    origin.filename.as_deref(),
+                )
+            })
+            .flatten();
+        let film = resolve_item(&title, ep.as_ref(), ov);
         let Some(s) = film.series else { continue };
         *items.entry(s.id.clone()).or_default() += 1;
         keys.entry(s.id.clone()).or_default().insert(film.key);
+        names.entry(s.id).or_insert(s.name);
     }
-    Ok(series_ids(ov)
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for id in series_ids(ov) {
+        let count_films = keys.get(&id).map(|k| k.len()).unwrap_or(0);
+        if count_films > 0 {
+            let name = ov
+                .and_then(|o| o.series_name(&id))
+                .or_else(|| series_of(&id).map(|s| s.name.to_string()))
+                .or_else(|| names.get(&id).cloned())
+                .unwrap_or_else(|| id.clone());
+            out.push(json!({ "id": id, "name": name, "films": count_films, "items": items[&id] }));
+            seen.insert(id);
+        }
+    }
+    let mut shows: Vec<(String, String, usize, usize)> = keys
         .into_iter()
-        .filter_map(|id| {
-            let films = keys.get(&id).map(|k| k.len()).unwrap_or(0);
-            (films > 0).then(|| {
-                json!({ "id": id, "name": series_name(&id, ov), "films": films, "items": items[&id] })
-            })
+        .filter(|(id, k)| !seen.contains(id) && !k.is_empty())
+        .map(|(id, k)| {
+            let name = names.remove(&id).unwrap_or_else(|| series_name(&id, ov));
+            let count_items = items[&id];
+            (id, name, k.len(), count_items)
         })
-        .collect())
+        .collect();
+    shows.sort_by(|a, b| {
+        fold(&a.1)
+            .cmp(&fold(&b.1))
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    for (id, name, count_films, count_items) in shows {
+        out.push(json!({ "id": id, "name": name, "films": count_films, "items": count_items }));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1351,6 +1558,179 @@ mod tests {
                 { "id": "disney", "name": "Disney", "films": 2, "items": 2 },
                 { "id": "monster", "name": "Monster House", "films": 1, "items": 1 },
             ])
+        );
+    }
+
+    #[test]
+    fn episodes_answer_their_film_object_and_never_join_film_series() {
+        let parse = |album: &str, folder: Option<&str>, title: &str, filename: &str| {
+            let ep = crate::episodes::parse_series_info(
+                Some(album),
+                folder,
+                title,
+                Some(filename),
+            );
+            serde_json::to_value(resolve_item(title, ep.as_ref(), None)).unwrap()
+        };
+
+        // Season 1: Episode N, order N.
+        assert_eq!(
+            parse(
+                "TV Series",
+                Some("Test Show/Season 01"),
+                "Test Show - S01E02",
+                "Test Show - S01E02.mkv",
+            ),
+            json!({
+                "key": "test-show-s01e02",
+                "name": "Episode 2",
+                "year": Value::Null,
+                "edition": Value::Null,
+                "series": place("test-show", "Test Show", Some(2)),
+            })
+        );
+
+        // Season 2+: "Season S, episode N", order S*100 + N.
+        assert_eq!(
+            parse(
+                "TV Series",
+                Some("Test Show/Season 02"),
+                "Test Show - S02E03",
+                "Test Show - S02E03.mkv",
+            ),
+            json!({
+                "key": "test-show-s02e03",
+                "name": "Season 2, episode 3",
+                "year": Value::Null,
+                "edition": Value::Null,
+                "series": place("test-show", "Test Show", Some(203)),
+            })
+        );
+
+        // Show without season folders defaults to season 1.
+        assert_eq!(
+            parse(
+                "Anime",
+                Some("Flat Show"),
+                "Flat Show - Ep 04",
+                "Flat Show - Ep 04.mkv",
+            ),
+            json!({
+                "key": "flat-show-s01e04",
+                "name": "Episode 4",
+                "year": Value::Null,
+                "edition": Value::Null,
+                "series": place("flat-show", "Flat Show", Some(4)),
+            })
+        );
+
+        // Two files of one episode share one key and carry their editions.
+        let dub = parse(
+            "TV Series",
+            Some("Test Show/Season 01"),
+            "Test Show - S01E02 - Dansk dub",
+            "Test Show - S01E02 - Dansk dub.mkv",
+        );
+        let orig = parse(
+            "TV Series",
+            Some("Test Show/Season 01"),
+            "Test Show - S01E02 - English",
+            "Test Show - S01E02 - English.mkv",
+        );
+        assert_eq!(dub["key"], "test-show-s01e02");
+        assert_eq!(orig["key"], "test-show-s01e02");
+        assert_eq!(dub["edition"], "Dansk dub");
+        assert_eq!(orig["edition"], "English");
+
+        // A film in a subfolder (no episode number) never becomes an episode.
+        assert_eq!(
+            parse(
+                "Film",
+                Some("Harry Potter"),
+                "Harry Potter and the Chamber of Secrets (2002) - Dansk dub",
+                "Harry Potter and the Chamber of Secrets (2002) - Dansk dub.mkv",
+            ),
+            json!({
+                "key": "harry-potter-2",
+                "name": "Harry Potter and the Chamber of Secrets",
+                "year": 2002,
+                "edition": "Dansk dub",
+                "series": place("harry-potter", "Harry Potter", Some(2)),
+            })
+        );
+
+        // An episode never joins Harry Potter, Pokémon or Disney by its name.
+        for (album, folder, title, filename, forbidden) in [
+            (
+                "Anime",
+                Some("Pokémon/Season 01"),
+                "Pokémon - S01E06",
+                "Pokémon - S01E06.mkv",
+                "pokemon",
+            ),
+            (
+                "Anime",
+                Some("Pokemon Horizons/Season 01"),
+                "Pokemon Horizons - 06 (1080p)",
+                "Pokemon Horizons - 06 (1080p).mkv",
+                "pokemon",
+            ),
+            (
+                "TV Series",
+                Some("Harry Potter/Season 01"),
+                "Harry Potter - S01E01",
+                "Harry Potter - S01E01.mkv",
+                "harry-potter",
+            ),
+            (
+                "TV Series",
+                Some("Disney/Season 01"),
+                "Disney - S01E01",
+                "Disney - S01E01.mkv",
+                "disney",
+            ),
+            (
+                "TV Series",
+                Some("Up/Season 01"),
+                "Up - S01E01",
+                "Up - S01E01.mkv",
+                "disney",
+            ),
+        ] {
+            let got = parse(album, folder, title, filename);
+            assert_ne!(
+                got["series"]["id"].as_str(),
+                Some(forbidden),
+                "{title} must never join {forbidden}: {got}"
+            );
+        }
+
+        // The owner's file wins over an episode's parsed show and name.
+        let ov = Overlay::parse(
+            "[[series]]\nid = \"test-show\"\nname = \"Owner Show\"\n\n\
+             [[film]]\nmatch = \"Test Show - S01E02\"\nname = \"Custom Pilot\"\n",
+        )
+        .unwrap();
+        let ep = crate::episodes::parse_series_info(
+            Some("TV Series"),
+            Some("Test Show/Season 01"),
+            "Test Show - S01E02 - Dansk dub",
+            Some("Test Show - S01E02 - Dansk dub.mkv"),
+        );
+        assert_eq!(
+            serde_json::to_value(resolve_item(
+                "Test Show - S01E02 - Dansk dub",
+                ep.as_ref(),
+                Some(&ov),
+            ))
+            .unwrap(),
+            json!({
+                "key": "test-show-s01e02",
+                "name": "Custom Pilot",
+                "year": Value::Null,
+                "edition": "Dansk dub",
+                "series": place("test-show", "Owner Show", Some(2)),
+            })
         );
     }
 }
