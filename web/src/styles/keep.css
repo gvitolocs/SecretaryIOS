@@ -1,12 +1,8 @@
 /* ---------- Keep (views/Keep.tsx): Google Keep's layout, in its dark and light themes ---------- */
 
-/* Keep fills the page: no shell padding, and Lucina's side stage steps aside (components/LucinaDock). */
+/* Keep fills the page: no shell padding. */
 .shell--character .shell-body > .content:has(> .kp) {
   padding: 0;
-}
-
-.dock.dock--offstage {
-  display: none !important;
 }
 
 .kp {

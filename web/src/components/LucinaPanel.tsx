@@ -29,7 +29,7 @@ import {
   wardrobeOutfits,
   wardrobeParts,
 } from "../state/wardrobe";
-import { CloseIcon, CollapseIcon, EditIcon, HangerIcon, MicIcon, SparkleIcon, VolumeIcon, VolumeOffIcon } from "./Icons";
+import { CloseIcon, EditIcon, HangerIcon, MicIcon, SparkleIcon, VolumeIcon, VolumeOffIcon } from "./Icons";
 import { LucinaStudio, restoreStudio, savePhoto } from "./LucinaStudio";
 import { decoratorLabels, flickLabels } from "./LucinaStudioExtras";
 
@@ -105,8 +105,6 @@ export function LucinaPanel(props: {
   onTypeInstead: () => void;
   /** Hide the stage and free the GPU. */
   onCollapse: () => void;
-  /** Mobile float: shrink back to the avatar button (the stage stays loaded). */
-  onMinimize?: () => void;
 }) {
   const [mode, setMode] = createSignal<Mode>("loading");
   const [muted, setMuted] = createSignal(storedMuted());
@@ -649,22 +647,6 @@ export function LucinaPanel(props: {
         >
           <HangerIcon />
         </button>
-        <Show when={props.onMinimize}>
-          {(minimize) => (
-            <button
-              type="button"
-              class="icon-btn stage-btn"
-              onClick={() => {
-                stopFace();
-                minimize()();
-              }}
-              aria-label={t("shell.lucinaMinimize")}
-              title={t("shell.lucinaMinimize")}
-            >
-              <CollapseIcon />
-            </button>
-          )}
-        </Show>
         <button
           type="button"
           class="icon-btn stage-btn"
