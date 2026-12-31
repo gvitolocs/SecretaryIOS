@@ -220,7 +220,9 @@ final class TheaterTests: XCTestCase {
     }
 
     func testTheQuietLineIsWhatIsLeftOrTheLengthAndThenTheEdition() {
-        XCTAssertEqual(TheaterRules.detail(remaining: "42 min left", length: "1:30:00", edition: "Dansk subs"), "42 min left · 1:30:00 · Dansk subs")
+        // What is left *or* the length, never both: with a minute saved the owner does not need the running
+        // time as well, and this is what the card has always shown.
+        XCTAssertEqual(TheaterRules.detail(remaining: "42 min left", length: "1:30:00", edition: "Dansk subs"), "42 min left · Dansk subs")
         XCTAssertEqual(TheaterRules.detail(remaining: nil, length: "1:30:00", edition: "Dansk subs"), "1:30:00 · Dansk subs")
         XCTAssertEqual(TheaterRules.detail(remaining: nil, length: nil, edition: "Dansk subs"), "Dansk subs")
         XCTAssertEqual(TheaterRules.detail(remaining: nil, length: nil, edition: nil), "")

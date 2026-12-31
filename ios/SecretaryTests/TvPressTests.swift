@@ -31,6 +31,12 @@ final class TvPressTests: XCTestCase {
       {"id":"tv-ny","icon":"speaker","plays":["photo"],"online":true}]}
     """
 
+    /// A house with nothing for films in it: one awake speaker that only shows photos.
+    private static let photoListing = """
+    {"ok":true,"screens":[
+      {"id":"p","name":"Picture","icon":"speaker","plays":["photo"],"online":true}]}
+    """
+
     // MARK: The rule
 
     func testOneScreenOnlineStartsTheFilmThere() {
@@ -70,9 +76,13 @@ final class TvPressTests: XCTestCase {
         // Two awake photo screens, so a photo opens the list.
         XCTAssertEqual(store.press(for: .photo), .openList)
 
-        // And a house whose screens play something else has no screen for films: the sheet.
-        let photos = [screen("p", "Picture", online: true, plays: [.photo])]
-        XCTAssertEqual(ScreensStore.pressRule(playable: photos), .noTvScreen)
+        // And a house whose screens play something else has no screen for films: the sheet. This is asked of
+        // the store, because the store is what filters the house by kind — `pressRule` is given the screens
+        // that filter has already made and never reads `plays` itself.
+        let photoOnly = makeStore { _ in .init(body: Self.photoListing) }
+        _ = await photoOnly.load()
+        XCTAssertTrue(photoOnly.playableScreens(for: .video).isEmpty, "the speaker is not a screen for films")
+        XCTAssertEqual(photoOnly.press(for: .video), .noTvScreen)
     }
 
     // MARK: The On TV mark
