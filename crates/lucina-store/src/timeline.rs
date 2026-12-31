@@ -1443,6 +1443,22 @@ impl TimelineStore {
         Ok(inner.arrival.back().map(|(_, id)| id.clone()))
     }
 
+    /// Whether `id` arrived after `after` (file order). Used by the live SSE stream so an in-place
+    /// edit of an older item never moves its arrival cursor backwards.
+    pub fn is_after_arrival(&self, after: Option<&str>, id: &str) -> bool {
+        let Some(after) = after else {
+            return true;
+        };
+        if after == id {
+            return false;
+        }
+        let inner = self.lock();
+        match (inner.by_id.get(after), inner.by_id.get(id)) {
+            (Some(&a), Some(&b)) => b > a,
+            _ => id > after,
+        }
+    }
+
     /// One stored item by id (`None` when the index does not hold it, e.g.
     /// rotated away or never written).
     pub fn get(&self, id: &str) -> Result<Option<StoredItem>> {

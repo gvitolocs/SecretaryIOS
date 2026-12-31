@@ -4,7 +4,8 @@
 
 mod common;
 
-use common::{harness, script};
+use common::{harness, script, TOKEN};
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
@@ -256,4 +257,155 @@ async fn a_composer_that_answers_late_replaces_that_one_item() {
         1,
         "the composer was asked twice for one reply"
     );
+}
+
+/// Extract `(id, data)` pairs for `event: item` frames in an SSE buffer.
+fn sse_items(buf: &str) -> Vec<(String, Value)> {
+    buf.split("\n\n")
+        .filter_map(|frame| {
+            let mut is_item = false;
+            let mut id = None;
+            let mut data = None;
+            for line in frame.lines() {
+                if line == "event: item" {
+                    is_item = true;
+                } else if let Some(rest) = line.strip_prefix("id: ") {
+                    id = Some(rest.to_owned());
+                } else if let Some(rest) = line.strip_prefix("data: ") {
+                    data = serde_json::from_str::<Value>(rest).ok();
+                }
+            }
+            if is_item {
+                Some((id?, data?))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// TC-C068 round 2 §1: on the real `/timeline/stream`, a plain reply followed by its late rewrite
+/// arrives twice under the same id and in order (plain then composed), never a third time; an
+/// unchanged edit stays dropped; a client that reconnects gets the newest form once.
+#[tokio::test]
+async fn a_rewritten_item_reaches_an_open_stream_twice_in_order_and_never_a_third_time() {
+    const DELAY_MS: u64 = 1_500;
+    let composed: Value = serde_json::from_str(&deepseek_json()).unwrap();
+    let first = composed["bubbles"][0].clone();
+    let h = harness(slow_composer(DELAY_MS), |c| {
+        c.rich_replies = true;
+        c.rich_fast_reply = Duration::from_millis(50);
+    })
+    .await;
+
+    // Open the real event stream before the turn begins.
+    let resp = h
+        .http
+        .get(h.url("/timeline/stream"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let mut stream = resp.bytes_stream();
+    let mut buf = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !buf.contains(": connected") && tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(chunk))) =
+            tokio::time::timeout(Duration::from_millis(200), stream.next()).await
+        {
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    }
+    assert!(buf.contains(": connected"), "{buf}");
+
+    let (s, b) = h
+        .post(
+            "/chat",
+            json!({"message": QUESTION, "clientMessageId": "late-sse-1"}),
+        )
+        .await;
+    assert_eq!(s, 200, "{b}");
+    let d = &b["data"];
+    let user_id = d["userItemId"].as_str().unwrap().to_owned();
+    let id = d["lucinaItemId"].as_str().unwrap().to_owned();
+
+    // Wait for both forms (plain delivery, then composed rewrite) on the open stream.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while sse_items(&buf).iter().filter(|(eid, _)| eid == &id).count() < 2
+        && tokio::time::Instant::now() < deadline
+    {
+        if let Ok(Some(Ok(chunk))) =
+            tokio::time::timeout(Duration::from_millis(200), stream.next()).await
+        {
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    }
+
+    // Trigger an unchanged edit (returns true without changing the line) and wait past two follow ticks:
+    // neither may produce a third event for `id`.
+    let _ = h.state.timeline.edit(&id, |_| true).unwrap();
+    let quiet = tokio::time::Instant::now() + Duration::from_millis(2_400);
+    while tokio::time::Instant::now() < quiet {
+        if let Ok(Some(Ok(chunk))) =
+            tokio::time::timeout(Duration::from_millis(200), stream.next()).await
+        {
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    }
+
+    let got: Vec<Value> = sse_items(&buf)
+        .into_iter()
+        .filter(|(eid, _)| eid == &id)
+        .map(|(_, data)| data)
+        .collect();
+    assert_eq!(
+        got.len(),
+        2,
+        "expected delivered + rewritten (no third time): {got:?}"
+    );
+    assert_eq!(got[0]["id"], id);
+    assert_eq!(got[1]["id"], id);
+    assert_eq!(
+        got[0]["meta"]["bubbles"], d["bubbles"],
+        "first event must be the delivered plain bubbles"
+    );
+    assert_ne!(got[0]["meta"]["bubbles"][0], first);
+    assert_eq!(
+        got[1]["meta"]["bubbles"], composed["bubbles"],
+        "second event must be the composed rewrite"
+    );
+
+    // Reconnecting from the user item replays the newest form of the reply once.
+    drop(stream);
+    let resp = h
+        .http
+        .get(h.url("/timeline/stream"))
+        .bearer_auth(TOKEN)
+        .header("last-event-id", &user_id)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let mut stream = resp.bytes_stream();
+    let mut rbuf = String::new();
+    let until = tokio::time::Instant::now() + Duration::from_millis(2_400);
+    while tokio::time::Instant::now() < until {
+        if let Ok(Some(Ok(chunk))) =
+            tokio::time::timeout(Duration::from_millis(200), stream.next()).await
+        {
+            rbuf.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    }
+    let replayed: Vec<Value> = sse_items(&rbuf)
+        .into_iter()
+        .filter(|(eid, _)| eid == &id)
+        .map(|(_, data)| data)
+        .collect();
+    assert_eq!(
+        replayed.len(),
+        1,
+        "reconnect must deliver the newest form once: {replayed:?}"
+    );
+    assert_eq!(replayed[0]["meta"]["bubbles"], composed["bubbles"]);
 }
