@@ -1,0 +1,430 @@
+# TC-C074: the iPhone app built with Xcode 27 on GitHub's standard hosted Mac (label xcode-27: macOS 27, arm64).
+#
+# Our own Mac is an Intel one and Xcode 27 is Apple-silicon only, so the compile and the unit tests run here.
+# Signing stays on our own Mac: this workflow uses no key, certificate, provisioning profile, account or secret.
+# The archive is ad hoc signed, so the entitlements of every target are inside it for the later re-signing run.
+#
+# The logs and the artifact are public: nothing here prints the environment, a host, an address or a person, and
+# no simulator UDID is written out (the test destination names the device and its OS).
+name: ios-build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'ios/**'
+      - 'packages/**'
+      # The core scripts/build-ios-core.sh builds SecretaryCore.xcframework from.
+      - 'crates/secretary-ffi/**'
+      - 'crates/secretary-gym/**'
+      - 'crates/secretary-body/**'
+      - 'crates/secretary-player/**'
+      - 'crates/secretary-image/**'
+      - 'crates/secretary-chat/**'
+      - 'crates/lucina-vault/**'
+      - 'crates/ink-obsidian/**'
+      - 'crates/ink-library/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/config.toml'
+      - 'scripts/build-ios-core.sh'
+      - '.github/workflows/ios-build.yml'
+  pull_request:
+    paths:
+      - 'ios/**'
+      - 'packages/**'
+      - 'crates/secretary-ffi/**'
+      - 'crates/secretary-gym/**'
+      - 'crates/secretary-body/**'
+      - 'crates/secretary-player/**'
+      - 'crates/secretary-image/**'
+      - 'crates/secretary-chat/**'
+      - 'crates/lucina-vault/**'
+      - 'crates/ink-obsidian/**'
+      - 'crates/ink-library/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/config.toml'
+      - 'scripts/build-ios-core.sh'
+      - '.github/workflows/ios-build.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Set for every step, so scripts/build-ios-core.sh and xcodebuild use the same Xcode: the owner's phone runs iOS 27.2.
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+  # Pinned release download, checked by SHA-256 below; not an unpinned `brew install xcodegen`.
+  XCODEGEN_VERSION: 2.49.1
+  XCODEGEN_SHA256: 85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b
+
+jobs:
+  build:
+    name: build (iPhone)
+    runs-on: xcode-27
+    timeout-minutes: 60
+    env:
+      # The core's target directory, inside the gitignored target/. Kept out of target/ root so the cache holds
+      # only the iOS build. scripts/build-ios-core.sh honours CARGO_TARGET_DIR.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/ios-core
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The runner context cannot be used in a job's env, so the two paths the later steps share are set here.
+      - name: Paths
+        run: |
+          set -eu
+          echo "ARCHIVE=$RUNNER_TEMP/archive/Secretary.xcarchive" >> "$GITHUB_ENV"
+          echo "BUILD_LOG=$RUNNER_TEMP/xcodebuild.log" >> "$GITHUB_ENV"
+
+      - name: The commit this builds
+        id: short
+        run: echo "commit=${GITHUB_SHA:0:10}" >> "$GITHUB_OUTPUT"
+
+      - name: Xcode, SDK, simulator runtimes
+        run: |
+          set -eu
+          if [ ! -d "$DEVELOPER_DIR" ]; then
+            echo "::error::no Xcode at $DEVELOPER_DIR on this runner; these are installed:"
+            printf '%s\n' /Applications/Xcode*
+            exit 1
+          fi
+          xcodebuild -version
+          echo "iphoneos SDK $(xcrun --sdk iphoneos --show-sdk-version) at $(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun simctl list runtimes
+
+      - name: Rust toolchain
+        id: rust
+        run: echo "host=$(rustc -V | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/ios-core
+          key: ios-core-${{ runner.arch }}-${{ steps.rust.outputs.host }}-${{ hashFiles('Cargo.lock', 'scripts/build-ios-core.sh') }}
+          restore-keys: |
+            ios-core-${{ runner.arch }}-${{ steps.rust.outputs.host }}-
+            ios-core-${{ runner.arch }}-
+
+      - name: Rust core (device and simulator slices)
+        run: scripts/build-ios-core.sh
+
+      - name: xcodegen ${{ env.XCODEGEN_VERSION }}
+        run: |
+          set -eu
+          zip="$RUNNER_TEMP/xcodegen.zip"
+          curl -fsSL -o "$zip" "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+          echo "$XCODEGEN_SHA256  $zip" | shasum -a 256 -c --quiet -
+          prefix="$RUNNER_TEMP/xcodegen-root"
+          rm -rf "$prefix"
+          mkdir -p "$prefix"
+          unzip -q "$zip" -d "$prefix"
+          chmod +x "$prefix/xcodegen/bin/xcodegen"
+          # SettingPresets have to sit next to the binary, as in the release's own install.sh.
+          echo "$prefix/xcodegen/bin" >> "$GITHUB_PATH"
+          "$prefix/xcodegen/bin/xcodegen" --version
+
+      - name: Generate the project
+        run: |
+          set -eu
+          xcodegen generate --spec ios/project.yml
+          xcodebuild -list -project ios/Secretary.xcodeproj
+
+      - name: Resolve the Swift packages
+        run: |
+          set -eu
+          xcodebuild -resolvePackageDependencies -project ios/Secretary.xcodeproj -scheme Secretary \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/spm"
+
+      # Ad hoc signed, so the entitlements land inside the products; no team, no profile, nothing secret.
+      - name: Archive
+        id: archive
+        run: |
+          set -uo pipefail
+          rm -rf "$RUNNER_TEMP/archive"
+          mkdir -p "$RUNNER_TEMP/archive"
+          args=(
+            -project ios/Secretary.xcodeproj
+            -scheme Secretary
+            -configuration Release
+            -destination 'generic/platform=iOS'
+            -archivePath "$ARCHIVE"
+            -derivedDataPath "$RUNNER_TEMP/dd"
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/spm"
+            "SECRETARY_BUILD_COMMIT=${{ steps.short.outputs.commit }}"
+          )
+          echo "::group::xcodebuild archive (ad hoc signed)"
+          if xcodebuild "${args[@]}" CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual \
+              AD_HOC_CODE_SIGNING_ALLOWED=YES DEVELOPMENT_TEAM= PROVISIONING_PROFILE_SPECIFIER= \
+              archive >> "$BUILD_LOG" 2>&1; then
+            mode=adhoc
+          else
+            echo "ad hoc signing was refused. The targets that refused, and why:"
+            grep -E 'error:|provisioning profile|no profiles|Signing certificate' "$BUILD_LOG" \
+              | sed -E 's/^[[:space:]]+//' | sort -u | head -n 30
+            echo "::endgroup::"
+            echo "::group::retry with CODE_SIGNING_ALLOWED=NO"
+            rm -rf "$ARCHIVE"
+            if xcodebuild "${args[@]}" CODE_SIGNING_ALLOWED=NO archive >> "$BUILD_LOG" 2>&1; then
+              mode=unsigned
+            else
+              mode=failed
+            fi
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          if [ "$mode" = failed ]; then
+            echo "::error::the archive failed; the last 300 lines of the log are in the ios-build-log artifact"
+            tail -n 40 "$BUILD_LOG"
+            exit 1
+          fi
+          echo "::endgroup::"
+          du -sh "$ARCHIVE"
+
+      # What a later re-signing needs: the entitlements of every product, resolved by whoever built them.
+      # The property list is asked for by name (--xml): the newer codesign otherwise writes a human-readable
+      # listing, which plutil refuses. A bundle whose answer is still no property list has nothing embedded:
+      # that is reported, never fatal — the archive next to it is what the run is for.
+      - name: Entitlements beside the archive
+        run: |
+          set -eu
+          app="$ARCHIVE/Products/Applications/Secretary.app"
+          out="$RUNNER_TEMP/archive/entitlements"
+          step_log="$RUNNER_TEMP/step-entitlements.log"
+          mkdir -p "$out"
+          # The xcodebuild log has no word about this step, so a job ending here would leave nothing in the log
+          # artifact: what is printed is kept next to it, for the step that collects a failure to pick up.
+          say() {
+            printf '%s\n' "$*" | tee -a "$step_log"
+          }
+          missing=0
+          for bundle in "$app" "$app/PlugIns"/*.appex "$app/Extensions"/*.appex; do
+            [ -d "$bundle" ] || continue
+            name="$(basename "$bundle")"
+            name="${name%.appex}"; name="${name%.app}"
+            if codesign_msg="$(codesign -d --entitlements "$out/$name.plist" --xml "$bundle" 2>&1)" \
+              && [ -s "$out/$name.plist" ] && plutil -lint "$out/$name.plist" >/dev/null 2>&1; then
+              plutil -convert xml1 "$out/$name.plist"
+              say "$name: from the signed binary"
+            else
+              rm -f "$out/$name.plist"
+              missing=1
+              say "$name: nothing embedded (unsigned build)"
+              if [ -n "$codesign_msg" ]; then
+                printf '%s\n' "$codesign_msg" | sed 's/^/    codesign: /' | tee -a "$step_log"
+              fi
+            fi
+          done
+          if [ "$missing" = 1 ]; then
+            # Xcode's resolved copy when it made one, plus every target's own file with $(...) left to expand.
+            find "$RUNNER_TEMP/dd/Build/Intermediates.noindex" -name '*.xcent' -print0 2>/dev/null \
+              | while IFS= read -r -d '' x; do cp "$x" "$out/$(basename "${x%.xcent}").resolved.plist"; done
+            find ios -name '*.entitlements' -print0 \
+              | while IFS= read -r -d '' e; do cp "$e" "$out/source-$(basename "$e" .entitlements).plist"; done
+          fi
+          ls -1 "$out" || true
+          # No dSYMs in a public artifact, and they are not needed to re-sign.
+          rm -rf "$ARCHIVE/dSYMs" "$ARCHIVE/LinkMap"
+
+      - name: Summary
+        run: |
+          set -euo pipefail
+          app="$ARCHIVE/Products/Applications/Secretary.app"
+          version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")"
+          build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist")"
+          commit="$(/usr/libexec/PlistBuddy -c 'Print :SecretaryBuildCommit' "$app/Info.plist" 2>/dev/null || echo '?')"
+          signing="${{ steps.archive.outputs.mode }}"
+          if [ "$signing" = adhoc ]; then
+            signing='ad hoc (CODE_SIGN_IDENTITY=-), entitlements embedded'
+          else
+            signing='none (CODE_SIGNING_ALLOWED=NO), entitlements saved beside the archive'
+          fi
+          errors="$(awk -v w="$GITHUB_WORKSPACE/" 'index($0, w "ios/") == 1 && /error:/ { sub(w, ""); print }' "$BUILD_LOG" | sort -u)"
+          warnings="$(awk -v w="$GITHUB_WORKSPACE/" 'index($0, w "ios/") == 1 && /warning:/ { sub(w, ""); print }' "$BUILD_LOG" | sort -u)"
+          {
+            echo "## Secretary $version ($build) — ${{ steps.short.outputs.commit }}"
+            echo
+            echo "- archive \`Secretary.xcarchive\`, configuration Release, destination \`generic/platform=iOS\`"
+            echo "- build commit stamped in the app: \`$commit\`"
+            echo "- signing: $signing"
+            echo "- errors in ios/: $(printf '%s\n' "$errors" | grep -c . || true)"
+            echo "- warnings in ios/: $(printf '%s\n' "$warnings" | grep -c . || true)"
+            echo
+            echo "### Extensions in the archive"
+            for bundle in "$app/PlugIns"/*.appex "$app/Extensions"/*.appex; do
+              [ -d "$bundle" ] || continue
+              id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$bundle/Info.plist")"
+              kind="$(basename "$(dirname "$bundle")")/$(basename "$bundle")"
+              echo "- \`$id\` ($kind)"
+            done
+            echo
+            echo '### Errors in our own files'
+            if [ -n "$errors" ]; then printf '%s\n' "$errors" | sed 's/^/    /'; else echo "    none"; fi
+            echo '### Warnings in our own files'
+            if [ -n "$warnings" ]; then printf '%s\n' "$warnings" | head -n 80 | sed 's/^/    /'; else echo "    none"; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # A built archive is never kept back by a later step: it goes up whenever the archive itself succeeded.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.archive.outcome == 'success'
+        with:
+          name: secretary-iphoneos-${{ steps.short.outputs.commit }}
+          path: ${{ runner.temp }}/archive/
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: The last 300 lines of the build log
+        if: failure()
+        run: |
+          set -eu
+          if [ -s "${BUILD_LOG:-}" ]; then
+            tail -n 300 "$BUILD_LOG" > "$RUNNER_TEMP/last-300.log"
+          else
+            echo "no xcodebuild log: the job failed before or after the archive step" > "$RUNNER_TEMP/last-300.log"
+          fi
+          # When the archive step is the one that failed, what it printed is the xcodebuild log above. A step
+          # that ran after it said something else, and it kept that in a file of its own right here.
+          for step in "$RUNNER_TEMP"/step-*.log; do
+            [ -e "$step" ] || continue
+            name="${step##*/}"; name="${name#step-}"; name="${name%.log}"
+            {
+              echo
+              echo "== what the $name step printed"
+              cat "$step"
+            } >> "$RUNNER_TEMP/last-300.log"
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: ios-build-log-${{ steps.short.outputs.commit }}
+          path: ${{ runner.temp }}/last-300.log
+          retention-days: 1
+
+  test:
+    name: unit tests (iPhone simulator)
+    runs-on: xcode-27
+    timeout-minutes: 60
+    # Reported, never a gate: the archive is uploaded whatever the tests say.
+    continue-on-error: true
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/ios-core
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The commit this tests
+        id: short
+        run: echo "commit=${GITHUB_SHA:0:10}" >> "$GITHUB_OUTPUT"
+
+      - name: Xcode and SDK
+        run: |
+          set -eu
+          xcodebuild -version
+          echo "iphonesimulator SDK $(xcrun --sdk iphonesimulator --show-sdk-version)"
+          xcrun simctl list runtimes
+
+      - name: Rust toolchain
+        id: rust
+        run: echo "host=$(rustc -V | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/ios-core
+          key: ios-core-${{ runner.arch }}-${{ steps.rust.outputs.host }}-${{ hashFiles('Cargo.lock', 'scripts/build-ios-core.sh') }}
+          restore-keys: |
+            ios-core-${{ runner.arch }}-${{ steps.rust.outputs.host }}-
+            ios-core-${{ runner.arch }}-
+
+      # The simulator runs the same Rust core, through its aarch64-apple-ios-sim slice.
+      - name: Rust core (device and simulator slices)
+        run: scripts/build-ios-core.sh
+
+      - name: xcodegen ${{ env.XCODEGEN_VERSION }}
+        run: |
+          set -eu
+          zip="$RUNNER_TEMP/xcodegen.zip"
+          curl -fsSL -o "$zip" "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+          echo "$XCODEGEN_SHA256  $zip" | shasum -a 256 -c --quiet -
+          prefix="$RUNNER_TEMP/xcodegen-root"
+          rm -rf "$prefix"
+          mkdir -p "$prefix"
+          unzip -q "$zip" -d "$prefix"
+          chmod +x "$prefix/xcodegen/bin/xcodegen"
+          echo "$prefix/xcodegen/bin" >> "$GITHUB_PATH"
+          "$prefix/xcodegen/bin/xcodegen" --version
+
+      - name: Generate the project
+        run: |
+          set -eu
+          xcodegen generate --spec ios/project.yml
+
+      # The newest iOS runtime that has an iPhone: device and OS in the destination and the log, never a UDID.
+      - name: Simulator
+        id: sim
+        run: |
+          set -eu
+          name=""
+          for os in $(xcrun simctl list runtimes available | awk '/^iOS/ { print $2 }' | sort -Vr); do
+            name="$(xcrun simctl list devices available | awk -v want="-- iOS $os " '
+              /^-- / { inside = (index($0, want) == 1); next }
+              inside && $0 ~ /iPhone/ {
+                line = $0
+                sub(/^[[:space:]]+/, "", line)
+                sub(/[[:space:]]*\(.*/, "", line)
+                print line
+                exit
+              }')"
+            if [ -n "$name" ]; then
+              break
+            fi
+          done
+          if [ -z "$name" ]; then
+            echo "::error::this image has no iPhone simulator to test on; runtimes:"
+            xcrun simctl list runtimes
+            exit 1
+          fi
+          echo "os=$os" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "testing on $name, iOS $os"
+
+      - name: Unit tests, unsigned
+        run: |
+          set -uo pipefail
+          xcodebuild -project ios/Secretary.xcodeproj -scheme SecretaryUnit -configuration Debug \
+            -destination "platform=iOS Simulator,name=${{ steps.sim.outputs.name }},OS=${{ steps.sim.outputs.os }}" \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/spm" \
+            CODE_SIGNING_ALLOWED=NO DEVELOPMENT_TEAM= \
+            "SECRETARY_BUILD_COMMIT=${{ steps.short.outputs.commit }}" \
+            test 2>&1 | tee "$RUNNER_TEMP/xcodebuild-test.log"
+
+      - name: What the tests said
+        if: always()
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/xcodebuild-test.log"
+          [ -s "$log" ] || log=/dev/null
+          passed="$(grep -Ec 'passed \(|passed after ' "$log" || true)"
+          failed="$(grep -Ec 'failed \(|failed after |failed on ' "$log" || true)"
+          {
+            echo "## Unit tests on ${{ steps.sim.outputs.name }} (${{ steps.sim.outputs.os }}), commit ${{ steps.short.outputs.commit }}"
+            echo
+            echo "- passed: $passed, failed: $failed (see the test step for the names)"
+            echo "- the run is unsigned: \`Core/Keychain.swift\` can answer errSecMissingEntitlement (-34018), which is"
+            echo "  the build, not the code — see ios/README.md"
+          } >> "$GITHUB_STEP_SUMMARY"

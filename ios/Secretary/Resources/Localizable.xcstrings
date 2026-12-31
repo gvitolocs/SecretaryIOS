@@ -10240,6 +10240,38 @@
         }
       }
     },
+    "Instagram answers too slowly, so nothing is being refreshed." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Instagram svarer for langsomt, så intet bliver opdateret."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Instagram risponde troppo lentamente, quindi niente viene aggiornato."
+          }
+        }
+      }
+    },
+    "Instagram asks you to confirm the account in the Instagram app." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Instagram beder dig om at bekræfte kontoen i Instagram-appen."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Instagram chiede di confermare l'account nell'app di Instagram."
+          }
+        }
+      }
+    },
     "Instagram is busy, try again in %lld s" : {
       "localizations" : {
         "da" : {
@@ -15791,6 +15823,22 @@
         }
       }
     },
+    "Open the Instagram app and confirm the account." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Åbn Instagram-appen og bekræft kontoen."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apri l'app di Instagram e conferma l'account."
+          }
+        }
+      }
+    },
     "Open the memo recorder" : {
       "localizations" : {
         "da" : {
@@ -20864,6 +20912,22 @@
         }
       }
     },
+    "Since %@." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Siden %@."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dal %@."
+          }
+        }
+      }
+    },
     "Size" : {
       "localizations" : {
         "da" : {
@@ -22350,6 +22414,54 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Per ora è tutto."
+          }
+        }
+      }
+    },
+    "The Instagram service has no sign-in to refresh with." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Instagram-tjenesten har ikke noget login, den kan opdatere med."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il servizio Instagram non ha un accesso da usare per aggiornare."
+          }
+        }
+      }
+    },
+    "The Instagram service isn't answering, so nothing is being refreshed." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Instagram-tjenesten svarer ikke, så intet bliver opdateret."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il servizio Instagram non risponde, quindi niente viene aggiornato."
+          }
+        }
+      }
+    },
+    "The Instagram sign-in expired." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Login til Instagram er udløbet."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L'accesso a Instagram è scaduto."
           }
         }
       }
@@ -25982,6 +26094,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Cosa vuoi chiedere a Lucina?"
+          }
+        }
+      }
+    },
+    "What is shown here is what was saved earlier." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Det, du ser her, er det, der blev gemt tidligere."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quello che vedi qui è ciò che è stato salvato prima."
           }
         }
       }
