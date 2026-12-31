@@ -17,8 +17,25 @@ export interface Folder {
   films: Film[];
 }
 
+/** One row of the page: a shelf's name, the films in it, and what its own *See all* does. */
+export interface Shelf {
+  id: string;
+  title: string;
+  films: Film[];
+  /** The films are still on their way: the row shows the shapes of its cards. */
+  pending: boolean;
+  /** A row that runs sideways, or the same films read as a grid — what a *See all* opens. */
+  layout: "row" | "grid";
+  /** *See all*, and where it leads. A shelf that has nothing to widen to has none. */
+  action?: { label: string; run: () => void } | null;
+}
+
 /** The pill that shows every folder. */
 export const ALL = "all";
+
+/** The ids of the two shelves the page has for the films themselves, not for a folder. */
+export const CONTINUE = "continue";
+export const RECENT = "recent";
 
 /** How many films the "Recently added" shelf holds, and the least the library must have to earn the shelf. */
 export const RECENT_LIMIT = 12;

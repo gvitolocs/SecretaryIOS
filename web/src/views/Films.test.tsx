@@ -115,7 +115,7 @@ describe("Films", () => {
     serve([{ id: "itm_up", position_ms: 1_800_000, duration_ms: 5_400_000, finished: false, updated_at: 1_000 }]);
     renderFilms();
     const dansk = await screen.findByRole("region", { name: /^Dansk film/ });
-    // The folder answers after it was named, so the card is waited for: a shelf that is still a placeholder has none.
+    // The folder answers after it was named, so the card is waited for: a shelf whose films have not arrived yet has none.
     fireEvent.click(await within(dansk).findByRole("button", { name: /^Biler/ }));
     expect(playQueue).toHaveBeenLastCalledWith([expect.objectContaining({ id: "itm_cars" })], 0, { fromStart: false });
     expect(vi.mocked(playQueue).mock.calls[0]![0]).toHaveLength(1);

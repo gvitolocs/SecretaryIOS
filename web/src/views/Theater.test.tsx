@@ -307,6 +307,22 @@ describe("the Theater page", () => {
     expect(document.querySelectorAll(".tv-skeleton")).toHaveLength(0);
   });
 
+  // A shelf is the row it was, not one built again: `setFiles` hands the page a new object for every folder when any
+  // one of them answers, so the row reads its own folder inside itself and only its cards and its count change.
+  it("keeps a folder's row standing while another folder answers", async () => {
+    const { gate } = serveTheater({ hold: "alb_film" });
+    renderTheater();
+    const dansk = await screen.findByRole("region", { name: "Dansk film" });
+    const ada = await within(dansk).findByRole("button", { name: /^Ada/ });
+    const card = ada.closest(".film-card");
+    gate!.resolve();
+    await within(screen.getByRole("region", { name: "Film" })).findByRole("button", { name: /^Babettes/ });
+
+    expect(screen.getByRole("region", { name: "Dansk film" })).toBe(dansk);
+    expect(ada.isConnected).toBe(true);
+    expect(card?.isConnected).toBe(true);
+  });
+
   it("keeps the films on the page when a refresh cannot read a folder", async () => {
     let broken = false;
     const { calls } = serveTheater({ broken: () => broken });

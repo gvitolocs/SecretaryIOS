@@ -393,8 +393,8 @@ export function usePlayOnTv(
     notice,
     menu,
     setup: () => setupSheet(),
-    // An item that was never cast, and one nothing is cast for now, are different questions: a card with no film to
-    // name must not read as one that is on the television.
+    // An item nothing has been sent to a screen, and an item there is nothing to send, are different questions: a card
+    // that names no film must not read as one that is on the television.
     onAir: () => {
       const id = item()?.item;
       return id !== undefined && onTv()?.item === id;

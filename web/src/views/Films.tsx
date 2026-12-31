@@ -3,12 +3,14 @@ import { createEffect, createMemo, createResource, createSignal, For, onCleanup,
 import { mediaApi, type MediaAlbum } from "../api/player";
 import { BackIcon, SearchIcon } from "../components/Icons";
 import { useWide } from "../components/page";
-import { FilmCard, playFilm } from "../components/theater/FilmCard";
+import { playFilm } from "../components/theater/FilmCard";
+import { ShelfRow, FilmRowSkeletons } from "../components/theater/ShelfRow";
 import { TheaterHero } from "../components/theater/TheaterHero";
 import { TheaterPills, chosenPill, choosePill } from "../components/theater/TheaterPills";
-import { TheaterShelf } from "../components/theater/TheaterShelf";
 import {
   ALL,
+  CONTINUE,
+  RECENT,
   byCountDesc,
   byTitle,
   continueShelf,
@@ -19,6 +21,7 @@ import {
   shownFolders,
   type Film,
   type Folder,
+  type Shelf,
 } from "../components/theater/theaterRules";
 import { t } from "../i18n";
 import { continueItems, media, ready, syncProgress } from "../state/media";
@@ -32,26 +35,7 @@ import "../styles/films.css";
 // which film and which shelves live in components/theater/theaterRules.ts; the pieces in components/theater/*.
 // The iPhone's screen is ios/Secretary/Features/Media/FilmsView.swift.
 
-/** A shelf of the page: a folder's films, or the placeholders while they are still coming in. */
-interface Shelf extends Folder {
-  pending: boolean;
-}
-
 export { splitTitle } from "../components/theater/theaterRules";
-
-function FilmSkeletons(props: { count: number }) {
-  return (
-    <For each={Array.from({ length: props.count }, (_, i) => i)}>
-      {() => (
-        <div class="film-card tv-skeleton" aria-hidden="true">
-          <span class="tv-skeleton__poster" />
-          <span class="tv-skeleton__line" />
-          <span class="tv-skeleton__line tv-skeleton__line--short" />
-        </div>
-      )}
-    </For>
-  );
-}
 
 export default function FilmsView() {
   const measured = useWide();
@@ -123,15 +107,31 @@ export default function FilmsView() {
   const hero = createMemo(() => heroOf(started(), allFilms()));
   const recent = createMemo(() => (searching() ? [] : recentlyOf(allFilms())));
   const goOn = createMemo(() => continueShelf(started(), hero()));
-  const shelves = createMemo<Shelf[]>(() =>
+  /** A folder keeps its id when another one's films land, so the ids are what the rows are built from. */
+  const folderShelves = createMemo<Shelf[]>(() =>
     shownFolders(library(), query(), pill())
       .filter((f) => f.films.length > 0 || files()[f.id] === undefined)
-      .map((f) => ({ ...f, pending: files()[f.id] === undefined })),
+      .map((f) => ({
+        ...f,
+        pending: files()[f.id] === undefined,
+        layout: grid() && pill() === f.id ? "grid" : "row",
+        // A shelf of its own has no way to widen to: a searched page is narrowed already, and a folder that has not
+        // answered has nothing to see all of.
+        action:
+          files()[f.id] === undefined || searching()
+            ? null
+            : { label: t("films.seeAll"), run: () => seeAll(f.id) },
+      })),
   );
+  /** The rows of the page, in their order: what to go on with, what came in, then the folders. */
+  const shelves = createMemo<Shelf[]>(() => [
+    ...(goOn().length ? [{ id: CONTINUE, title: t("films.continue"), films: goOn(), pending: false, layout: "row" as const }] : []),
+    ...(recent().length ? [{ id: RECENT, title: t("films.recently"), films: recent(), pending: false, layout: "row" as const }] : []),
+    ...folderShelves(),
+  ]);
+  const shelfIds = createMemo(() => shelves().map((s) => s.id));
+  const shelfOf = (id: string) => shelves().find((s) => s.id === id);
   const loading = () => !read();
-  /** A folder keeps its id when another one's films land, so the ids are what the rows are built from. */
-  const shelfIds = createMemo(() => shelves().map((f) => f.id));
-  const shelfOf = (id: string) => shelves().find((f) => f.id === id);
   const empty = () => read() && !allFilms().length;
   /** The library the player may name a cast for, which is this page's and not the queue's: a Drive file or a phone
    *  backup playing here is not a film, so the player is handed no folder to name and shows no wrong one. */
@@ -222,34 +222,17 @@ export default function FilmsView() {
         </Show>
 
         {/* Every folder has its row as soon as it is named, so a shelf arriving is a row filling in — not a page that
-            jumps. A `For` keeps a row by the item it was built from, and a folder is a new object whenever another
-            folder's films land, so the rows are held by the folder ids: those are what stay the same. */}
+            jumps. A `For` keeps a row by the item it was built from, so the rows are held by the shelf ids: those are
+            what stay the same when a folder's films land. The row reads its shelf inside itself, so it is never built
+            again under the owner's finger. */}
         <Show when={ordered().length > 0} fallback={<Show when={loading()}><FilmRowSkeletons count={wide() ? 6 : 2} /></Show>}>
-          <Show when={goOn().length > 0}>
-            <TheaterShelf id="continue" title={t("films.continue")} count={goOn().length} wide={wide()}>
-              <For each={goOn()}>{(film) => <FilmCard film={film} album={albumOf().get(film.id)} remaining />}</For>
-            </TheaterShelf>
-          </Show>
-          <Show when={recent().length > 0}>
-            <TheaterShelf id="recent" title={t("films.recently")} count={recent().length} wide={wide()}>
-              <For each={recent()}>{(film) => <FilmCard film={film} album={albumOf().get(film.id)} />}</For>
-            </TheaterShelf>
-          </Show>
           <For each={shelfIds()}>{(id) => (
-            <Show when={shelfOf(id)}>{(folder) => (
-              <TheaterShelf
-                id={id}
-                title={folder().title}
-                count={folder().films.length}
-                wide={wide()}
-                layout={grid() && pill() === id ? "grid" : "row"}
-                action={folder().pending || searching() ? undefined : { label: t("films.seeAll"), run: () => seeAll(id) }}
-              >
-                <Show when={folder().pending} fallback={<For each={folder().films}>{(film) => <FilmCard film={film} album={id} />}</For>}>
-                  <FilmSkeletons count={6} />
-                </Show>
-              </TheaterShelf>
-            )}</Show>
+            <ShelfRow
+              shelf={() => shelfOf(id)}
+              wide={wide}
+              albumOf={id === CONTINUE || id === RECENT ? (film) => albumOf().get(film.id) : undefined}
+              remaining={id === CONTINUE}
+            />
           )}</For>
         </Show>
       </div>
@@ -258,18 +241,6 @@ export default function FilmsView() {
       <Show when={media.open() && media.current()}>
         <Player album={playedFilm()} scope={playedFilm() ? "films" : undefined} />
       </Show>
-    </div>
-  );
-}
-
-/** The shape of the shelves while the first folder is still on its way: never a page that jumps when it lands. */
-function FilmRowSkeletons(props: { count: number }) {
-  return (
-    <div class="tv-shelf" aria-hidden="true">
-      <span class="tv-shelf__line" />
-      <div class="tv-shelf__row">
-        <FilmSkeletons count={props.count} />
-      </div>
     </div>
   );
 }
