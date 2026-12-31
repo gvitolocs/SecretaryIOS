@@ -34,6 +34,7 @@ pub mod doctype;
 pub mod drive;
 pub mod drive_kernel;
 pub mod edits;
+pub mod episodes;
 pub mod extract;
 pub mod faces;
 pub mod faces_http;
