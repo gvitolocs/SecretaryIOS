@@ -172,8 +172,11 @@ async fn the_moment_it_began_may_be_a_date() {
     assert_eq!(
         backend(&e).await,
         // `catch_up` joined this answer in the round about catching the backlog up (TC-C052, fix 5);
-        // nothing is watched here, so it is none.
-        json!({"state": "session_expired", "since": then, "catch_up": 0}),
+        // nothing is watched here, so it is none. `noticesConfigured` joined it with TC-C070, and this
+        // environment has a destination: `env()` writes a token file and sets the url, which is all the
+        // flag reads.
+        json!({"state": "session_expired", "since": then, "catch_up": 0,
+               "noticesConfigured": true}),
         "the date it sent is read back as the seconds it names: {stamp}"
     );
 }
@@ -423,13 +426,19 @@ async fn the_state_route_is_for_the_owner_only() {
     let b = backend(&e).await;
     assert_eq!(b["state"], "ok");
     assert!(b["since"].as_i64().unwrap() > 1_700_000_000);
-    // Three fields now, and still no fourth: `catch_up` is the watch's backlog this route gained
-    // (TC-C052, fix 5), which the banner does not read.
+    // Four fields, and still no fifth: `catch_up` is the watch's backlog this route gained (TC-C052,
+    // fix 5), which the banner does not read, and `noticesConfigured` is TC-C070's — a plain boolean, so
+    // the answer says whether anything can reach him without naming where it would go.
     assert_eq!(b["catch_up"], 0, "nothing is watched here");
     assert_eq!(
+        b["noticesConfigured"],
+        json!(true),
+        "a boolean, and this service has a destination: {b}"
+    );
+    assert_eq!(
         b.as_object().unwrap().len(),
-        3,
-        "state, since and catch_up, nothing else: {b}"
+        4,
+        "state, since, catch_up and noticesConfigured, nothing else: {b}"
     );
 }
 
