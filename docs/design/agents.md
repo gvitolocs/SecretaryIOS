@@ -141,6 +141,16 @@ multiple Google accounts side by side instead of sharing a single active account
   `DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent` (the host's own default profile keeps keyring access). After a
   session starts, agentd verifies the last `applyAuthResult: email=` in the profile's `cli.log` against the chosen
   account; on mismatch the session is ended immediately and never counted toward that account's usage.
+  Two things stay shared and nothing leans on them: a session keeps the host's real `HOME` (only `agy usage --json`
+  and `agy models`, which have no `--app-data-dir`, get a throwaway `HOME` whose `.gemini/antigravity-cli` is a link
+  to that profile), so anything `agy` keeps *outside* the profile directory — `~/.gemini/projects.json`,
+  `~/.gemini/config` — is one file every account writes. agentd never reads or writes either path; the profile pin
+  and the post-start email check are what decide whose quota is spent. And the keyring block reaches what `agy`
+  starts itself: the client advertises `terminal: false` (`providers/acp.rs`) and the session environment is fixed
+  when `agy` is spawned, so there is no per-child environment that could hand the bus back, and `agy` has no flag
+  for its own keyring lookup alone. A tool inside such a session therefore cannot reach the session bus (`bq` and
+  `systemd-run --user` from inside the run fail); a run that must drive it goes on the host's own profile, which
+  keeps the bus.
 - **How runs are spread:** each session binds to its profile directory for its entire lifetime (persisted in session
   metadata so resumes and daemon restarts stay on the same account). Pass `--account <id or label>`, `account` in
   the create body, or `antigravity@<label>` (`antigravity@<label>/<model>`) to pin an account; unknown or signed-out
