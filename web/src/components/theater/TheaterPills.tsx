@@ -18,8 +18,9 @@ export function choosePill(id: string): void {
   setPillChoice(id);
 }
 
-export function TheaterPills(props: { pills: { id: string; title: string }[]; label: string; onPick?: () => void }) {
+export function TheaterPills(props: { pills: { id: string; title: string }[]; label: string; active?: string; onPick?: () => void }) {
   let row!: HTMLDivElement;
+  const current = () => props.active ?? pillChoice();
 
   return (
     <div class="tv-pills glass" role="group" aria-label={props.label}>
@@ -41,13 +42,13 @@ export function TheaterPills(props: { pills: { id: string; title: string }[]; la
             <button
               type="button"
               class="tv-pill tv-pills__pill"
-              aria-pressed={pill.id === pillChoice()}
-              onClick={() => {
+              aria-pressed={pill.id === current()}
+              onClick={(e) => {
                 choosePill(pill.id);
                 props.onPick?.();
                 // The chosen pill is shown where the row is: from its far end, a long row is otherwise filtered blind.
                 // Only along the row — the page must not jump.
-                row?.querySelector<HTMLElement>('[aria-pressed="true"]')?.scrollIntoView?.({ block: "nearest", inline: "center" });
+                e.currentTarget.scrollIntoView?.({ block: "nearest", inline: "center" });
               }}
             >
               {pill.title}

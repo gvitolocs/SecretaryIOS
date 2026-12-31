@@ -1,7 +1,7 @@
 import { For, Show } from "solid-js";
 import { FilmCard } from "./FilmCard";
 import { TheaterShelf } from "./TheaterShelf";
-import type { Film, Shelf } from "./theaterRules";
+import { SHELF_PLACEHOLDERS, type Film, type Shelf } from "./theaterRules";
 import "../../styles/films.css";
 
 // One shelf of the Theater page (views/Films.tsx): its name with a count, its films, and the shapes of the cards whose
@@ -25,6 +25,7 @@ export function ShelfRow(props: {
         id={row().id}
         title={row().title}
         count={row().films.length}
+        countLabel={row().countLabel}
         wide={props.wide()}
         layout={row().layout}
         action={row().action ?? undefined}
@@ -33,11 +34,18 @@ export function ShelfRow(props: {
           when={row().pending}
           fallback={
             <For each={row().films}>
-              {(film) => <FilmCard film={film} album={props.albumOf?.(film) ?? row().id} remaining={props.remaining} />}
+              {(film) => (
+                <FilmCard
+                  film={film}
+                  album={row().kind === "folder" ? row().id : (props.albumOf?.(film) ?? row().id)}
+                  remaining={props.remaining}
+                  places={row().places}
+                />
+              )}
             </For>
           }
         >
-          <FilmSkeletons count={6} />
+          <FilmSkeletons count={SHELF_PLACEHOLDERS} />
         </Show>
       </TheaterShelf>
     )}</Show>

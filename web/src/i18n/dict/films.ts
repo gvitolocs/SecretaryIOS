@@ -22,6 +22,8 @@ const en = {
   all: "All",
   back: "Scroll left",
   forward: "Scroll right",
+  // TC-C087: one film may be held by several files, and the row names them in the words the file carries.
+  version: "Version",
 };
 
 export const films: FeatureDictionary<typeof en> = {
@@ -44,6 +46,7 @@ export const films: FeatureDictionary<typeof en> = {
     all: "Tutti",
     back: "Scorri a sinistra",
     forward: "Scorri a destra",
+    version: "Versione",
   },
   da: {
     title: "Theater",
@@ -63,5 +66,6 @@ export const films: FeatureDictionary<typeof en> = {
     all: "Alle",
     back: "Rul til venstre",
     forward: "Rul til højre",
+    version: "Version",
   },
 };

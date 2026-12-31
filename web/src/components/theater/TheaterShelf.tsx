@@ -16,6 +16,7 @@ export function TheaterShelf(props: {
   id: string;
   title: string;
   count: number;
+  countLabel?: string;
   wide: boolean;
   layout?: "row" | "grid";
   action?: { label: string; run: () => void };
@@ -47,7 +48,7 @@ export function TheaterShelf(props: {
       <div class="tv-shelf__head">
         <h2 class="tv-shelf__title" id={headId}>
           {props.title}
-          <span class="tv-shelf__count">{props.count}</span>
+          <span class="tv-shelf__count">{props.countLabel ?? props.count}</span>
         </h2>
         <Show when={props.action}>
           {(action) => (

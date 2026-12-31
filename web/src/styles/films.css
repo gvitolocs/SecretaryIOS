@@ -107,6 +107,9 @@
 .film-card__badge .icon { width: var(--lu-space-lg); height: var(--lu-space-lg); }
 .film-card__title { font-size: var(--lu-type-subheadline); font-weight: 600; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .film-card__detail { color: var(--lu-text-secondary); font-size: var(--lu-type-caption-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* A series page names the place of each film, where the server knows it (TC-C087): a quiet figure before the name, so
+   the order reads without a heading of its own, and `tabular-nums` keeps the rows straight. */
+.film-card__place { color: var(--lu-text-tertiary); font-variant-numeric: tabular-nums; margin-right: var(--lu-space-xxs); }
 
 /* "Play from the beginning": shown on hover or focus, always where there is no hover (touch). */
 .film-card__restart { position: absolute; top: var(--lu-space-xs); left: var(--lu-space-xs); z-index: 2; display: grid; place-items: center; width: var(--lu-space-tap); height: var(--lu-space-tap); padding: 0; border: 1px solid var(--lu-glass-border); border-radius: var(--lu-radius-pill); background: var(--lu-glass-fallback); color: var(--lu-text); cursor: pointer; opacity: 0; transition: opacity var(--lu-motion-fast) ease; }
