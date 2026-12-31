@@ -903,6 +903,14 @@ check 'phone: a session left up by the cage that died is stopped, and never join
 check 'phone: the leftover is stopped after cage comes up and before this run starts a session of its own' sh -c 'c=$(grep -n "^cage " '"$log"'.calls | head -n 1 | cut -d: -f1); r=$(grep -n "^waydroid session stop$" '"$log"'.calls | head -n 1 | cut -d: -f1); s=$(grep -n "^waydroid session start$" '"$log"'.calls | head -n 1 | cut -d: -f1); [ -n "$c" ] && [ -n "$r" ] && [ -n "$s" ] && [ "$c" -lt "$r" ] && [ "$r" -lt "$s" ]'
 check 'phone: the session this run raises is asked for on the socket cage just made (wayland-0, never none)' sh -c "[ \"\$(head -n 1 '$log.sessionwl')\" = wayland-0 ]"
 check 'phone: a session that was already up is not taken for this run'"'"'s own: the wait is on the session it started' sh -c "[ \"\$(grep -c '^waydroid session start$' '$log.calls')\" -eq 1 ] && [ \"\$(grep -c '^waydroid session stop$' '$log.calls')\" -eq 2 ] && [ \"$rc\" -eq 0 ] && ! [ -e '$pl/rt/waydroid/session.up' ]"
+phonereset
+printf 'org.example.app\n' > "$pl/rt/waydroid/prop.waydroid.active_apps"
+runphone ANDROID_UI_CHECK_SECS=0.05
+check 'phone: a screen left to one app is given back to the whole phone while the session runs' sh -c "[ \"$rc\" -eq 0 ] && grep -q 'only org.example.app was on the screen' '$scratch/ph.out' && [ \"\$(grep -c '^waydroid show-full-ui$' '$log.calls')\" -ge 2 ]"
+phonereset
+printf 'Waydroid\n' > "$pl/rt/waydroid/prop.waydroid.active_apps"
+runphone ANDROID_UI_CHECK_SECS=0.05
+check 'phone: a screen that shows the whole phone is left alone' sh -c "[ \"$rc\" -eq 0 ] && [ \"\$(grep -c '^waydroid show-full-ui$' '$log.calls')\" -eq 1 ]"
 phonelaunch FAKE_SESSION_DIE=1
 check 'phone: a session start that dies without ever running ends the run, shows no UI, and takes the display down with it' sh -c "[ \"$rc\" -ne 0 ] && grep -q 'session start died' '$scratch/ph.out' && ! grep -q '^waydroid show-full-ui$' '$log.calls' && ! kill -0 \"$(cat "$log.xvfbpid")\" 2> /dev/null"
 phonelaunch FAKE_CAGE_DIE=1

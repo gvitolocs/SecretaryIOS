@@ -380,6 +380,14 @@ struct LucinaComputerView: View {
         case .live:
             // The picture is up: nothing sits over it.
             EmptyView()
+        case .connecting where session.switching:
+            // Taking over keeps the picture: only a small sign that the touch is on its way.
+            ProgressView()
+                .tint(.white)
+                .padding(LucinaTokens.Space.sm)
+                .background(.black.opacity(0.5), in: Circle())
+                .allowsHitTesting(false)
+                .accessibilityLabel(Text("Connecting to her screen…"))
         case let .failed(reason):
             VStack(spacing: LucinaTokens.Space.sm) {
                 Text(verbatim: reason)
@@ -402,7 +410,7 @@ struct LucinaComputerView: View {
                     .foregroundStyle(.white.opacity(0.8))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(session.still == nil ? Color.black : Color.black.opacity(0.45))
+            .background(session.still == nil && !session.hasPicture ? Color.black : Color.black.opacity(0.45))
             .allowsHitTesting(false)
             .accessibilityElement(children: .combine)
         }
