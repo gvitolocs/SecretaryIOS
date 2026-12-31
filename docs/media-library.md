@@ -44,6 +44,65 @@ albums, and the film albums are exactly the labels named by `LUCINA_MEDIA_FILM_F
 - `TV Series` and `Anime` are library folders too — shelves of the TV app, not film albums, so what they hold is
   the Drive. **An empty shelf shows nothing**: that is an empty folder, not a fault.
 
+### Which series a film belongs to
+
+The Theater app groups films into series — Harry Potter, Pokémon, Disney. The server answers that, from the
+**stored title alone**, in `crates/lucina-media/src/series.rs`: no column, no migration, no network and no
+background job, so a renamed file or a corrected table changes nothing but the reading of the name.
+
+Every item of a film album answers with a `film` object; nothing else about the answers changed:
+
+```json
+"film": { "key": "harry-potter-2", "name": "Harry Potter and the Chamber of Secrets", "year": 2002,
+  "edition": "Dansk dub + Dansk subs", "series": {"id": "harry-potter", "name": "Harry Potter", "order": 2} }
+```
+
+- `key` is the same for every file of one film: `<series>-<order>` when its place is known, otherwise the plain
+  name with the year. Two Dub versions of `Pokemon6 Jirachi` are one film on one shelf.
+- `name` is the film's own title without the edition, the year or a `Disc 2`; `edition` is what the file name says
+  it is, so the app can offer the Danish dub beside the whisper track; `year` is a number or null.
+- `series` is null for a film in none, and `order` is null for a series with no places in it — Disney films are
+  sorted by year. At most one series per film.
+
+`GET /v1/media/series?scope=films` says what shelves there are, with the same reading the items answer with:
+
+```json
+{"series": [{"id": "pokemon", "name": "Pokémon", "films": 2, "items": 3}]}
+```
+
+`films` counts different films, `items` counts files, only a series with at least one film is there, and the
+order is the order of the table. It needs the same authentication as the item list. A scope that is not films —
+`gallery`, `drive` — answers with no series at all, and an unknown scope is a `400`, as elsewhere.
+
+**The table** holds the eight Harry Potter films with their places, the numbered Pokémon films (found by their
+number and by the words people use, so `Pokemon6 Jirachi` and `Pokemon Jirachi Wish Maker (2003)` are one film),
+and the animated films of Walt Disney Animation Studios and Pixar with no places. Names are compared without case
+and without accents. A name that is an ordinary word, or that another film shares (`Up`, `Cinderella`), matches
+only as the whole name **and with its year right**, so `Upgrade (2018)` and `Up (1984)` are not the Pixar film.
+Only films we are certain of are in it: a wrong place is worse than a missing one, so `Monster House` is in no
+series, `POKEMON dvd` joins Pokémon with no place of its own, and `G4 59373` keeps its name.
+
+**The owner corrects it without a new version** in the TOML file `LUCINA_MEDIA_SERIES_FILE` names — unset means
+the table alone:
+
+```toml
+[[film]]
+match = "G4 59373"        # the name as the file says it
+name = "Monster House"    # optional: what to call the film
+year = 2006               # optional
+series = "monster"        # optional: which series, none when left out
+order = 1                 # optional: its place there
+
+[[series]]
+id = "monster"
+name = "Monster House"
+```
+
+What the file says wins over the table; what it leaves out comes from the table, then from the name. It is read
+again when it changes (its mtime and length) and never on every answer. A file that cannot be read, or that is
+not TOML, is logged **once** for every change and decides nothing: the table alone answers then, exactly as before
+the file was named.
+
 ### A film folder may be a link
 
 An in-place film's record is keyed by the path it was indexed under: `index_folder` hashes that path for the

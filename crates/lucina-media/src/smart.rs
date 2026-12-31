@@ -53,7 +53,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::db::{self, ListQuery};
-use crate::http::{item_out, ApiError, ApiResult};
+use crate::http::{ApiError, ApiResult};
 use crate::ingest::Library;
 
 /// Candidates a query ranks before the filters apply.
@@ -839,7 +839,7 @@ async fn page(
     limit: usize,
     score: impl Fn(f32) -> f32,
 ) -> ApiResult<Json<Value>> {
-    let (total, items, scores) = lib
+    let (total, items, scores, albums) = lib
         .db
         .call(move |c| {
             let ranked = filter_hits(c, &q, hits)?;
@@ -852,13 +852,20 @@ async fn page(
                     scores.push(h.score);
                 }
             }
-            Ok((total, items, scores))
+            // The album decides which of these found files are films; the search answer has
+            // never named it, so it is read for the `film` object alone.
+            let albums = crate::http::first_album_titles(c, &items)?;
+            Ok((total, items, scores, albums))
         })
         .await?;
     let next = offset + limit;
     Ok(Json(json!({
         "ok": true,
-        "items": items.into_iter().map(|it| item_out(lib, it, None)).collect::<Vec<_>>(),
+        "items": items
+            .into_iter()
+            .zip(albums)
+            .map(|(it, a)| crate::http::film_answer(lib, it, a.as_deref()))
+            .collect::<Vec<_>>(),
         "scores": scores.into_iter().map(|s| (score(s) * 1000.0).round() / 1000.0).collect::<Vec<_>>(),
         "next_cursor": (next < total).then(|| format!("o{next}")),
         "total": total,

@@ -55,6 +55,7 @@ pub mod phash;
 pub mod protocol;
 pub mod renditions;
 pub mod resumable;
+pub mod series;
 pub mod share;
 pub mod share_http;
 pub mod share_sel;
