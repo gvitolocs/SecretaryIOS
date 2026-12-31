@@ -63,13 +63,14 @@ fn working_word(kind: &str, waiting: Option<&str>, lang: &str) -> Option<&'stati
     let da = lang == "da";
     match kind {
         "image" => match waiting {
-            Some("vision_start_lock") | Some("vision_spawn") | Some("gpu_lease") | Some("vision_ready") => {
-                Some(if da {
-                    "Starter billedmodellen…"
-                } else {
-                    "Starting the picture model…"
-                })
-            }
+            Some("vision_start_lock")
+            | Some("vision_spawn")
+            | Some("gpu_lease")
+            | Some("vision_ready") => Some(if da {
+                "Starter billedmodellen…"
+            } else {
+                "Starting the picture model…"
+            }),
             _ => Some(if da {
                 "Læser billedet…"
             } else {
@@ -2124,6 +2125,13 @@ async fn process_parts(st: &AppState, dir: &Path, job: &mut Job) -> anyhow::Resu
             &job.share_id,
             &format!("{}\n{content}", job.note.trim()),
         );
+        // What this share was made of, from its own record: pictures and nothing else, every one of them
+        // read (TC-C068 §2 — only such a turn is offered the answer of one call).
+        let picture_only = !job.parts.is_empty()
+            && job
+                .parts
+                .iter()
+                .all(|p| p.attachment.kind == "image" && p.state == "read");
         let out = crate::chat::share_turn(
             st.clone(),
             message,
@@ -2135,6 +2143,7 @@ async fn process_parts(st: &AppState, dir: &Path, job: &mut Job) -> anyhow::Resu
                 reply_meta: voice_meta,
                 owner_text,
                 shared: own,
+                picture_only,
                 timing: timing.clone(),
             },
         )

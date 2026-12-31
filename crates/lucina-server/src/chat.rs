@@ -1195,6 +1195,9 @@ struct Turn<'a> {
     /// What was written with the attachment, by whoever wrote it: the owner's request, or a chat sender's
     /// caption (empty: a bare file). Never the container's words, which is what it is asked about instead.
     share_note: String,
+    /// The share this turn answers was made of pictures and nothing else, every one of them read
+    /// ([`ShareTurn::picture_only`]; false for every turn that is not a share's).
+    picture_only: bool,
     /// `None`: the Secretary app.
     origin: Option<Arc<ChannelOrigin>>,
     /// When this turn began: one clock for the whole turn, and every place that asks "is this turn
@@ -1455,6 +1458,9 @@ pub(crate) struct ShareTurn {
     /// the turn (its rich reply, its memory write, its timeline item) falls inside the total of the
     /// summary line but gets no phase of its own.
     pub timing: crate::share::ShareTiming,
+    /// Every part of this share was a picture, and every one of them was read (TC-C068 §2). What the
+    /// share was made of, said by the record that read it — not guessed from its words.
+    pub picture_only: bool,
 }
 
 /// The words that count as his own for this turn — what the reply language is scored on. A share
@@ -1605,6 +1611,7 @@ async fn run_turn_scoped(
     let defer_user_item = voice_route.is_some();
 
     let normal_share = existing.as_ref().is_some_and(|s| !s.voice_only);
+    let picture_only = existing.as_ref().is_some_and(|s| s.picture_only);
     let secrets_text = existing.as_ref().map(|s| s.owner_text.clone());
     let voice_only = existing.as_ref().is_some_and(|s| s.voice_only);
     // The owner's own text of a share: the list of named sources does not count an address in it as a
@@ -1786,6 +1793,7 @@ async fn run_turn_scoped(
         reply_meta: reply_meta.clone(),
         share,
         share_note,
+        picture_only,
         origin,
         began: turn_began,
         // The share's longer wait is the owner's wait, and it is the deadline this turn's loops run
@@ -2833,9 +2841,10 @@ async fn json_turn(
             };
             return Finish::reply(reply, "reply");
         }
-        // The file is read and his own note asks for nothing a tool does: one call answers it, and the
-        // loop is not run to find out that it had nothing to call (TC-C068 §2). The verdict is the one
-        // this turn already took for the note, at `context::classify` above.
+        // The pictures are read and his own note asks for nothing a tool does: one call answers it, and
+        // the loop is not run to find out that it had nothing to call (TC-C068 §2). A share that brought
+        // anything besides pictures keeps the loop. The verdict is the one this turn already took for the
+        // note, at `context::classify` above.
         if let Some(f) = share_turn::one_call(t, memory, &prepared.classification).await {
             return f;
         }
@@ -5213,6 +5222,7 @@ async fn tools_turn(
         reply_meta: reply_meta.clone(),
         share: ShareKind::NotShare,
         share_note: String::new(),
+        picture_only: false,
         origin: None,
         began,
         deadline: TurnDeadline::new(deadline),
@@ -7074,6 +7084,7 @@ mod tests {
             reply_meta: None,
             share: ShareKind::NotShare,
             share_note: String::new(),
+            picture_only: false,
             origin: None,
             began: Instant::now(),
             deadline: TurnDeadline::new(st.turn_deadline()),
@@ -7215,6 +7226,7 @@ mod tests {
             reply_meta: None,
             share: ShareKind::NotShare,
             share_note: String::new(),
+            picture_only: false,
             origin: origin.map(Arc::new),
             began: Instant::now(),
             deadline: TurnDeadline::new(st.turn_deadline()),
@@ -10692,8 +10704,8 @@ mod composer_clock_tests {
         );
     }
 
-    /// TC-C068 §2, driven: the content is read and his note asks for nothing a tool does, so the answer is
-    /// one call with no tools. The loop's first round spent 26 s of the measured 232 s getting ready to
+    /// TC-C068 §2, driven: the pictures are read and his note asks for nothing a tool does, so the answer
+    /// is one call with no tools. The loop's first round spent 26 s of the measured 232 s getting ready to
     /// write exactly this sentence, and every round of it is a request the turn does not need.
     #[tokio::test(start_paused = true)]
     async fn a_share_that_wants_no_tool_is_answered_by_one_call() {
@@ -10701,6 +10713,7 @@ mod composer_clock_tests {
         let (st, _d) = cut_state(m.clone());
         let mut t = turn_saying(&st, "what is this?");
         t.share_note = "what is this?".to_owned();
+        t.picture_only = true;
         let f = share_turn::one_call(&t, "", &chat_words())
             .await
             .expect("words alone answer a note that asks for words alone");
@@ -10722,12 +10735,45 @@ mod composer_clock_tests {
             let (st, _d) = cut_state(m.clone());
             let mut t = turn_saying(&st, "keep these slides as a note");
             t.share_note = "Keep the slides of this lecture as a note".to_owned();
+            t.picture_only = true;
             assert!(
                 share_turn::one_call(&t, "", &verdict).await.is_none(),
                 "a turn the verdict wants worked was answered by one call instead"
             );
             assert_eq!(m.asks(), 0, "the call with no tools was asked anyway");
         }
+    }
+
+    /// The other half of the rule, same verdict: the shape of the share decides it, from the record of what
+    /// was read. A share that brought anything besides pictures keeps its loop; a picture he wrote nothing
+    /// with is the turn that never needed one (TC-C068 §2).
+    #[tokio::test(start_paused = true)]
+    async fn only_a_share_that_is_pictures_is_answered_by_one_call() {
+        let m = Words::saying("It is a lecture slide about seabed depths.");
+        let (st, _d) = cut_state(m.clone());
+        for not_pictures in ["a page among them", "a recording", "only his note"] {
+            let mut t = turn_saying(&st, not_pictures);
+            t.share_note = "what is this?".to_owned();
+            t.picture_only = false;
+            assert!(
+                share_turn::one_call(&t, "", &chat_words()).await.is_none(),
+                "{not_pictures}: a share of more than pictures was answered without its loop"
+            );
+        }
+        assert_eq!(m.asks(), 0, "the call with no tools was asked anyway");
+        let bare = Words::saying("A lecture slide about seabed depths.");
+        let (st2, _d2) = cut_state(bare.clone());
+        let mut t2 = turn_saying(&st2, "");
+        t2.picture_only = true;
+        let f = share_turn::one_call(&t2, "", &chat_words())
+            .await
+            .expect("a read picture he wrote nothing with asks for nothing a tool does");
+        assert_eq!(
+            bare.asks(),
+            1,
+            "a call with no tools was asked more than once"
+        );
+        assert!(f.reply.contains("seabed depths"), "{:?}", f.reply);
     }
 
     /// Review 8, finding 1, driven: the reach loop writes to a Mistral thread that is not there, so the
@@ -10921,6 +10967,7 @@ mod composer_clock_tests {
             reply_meta: None,
             share: ShareKind::NotShare,
             share_note: String::new(),
+            picture_only: false,
             origin: None,
         }
     }

@@ -1904,3 +1904,48 @@ async fn a_silent_recording_with_an_on_device_transcript_is_logged_silent_but_th
     assert_ne!(done["attachments"][0]["state"], "failed", "{done}");
     on_device_level_line(&["silent=true"]).await;
 }
+
+/// TC-C068 §2, end to end: a picture he wrote a question with, and nothing else in the share. The content is
+/// read and the verdict for his note wants no tool, so the turn answers with one call and never runs the
+/// loop — the requests it made are the proof, since the loop asks with tools and this path cannot.
+#[tokio::test]
+async fn a_picture_share_that_wants_no_tool_never_runs_the_loop() {
+    let services = services().await;
+    let h = setup(&services).await;
+    let png = h.dir.path().join("green.png");
+    assert!(tokio::process::Command::new("convert")
+        .args(["-size", "16x16", "xc:green"])
+        .arg(&png)
+        .status()
+        .await
+        .unwrap()
+        .success());
+    let before = h.fake.requests().len();
+    let r = submit(
+        &h,
+        Form::new()
+            .text("shareId", "share-one-call-1")
+            .text("channel", "ios")
+            .text("note", "what is this?")
+            .part(
+                "file",
+                Part::bytes(std::fs::read(&png).unwrap())
+                    .file_name("green.png")
+                    .mime_str("image/png")
+                    .unwrap(),
+            ),
+    )
+    .await;
+    assert_eq!(r.status(), 202);
+    assert_eq!(finished(&h, "share-one-call-1").await["status"], "done");
+    let kinds: Vec<&str> = h.fake.requests()[before..]
+        .iter()
+        .map(lucina_server::fake::kind_of)
+        .collect();
+    assert!(!kinds.contains(&"agent"), "the loop ran: {kinds:?}");
+    assert_eq!(
+        kinds.iter().filter(|k| **k == "reply").count(),
+        1,
+        "the turn did not answer with its one call: {kinds:?}"
+    );
+}
