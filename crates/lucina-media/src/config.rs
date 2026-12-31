@@ -79,7 +79,12 @@ pub struct Config {
 
 /// `LUCINA_MEDIA_FILM_FOLDERS` when unset.
 pub fn default_film_folders() -> Vec<String> {
-    vec!["Film".into(), "Dansk film".into()]
+    vec![
+        "Film".into(),
+        "Dansk film".into(),
+        "TV Series".into(),
+        "Anime".into(),
+    ]
 }
 
 impl Config {
