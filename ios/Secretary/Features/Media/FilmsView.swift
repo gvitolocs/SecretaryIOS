@@ -21,7 +21,9 @@ struct FilmsView: View {
     /// of pushing the ones already on the page down.
     @State private var order: [String] = []
     @State private var query = ""
-    @State private var loading = false
+    /// The page reads from the first frame, so the placeholders and the strip's place are there from it too
+    /// and nothing moves when the folders arrive.
+    @State private var loading = true
     @State private var loadError: String?
     /// The read of the folders in flight, or nil. The page reads once and whoever asks during it waits for
     /// that read: a pull-to-refresh mid-read started a second read of its own, and a folder could then show
@@ -102,7 +104,10 @@ struct FilmsView: View {
                 }
                 .lucinaScreen("Theater")
                 .safeAreaInset(edge: .top, spacing: 0) {
-                    if !folders.isEmpty {
+                    // Mounted from the first frame, empty while the folders are on their way: the strip's
+                    // place is part of the page, so the top inset does not grow by its 60 points the moment
+                    // the first folder lands and push the page down (TC-C071 fix2).
+                    if loading || !folders.isEmpty {
                         TheaterPills(folders: folders, chosen: choice) { select($0, edge: edge) }
                     }
                 }
@@ -251,6 +256,7 @@ struct FilmsView: View {
     /// cancellation: the page going away, or a refresh let go of, is what stops the folder tasks
     /// (`TheaterRules.landed` keeps the shelves a stopped read did not answer for).
     private func load() async {
+        loading = true
         if let read = reading {
             await Self.wait(read)
             return
@@ -276,7 +282,6 @@ struct FilmsView: View {
     /// in the order it came. A folder that could not be read keeps the films already on the page: a failed
     /// refresh costs the page a line about the read, never a shelf (`TheaterRules.landed`).
     private func readFolders() async {
-        loading = true
         defer { loading = false }
         do {
             let api = gallery.api()
@@ -389,7 +394,9 @@ private struct TheaterPills: View {
     private func caption(_ pick: TheaterChoice) -> Text {
         switch pick {
         case .all: return Text("All")
-        case let .folder(id): return Text(LocalizedStringKey(folders.first { $0.id == id }?.title ?? ""))
+        // The folder's own name as the server gives it: these titles are nobody's translation key, and the
+        // catalog is full of words like *Resume* and *Search films* (TC-C071 fix2).
+        case let .folder(id): return Text(verbatim: folders.first { $0.id == id }?.title ?? "")
         }
     }
 

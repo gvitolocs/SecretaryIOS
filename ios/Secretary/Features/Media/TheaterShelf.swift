@@ -17,15 +17,8 @@ struct TheaterShelfRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: LucinaTokens.Space.sm) {
-            SectionHeader(LocalizedStringKey(shelf.title)) {
-                HStack(spacing: LucinaTokens.Space.sm) {
-                    Text("\(shelf.films.count)")
-                        .font(LucinaTokens.Fonts.footnote)
-                        .foregroundStyle(Theme.textSecondary)
-                    if shelf.showsAll { SeeAllButton { seeAll(shelf.id) } }
-                }
-            }
-            .padding(.horizontal, LucinaTokens.Space.gutter)
+            header
+                .padding(.horizontal, LucinaTokens.Space.gutter)
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: LucinaTokens.Space.gridGap) {
                     ForEach(shelf.films) { film in
@@ -37,6 +30,26 @@ struct TheaterShelfRow: View {
                 }
                 .padding(.horizontal, LucinaTokens.Space.gutter)
             }
+        }
+    }
+
+    /// The title, its count and *See all*. A folder's name is shown as the server gave it: with the app's
+    /// words in the catalog a folder called *Resume* or *Search films* would otherwise answer in Danish
+    /// (TC-C071 fix2). The two built-in shelves are the app's own words and stay localized.
+    @ViewBuilder private var header: some View {
+        if shelf.verbatim {
+            SectionHeader(verbatim: shelf.title) { counts }
+        } else {
+            SectionHeader(LocalizedStringKey(shelf.title)) { counts }
+        }
+    }
+
+    @ViewBuilder private var counts: some View {
+        HStack(spacing: LucinaTokens.Space.sm) {
+            Text("\(shelf.films.count)")
+                .font(LucinaTokens.Fonts.footnote)
+                .foregroundStyle(Theme.textSecondary)
+            if shelf.showsAll { SeeAllButton { seeAll(shelf.id) } }
         }
     }
 }

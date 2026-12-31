@@ -28,6 +28,10 @@ struct TheaterShelf: Identifiable, Hashable, Sendable {
     let title: String
     let films: [TheaterFilm]
     let showsAll: Bool
+    /// The title is a folder's name and nobody wrote it: shown as the server gave it and never looked up in
+    /// the app's catalog, which is full of words like *Resume* and *Search films* (TC-C071 fix2). The two
+    /// built-in shelves are the app's own words and stay localized.
+    var verbatim = false
 }
 
 /// What the page shows: every film, or one folder's.
@@ -141,7 +145,8 @@ enum TheaterRules {
                                         films: Array((newest ?? newestFirst(all)).prefix(recentLimit)), showsAll: false))
         }
         for folder in folders where !folder.films.isEmpty {
-            shelves.append(TheaterShelf(id: folder.id, title: folder.title, films: folder.films, showsAll: true))
+            shelves.append(TheaterShelf(id: folder.id, title: folder.title, films: folder.films,
+                                        showsAll: true, verbatim: true))
         }
         return shelves
     }
@@ -153,9 +158,11 @@ enum TheaterRules {
         return film.film.title.localizedCaseInsensitiveContains(q)
     }
 
-    /// The shelves under a search: the films that match, and a shelf left with nothing goes away.
+    /// The shelves under a search: the films that match, and a shelf left with nothing goes away. A shelf
+    /// keeps what it is — a folder's own name stays the server's, not a catalog lookup.
     static func filtered(_ shelves: [TheaterShelf], query: String) -> [TheaterShelf] {
-        shelves.map { TheaterShelf(id: $0.id, title: $0.title, films: $0.films.filter { matches($0, query: query) }, showsAll: $0.showsAll) }
+        shelves.map { TheaterShelf(id: $0.id, title: $0.title, films: $0.films.filter { matches($0, query: query) },
+                                   showsAll: $0.showsAll, verbatim: $0.verbatim) }
             .filter { !$0.films.isEmpty }
     }
 
