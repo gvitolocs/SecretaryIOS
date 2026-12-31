@@ -44,6 +44,9 @@ struct FilmsView: View {
     private nonisolated static let pageLimit = 2000
     /// The hero's height as a share of the page.
     private static let heroShare: CGFloat = 0.46
+    /// …and its ceiling, so a tall screen does not turn the opener into a banner the films have to scroll
+    /// past. It is a clamp on the share, not a second rule.
+    private static let heroMax: CGFloat = 440
 
     var body: some View {
         @Bindable var media = media
@@ -196,9 +199,12 @@ struct FilmsView: View {
         return TheaterRules.hero(all: films, resumed: resumed)
     }
 
+    /// The hero's height: a share of the page, clamped to a film's own minimum and to one screen's worth.
+    /// `page.size.height` alone, with no safe-area terms: the large title collapsing, the mini player
+    /// appearing and the search keyboard are all changes to the safe area, and a height read from them
+    /// resized the hero and moved the page under it mid-read (TC-C071 fix2).
     private func heroHeight(_ page: GeometryProxy) -> CGFloat {
-        let screen = page.size.height + page.safeAreaInsets.top + page.safeAreaInsets.bottom
-        return max(200, screen * Self.heroShare)
+        min(Self.heroMax, max(200, page.size.height * Self.heroShare))
     }
 
     private func select(_ pick: TheaterChoice, edge: ScrollViewProxy) {
