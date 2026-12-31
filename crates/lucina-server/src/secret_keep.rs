@@ -105,16 +105,33 @@ impl KeepConfig {
         let place = get("LUCINA_SECRET_KEEP_PLACE").unwrap_or_else(|| "personal/prod".into());
         let (project, environment) = place.trim().split_once('/').unwrap_or(("personal", "prod"));
         let scrub_dirs = match get("LUCINA_SECRET_KEEP_SCRUB_DIRS") {
-            Some(v) => v.split(':').filter(|p| !p.trim().is_empty()).map(|p| PathBuf::from(p.trim())).collect(),
+            Some(v) => v
+                .split(':')
+                .filter(|p| !p.trim().is_empty())
+                .map(|p| PathBuf::from(p.trim()))
+                .collect(),
             None => {
-                let mut dirs = vec![data_dir.join("lucina-rs"), data_dir.join("decisions"), data_dir.join("ops")];
+                let mut dirs = vec![
+                    data_dir.join("lucina-rs"),
+                    data_dir.join("decisions"),
+                    data_dir.join("ops"),
+                ];
                 dirs.extend(get("LUCINA_OPS_VAULT_DIR").map(PathBuf::from));
                 dirs
             }
         };
-        let sweep = get("LUCINA_SECRET_KEEP_SWEEP_SECS").and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(3600);
+        let sweep = get("LUCINA_SECRET_KEEP_SWEEP_SECS")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(3600);
         let home = PathBuf::from(get("HOME").unwrap_or_else(|| "/home/nez".into()));
-        let list = |k: &str| get(k).map(|v| v.split(':').filter(|p| !p.trim().is_empty()).map(|p| PathBuf::from(p.trim())).collect::<Vec<_>>());
+        let list = |k: &str| {
+            get(k).map(|v| {
+                v.split(':')
+                    .filter(|p| !p.trim().is_empty())
+                    .map(|p| PathBuf::from(p.trim()))
+                    .collect::<Vec<_>>()
+            })
+        };
         let socket = get("LUCINA_BROKER_SOCKET")
             .map(|p| PathBuf::from(p.trim()))
             .unwrap_or_else(|| PathBuf::from(crate::owner_secrets::DEFAULT_SOCKET));
@@ -125,9 +142,20 @@ impl KeepConfig {
             enabled: token_file.is_some() && !off("LUCINA_SECRET_KEEP"),
             token_file,
             socket,
-            source_roots: list("LUCINA_SECRET_KEEP_ROOTS").unwrap_or_else(|| vec![home.join(".config"), home.join("Projects"), home.join("mnt/mybook/Projects")]),
+            source_roots: list("LUCINA_SECRET_KEEP_ROOTS").unwrap_or_else(|| {
+                vec![
+                    home.join(".config"),
+                    home.join("Projects"),
+                    home.join("mnt/mybook/Projects"),
+                ]
+            }),
             source_deny,
-            unit_dirs: list("LUCINA_SECRET_KEEP_UNIT_DIRS").unwrap_or_else(|| vec![home.join(".config/systemd/user"), PathBuf::from("/etc/systemd/system")]),
+            unit_dirs: list("LUCINA_SECRET_KEEP_UNIT_DIRS").unwrap_or_else(|| {
+                vec![
+                    home.join(".config/systemd/user"),
+                    PathBuf::from("/etc/systemd/system"),
+                ]
+            }),
             home,
             local: local::LocalConfig::from_lookup(get),
             default_project: project.to_lowercase(),
@@ -279,7 +307,10 @@ fn now() -> i64 {
 fn random_id() -> String {
     let mut b = [0u8; 10];
     getrandom::fill(&mut b).expect("OS random");
-    format!("sk-{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>())
+    format!(
+        "sk-{}",
+        b.iter().map(|x| format!("{x:02x}")).collect::<String>()
+    )
 }
 
 /// A failed step: a code for the owner and whether trying later can help.
@@ -310,12 +341,19 @@ pub struct Keeper {
 
 impl std::fmt::Debug for Keeper {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Keeper").field("file", &self.file).finish_non_exhaustive()
+        f.debug_struct("Keeper")
+            .field("file", &self.file)
+            .finish_non_exhaustive()
     }
 }
 
 impl Keeper {
-    pub fn new(data_dir: &Path, cfg: KeepConfig, timeline: Arc<TimelineStore>, secretary: Secretary) -> Self {
+    pub fn new(
+        data_dir: &Path,
+        cfg: KeepConfig,
+        timeline: Arc<TimelineStore>,
+        secretary: Secretary,
+    ) -> Self {
         Self {
             cfg,
             file: data_dir.join(FILE),
@@ -346,7 +384,9 @@ impl Keeper {
     }
 
     fn persist(&self, jobs: &[Job]) {
-        let Ok(bytes) = serde_json::to_vec(jobs) else { return };
+        let Ok(bytes) = serde_json::to_vec(jobs) else {
+            return;
+        };
         if let Err(e) = lucina_store::atomic::write_atomic(&self.file, &bytes) {
             tracing::warn!(path = %self.file.display(), error = %e.kind(), "secret keep queue not written");
         }
@@ -364,7 +404,11 @@ impl Keeper {
 
     fn enqueue_via(&self, body: &Value, via: &str, agent: bool) -> Result<Job, ApiError> {
         if !self.cfg.enabled {
-            return Err(ApiError::new(503, "secret_keep_off", "saving secrets locally is not configured"));
+            return Err(ApiError::new(
+                503,
+                "secret_keep_off",
+                "saving secrets locally is not configured",
+            ));
         }
         let bad = |m: &str| ApiError::new(400, "bad_request", m);
         let text = |k: &str| body[k].as_str().map(str::trim).unwrap_or("");
@@ -378,7 +422,11 @@ impl Keeper {
                 let path = files::check_asked(k, &self.cfg)?;
                 // A path that holds a token shape would carry it into every record of the job.
                 if !lucina_secrets::redact::detect(k).is_empty() {
-                    return Err(ApiError::new(400, "value_refused", "source: a path, without a value in it"));
+                    return Err(ApiError::new(
+                        400,
+                        "value_refused",
+                        "source: a path, without a value in it",
+                    ));
                 }
                 stored_source = format!("{kind}:{}", path.display());
                 is_file = kind == "file";
@@ -389,7 +437,11 @@ impl Keeper {
             Some(("juno", k)) => {
                 files::check_juno(k)?;
                 if !lucina_secrets::redact::detect(k).is_empty() {
-                    return Err(ApiError::new(400, "value_refused", "source: a path, without a value in it"));
+                    return Err(ApiError::new(
+                        400,
+                        "value_refused",
+                        "source: a path, without a value in it",
+                    ));
                 }
                 stored_source = format!("juno:{}", k.trim());
                 true
@@ -397,13 +449,22 @@ impl Keeper {
             _ => false,
         };
         if !ok_source {
-            return Err(bad("source: note:<slug>, chat:<item id>, file:<path>, env:<path> or juno:<path>"));
+            return Err(bad(
+                "source: note:<slug>, chat:<item id>, file:<path>, env:<path> or juno:<path>",
+            ));
         }
         let source = stored_source.as_str();
         let what = text("what");
         // The hint is the cloud model's words: a value there would already have left.
-        if what.chars().count() > 300 || !lucina_secrets::redact::detect(what).is_empty() || !lucina_secrets::labelled::detect(what).is_empty() {
-            return Err(ApiError::new(400, "value_refused", "what: say which secret in words, without the value"));
+        if what.chars().count() > 300
+            || !lucina_secrets::redact::detect(what).is_empty()
+            || !lucina_secrets::labelled::detect(what).is_empty()
+        {
+            return Err(ApiError::new(
+                400,
+                "value_refused",
+                "what: say which secret in words, without the value",
+            ));
         }
         let project = match text("project") {
             "" => self.cfg.default_project.clone(),
@@ -417,7 +478,9 @@ impl Keeper {
         };
         let path = match text("path") {
             "" => "/".to_owned(),
-            p => request_folder(p).ok_or_else(|| bad("path: folders of letters, digits, _ . @ -"))?,
+            p => {
+                request_folder(p).ok_or_else(|| bad("path: folders of letters, digits, _ . @ -"))?
+            }
         };
         let default_place = text("project").is_empty();
         let mut keys = Vec::new();
@@ -433,11 +496,15 @@ impl Keeper {
         }
         let mut prefix = text("prefix").to_owned();
         if !prefix.is_empty() && (!is_env || !slug_ok(&prefix, 128)) {
-            return Err(bad("prefix: only for an env: source, letters, digits, _ . @ -"));
+            return Err(bad(
+                "prefix: only for an env: source, letters, digits, _ . @ -",
+            ));
         }
         let clear = body["clear"].as_bool().unwrap_or(false);
         if clear && !(is_file || is_env) {
-            return Err(bad("clear: only for a file: or env: source; a note or a chat is always cleared"));
+            return Err(bad(
+                "clear: only for a file: or env: source; a note or a chat is always cleared",
+            ));
         }
         let name = if is_env {
             // The default place only takes KEEP_ and KEPT_ names: say whose they are as well.
@@ -456,7 +523,11 @@ impl Keeper {
         let name = name.as_str();
         // GOOGLE_PASSWORD is never moved, under any spelling.
         if lucina_secrets::source_path::key_refused(name.as_bytes()) {
-            return Err(ApiError::new(403, "refused_by_rule", "this name is never stored"));
+            return Err(ApiError::new(
+                403,
+                "refused_by_rule",
+                "this name is never stored",
+            ));
         }
         let request = text("request");
         let job = Job {
@@ -511,7 +582,11 @@ impl Keeper {
 
     fn next_due(&self) -> Option<Job> {
         let t = now();
-        self.with(|jobs| jobs.iter().find(|j| j.state == State::Queued && j.retry_at.is_none_or(|r| r <= t)).cloned())
+        self.with(|jobs| {
+            jobs.iter()
+                .find(|j| j.state == State::Queued && j.retry_at.is_none_or(|r| r <= t))
+                .cloned()
+        })
     }
 
     fn finish(&self, id: &str, f: impl FnOnce(&mut Job)) -> Option<Job> {
@@ -528,7 +603,9 @@ impl Keeper {
 
     /// Run the oldest due job. False: nothing was due.
     pub async fn run_next(&self, st: &crate::AppState) -> bool {
-        let Some(job) = self.next_due() else { return false };
+        let Some(job) = self.next_due() else {
+            return false;
+        };
         let outcome = self.process(st, &job).await;
         match outcome {
             Ok((created_name, cleared)) => {
@@ -543,14 +620,21 @@ impl Keeper {
                 tracing::info!(job = %job.id, name = %name, "secret kept");
                 if let Some(j) = done {
                     self.tell_saved(st, &j);
-                    if j.cleared.as_ref().and_then(|c| c.clear_state.as_deref()) == Some("waiting_owner") {
+                    if j.cleared.as_ref().and_then(|c| c.clear_state.as_deref())
+                        == Some("waiting_owner")
+                    {
                         self.ask_clear(st, &j).await;
                     }
                 }
             }
             Err(s) => {
                 let waited = now() - job.created_at;
-                let limit = if job.auto { self.cfg.auto_wait } else { self.cfg.retry_for }.as_secs() as i64;
+                let limit = if job.auto {
+                    self.cfg.auto_wait
+                } else {
+                    self.cfg.retry_for
+                }
+                .as_secs() as i64;
                 let delay = BACKOFF[(job.tries as usize).min(BACKOFF.len() - 1)];
                 // A held value has minutes; a note can wait hours.
                 let delay = if job.auto { delay.min(60) } else { delay };
@@ -598,8 +682,13 @@ impl Keeper {
             "held" => {
                 let value = st.held_secrets.get(key).ok_or(stop("held_expired"))?;
                 // A held value has minutes: a stuck slot must not outlast it.
-                let quick = local::LocalConfig { timeout: self.cfg.local.timeout.min(Duration::from_secs(240)), ..self.cfg.local.clone() };
-                let verdict = local::judge(&self.http, &quick, &job.what, value.expose_secret()).await.map_err(local_stop)?;
+                let quick = local::LocalConfig {
+                    timeout: self.cfg.local.timeout.min(Duration::from_secs(240)),
+                    ..self.cfg.local.clone()
+                };
+                let verdict = local::judge(&self.http, &quick, &job.what, value.expose_secret())
+                    .await
+                    .map_err(local_stop)?;
                 if !verdict.credential {
                     st.held_secrets.drop_id(key);
                     return Err(stop("not_a_secret"));
@@ -614,7 +703,16 @@ impl Keeper {
                     SecretValue::new(text.trim().to_owned())
                 } else {
                     let text = Zeroizing::new(note_text(&n));
-                    let v = local::extract(&self.http, &self.cfg.local, &job.name, &job.what, n["title"].as_str().unwrap_or_default(), &text).await.map_err(local_stop)?;
+                    let v = local::extract(
+                        &self.http,
+                        &self.cfg.local,
+                        &job.name,
+                        &job.what,
+                        n["title"].as_str().unwrap_or_default(),
+                        &text,
+                    )
+                    .await
+                    .map_err(local_stop)?;
                     check_verbatim(&v, &text)?;
                     v
                 };
@@ -623,7 +721,10 @@ impl Keeper {
             }
             "chat" => {
                 let text = Zeroizing::new(self.read_chat(key)?);
-                let v = local::extract(&self.http, &self.cfg.local, &job.name, &job.what, "", &text).await.map_err(local_stop)?;
+                let v =
+                    local::extract(&self.http, &self.cfg.local, &job.name, &job.what, "", &text)
+                        .await
+                        .map_err(local_stop)?;
                 check_verbatim(&v, &text)?;
                 v
             }
@@ -651,7 +752,14 @@ impl Keeper {
     }
 
     async fn read_note(&self, key: &str) -> Result<Value, Stop> {
-        let r = self.secretary.call(Method::GET, &format!("/v1/notes/{}", crate::bridges::enc(key)), None).await;
+        let r = self
+            .secretary
+            .call(
+                Method::GET,
+                &format!("/v1/notes/{}", crate::bridges::enc(key)),
+                None,
+            )
+            .await;
         if r.ok {
             return Ok(r.data);
         }
@@ -663,7 +771,11 @@ impl Keeper {
     }
 
     fn read_chat(&self, id: &str) -> Result<String, Stop> {
-        let item = self.timeline.get(id).map_err(|_| wait("timeline_unavailable"))?.ok_or(stop("source_not_found"))?;
+        let item = self
+            .timeline
+            .get(id)
+            .map_err(|_| wait("timeline_unavailable"))?
+            .ok_or(stop("source_not_found"))?;
         let mut v: Value = serde_json::from_str(&item.raw).map_err(|_| stop("source_not_found"))?;
         let text = v["text"].as_str().unwrap_or_default().to_owned();
         crate::owner_secrets::wipe_value(&mut v);
@@ -672,18 +784,33 @@ impl Keeper {
 
     /// Broker op `deposit`, then the read-back compared here. `Err` leaves the source untouched.
     async fn deposit(&self, job: &Job, name: String, value: &SecretValue) -> Result<String, Stop> {
-        let file = self.cfg.token_file.as_ref().ok_or(stop("secret_keep_off"))?;
+        let file = self
+            .cfg
+            .token_file
+            .as_ref()
+            .ok_or(stop("secret_keep_off"))?;
         let mut raw = std::fs::read_to_string(file).map_err(|_| stop("broker_token_unreadable"))?;
         let token = raw.trim().to_owned();
         raw.zeroize();
         lucina_secrets::redactor().register("LUCINA_BROKER_KEEPER_TOKEN", &token);
         let token = SecretValue::new(token);
-        let folder = if job.path == "/" { String::new() } else { job.path.clone() };
-        let want = Sha256::digest(value.expose_secret().as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let folder = if job.path == "/" {
+            String::new()
+        } else {
+            job.path.clone()
+        };
+        let want = Sha256::digest(value.expose_secret().as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
         // A found secret has no name anyone picked: another value under it moves to the next.
         let tries = if job.auto { 5 } else { 1 };
         for i in 0..tries {
-            let key = if i == 0 { name.clone() } else { format!("{name}_{}", i + 1) };
+            let key = if i == 0 {
+                name.clone()
+            } else {
+                format!("{name}_{}", i + 1)
+            };
             let reference = format!("secret://{}/{}{folder}#{key}", job.project, job.environment);
             let req = json!({"token": token.expose_secret(), "op": "deposit", "ref": reference,
                              "value": value.expose_secret(), "create_folder": true});
@@ -701,10 +828,14 @@ impl Keeper {
                 }
                 Err((code, _)) => {
                     return Err(match code.as_str() {
-                        "broker_unavailable" | "upstream_unavailable" | "upstream_error" => wait("broker_unavailable"),
+                        "broker_unavailable" | "upstream_unavailable" | "upstream_error" => {
+                            wait("broker_unavailable")
+                        }
                         "not_allowed" | "unauthorized" => stop("not_allowed"),
                         "bad_ref" | "bad_request" => stop("bad_request"),
-                        "not_found" | "unknown_project" | "unknown_environment" => stop("unknown_place"),
+                        "not_found" | "unknown_project" | "unknown_environment" => {
+                            stop("unknown_place")
+                        }
                         _ => stop("broker_refused"),
                     });
                 }
@@ -715,7 +846,14 @@ impl Keeper {
 
     /// After a confirmed save. Never fails: what it could not clear goes in `remains`, and the save
     /// stands. Clears the value only: the rest of the note and of each message stays.
-    async fn clear(&self, st: &crate::AppState, job: &Job, name: &str, value: &SecretValue, note: Option<&Value>) -> Cleared {
+    async fn clear(
+        &self,
+        st: &crate::AppState,
+        job: &Job,
+        name: &str,
+        value: &SecretValue,
+        note: Option<&Value>,
+    ) -> Cleared {
         let mut out = Cleared::default();
         let placeholder = lucina_secrets::redact::placeholder(name);
         let raw = value.expose_secret().to_owned();
@@ -723,27 +861,37 @@ impl Keeper {
         let encodings = Zeroizing::new(lucina_secrets::redact::encodings(&raw));
         let global = raw.chars().count() >= MIN_GLOBAL_CHARS;
         if let Some(n) = note {
-            out.note = self.clear_note(n, job.whole, name, &raw, &placeholder, &mut out.remains).await;
-            if let (true, Some(id), Some(dir)) = (global, n["id"].as_str(), self.cfg.backup_dir.as_ref()) {
+            out.note = self
+                .clear_note(n, job.whole, name, &raw, &placeholder, &mut out.remains)
+                .await;
+            if let (true, Some(id), Some(dir)) =
+                (global, n["id"].as_str(), self.cfg.backup_dir.as_ref())
+            {
                 match clear_backups(dir, id, &encodings, &placeholder) {
                     Ok(n) => out.backups = n,
                     Err(e) => {
                         tracing::warn!(error = %e.kind(), "note backups not cleared");
-                        out.remains.push("the dated note backups could not be cleared".into());
+                        out.remains
+                            .push("the dated note backups could not be cleared".into());
                     }
                 }
             }
         }
         // The chats: everywhere for a long value; a short one only in the message it came from.
         let only: Option<Vec<String>> = (!global).then(|| {
-            job.source.strip_prefix("chat:").map(str::to_owned).into_iter().collect()
+            job.source
+                .strip_prefix("chat:")
+                .map(str::to_owned)
+                .into_iter()
+                .collect()
         });
         for timeline in [&self.timeline, &st.selftest_timeline] {
             match timeline.scrub(&encodings, &placeholder, only.as_deref()) {
                 Ok(n) => out.chat_items += n,
                 Err(e) => {
                     tracing::warn!(error = %e, "timeline not cleared");
-                    out.remains.push("a stored chat could not be cleared".into());
+                    out.remains
+                        .push("a stored chat could not be cleared".into());
                 }
             }
         }
@@ -755,19 +903,33 @@ impl Keeper {
                     Ok(n) => out.files += n,
                     Err(e) => {
                         tracing::warn!(error = %e.kind(), dir = %dir.display(), "a data folder was not cleared");
-                        out.remains.push(format!("{} could not be cleared", dir.display()));
+                        out.remains
+                            .push(format!("{} could not be cleared", dir.display()));
                     }
                 }
             }
         } else {
-            out.remains.push("the value is too short to clear from other stored chats by itself".into());
+            out.remains
+                .push("the value is too short to clear from other stored chats by itself".into());
         }
         out
     }
 
     /// The value out of the note, then read the note again. `whole`: the text becomes a pointer.
-    async fn clear_note(&self, note: &Value, whole: bool, name: &str, raw: &str, placeholder: &str, remains: &mut Vec<String>) -> bool {
-        let key = note["id"].as_str().or(note["slug"].as_str()).unwrap_or_default().to_owned();
+    async fn clear_note(
+        &self,
+        note: &Value,
+        whole: bool,
+        name: &str,
+        raw: &str,
+        placeholder: &str,
+        remains: &mut Vec<String>,
+    ) -> bool {
+        let key = note["id"]
+            .as_str()
+            .or(note["slug"].as_str())
+            .unwrap_or_default()
+            .to_owned();
         let path = format!("/v1/notes/{}", crate::bridges::enc(&key));
         let needle = [raw.to_owned()];
         let mut current = note.clone();
@@ -789,15 +951,24 @@ impl Keeper {
                     lucina_store::scrub::scrub_value(&mut it["text"], &needle, placeholder);
                 }
                 body["items"] = Value::Array(items);
-            } else if let Some(text) = current["content"].as_str().and_then(|c| lucina_store::scrub::scrub_str(c, &needle, placeholder)) {
+            } else if let Some(text) = current["content"]
+                .as_str()
+                .and_then(|c| lucina_store::scrub::scrub_str(c, &needle, placeholder))
+            {
                 body["content"] = json!(text);
             }
-            if let Some(title) = current["title"].as_str().and_then(|t| lucina_store::scrub::scrub_str(t, &needle, placeholder)) {
+            if let Some(title) = current["title"]
+                .as_str()
+                .and_then(|t| lucina_store::scrub::scrub_str(t, &needle, placeholder))
+            {
                 body["title"] = json!(title);
             }
             // A slug made from a first line that held the value: the name goes too.
             if slug_holds_value(current["slug"].as_str().unwrap_or_default(), raw) {
-                let id = current["id"].as_str().unwrap_or_default().trim_start_matches("n_");
+                let id = current["id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim_start_matches("n_");
                 body["slug"] = json!(format!("kept-{}", id.chars().take(10).collect::<String>()));
             }
             let r = self.secretary.call(Method::PATCH, &path, Some(&body)).await;
@@ -805,7 +976,10 @@ impl Keeper {
             if r.ok {
                 // Trust what the store says now, not what it answered.
                 let back = self.secretary.call(Method::GET, &path, None).await;
-                if back.ok && !back.data.to_string().contains(&raw_json(raw)) && !note_text(&back.data).contains(raw) {
+                if back.ok
+                    && !back.data.to_string().contains(&raw_json(raw))
+                    && !note_text(&back.data).contains(raw)
+                {
                     return true;
                 }
                 break;
@@ -821,7 +995,9 @@ impl Keeper {
             current = again.data;
         }
         tracing::warn!(note = %key, name = %name, "the note was not cleared");
-        remains.push(format!("note {key} still holds it: clearing failed after the save"));
+        remains.push(format!(
+            "note {key} still holds it: clearing failed after the save"
+        ));
         false
     }
 
@@ -830,15 +1006,27 @@ impl Keeper {
         let place = format!("{} / {} / {}", j.project, j.environment, j.path);
         if j.source.starts_with("file:") || j.source.starts_with("env:") {
             let timeline = self.timeline.clone();
-            let _ = lucina_item(&timeline, &source_receipt(j, &place), "secret_receipt", agent_mark(j));
+            let _ = lucina_item(
+                &timeline,
+                &source_receipt(j, &place),
+                "secret_receipt",
+                agent_mark(j),
+            );
             return;
         }
         let mut text = format!("✅ Saved `{}` in Infisical, {place}.", j.name);
         if j.source.starts_with("note:") {
-            text.push_str(if cleared.note { " I took it out of the note." } else { " The note still holds it: clearing failed." });
+            text.push_str(if cleared.note {
+                " I took it out of the note."
+            } else {
+                " The note still holds it: clearing failed."
+            });
         }
         if cleared.chat_items > 0 {
-            text.push_str(&format!(" Cleared from {} chat message(s).", cleared.chat_items));
+            text.push_str(&format!(
+                " Cleared from {} chat message(s).",
+                cleared.chat_items
+            ));
         }
         if j.auto {
             text.push_str(" You sent it in a message, so I kept it. The chat shows only a mask. It went through my local model, not the cloud.");
@@ -881,7 +1069,11 @@ impl Keeper {
             match st.held_secrets.get(id) {
                 Some(v) => {
                     let hint = format!("…, {}", v.expose_secret().chars().count());
-                    crate::owner_secrets::offer_held(&self.timeline, &[(id.to_owned(), hint)], &j.lang);
+                    crate::owner_secrets::offer_held(
+                        &self.timeline,
+                        &[(id.to_owned(), hint)],
+                        &j.lang,
+                    );
                 }
                 None => {
                     let text = "🔐 I hid a secret from your message but couldn't save it in time, so it's gone: I don't have it. Send it again, or use \"Add secret\" in the app.";
@@ -923,9 +1115,20 @@ impl Keeper {
         let mut pages = 0;
         while more && pages < 200 && notes.len() < limit {
             pages += 1;
-            let r = self.secretary.call(Method::GET, &format!("/v1/notes/changes?since={since}&limit=200"), None).await;
+            let r = self
+                .secretary
+                .call(
+                    Method::GET,
+                    &format!("/v1/notes/changes?since={since}&limit=200"),
+                    None,
+                )
+                .await;
             if !r.ok {
-                return Err(ApiError::new(502, "notes_unavailable", "the notes could not be read"));
+                return Err(ApiError::new(
+                    502,
+                    "notes_unavailable",
+                    "the notes could not be read",
+                ));
             }
             for n in r.data["notes"].as_array().into_iter().flatten() {
                 if let Some(why) = sweep::note_suspect(n) {
@@ -941,25 +1144,36 @@ impl Keeper {
             more = r.data["hasMore"].as_bool().unwrap_or(false);
         }
         let mut chats = Vec::new();
-        let items = self.timeline.read_all().map_err(|_| ApiError::new(500, "timeline", "the chats could not be read"))?;
+        let items = self
+            .timeline
+            .read_all()
+            .map_err(|_| ApiError::new(500, "timeline", "the chats could not be read"))?;
         for item in items.iter().rev() {
             if chats.len() >= limit {
                 break;
             }
-            let Ok(v) = serde_json::from_str::<Value>(&item.raw) else { continue };
+            let Ok(v) = serde_json::from_str::<Value>(&item.raw) else {
+                continue;
+            };
             let text = v["text"].as_str().unwrap_or_default();
-            if v["role"] == "user" && (!lucina_secrets::labelled::detect(text).is_empty() || !lucina_secrets::redact::detect(text).is_empty()) {
+            if v["role"] == "user"
+                && (!lucina_secrets::labelled::detect(text).is_empty()
+                    || !lucina_secrets::redact::detect(text).is_empty())
+            {
                 chats.push(json!({"source": format!("chat:{}", item.id), "at": v["at"], "why": "a value said in words or a token shape"}));
             }
         }
-        Ok(json!({"notes": notes, "chats": chats, "note": "References only. Move one with secret_keep."}))
+        Ok(
+            json!({"notes": notes, "chats": chats, "note": "References only. Move one with secret_keep."}),
+        )
     }
 }
 
 /// Part of the value stands in the note's name (slugs are cut at 80 characters and lowercased).
 fn slug_holds_value(slug: &str, raw: &str) -> bool {
     let value = lucina_secrets::labelled::as_slug(raw);
-    slug.split('-').any(|seg| seg.len() >= 8 && value.contains(seg))
+    slug.split('-')
+        .any(|seg| seg.len() >= 8 && value.contains(seg))
 }
 
 /// The value as it stands inside a JSON string.
@@ -970,20 +1184,39 @@ fn raw_json(raw: &str) -> String {
 
 /// A receipt's mark when an agent asked for the save: the chat keeps it, his phone does not ring.
 fn agent_mark(j: &Job) -> Option<lucina_store::timeline::Meta> {
-    j.agent.then(|| lucina_store::timeline::Meta { via: Some("agent".into()), ..Default::default() })
+    j.agent.then(|| lucina_store::timeline::Meta {
+        via: Some("agent".into()),
+        ..Default::default()
+    })
 }
 
 /// An agent's Lucina MCP session (`secretary_mcp-<caller>…`, lucina_intent::mcp::turn_info).
 pub(crate) fn agent_session(session_id: &str) -> bool {
-    session_id.strip_prefix("secretary_").unwrap_or(session_id).starts_with("mcp-")
+    session_id
+        .strip_prefix("secretary_")
+        .unwrap_or(session_id)
+        .starts_with("mcp-")
 }
 
 /// The receipt of a file or env move: names and states.
 fn source_receipt(j: &Job, place: &str) -> String {
-    let saved: Vec<String> = j.moves.iter().filter(|m| m.state == "saved").map(|m| format!("`{}`", m.name)).collect();
-    let mut text = format!("✅ Saved {} in Infisical, {place}, read back with a matching hash.", saved.join(", "));
+    let saved: Vec<String> = j
+        .moves
+        .iter()
+        .filter(|m| m.state == "saved")
+        .map(|m| format!("`{}`", m.name))
+        .collect();
+    let mut text = format!(
+        "✅ Saved {} in Infisical, {place}, read back with a matching hash.",
+        saved.join(", ")
+    );
     let c = j.cleared.clone().unwrap_or_default();
-    let mut other: Vec<String> = j.moves.iter().filter(|m| m.state != "saved").map(|m| format!("{}: {}", m.key, m.state)).collect();
+    let mut other: Vec<String> = j
+        .moves
+        .iter()
+        .filter(|m| m.state != "saved")
+        .map(|m| format!("{}: {}", m.key, m.state))
+        .collect();
     other.sort();
     if !other.is_empty() {
         text.push_str(&format!(" Not moved: {}.", other.join(", ")));
@@ -1032,8 +1265,17 @@ fn local_stop(e: local::LocalError) -> Stop {
 }
 
 /// `<dir>/<day>/<note id>.json` and its trash copy: each path is rewritten by itself.
-fn clear_backups(dir: &Path, note_id: &str, needles: &[String], placeholder: &str) -> std::io::Result<usize> {
-    if !note_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) || note_id.is_empty() {
+fn clear_backups(
+    dir: &Path,
+    note_id: &str,
+    needles: &[String],
+    placeholder: &str,
+) -> std::io::Result<usize> {
+    if !note_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        || note_id.is_empty()
+    {
         return Ok(0);
     }
     if !dir.is_dir() {
@@ -1042,7 +1284,10 @@ fn clear_backups(dir: &Path, note_id: &str, needles: &[String], placeholder: &st
     let mut n = 0;
     for day in std::fs::read_dir(dir)? {
         let day = day?.path();
-        for file in [day.join(format!("{note_id}.json")), day.join("trash").join(format!("{note_id}.json"))] {
+        for file in [
+            day.join(format!("{note_id}.json")),
+            day.join("trash").join(format!("{note_id}.json")),
+        ] {
             if file.is_file() && lucina_store::scrub::scrub_file(&file, needles, placeholder)? {
                 n += 1;
             }
@@ -1052,7 +1297,14 @@ fn clear_backups(dir: &Path, note_id: &str, needles: &[String], placeholder: &st
 }
 
 /// The value in the owner's message was masked before anything saw it: keep it, or offer the card.
-pub fn after_turn(st: &crate::AppState, timeline: &TimelineStore, held: &[(String, String)], masked: &str, lang: &str, session: &str) {
+pub fn after_turn(
+    st: &crate::AppState,
+    timeline: &TimelineStore,
+    held: &[(String, String)],
+    masked: &str,
+    lang: &str,
+    session: &str,
+) {
     if held.is_empty() {
         return;
     }
@@ -1111,7 +1363,8 @@ pub fn spawn(st: &crate::AppState) -> Option<tokio::task::JoinHandle<()>> {
                     sweep::run(&st).await;
                 }
             }
-            let _ = tokio::time::timeout(Duration::from_secs(30), st.secret_keep.wake.notified()).await;
+            let _ =
+                tokio::time::timeout(Duration::from_secs(30), st.secret_keep.wake.notified()).await;
         }
     }))
 }
@@ -1120,7 +1373,11 @@ impl Keeper {
     fn expire_held(&self, st: &crate::AppState) {
         let gone: Vec<String> = self.with(|jobs| {
             jobs.iter()
-                .filter(|j| j.state == State::Queued && j.source.starts_with("held:") && st.held_secrets.get(&j.source[5..]).is_none())
+                .filter(|j| {
+                    j.state == State::Queued
+                        && j.source.starts_with("held:")
+                        && st.held_secrets.get(&j.source[5..]).is_none()
+                })
                 .map(|j| j.id.clone())
                 .collect()
         });
@@ -1153,14 +1410,18 @@ impl lucina_tools::tools::secret_keep::SecretKeeper for Keeper {
             return Err("self-test sessions don't move secrets".into());
         }
         // A secret with no place goes to the default one, whose names start with KEPT_ or KEEP_.
-        let is_env = body["source"].as_str().is_some_and(|s| s.starts_with("env:"));
+        let is_env = body["source"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("env:"));
         if !is_env && body["project"].as_str().is_none_or(str::is_empty) {
             let name = body["name"].as_str().unwrap_or("SECRET").to_owned();
             if !name.starts_with("KEPT_") && !name.starts_with("KEEP_") {
                 body["name"] = json!(format!("KEPT_{name}"));
             }
         }
-        let job = self.enqueue_via(&body, "chat", agent_session(session_id)).map_err(|e| e.message)?;
+        let job = self
+            .enqueue_via(&body, "chat", agent_session(session_id))
+            .map_err(|e| e.message)?;
         Ok(job.outcome())
     }
     async fn project(&self, session_id: &str, body: Value) -> Result<Value, String> {
@@ -1170,7 +1431,9 @@ impl lucina_tools::tools::secret_keep::SecretKeeper for Keeper {
         Keeper::project(self, &body, "chat", agent_session(session_id)).map_err(|e| e.message)
     }
     async fn status(&self, job: &str) -> Result<Value, String> {
-        self.job(job).map(|j| j.outcome()).ok_or_else(|| "no such job".to_owned())
+        self.job(job)
+            .map(|j| j.outcome())
+            .ok_or_else(|| "no such job".to_owned())
     }
     async fn scan(&self, session_id: &str) -> Result<Value, String> {
         if crate::selftest::is_session(session_id) {
