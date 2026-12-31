@@ -19,12 +19,15 @@
 // embeddings/status, items/search, items/{id}/similar): mock/galleryMl.mjs. Duplicates and stacks: mock/galleryDedup.mjs.
 // Faces and people (faces/settings, people, items/{id}/faces, the `person` filter, faces drawn on the pictures): mock/galleryFaces.mjs.
 // Automatic photo categories (categories, categories/{cat}/items, items/{id}/category, `category` in the details): mock/galleryCategories.mjs.
+// The Theater (TC-C087): `scope=films` is the film folders and their files, each with the `film` object the contract
+// gives it, plus GET series and GET/POST progress. The library itself is mock/theater.mjs.
 
 import { handleGalleryDedup, seedDedup, stackRef } from "./galleryDedup.mjs";
 import { facesSvg, handleGalleryFaces, hasPerson, peopleOf } from "./galleryFaces.mjs";
 import { categoryOf, handleGalleryCategories } from "./galleryCategories.mjs";
 import { handleGalleryMl } from "./galleryMl.mjs";
 import { handleLab } from "./lab.mjs";
+import { FILM_ALBUMS, filmFiles, seedProgress, seriesAnswer } from "./theater.mjs";
 
 const COUNT = Math.max(0, Number(process.env.MOCK_GALLERY_ITEMS ?? 6000) || 0);
 const TRASH_DAYS = 30;
@@ -143,7 +146,16 @@ const albums = [
   // The hidden album behind a photo-selection share link: the real server never lists it.
   { id: "alb_share_tok1", title: "Shared photos", system_key: "share:tok1", cover: "auto", created_at: ALBUM_DATE, updated_at: "2026-10-26T10:00:00.000Z" },
 ];
+// The Theater's folders (TC-C087): albums of this library, marked so they stay out of the Gallery's listings and the
+// Gallery's own albums stay out of `scope=films`.
+albums.push(...FILM_ALBUMS);
 const deletions = new Map();
+/** Where the owner got to in each file, as the server holds it: seeded from the Theater, and written by the player. */
+const progress = new Map(seedProgress().map((e) => [e.id, e]));
+let progressStamp = 10_000;
+
+/** Newest first, ties by id, like the library's paging order. */
+const newestFirst = (a, b) => (a.sort_at === b.sort_at ? (a.id < b.id ? 1 : -1) : a.sort_at < b.sort_at ? 1 : -1);
 
 function build() {
   const rand = rng(20261028);
@@ -239,7 +251,7 @@ function build() {
   }
   items.push(...motions);
   // Newest first, ties by id, like the library's paging order.
-  items.sort((a, b) => (a.sort_at === b.sort_at ? (a.id < b.id ? 1 : -1) : a.sort_at < b.sort_at ? 1 : -1));
+  items.sort(newestFirst);
   // A few trashed items.
   const trashRand = rng(7);
   for (const it of items) if (trashRand() < 0.012) it.trashed_at = new Date(now - Math.floor(trashRand() * (TRASH_DAYS - 1)) * DAY - 3_600_000).toISOString();
@@ -247,6 +259,9 @@ function build() {
 }
 
 let items = build();
+// TC-C087: the Theater's film files belong to the same library as the photos, and to no phone backup.
+items.push(...filmFiles());
+items.sort(newestFirst);
 seedDedup(items);
 const byId = () => new Map(items.map((i) => [i.id, i]));
 
@@ -284,6 +299,9 @@ function out(it) {
     thumbhash: hashFor(it.hue, aspect),
     live_pair: it.live_pair ?? null,
     stack: stackRef(it),
+    // TC-C087: what a film file belongs to, in the server's words, and the flat pictures the Theater's cards read. The
+    // Gallery's own pages use `urls`, so these two only ever appear on a `scope=films` item.
+    ...(it.film ? { film: it.film, poster_url: `${base}/thumb?size=1024`, thumb_url: `${base}/thumb?size=256` } : {}),
     urls: {
       thumb: `${base}/thumb?size=256`,
       large: `${base}/thumb?size=1024`,
@@ -307,6 +325,9 @@ function originMatches(it, origin) {
 
 function matcher(p) {
   const kinds = new Set((p.get("kind") ?? "photo,video").split(",").filter(Boolean));
+  // TC-C087: `scope=films` is the Theater's own library, and its files are in no other scope — not the Gallery's
+  // photos, not the Drive's archive. A listing that names no scope is the Gallery's, as it was before.
+  const films = p.get("scope") === "films";
   const origin = p.get("origin");
   const trashed = p.get("trashed") === "true";
   const archived = p.get("archived") === "true";
@@ -319,6 +340,7 @@ function matcher(p) {
   const to = p.get("to") ? Date.parse(`${p.get("to").slice(0, 10)}T00:00:00Z`) + DAY : null;
   return (it) => {
     if (!kinds.has(it.kind) || it.hidden) return false;
+    if (films !== !!it.filmScope) return false;
     if (trashed !== (it.trashed_at !== null)) return false;
     if (!trashed && archived !== it.archived) return false;
     if (bbox?.length === 4) {
@@ -497,6 +519,49 @@ export async function handleGallery(req, res, { path, method, url, send, fail, r
     return true;
   }
 
+  // The series of the film library (TC-C087): only the films' scope has them, and only a series with at least one film
+  // is named, in the order the library's table has them.
+  if (rest === "series" && method === "GET") {
+    if (p.get("scope") !== "films") return fail(res, 400, "bad_request", "series needs scope=films"), true;
+    send(res, 200, { series: seriesAnswer(items) });
+    return true;
+  }
+
+  // Where the owner got to in each file: the Theater's cards read the mark, the player writes it. `since` is the server's
+  // own clock, so a device that asks again only learns what moved after it asked the first time.
+  if (rest === "progress" && method === "GET") {
+    const since = Number(p.get("since")) || 0;
+    send(res, 200, { entries: [...progress.values()].filter((e) => e.updated_at > since) });
+    return true;
+  }
+  if (rest === "progress" && method === "POST") {
+    const body = await readJson(req);
+    const acks = [];
+    const refused = [];
+    for (const e of Array.isArray(body?.entries) ? body.entries : []) {
+      if (!e || typeof e.id !== "string") continue;
+      const held = progress.get(e.id);
+      const incoming = Number(e.updated_at) || 0;
+      // The newest word wins: a report that is not newer than the mark is refused, and the device is handed the mark.
+      if (held && incoming <= held.updated_at) {
+        acks.push({ id: e.id, updated_at: held.updated_at });
+        refused.push(held);
+        continue;
+      }
+      const entry = {
+        ...e,
+        position_ms: Math.max(0, Number(e.position_ms) || 0),
+        duration_ms: Math.max(0, Number(e.duration_ms) || 0),
+        finished: e.finished === true,
+        updated_at: Math.max(incoming, ++progressStamp),
+      };
+      progress.set(e.id, entry);
+      acks.push({ id: e.id, updated_at: entry.updated_at });
+    }
+    send(res, 200, { acks, entries: refused });
+    return true;
+  }
+
   if (rest === "items/months" && method === "GET") {
     const keep = matcher(p);
     const counts = new Map();
@@ -590,7 +655,7 @@ export async function handleGallery(req, res, { path, method, url, send, fail, r
     };
     const all = { photos: 0, videos: 0 };
     for (const it of items) {
-      if (it.trashed_at || it.archived || it.hidden) continue;
+      if (it.trashed_at || it.archived || it.hidden || it.filmScope) continue;
       if (it.kind === "video") all.videos++; else all.photos++;
       if (it.device) {
         const d = DEVICES.find((x) => x.id === it.device);
