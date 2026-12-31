@@ -240,30 +240,43 @@ final class OneShotLocation: NSObject, CLLocationManagerDelegate {
 // MARK: - On-device audio transcripts
 
 /// Transcribes an attached audio file on the iPhone (never on Apple's servers), so Lucina gets the words
-/// without running Whisper. Nil when speech recognition isn't allowed, on-device recognition isn't
-/// available for the language, or it takes longer than the limit (60 s; 30 s for chat voice notes).
+/// without running Whisper. The file is heard in every candidate language (Italian, English and the app's
+/// own), kept on-device, and the one the engine is most sure of is delivered — the same candidate list and
+/// choice the live path uses. Nil when speech recognition isn't allowed, on-device recognition isn't
+/// available for any candidate, or it takes longer than the limit (60 s; 30 s for chat voice notes).
 enum AudioTranscriber {
     static let timeout: Duration = .seconds(60)
 
     static func transcribe(_ url: URL, limit: Duration = timeout) async -> String? {
         guard await authorized() else { return nil }
-        let locale = Locale(identifier: Locale.preferredLanguages.first ?? "it-IT")
-        guard let recognizer = SFSpeechRecognizer(locale: locale) ?? SFSpeechRecognizer(), recognizer.isAvailable,
+        let heard: [LiveHeard] = await withTaskGroup(of: LiveHeard?.self) { group in
+            for language in VoiceLanguages.candidates() {
+                group.addTask { await onDevice(url: url, language: language, limit: limit) }
+            }
+            var results: [LiveHeard] = []
+            for await one in group { if let one { results.append(one) } }
+            return results
+        }
+        guard let winner = LiveSpeechChoice.winner(of: heard, current: nil) else { return nil }
+        return heard.first(where: { $0.language == winner })?.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Transcribes the file on-device in one candidate language; nil when that language cannot be heard
+    /// there or produced no words (so the audio never leaves the phone).
+    private static func onDevice(url: URL, language: String, limit: Duration) async -> LiveHeard? {
+        guard let wanted = VoiceLanguages.locale(for: language),
+              let recognizer = SFSpeechRecognizer(locale: wanted), recognizer.isAvailable,
               recognizer.supportsOnDeviceRecognition else { return nil }
         let request = SFSpeechURLRecognitionRequest(url: url)
         request.requiresOnDeviceRecognition = true
         request.shouldReportPartialResults = false
         request.addsPunctuation = true
         let box = OnceBox()
-        return await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
+        let result = await withCheckedContinuation { (continuation: CheckedContinuation<SFSpeechRecognitionResult?, Never>) in
             box.continuation = continuation
             let task = recognizer.recognitionTask(with: request) { result, error in
-                if let result, result.isFinal {
-                    let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
-                    box.finish(text.isEmpty ? nil : text)
-                } else if error != nil {
-                    box.finish(nil)
-                }
+                if let result, result.isFinal { box.finish(result) }
+                else if error != nil { box.finish(nil) }
             }
             box.task = task
             Task {
@@ -271,6 +284,10 @@ enum AudioTranscriber {
                 box.finish(nil)
             }
         }
+        guard let result else { return nil }
+        let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        return LiveHeard(language: language, text: text, confidence: LiveSpeechRecogniser.confidence(of: result.bestTranscription.segments))
     }
 
     private static func authorized() async -> Bool {
@@ -287,10 +304,10 @@ enum AudioTranscriber {
     /// Resumes the continuation exactly once (the recognizer can call back several times; the timeout races it).
     private final class OnceBox: @unchecked Sendable {
         private let lock = NSLock()
-        var continuation: CheckedContinuation<String?, Never>?
+        var continuation: CheckedContinuation<SFSpeechRecognitionResult?, Never>?
         var task: SFSpeechRecognitionTask?
 
-        func finish(_ value: String?) {
+        func finish(_ value: SFSpeechRecognitionResult?) {
             lock.lock()
             let pending = continuation
             continuation = nil
