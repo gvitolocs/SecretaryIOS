@@ -439,6 +439,48 @@ push (they are the banner's business, not the owner's).
 Not refreshing: **look at the backend's health** (`GET /v1/instagram/backend`, then the backend's own
 `/health`) before suspecting this service, its spacing or its store.
 
+## Failures so far
+
+Every time the owner said "Instagram is not refreshing", the pages were the saved ones and the cause was behind this
+service. Times are UTC.
+
+| Began | What it was | Ended by | How the owner found out |
+| --- | --- | --- | --- |
+| 2026-12-21 22:13 | Instagram asked for an account check; the backend stayed not ready after the check had cleared | 2026-12-25, a restart of the backend | he saw old pages |
+| 2026-12-27 | two names Instagram no longer has were answered `500` and asked again every five minutes | 2026-12-28, `404` for a missing name and the per-account backoff | he saw old pages |
+| **2026-12-28 21:34:05** | **Instagram locked the backend's account** (`needs_account_check`, below) | **open on 2026-12-31** | he saw old pages |
+
+### 2026-12-28: the account is locked
+
+**What happens.** Instagram answers the session check with its *native challenge*: a check that only a person can
+complete, in the official app or on the web, on a device Instagram already trusts. Until then the backend answers every
+read `503`, this service asks nothing more, and all 26 watched accounts show what was saved before that minute. Nothing
+saved is lost.
+
+**What does not help.** A restart, a new build, or waiting: the backend has checked its saved session by itself 12 times
+since (every six hours) and got the same answer each time. More attempts from the server only add to what Instagram
+already distrusts. Nothing here may be built to answer the check for him.
+
+**What does.** The owner opens the official Instagram app signed in as the backend's account and confirms the check.
+The backend sees it at its next try, at most six hours later; one restart of the backend makes it look at once. If it
+then says `session_expired`, the sign-in has to be done again, by him.
+
+**Why Instagram did it: not known.** It gives no reason. What the log shows: 74 reads that day, the last one an ordinary
+profile refresh, and none refused before it. The heaviest hour in the ten days before was 111 reads, on 2026-12-20,
+the day before the first account check. That is a coincidence worth remembering, not a proof. A signed-in account read by a program
+is what such checks look for, so it can happen again.
+
+**What was wrong on our side** (PLUG-13):
+
+1. *He was never told.* The notice "Instagram asks you to confirm the account" was due ten minutes later. The
+   destination for notices (`INSTAGRAM_NOTIFY_URL` and its token file) was never set up, so nothing was sent.
+2. *The record said he had been.* `told` is set when the notice is queued, not when it is delivered.
+3. *The iPhone app says nothing.* The answers carry the backend's state and the web shows a banner; the app ignores it.
+4. The state sat in the log and in `GET /v1/instagram/backend` for two and a half days before anyone looked.
+
+**Done when:** a notice counts as told only after it was delivered; a service with no destination says so at start and in
+its health answer; the iPhone app shows the same banner as the web.
+
 ## Deploy (nezopt + p1)
 
 ```sh
