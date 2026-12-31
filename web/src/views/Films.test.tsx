@@ -2,12 +2,18 @@ import { Route } from "@solidjs/router";
 import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MediaItem } from "../api/player";
-import { resetScreens } from "../api/screens";
+import { listScreens, resetScreens } from "../api/screens";
 import { media, playQueue } from "../state/media";
 import { stubFetch } from "../test/fetch";
 import { renderAt } from "../test/router";
 import { stubWide } from "../test/wide";
 import FilmsView, { splitTitle } from "./Films";
+
+// What this file covers: the film page (`views/Films.tsx`, read as the Theater) — its folders in order with their
+// films, the shelf a started film is left on, the search that narrows the page, what a card's click queues, the empty
+// state, the edition split off a title, and the television button on the cards and in the player this page opens.
+// The page's own rules (which film is the hero, which shelves there are, what a pill leaves) are tested apart, in
+// `components/theater/theaterRules.test.ts`, and the button's three answers in `api/tvPress.test.ts`.
 
 // The real engine from the committed module (the page fetches it; jsdom cannot).
 vi.mock("../lib/playerCore", async (original) => {
@@ -69,8 +75,11 @@ describe("Films", () => {
     expect(headings).toEqual(["Dansk film2", "Film1"]);
     const dansk = screen.getByRole("region", { name: /^Dansk film/ });
     expect(within(dansk).getAllByRole("button").map((b) => b.textContent)).toEqual([
+      "See all",
       "Biler1:57:00 · Dansk dub",
+      "",
       "Up1:30:00 · Dansk dub + Dansk subs",
+      "",
     ]);
     expect(calls.some((c) => c.url === "/v1/media/items?scope=films&kind=video&album=alb_dansk&limit=200")).toBe(true);
     expect(calls.some((c) => c.url.includes("album=alb_recent") || c.url.includes("album=alb_empty"))).toBe(false);
@@ -78,7 +87,12 @@ describe("Films", () => {
   });
 
   it("puts a started film in Continue watching with the time left", async () => {
-    serve([{ id: "itm_up", position_ms: 1_800_000, duration_ms: 5_400_000, finished: false, updated_at: 1_000 }]);
+    // The newest started film is the one the page opens with, so this asks for two: the hero is Biler, and Up is left
+    // on the shelf that says what is left of it.
+    serve([
+      { id: "itm_cars", position_ms: 600_000, duration_ms: 7_020_000, finished: false, updated_at: 2_000 },
+      { id: "itm_up", position_ms: 1_800_000, duration_ms: 5_400_000, finished: false, updated_at: 1_000 },
+    ]);
     renderFilms();
     const row = await screen.findByRole("region", { name: "Continue watching" });
     expect(within(row).getByRole("button", { name: /^Up1:00:00 left · Dansk dub \+ Dansk subs/ })).toBeInTheDocument();
@@ -91,14 +105,18 @@ describe("Films", () => {
     await screen.findByRole("region", { name: /^Dansk film/ });
     fireEvent.input(screen.getByRole("searchbox", { name: "Search films" }), { target: { value: "sword" } });
     await waitFor(() => expect(screen.queryByRole("region", { name: /^Dansk film/ })).toBeNull());
-    expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual(["The Sword in the Stone1:16:17"]);
+    const film = await screen.findByRole("region", { name: /^Film$/ });
+    // The shelf the search leaves standing: the film it matched and the television button on its card. No *See all* —
+    // a searched page is narrowed already, so the folder offers no way to un-narrow it.
+    expect(within(film).getAllByRole("button").map((b) => b.textContent)).toEqual(["The Sword in the Stone1:16:17", ""]);
   });
 
   it("plays only the clicked film, or from the beginning", async () => {
     serve([{ id: "itm_up", position_ms: 1_800_000, duration_ms: 5_400_000, finished: false, updated_at: 1_000 }]);
     renderFilms();
     const dansk = await screen.findByRole("region", { name: /^Dansk film/ });
-    fireEvent.click(within(dansk).getByRole("button", { name: /^Biler/ }));
+    // The folder answers after it was named, so the card is waited for: a shelf that is still a placeholder has none.
+    fireEvent.click(await within(dansk).findByRole("button", { name: /^Biler/ }));
     expect(playQueue).toHaveBeenLastCalledWith([expect.objectContaining({ id: "itm_cars" })], 0, { fromStart: false });
     expect(vi.mocked(playQueue).mock.calls[0]![0]).toHaveLength(1);
     fireEvent.click(await within(dansk).findByRole("button", { name: /^Play from the beginning: Up/ }));
@@ -123,7 +141,7 @@ describe("Films", () => {
       return { status: 404, body: {} };
     });
     renderFilms();
-    expect(await screen.findByText("No films yet")).toBeInTheDocument();
+    expect(await screen.findByText("Nothing in the Theater yet")).toBeInTheDocument();
   });
 
   it("splits the edition off the title", () => {
@@ -143,17 +161,17 @@ describe("Films desktop", () => {
       return { status: 404, body: {} };
     });
     renderFilms();
-    expect(await screen.findByRole("heading", { level: 1 })).toHaveTextContent("Films");
+    expect(await screen.findByRole("heading", { level: 1 })).toHaveTextContent("Theater");
     expect(document.querySelector("#films-title")).toBeNull();
     expect(document.querySelectorAll(".pg-cta")).toHaveLength(0);
     expect(screen.getByRole("searchbox", { name: "Search films" })).toHaveClass("pg-input");
-    expect(await screen.findByText("No films yet")).toBeInTheDocument();
+    expect(await screen.findByText("Nothing in the Theater yet")).toBeInTheDocument();
   });
 
   it("groups folders in cards on a full grid", async () => {
     serve();
     renderFilms();
-    expect(await screen.findByRole("heading", { level: 1 })).toHaveTextContent("Films");
+    expect(await screen.findByRole("heading", { level: 1 })).toHaveTextContent("Theater");
     expect(await screen.findByText("3 films")).toBeInTheDocument();
     const dansk = screen.getByRole("region", { name: "Dansk film" });
     expect(within(dansk).getByRole("button", { name: /^Biler/ })).toBeInTheDocument();
@@ -230,14 +248,16 @@ describe("Films · Play on TV", () => {
     resetScreens();
   });
 
-  it("shows nothing while no screen can play a film", async () => {
+  it("shows the button and names the missing TV while no screen can play a film", async () => {
     const calls = serveCast([]);
     renderFilms();
-    await screen.findByRole("region", { name: /^Dansk film/ });
+    const dansk = await screen.findByRole("region", { name: /^Dansk film/ });
     // The empty answer came from the gateway: the app asked it and got nothing to show, rather than settling for a
-    // read the page above had failed.
+    // read the page above had failed. TC-C072: the button is on the card anyway, and a press says what is missing.
     await waitFor(() => expect(calls.some((c) => c.url === "/v1/screens")).toBe(true));
-    expect(screen.queryByRole("button", { name: /Play on TV/ })).toBeNull();
+    expect(within(dansk).getAllByRole("button", { name: /Play on TV/ })).toHaveLength(2);
+    fireEvent.click(within(dansk).getAllByRole("button", { name: /Play on TV/ })[0]!);
+    expect(await screen.findByRole("dialog", { name: "Play on TV" })).toBeInTheDocument();
   });
 
   it("plays at once on the only screen, by id, with its album", async () => {
@@ -254,6 +274,8 @@ describe("Films · Play on TV", () => {
   it("asks which screen when there are several, and will not pick a sleeping one", async () => {
     serveCast([LIVING, KITCHEN]);
     renderFilms();
+    // The house answers before the press is read: until it does, the button cannot know there is a list to open.
+    await listScreens();
     const button = await castButtonIn("Dansk film", /^Biler/);
     expect(button).toHaveAttribute("aria-haspopup", "menu");
     fireEvent.click(button);
@@ -319,9 +341,13 @@ describe("Films · Play on TV", () => {
     const calls = serveCast([LIVING], { status: 404, body: { ok: false, error: "not_a_screen", message: "no such plugin" } }, []);
     renderFilms();
     fireEvent.click(await castButtonIn("Dansk film", /^Biler/));
-    // The list came back without the plugin: the card has nothing left to press.
-    await waitFor(() => expect(screen.queryByRole("button", { name: /Play on TV/ })).toBeNull());
-    expect(calls.filter((c) => c.url === "/v1/screens")).toHaveLength(2);
+    // The list came back without the plugin: the button stays where it was, and a press now names what is missing.
+    await waitFor(() => expect(calls.filter((c) => c.url === "/v1/screens")).toHaveLength(2));
+    // The second answer is in by now: with no screen left to name, the button that stayed says it opens the sheet.
+    const tv = await castButtonIn("Dansk film", /^Biler/);
+    await waitFor(() => expect(tv).toHaveAttribute("aria-haspopup", "dialog"));
+    fireEvent.click(tv);
+    expect(await screen.findByRole("dialog", { name: "Play on TV" })).toBeInTheDocument();
     expect(screen.getByText("The screen did not answer.")).toBeInTheDocument();
   });
 
