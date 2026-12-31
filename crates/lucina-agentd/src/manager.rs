@@ -141,6 +141,10 @@ impl Default for Options {
     }
 }
 
+/// The Antigravity account bound to this agent (id and display label).
+pub const ACCOUNT_ID_LABEL: &str = "lucina.account-id";
+pub const ACCOUNT_LABEL_LABEL: &str = "lucina.account-label";
+
 /// Label that links a child agent to its parent (Paseo `paseo.parent-agent-id`).
 pub const PARENT_LABEL: &str = "lucina.parent-agent-id";
 
@@ -875,6 +879,36 @@ fn session_config(record: &AgentRecord, env: Vec<(String, String)>) -> SessionCo
         browser: browser(&record.labels),
         system: system(&record.labels),
         remote: None,
+        account: record.labels.get(ACCOUNT_ID_LABEL).cloned(),
+        has_initial_prompt: false,
+        exclude_accounts: Vec::new(),
+    }
+}
+
+/// Copies the bound account id and label from a provider session's persistence metadata onto the
+/// agent's labels so `lagent ls` and quota failover know which account owns the session.
+fn sync_account_labels(agent: &mut Agent, session: &dyn Session) {
+    let persistence = session.persistence();
+    let Some(meta) = persistence.metadata.as_ref() else {
+        return;
+    };
+    if let Some(id) = meta
+        .get(crate::providers::antigravity::META_ACCOUNT_ID)
+        .and_then(Value::as_str)
+    {
+        agent
+            .record
+            .labels
+            .insert(ACCOUNT_ID_LABEL.into(), id.to_string());
+    }
+    if let Some(label) = meta
+        .get(crate::providers::antigravity::META_ACCOUNT_LABEL)
+        .and_then(Value::as_str)
+    {
+        agent
+            .record
+            .labels
+            .insert(ACCOUNT_LABEL_LABEL.into(), label.to_string());
     }
 }
 
@@ -1504,6 +1538,7 @@ impl Manager {
                 self.spawn_pump(id.clone(), rx);
                 let mut agents = self.lock();
                 if let Some(agent) = agents.get_mut(&id) {
+                    sync_account_labels(agent, session.as_ref());
                     agent.session = Some(session);
                     self.transition(agent, Event::HandshakeDone, None)?;
                     self.persist(agent);
@@ -2697,6 +2732,7 @@ impl Manager {
         }
         let mut config = session_config(&record, env);
         config.remote = remote_session.clone();
+        config.has_initial_prompt = req.prompt.as_deref().is_some_and(|p| !p.trim().is_empty());
         let owed = {
             let mut agents = self.lock();
             let mut agent = Agent {
@@ -2857,6 +2893,7 @@ impl Manager {
             .ok_or_else(|| ManagerError::NotFound(id.to_string()))?;
         match result {
             Ok(session) => {
+                sync_account_labels(agent, session.as_ref());
                 agent.session = Some(session.clone());
                 if released {
                     agent.released = false;

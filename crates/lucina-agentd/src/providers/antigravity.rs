@@ -29,24 +29,28 @@
 //!   prints (`response_type=code`, `code_challenge`, `state`) is what the owner opens, and it holds
 //!   no credential, so it is never dropped for carrying one.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use lucina_agents::types::{AgentMode, Capabilities, PersistenceHandle};
+use chrono::{DateTime, Utc};
+use lucina_agents::types::{AgentMode, Capabilities, PersistenceHandle, RuntimeInfo};
+use lucina_agents::{PermissionResponse, StreamEvent};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin};
+use tokio::sync::mpsc::unbounded_channel;
 
 use crate::process::{kill_tree, resolve_program, start_ticks, Registry};
 use crate::provider::{
-    EventSink, ModelInfo, Provider, ProviderError, ProviderInfo, Session, SessionConfig,
+    EventSink, ModelInfo, Provider, ProviderError, ProviderInfo, Rewind, Session, SessionConfig,
 };
 use crate::providers::acp::AcpProvider;
 
@@ -225,6 +229,121 @@ pub enum AccountError {
     Internal(String),
 }
 
+/// Keys written to a session's [`PersistenceHandle::metadata`] and [`RuntimeInfo::extra`] so a
+/// resumed session or restarted daemon keeps the exact account it started on.
+pub const META_ACCOUNT_ID: &str = "accountId";
+pub const META_ACCOUNT_LABEL: &str = "accountLabel";
+pub const META_APP_DATA_DIR: &str = "appDataDir";
+
+/// Default maximum concurrent running sessions per Antigravity account.
+pub const DEFAULT_MAX_PER_ACCOUNT: usize = 2;
+
+/// Clock function for deterministic time handling (real daemon uses `Utc::now`; tests inject one).
+pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+
+pub fn system_clock() -> Clock {
+    Arc::new(Utc::now)
+}
+
+/// Pool settings for spreading sessions across multiple Antigravity accounts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AntigravityConfig {
+    /// Maximum concurrent running sessions per account (`LUCINA_AGENTD_ANTIGRAVITY_MAX_PER_ACCOUNT`,
+    /// default 2; 0 disables the per-account cap).
+    pub max_per_account: usize,
+    /// Keep the host's default profile (`default` / `antigravity-cli`) last when other signed-in,
+    /// free accounts exist (`LUCINA_AGENTD_ANTIGRAVITY_KEEP_HOST_PROFILE_FOR_OWNER`, default true).
+    pub keep_host_profile_for_owner: bool,
+}
+
+impl Default for AntigravityConfig {
+    fn default() -> Self {
+        Self {
+            max_per_account: DEFAULT_MAX_PER_ACCOUNT,
+            keep_host_profile_for_owner: true,
+        }
+    }
+}
+
+impl AntigravityConfig {
+    pub fn from_env() -> Self {
+        let d = Self::default();
+        let max_per_account = std::env::var("LUCINA_AGENTD_ANTIGRAVITY_MAX_PER_ACCOUNT")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(d.max_per_account);
+        let keep_host_profile_for_owner =
+            std::env::var("LUCINA_AGENTD_ANTIGRAVITY_KEEP_HOST_PROFILE_FOR_OWNER")
+                .ok()
+                .map(|s| {
+                    let v = s.trim().to_ascii_lowercase();
+                    !matches!(v.as_str(), "0" | "false" | "no" | "off")
+                })
+                .unwrap_or(d.keep_host_profile_for_owner);
+        Self {
+            max_per_account,
+            keep_host_profile_for_owner,
+        }
+    }
+}
+
+/// One Google account on this host, enriched with live runtime and quota hold state for
+/// `GET /providers/antigravity/accounts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountView {
+    #[serde(flatten)]
+    pub entry: AccountEntry,
+    #[serde(default)]
+    pub running: usize,
+    #[serde(default)]
+    pub exhausted_until: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub last_used: Option<String>,
+}
+
+/// Every account on this host with live runtime and quota hold state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountsView {
+    pub provider: String,
+    pub installed: bool,
+    pub active_id: Option<String>,
+    pub accounts: Vec<AccountView>,
+}
+
+/// One account stored in `antigravity-accounts.json`. Backward-compatible with older manifests
+/// that contain only the fields of [`AccountEntry`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredAccount {
+    #[serde(flatten)]
+    entry: AccountEntry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exhausted_until: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_used: Option<String>,
+}
+
+/// Full manifest format on disk (`~/.config/lucina-agentd/antigravity-accounts.json`), keeping
+/// quota holds, last-used timestamps and optional pool settings alongside the account list.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountManifest {
+    #[serde(default)]
+    active_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_per_account: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keep_host_profile_for_owner: Option<bool>,
+    #[serde(default)]
+    accounts: Vec<StoredAccount>,
+}
+
 /// The accounts the manifest lists, and which one is active. A file that is missing, unreadable or
 /// unparsable says nothing: the profiles on disk are still discovered, and nothing is overwritten
 /// until a sign-in, a switch or a removal writes it.
@@ -235,6 +354,18 @@ struct Manifest {
     active_id: Option<String>,
     #[serde(default)]
     accounts: Vec<AccountEntry>,
+}
+
+/// Serializes manifest read-modify-writes inside this process so concurrent sessions updating
+/// `lastUsed` or `exhaustedUntil` never race on the manifest or its temp file.
+static MANIFEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn lock_manifest() -> std::sync::MutexGuard<'static, ()> {
+    MANIFEST_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
 }
 
 /// A sign-in waiting for the owner's answer: its process, the pipe its answer goes to, and the
@@ -532,35 +663,38 @@ pub fn list_accounts_at(home: &Path, has_bin: bool) -> Result<AccountsSnapshot, 
     })
 }
 
-/// The accounts of the manifest that are safe to keep, plus the host's own profile when its sign-in
-/// is there and the manifest does not list it. Each one's `signed_in`, address and label are read
-/// off the disk; `active` is resolved by the caller.
-fn discover(home: &Path) -> (Option<String>, Vec<AccountEntry>) {
-    let manifest = load_manifest(home);
-    let mut accounts: Vec<AccountEntry> = manifest
+fn discover_stored(home: &Path) -> (AccountManifest, Vec<StoredAccount>) {
+    let manifest = load_account_manifest(home);
+    let mut accounts: Vec<StoredAccount> = manifest
         .accounts
         .iter()
-        .filter(|e| keep(e))
+        .filter(|a| keep(&a.entry))
         .cloned()
         .collect();
-    if !accounts.iter().any(|e| e.id == DEFAULT_ACCOUNT_ID)
+    if !accounts.iter().any(|a| a.entry.id == DEFAULT_ACCOUNT_ID)
         && token_path(home, DEFAULT_APP_DATA_DIR).exists()
     {
         accounts.insert(
             0,
-            AccountEntry {
-                id: DEFAULT_ACCOUNT_ID.into(),
-                label: DEFAULT_LABEL.into(),
-                email: None,
-                app_data_dir: DEFAULT_APP_DATA_DIR.into(),
-                signed_in: true,
-                active: false,
-                is_default: true,
-                added_at: None,
+            StoredAccount {
+                entry: AccountEntry {
+                    id: DEFAULT_ACCOUNT_ID.into(),
+                    label: DEFAULT_LABEL.into(),
+                    email: None,
+                    app_data_dir: DEFAULT_APP_DATA_DIR.into(),
+                    signed_in: true,
+                    active: false,
+                    is_default: true,
+                    added_at: None,
+                },
+                exhausted_until: None,
+                reason: None,
+                last_used: None,
             },
         );
     }
-    for entry in &mut accounts {
+    for acc in &mut accounts {
+        let entry = &mut acc.entry;
         entry.signed_in = token_path(home, &entry.app_data_dir).exists();
         if entry.email.is_none() && entry.signed_in {
             if let Some(email) = discover_email(home, &entry.app_data_dir) {
@@ -572,7 +706,18 @@ fn discover(home: &Path) -> (Option<String>, Vec<AccountEntry>) {
         }
         entry.is_default = entry.id == DEFAULT_ACCOUNT_ID;
     }
-    (manifest.active_id.clone(), accounts)
+    (manifest, accounts)
+}
+
+/// The accounts of the manifest that are safe to keep, plus the host's own profile when its sign-in
+/// is there and the manifest does not list it. Each one's `signed_in`, address and label are read
+/// off the disk; `active` is resolved by the caller.
+fn discover(home: &Path) -> (Option<String>, Vec<AccountEntry>) {
+    let (manifest, stored) = discover_stored(home);
+    (
+        manifest.active_id,
+        stored.into_iter().map(|s| s.entry).collect(),
+    )
 }
 
 /// Whether one manifest entry is safe to keep: an id that is not a path, and an `app_data_dir` that
@@ -581,6 +726,25 @@ fn keep(entry: &AccountEntry) -> bool {
     safe_id(&entry.id) && valid_app_data_dir(&entry.app_data_dir)
 }
 
+fn load_account_manifest(home: &Path) -> AccountManifest {
+    let path = manifest_path(home);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return AccountManifest::default();
+    };
+    match serde_json::from_str::<AccountManifest>(&text) {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "unreadable Antigravity account manifest: the profiles on disk are still listed"
+            );
+            AccountManifest::default()
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn load_manifest(home: &Path) -> Manifest {
     let path = manifest_path(home);
     let Ok(text) = std::fs::read_to_string(&path) else {
@@ -605,17 +769,20 @@ fn manifest_path(home: &Path) -> PathBuf {
 
 /// Writes the manifest, atomically and only to the owner: a half-written file would lose the list of
 /// accounts, and one the group could read would not be the daemon's to leave about.
-fn save_manifest(home: &Path, manifest: &Manifest) -> Result<(), AccountError> {
+fn save_account_manifest(home: &Path, manifest: &AccountManifest) -> Result<(), AccountError> {
     let path = manifest_path(home);
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .ok_or_else(|| AccountError::Internal("no directory for the account manifest".into()))?;
-    // This process's own temporary, renamed over the manifest: a reader sees either the old file or
-    // the new one, never a half-written one.
+    // Unique temporary per write in the same directory, renamed over the manifest: a reader sees
+    // either the old file or the new one, never a half-written one, and concurrent writes never
+    // collide on the temp path.
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(
-        "antigravity-accounts.json.{}.tmp",
-        std::process::id()
+        "antigravity-accounts.json.{}.{}.tmp",
+        std::process::id(),
+        seq
     ));
     let body = serde_json::to_string_pretty(manifest)
         .map_err(|e| AccountError::Internal(format!("cannot write the account manifest: {e}")))?;
@@ -1119,35 +1286,46 @@ pub async fn complete_account_login(
         warm_auth_log(&home, &bin, &app_data_dir).await;
         email = discover_email(&home, &app_data_dir);
     }
-    let mut manifest = load_manifest(&home);
-    let added_at = manifest
-        .accounts
-        .iter()
-        .find(|e| e.id == account_id)
-        .and_then(|e| e.added_at.clone())
-        .unwrap_or_else(crate::now_iso);
-    let generic = is_generic_label(&label);
-    // A profile that was labelled before its account was known is called by its address now.
-    let shown = match email.as_deref() {
-        Some(email) if generic => email.to_string(),
-        _ => label.clone(),
+    let entry = {
+        let _guard = lock_manifest();
+        let mut manifest = load_account_manifest(&home);
+        let existing_idx = manifest
+            .accounts
+            .iter()
+            .position(|e| e.entry.id == account_id);
+        let added_at = existing_idx
+            .and_then(|i| manifest.accounts[i].entry.added_at.clone())
+            .unwrap_or_else(crate::now_iso);
+        let generic = is_generic_label(&label);
+        // A profile that was labelled before its account was known is called by its address now.
+        let shown = match email.as_deref() {
+            Some(email) if generic => email.to_string(),
+            _ => label.clone(),
+        };
+        let entry = AccountEntry {
+            id: account_id.clone(),
+            label: shown,
+            email,
+            app_data_dir: app_data_dir.clone(),
+            signed_in: true,
+            active: false,
+            is_default: account_id == DEFAULT_ACCOUNT_ID,
+            added_at: Some(added_at),
+        };
+        let stored = StoredAccount {
+            entry: entry.clone(),
+            exhausted_until: None,
+            reason: None,
+            last_used: existing_idx.and_then(|i| manifest.accounts[i].last_used.clone()),
+        };
+        match existing_idx {
+            Some(at) => manifest.accounts[at] = stored,
+            None => manifest.accounts.push(stored),
+        }
+        save_account_manifest(&home, &manifest)?;
+        entry
     };
-    let entry = AccountEntry {
-        id: account_id.clone(),
-        label: shown,
-        email,
-        app_data_dir: app_data_dir.clone(),
-        signed_in: true,
-        active: true,
-        is_default: account_id == DEFAULT_ACCOUNT_ID,
-        added_at: Some(added_at),
-    };
-    match manifest.accounts.iter().position(|e| e.id == account_id) {
-        Some(at) => manifest.accounts[at] = entry.clone(),
-        None => manifest.accounts.push(entry.clone()),
-    }
-    manifest.active_id = Some(account_id.clone());
-    save_manifest(&home, &manifest)?;
+    clear_registered_signed_out(&account_id);
     refresh_registered_models();
     let listing = list_accounts_at(&home, find_bin().is_some())?;
     let account = listing
@@ -1288,9 +1466,12 @@ pub fn switch_account_at(home: &Path, account_id: &str) -> Result<AccountsSnapsh
             "`{want}` has no Google sign-in on this host; finish a sign-in for it first"
         )));
     }
-    let mut manifest = load_manifest(home);
-    manifest.active_id = Some(want.to_string());
-    save_manifest(home, &manifest)?;
+    {
+        let _guard = lock_manifest();
+        let mut manifest = load_account_manifest(home);
+        manifest.active_id = Some(want.to_string());
+        save_account_manifest(home, &manifest)?;
+    }
     list_accounts_at(home, find_bin().is_some())
 }
 
@@ -1340,41 +1521,477 @@ pub fn remove_account_at(home: &Path, account_id: &str) -> Result<AccountsSnapsh
             AccountError::Internal(format!("cannot remove {}: {e}", profile.display()))
         })?;
     }
-    let mut manifest = load_manifest(home);
-    manifest.accounts.retain(|e| e.id != want);
-    if manifest.active_id.as_deref() == Some(want) {
-        manifest.active_id = None;
+    {
+        let _guard = lock_manifest();
+        let mut manifest = load_account_manifest(home);
+        manifest.accounts.retain(|e| e.entry.id != want);
+        if manifest.active_id.as_deref() == Some(want) {
+            manifest.active_id = None;
+        }
+        save_account_manifest(home, &manifest)?;
     }
-    save_manifest(home, &manifest)?;
     list_accounts_at(home, find_bin().is_some())
 }
 
-/// The Antigravity CLI as an ACP agent, under the account that is active now.
+/// Clears any runtime signed-out marker for `account_id` on every live provider after a fresh login.
+fn clear_registered_signed_out(account_id: &str) {
+    let live: Vec<Arc<AntigravityProvider>> = {
+        let guard = providers().lock().unwrap_or_else(|p| p.into_inner());
+        guard.iter().filter_map(Weak::upgrade).collect()
+    };
+    for provider in live {
+        provider.pool.clear_signed_out(account_id);
+    }
+}
+
+/// Chosen account details bound to one Antigravity session for its whole life.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundAccount {
+    pub id: String,
+    pub label: String,
+    pub app_data_dir: String,
+}
+
+#[derive(Default)]
+struct PoolState {
+    running: HashMap<String, usize>,
+    signed_out_runtime: HashSet<String>,
+}
+
+/// Tracks live running sessions per Antigravity account, manifest persistence, and account binding.
+pub struct AccountPool {
+    home: PathBuf,
+    custom_home: bool,
+    config: AntigravityConfig,
+    clock: Clock,
+    state: Mutex<PoolState>,
+}
+
+impl AccountPool {
+    pub fn new(home: PathBuf, custom_home: bool, config: AntigravityConfig, clock: Clock) -> Self {
+        Self {
+            home,
+            custom_home,
+            config,
+            clock,
+            state: Mutex::new(PoolState::default()),
+        }
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    pub fn now(&self) -> DateTime<Utc> {
+        (self.clock)()
+    }
+
+    pub fn config(&self) -> AntigravityConfig {
+        self.config
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, PoolState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn running_count(&self, account_id: &str) -> usize {
+        self.lock_state()
+            .running
+            .get(account_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn acquire_running(&self, account_id: &str) {
+        let mut st = self.lock_state();
+        *st.running.entry(account_id.to_string()).or_default() += 1;
+    }
+
+    pub fn release_running(&self, account_id: &str) {
+        let mut st = self.lock_state();
+        if let Some(n) = st.running.get_mut(account_id) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                st.running.remove(account_id);
+            }
+        }
+    }
+
+    pub fn mark_signed_out(&self, account_id: &str) {
+        self.lock_state()
+            .signed_out_runtime
+            .insert(account_id.to_string());
+    }
+
+    pub fn clear_signed_out(&self, account_id: &str) {
+        self.lock_state().signed_out_runtime.remove(account_id);
+    }
+
+    pub fn is_signed_out_runtime(&self, account_id: &str) -> bool {
+        self.lock_state().signed_out_runtime.contains(account_id)
+    }
+
+    /// Stamps `lastUsed` on `account_id` in the manifest atomically (creating an entry for the
+    /// discovered host default profile when needed so its `lastUsed` survives restarts).
+    pub fn record_last_used(&self, account_id: &str, at: DateTime<Utc>) {
+        if self.home.as_os_str().is_empty() {
+            return;
+        }
+        let iso = at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let _guard = lock_manifest();
+        let (mut manifest, discovered) = discover_stored(&self.home);
+        if let Some(acc) = manifest
+            .accounts
+            .iter_mut()
+            .find(|a| a.entry.id == account_id)
+        {
+            acc.last_used = Some(iso);
+        } else if let Some(mut disc) = discovered.into_iter().find(|a| a.entry.id == account_id) {
+            disc.last_used = Some(iso);
+            manifest.accounts.push(disc);
+        } else {
+            return;
+        }
+        if let Err(e) = save_account_manifest(&self.home, &manifest) {
+            tracing::warn!(account = %account_id, error = %e, "could not persist lastUsed");
+        }
+    }
+
+    /// Lists every account with live `running`, `exhaustedUntil`, `reason`, and `lastUsed`.
+    pub fn list_view(&self, has_bin: bool) -> Result<AccountsView, AccountError> {
+        if self.home.as_os_str().is_empty() {
+            return Err(AccountError::Internal(
+                "HOME is not set: no Antigravity profile can be found".into(),
+            ));
+        }
+        let (manifest, stored) = discover_stored(&self.home);
+        let active_id = manifest
+            .active_id
+            .filter(|id| stored.iter().any(|a| &a.entry.id == id))
+            .or_else(|| {
+                stored
+                    .iter()
+                    .find(|a| a.entry.signed_in)
+                    .map(|a| a.entry.id.clone())
+            })
+            .unwrap_or_else(|| DEFAULT_ACCOUNT_ID.to_string());
+        let running = self.lock_state().running.clone();
+        let accounts = stored
+            .into_iter()
+            .map(|mut s| {
+                s.entry.active = s.entry.id == active_id;
+                let r = running.get(&s.entry.id).copied().unwrap_or(0);
+                AccountView {
+                    entry: s.entry,
+                    running: r,
+                    exhausted_until: s.exhausted_until,
+                    reason: s.reason,
+                    last_used: s.last_used,
+                }
+            })
+            .collect();
+        Ok(AccountsView {
+            provider: ID.into(),
+            installed: has_bin,
+            active_id: Some(active_id),
+            accounts,
+        })
+    }
+
+    /// Resolves the account bound to a persisted session handle. A session keeps the exact profile
+    /// directory it started with, across resumes and restarts.
+    fn resolve_for_resume(
+        &self,
+        handle: &PersistenceHandle,
+    ) -> Result<BoundAccount, ProviderError> {
+        let meta = handle.metadata.as_ref();
+        let saved_dir = meta
+            .and_then(|m| m.get(META_APP_DATA_DIR))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let saved_id = meta
+            .and_then(|m| m.get(META_ACCOUNT_ID))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let saved_label = meta
+            .and_then(|m| m.get(META_ACCOUNT_LABEL))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(dir) = saved_dir {
+            if !valid_app_data_dir(dir) {
+                return Err(ProviderError::new(format!(
+                    "Antigravity session has an invalid profile directory `{dir}`"
+                )));
+            }
+            if !token_path(&self.home, dir).exists() {
+                let name = saved_label.or(saved_id).unwrap_or(dir);
+                return Err(ProviderError::new(format!(
+                    "Antigravity account `{name}` is signed out; sign in again to resume this session"
+                )));
+            }
+            let (_, stored) = discover_stored(&self.home);
+            let matched = stored
+                .iter()
+                .find(|a| a.entry.app_data_dir == dir || saved_id == Some(a.entry.id.as_str()));
+            let id = saved_id
+                .map(str::to_string)
+                .or_else(|| matched.map(|m| m.entry.id.clone()))
+                .unwrap_or_else(|| {
+                    if dir == DEFAULT_APP_DATA_DIR {
+                        DEFAULT_ACCOUNT_ID.into()
+                    } else {
+                        dir.to_string()
+                    }
+                });
+            let label = matched
+                .map(|m| m.entry.label.clone())
+                .or_else(|| saved_label.map(str::to_string))
+                .unwrap_or_else(|| id.clone());
+            return Ok(BoundAccount {
+                id,
+                label,
+                app_data_dir: dir.to_string(),
+            });
+        }
+        // Legacy persisted session without account metadata: fall back to active profile.
+        let dir = active_app_data_dir_at(&self.home);
+        let (_, stored) = discover_stored(&self.home);
+        let matched = stored.iter().find(|a| a.entry.app_data_dir == dir);
+        let id = matched
+            .map(|m| m.entry.id.clone())
+            .unwrap_or_else(|| DEFAULT_ACCOUNT_ID.into());
+        let label = matched
+            .map(|m| m.entry.label.clone())
+            .unwrap_or_else(|| DEFAULT_LABEL.into());
+        Ok(BoundAccount {
+            id,
+            label,
+            app_data_dir: dir,
+        })
+    }
+
+    /// Selects a signed-in account for a new session (simple default selection; full naming,
+    /// load-balancing, and quota-hold rules are layered on top in Points 2-4).
+    fn pick_default_for_create(&self) -> Result<BoundAccount, ProviderError> {
+        let dir = active_app_data_dir_at(&self.home);
+        let (_, stored) = discover_stored(&self.home);
+        let matched = stored.iter().find(|a| a.entry.app_data_dir == dir);
+        let id = matched
+            .map(|m| m.entry.id.clone())
+            .unwrap_or_else(|| DEFAULT_ACCOUNT_ID.into());
+        let label = matched
+            .map(|m| m.entry.label.clone())
+            .unwrap_or_else(|| DEFAULT_LABEL.into());
+        Ok(BoundAccount {
+            id,
+            label,
+            app_data_dir: dir,
+        })
+    }
+}
+
+/// A live Antigravity session bound to one specific Google account and profile directory for its
+/// entire lifetime.
+struct AntigravitySession {
+    inner: Arc<dyn Session>,
+    account: BoundAccount,
+    pool: Arc<AccountPool>,
+    turn_active: Arc<AtomicBool>,
+}
+
+impl AntigravitySession {
+    fn new(
+        inner: Arc<dyn Session>,
+        account: BoundAccount,
+        pool: Arc<AccountPool>,
+        turn_active: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            inner,
+            account,
+            pool,
+            turn_active,
+        }
+    }
+
+    fn release_turn_slot(&self) {
+        if self.turn_active.swap(false, Ordering::SeqCst) {
+            self.pool.release_running(&self.account.id);
+        }
+    }
+}
+
+impl Drop for AntigravitySession {
+    fn drop(&mut self) {
+        self.release_turn_slot();
+    }
+}
+
+#[async_trait]
+impl Session for AntigravitySession {
+    fn session_id(&self) -> String {
+        self.inner.session_id()
+    }
+
+    async fn start_turn(
+        &self,
+        prompt: &str,
+        client_message_id: Option<String>,
+    ) -> Result<String, ProviderError> {
+        if !self.turn_active.swap(true, Ordering::SeqCst) {
+            self.pool.acquire_running(&self.account.id);
+        }
+        self.pool
+            .record_last_used(&self.account.id, self.pool.now());
+        match self.inner.start_turn(prompt, client_message_id).await {
+            Ok(turn_id) => Ok(turn_id),
+            Err(e) => {
+                self.release_turn_slot();
+                Err(e)
+            }
+        }
+    }
+
+    async fn steer(&self, prompt: &str, expected_turn_id: &str) -> Result<bool, ProviderError> {
+        self.inner.steer(prompt, expected_turn_id).await
+    }
+
+    async fn interrupt(&self) -> Result<(), ProviderError> {
+        self.inner.interrupt().await
+    }
+
+    async fn respond_permission(
+        &self,
+        request_id: &str,
+        response: PermissionResponse,
+    ) -> Result<(), ProviderError> {
+        self.inner.respond_permission(request_id, response).await
+    }
+
+    fn out_of_band(&self, prompt: &str) -> Option<Vec<StreamEvent>> {
+        self.inner.out_of_band(prompt)
+    }
+
+    async fn rewind(&self, rewind: &Rewind) -> Result<(), ProviderError> {
+        self.inner.rewind(rewind).await
+    }
+
+    async fn close(&self) {
+        self.inner.close().await;
+        self.release_turn_slot();
+    }
+
+    fn runtime_info(&self) -> RuntimeInfo {
+        let mut info = self.inner.runtime_info();
+        let mut extra = info.extra.unwrap_or_default();
+        extra.insert(META_ACCOUNT_ID.into(), json!(self.account.id));
+        extra.insert(META_ACCOUNT_LABEL.into(), json!(self.account.label));
+        extra.insert(META_APP_DATA_DIR.into(), json!(self.account.app_data_dir));
+        info.extra = Some(extra);
+        info
+    }
+
+    fn persistence(&self) -> PersistenceHandle {
+        let mut handle = self.inner.persistence();
+        let mut meta = handle.metadata.unwrap_or_default();
+        meta.insert(META_ACCOUNT_ID.into(), json!(self.account.id));
+        meta.insert(META_ACCOUNT_LABEL.into(), json!(self.account.label));
+        meta.insert(META_APP_DATA_DIR.into(), json!(self.account.app_data_dir));
+        handle.metadata = Some(meta);
+        handle
+    }
+
+    fn current_mode(&self) -> Option<String> {
+        self.inner.current_mode()
+    }
+}
+
+/// Forwards ACP stream events while releasing the account's running slot as soon as a turn ends.
+fn wrap_events(
+    downstream: EventSink,
+    pool: Arc<AccountPool>,
+    account_id: String,
+    turn_active: Arc<AtomicBool>,
+) -> EventSink {
+    let (tx, mut rx) = unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            let ended = matches!(
+                ev,
+                StreamEvent::TurnCompleted { .. }
+                    | StreamEvent::TurnFailed { .. }
+                    | StreamEvent::TurnCanceled { .. }
+            );
+            if ended && turn_active.swap(false, Ordering::SeqCst) {
+                pool.release_running(&account_id);
+            }
+            if downstream.send(ev).is_err() {
+                break;
+            }
+        }
+        if turn_active.swap(false, Ordering::SeqCst) {
+            pool.release_running(&account_id);
+        }
+    });
+    tx
+}
+
+/// The Antigravity CLI as an ACP agent, supporting multiple concurrent Google accounts side by side.
 pub struct AntigravityProvider {
     pub bin: PathBuf,
     pub registry: Option<Registry>,
     /// What `agy models` answered last, refreshed off the request path.
     models: Arc<Mutex<ModelCacheState>>,
+    pool: Arc<AccountPool>,
 }
 
 impl AntigravityProvider {
     /// The provider, with its first model list already being fetched: `lagent providers --json` right
     /// after the daemon starts shows the real models, not only the default one.
     pub fn new(bin: PathBuf, registry: Option<Registry>) -> Arc<Self> {
+        let pool = Arc::new(AccountPool::new(
+            home_dir(),
+            false,
+            AntigravityConfig::from_env(),
+            system_clock(),
+        ));
         let provider = Arc::new(Self {
             bin: bin.clone(),
             registry,
             models: Arc::new(Mutex::new(ModelCacheState::default())),
+            pool,
         });
         register(&provider);
         kick_models(&provider.models, provider.bin.clone());
         provider
     }
 
-    /// The agent a session runs: [`AcpProvider`] itself, launched under the profile directory of the
-    /// account that is active now, read at session start.
-    fn agent(&self) -> AcpProvider {
-        let app_data_dir = active_app_data_dir();
+    /// Constructs a provider with an explicit home directory, pool settings, and clock (for tests).
+    pub fn new_with(
+        bin: PathBuf,
+        registry: Option<Registry>,
+        home: PathBuf,
+        config: AntigravityConfig,
+        clock: Clock,
+    ) -> Arc<Self> {
+        let pool = Arc::new(AccountPool::new(home, true, config, clock));
+        Arc::new(Self {
+            bin,
+            registry,
+            models: Arc::new(Mutex::new(ModelCacheState::default())),
+            pool,
+        })
+    }
+
+    pub fn pool(&self) -> &Arc<AccountPool> {
+        &self.pool
+    }
+
+    /// The agent a session runs: [`AcpProvider`] itself, launched under `app_data_dir`.
+    fn agent_for(&self, app_data_dir: &str) -> AcpProvider {
         AcpProvider::for_command(
             ID,
             LABEL,
@@ -1383,12 +2000,22 @@ impl AntigravityProvider {
                 "acp".into(),
                 "--stdio".into(),
                 "--app-data-dir".into(),
-                app_data_dir,
+                app_data_dir.to_string(),
             ],
             Some(DEFAULT_MODEL.into()),
             self.registry.clone(),
             Some(STALL),
         )
+    }
+
+    /// Ensures the spawned `agy` sees the provider's custom home directory in isolated tests.
+    fn prepare_config(&self, mut config: SessionConfig) -> SessionConfig {
+        if self.pool.custom_home && !config.env.iter().any(|(k, _)| k == "HOME") {
+            config
+                .env
+                .push(("HOME".into(), self.pool.home.display().to_string()));
+        }
+        config
     }
 }
 
@@ -1398,12 +2025,16 @@ impl Provider for AntigravityProvider {
         Some(self.bin.clone())
     }
 
+    fn antigravity(&self) -> Option<&AntigravityProvider> {
+        Some(self)
+    }
+
     fn info(&self) -> ProviderInfo {
         let stale = {
             let st = lock_models(&self.models);
             st.models.is_empty() || st.tried_at.is_some_and(|t| t.elapsed() > MODELS_TTL)
         };
-        if stale {
+        if stale && !self.pool.custom_home {
             kick_models(&self.models, self.bin.clone());
         }
         ProviderInfo {
@@ -1434,8 +2065,39 @@ impl Provider for AntigravityProvider {
         config: SessionConfig,
         events: EventSink,
     ) -> Result<Arc<dyn Session>, ProviderError> {
-        let agent = self.agent();
-        agent.create_session(config, events).await
+        let account = self.pool.pick_default_for_create()?;
+        self.pool.acquire_running(&account.id);
+        let turn_active = Arc::new(AtomicBool::new(true));
+        let wrapped_events = wrap_events(
+            events,
+            self.pool.clone(),
+            account.id.clone(),
+            turn_active.clone(),
+        );
+        let has_prompt = config.has_initial_prompt;
+        let agent = self.agent_for(&account.app_data_dir);
+        let inner = match agent
+            .create_session(self.prepare_config(config), wrapped_events)
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                if turn_active.swap(false, Ordering::SeqCst) {
+                    self.pool.release_running(&account.id);
+                }
+                return Err(e);
+            }
+        };
+        self.pool.record_last_used(&account.id, self.pool.now());
+        if !has_prompt && turn_active.swap(false, Ordering::SeqCst) {
+            self.pool.release_running(&account.id);
+        }
+        Ok(Arc::new(AntigravitySession::new(
+            inner,
+            account,
+            self.pool.clone(),
+            turn_active,
+        )))
     }
 
     async fn resume_session(
@@ -1444,8 +2106,38 @@ impl Provider for AntigravityProvider {
         config: SessionConfig,
         events: EventSink,
     ) -> Result<Arc<dyn Session>, ProviderError> {
-        let agent = self.agent();
-        agent.resume_session(handle, config, events).await
+        let account = self.pool.resolve_for_resume(handle)?;
+        self.pool.acquire_running(&account.id);
+        let turn_active = Arc::new(AtomicBool::new(true));
+        let wrapped_events = wrap_events(
+            events,
+            self.pool.clone(),
+            account.id.clone(),
+            turn_active.clone(),
+        );
+        let has_prompt = config.has_initial_prompt;
+        let agent = self.agent_for(&account.app_data_dir);
+        let inner = match agent
+            .resume_session(handle, self.prepare_config(config), wrapped_events)
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                if turn_active.swap(false, Ordering::SeqCst) {
+                    self.pool.release_running(&account.id);
+                }
+                return Err(e);
+            }
+        };
+        if !has_prompt && turn_active.swap(false, Ordering::SeqCst) {
+            self.pool.release_running(&account.id);
+        }
+        Ok(Arc::new(AntigravitySession::new(
+            inner,
+            account,
+            self.pool.clone(),
+            turn_active,
+        )))
     }
 }
 
