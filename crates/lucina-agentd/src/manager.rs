@@ -1259,6 +1259,125 @@ impl Manager {
             .cloned()
     }
 
+    /// Running Antigravity agents grouped by bound account id (for `GET /providers/antigravity/accounts`).
+    pub fn antigravity_running_agents(
+        &self,
+    ) -> HashMap<String, Vec<crate::providers::antigravity::RunningAgentRef>> {
+        let mut by_account: HashMap<String, Vec<crate::providers::antigravity::RunningAgentRef>> =
+            HashMap::new();
+        let agents = self.lock();
+        for a in agents.values() {
+            if a.record.provider != crate::providers::antigravity::ID
+                || a.record.internal
+                || a.record.archived_at.is_some()
+                || !matches!(a.k.status, AgentStatus::Running | AgentStatus::Initializing)
+            {
+                continue;
+            }
+            let acc_id = a
+                .record
+                .labels
+                .get(ACCOUNT_ID_LABEL)
+                .cloned()
+                .or_else(|| {
+                    a.record
+                        .persistence
+                        .as_ref()
+                        .and_then(|p| p.metadata.as_ref())
+                        .and_then(|m| m.get(crate::providers::antigravity::META_ACCOUNT_ID))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "default".to_string());
+            by_account.entry(acc_id).or_default().push(
+                crate::providers::antigravity::RunningAgentRef {
+                    id: a.record.id.clone(),
+                    title: a.record.title.clone(),
+                },
+            );
+        }
+        by_account
+    }
+
+    /// Full Antigravity accounts view combining the provider's live pool state, usage cache,
+    /// per-account models, and live running agent references.
+    pub fn antigravity_accounts_view(
+        &self,
+    ) -> Result<
+        crate::providers::antigravity::AccountsView,
+        crate::providers::antigravity::AccountError,
+    > {
+        let running_agents = self.antigravity_running_agents();
+        if let Some(p) = self.antigravity_provider() {
+            if let Some(agy) = p.antigravity() {
+                let fallback = agy.fallback_account_models();
+                return agy
+                    .pool()
+                    .list_view_with_agents(true, &running_agents, &fallback);
+            }
+        }
+        let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+        let pool = crate::providers::antigravity::AccountPool::new(
+            home,
+            false,
+            crate::providers::antigravity::AntigravityConfig::from_env(),
+            crate::providers::antigravity::system_clock(),
+        );
+        pool.list_view_with_agents(
+            crate::providers::antigravity::find_bin().is_some(),
+            &running_agents,
+            &[],
+        )
+    }
+
+    /// Refreshes Antigravity account usage on demand (one account at a time, 25 s cap, skipped
+    /// while a sign-in is open) and returns the updated accounts view.
+    pub async fn refresh_antigravity_accounts(
+        &self,
+    ) -> Result<
+        crate::providers::antigravity::AccountsView,
+        crate::providers::antigravity::AccountError,
+    > {
+        if let Some(p) = self.antigravity_provider() {
+            if let Some(agy) = p.antigravity() {
+                agy.pool().poll_all_accounts(&agy.bin, true).await;
+            }
+        }
+        self.antigravity_accounts_view()
+    }
+
+    /// Starts the background Antigravity usage poller: runs once at daemon start, then checks
+    /// every minute to poll active accounts every 15 minutes and idle accounts every 6 hours.
+    pub fn spawn_antigravity_poller(&self) {
+        let Some(p) = self.antigravity_provider() else {
+            return;
+        };
+        let Some(agy) = p.antigravity() else {
+            return;
+        };
+        let pool = agy.pool().clone();
+        let bin = agy.bin.clone();
+        let mut closing = self.closing();
+        tokio::spawn(async move {
+            pool.poll_all_accounts(&bin, true).await;
+            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            tick.tick().await;
+            loop {
+                tokio::select! {
+                    _ = closing.changed() => {
+                        if *closing.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tick.tick() => {
+                        pool.poll_all_accounts(&bin, false).await;
+                    }
+                }
+            }
+        });
+    }
+
     pub fn providers(&self) -> Vec<ProviderInfo> {
         // Nobody can start a Claude session from here.
         let mut v: Vec<ProviderInfo> = self
@@ -2745,6 +2864,9 @@ impl Manager {
             .ok_or_else(|| ManagerError::UnknownProvider(provider_id.clone()))?;
         if let Some(agy) = provider.antigravity() {
             use crate::providers::antigravity::PickError;
+            if let Err(msg) = agy.pool().check_model(model.as_deref()) {
+                return Err(ManagerError::Invalid(msg));
+            }
             match agy.pool().check_availability(requested_account.as_deref()) {
                 Ok(()) => {}
                 Err(

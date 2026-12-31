@@ -283,6 +283,28 @@ pub fn verify_session_email(expected: Option<&str>, observed: Option<&str>) -> R
 /// Default maximum concurrent running sessions per Antigravity account.
 pub const DEFAULT_MAX_PER_ACCOUNT: usize = 2;
 
+/// Maximum time an `agy usage --json` query may take (25 seconds).
+pub const USAGE_TIMEOUT: Duration = Duration::from_secs(25);
+/// Usage older than 1 hour is marked `stale: true`.
+pub const USAGE_STALE_SECS: i64 = 3600;
+/// Usage poll cadence while an agent is running on an account (15 minutes).
+pub const USAGE_POLL_ACTIVE_SECS: i64 = 15 * 60;
+/// Usage poll cadence when no agent is running on an account (6 hours).
+pub const USAGE_POLL_IDLE_SECS: i64 = 6 * 3600;
+/// Remaining fraction below which an account is treated as low-quota and taken last (3%).
+pub const LOW_QUOTA_THRESHOLD: f64 = 0.03;
+
+/// Whether `model` is a Gemini model (owner rule: Gemini models only unless `allowNonGemini`).
+pub fn is_gemini_model(model: &str) -> bool {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    base.starts_with("gemini")
+}
+
 /// Clock function for deterministic time handling (real daemon uses `Utc::now`; tests inject one).
 pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 
@@ -299,6 +321,9 @@ pub struct AntigravityConfig {
     /// Keep the host's default profile (`default` / `antigravity-cli`) last when other signed-in,
     /// free accounts exist (`LUCINA_AGENTD_ANTIGRAVITY_KEEP_HOST_PROFILE_FOR_OWNER`, default true).
     pub keep_host_profile_for_owner: bool,
+    /// Allow non-Gemini models on `antigravity` (`LUCINA_AGENTD_ANTIGRAVITY_ALLOW_NON_GEMINI`,
+    /// default false: owner rule is Gemini models only).
+    pub allow_non_gemini: bool,
 }
 
 impl Default for AntigravityConfig {
@@ -306,6 +331,7 @@ impl Default for AntigravityConfig {
         Self {
             max_per_account: DEFAULT_MAX_PER_ACCOUNT,
             keep_host_profile_for_owner: true,
+            allow_non_gemini: false,
         }
     }
 }
@@ -325,43 +351,172 @@ impl AntigravityConfig {
                     !matches!(v.as_str(), "0" | "false" | "no" | "off")
                 })
                 .unwrap_or(d.keep_host_profile_for_owner);
+        let allow_non_gemini = std::env::var("LUCINA_AGENTD_ANTIGRAVITY_ALLOW_NON_GEMINI")
+            .ok()
+            .map(|s| {
+                let v = s.trim().to_ascii_lowercase();
+                matches!(v.as_str(), "1" | "true" | "yes" | "on")
+            })
+            .unwrap_or(d.allow_non_gemini);
         Self {
             max_per_account,
             keep_host_profile_for_owner,
+            allow_non_gemini,
         }
     }
 }
 
-/// One Google account on this host, enriched with live runtime and quota hold state for
-/// `GET /providers/antigravity/accounts`.
+/// One quota bucket returned by `agy usage --json` (e.g. `gemini-weekly`, `gemini-5h`,
+/// `3p-weekly`, `3p-5h`, or any future bucket id).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageBucket {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    pub remaining_fraction: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_time: Option<String>,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// One model-family group returned by `agy usage --json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageGroup {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub buckets: Vec<UsageBucket>,
+}
+
+/// Last good `agy usage --json` answer cached/persisted for an account.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredUsage {
+    pub checked_at: String,
+    #[serde(default)]
+    pub groups: Vec<UsageGroup>,
+}
+
+/// Usage payload reported by `GET /providers/antigravity/accounts`, with `stale` evaluated
+/// against the current clock (> 1 hour old).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageView {
+    pub checked_at: String,
+    pub stale: bool,
+    #[serde(default)]
+    pub groups: Vec<UsageGroup>,
+}
+
+impl UsageView {
+    pub fn from_stored(stored: &StoredUsage, now: DateTime<Utc>) -> Self {
+        let stale = parse_rfc3339(Some(&stored.checked_at)).is_none_or(|t| {
+            now.signed_duration_since(t) > chrono::Duration::seconds(USAGE_STALE_SECS)
+        });
+        Self {
+            checked_at: stored.checked_at.clone(),
+            stale,
+            groups: stored.groups.clone(),
+        }
+    }
+}
+
+/// One running agent currently bound to an Antigravity account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunningAgentRef {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// Live running count and agent references for an account.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunningView {
+    pub count: usize,
+    #[serde(default)]
+    pub agents: Vec<RunningAgentRef>,
+}
+
+/// Active quota hold on an account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeldInfo {
+    pub until: String,
+    pub reason: String,
+}
+
+/// One model offered by an Antigravity account (`id`, `name`, and thinking levels).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountModelView {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub thinking_levels: Vec<String>,
+}
+
+/// Aggregate availability summary beside the accounts list.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountsSummary {
+    pub total: usize,
+    pub signed_in: usize,
+    pub free_now: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earliest_renewal: Option<String>,
+}
+
+/// One Google account on this host, enriched with live runtime, models, usage, and hold state
+/// for `GET /providers/antigravity/accounts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountView {
     #[serde(flatten)]
     pub entry: AccountEntry,
     #[serde(default)]
-    pub running: usize,
+    pub preferred: bool,
+    #[serde(default)]
+    pub is_host_profile: bool,
+    #[serde(default)]
+    pub running: RunningView,
+    #[serde(default)]
+    pub runs_this_week: usize,
+    #[serde(default)]
+    pub held: Option<HeldInfo>,
     #[serde(default)]
     pub exhausted_until: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
     #[serde(default)]
     pub last_used: Option<String>,
+    #[serde(default)]
+    pub models: Vec<AccountModelView>,
+    #[serde(default)]
+    pub usage: Option<UsageView>,
 }
 
-/// Every account on this host with live runtime and quota hold state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Every account on this host with live runtime, usage, and summary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountsView {
     pub provider: String,
     pub installed: bool,
     pub active_id: Option<String>,
+    pub summary: AccountsSummary,
     pub accounts: Vec<AccountView>,
 }
 
 /// One account stored in `antigravity-accounts.json`. Backward-compatible with older manifests
 /// that contain only the fields of [`AccountEntry`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredAccount {
     #[serde(flatten)]
@@ -372,10 +527,15 @@ struct StoredAccount {
     reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_used: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    run_timestamps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    usage: Option<StoredUsage>,
 }
 
 /// Full manifest format on disk (`~/.config/lucina-agentd/antigravity-accounts.json`), keeping
-/// quota holds, last-used timestamps and optional pool settings alongside the account list.
+/// quota holds, last-used timestamps, cached usage, and optional pool settings alongside the
+/// account list.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AccountManifest {
@@ -385,6 +545,8 @@ struct AccountManifest {
     max_per_account: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     keep_host_profile_for_owner: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    allow_non_gemini: Option<bool>,
     #[serde(default)]
     accounts: Vec<StoredAccount>,
 }
@@ -524,17 +686,265 @@ fn kick_models(models: &Arc<Mutex<ModelCacheState>>, bin: PathBuf) {
     });
 }
 
+/// Creates a temporary shim `HOME` whose `.gemini/antigravity-cli` is a symlink to
+/// `home/.gemini/<app_data_dir>`, for `agy` subcommands that lack `--app-data-dir`
+/// (`agy usage --json`, `agy models`). For the host's own profile, returns `home` directly.
+/// Never reads or copies any login file, and never touches `/tmp`.
+fn profile_shim_home(
+    home: &Path,
+    account_id: &str,
+    app_data_dir: &str,
+) -> std::io::Result<(PathBuf, Option<tempfile::TempDir>)> {
+    if is_host_profile(account_id, app_data_dir) {
+        return Ok((home.to_path_buf(), None));
+    }
+    let shim_root = home.join(".cache/lucina-agentd/agy-shim");
+    std::fs::create_dir_all(&shim_root)?;
+    let td = tempfile::tempdir_in(&shim_root)?;
+    let gemini_dir = td.path().join(GEMINI_DIR);
+    std::fs::create_dir_all(&gemini_dir)?;
+    let target = home.join(GEMINI_DIR).join(app_data_dir);
+    let link = gemini_dir.join(DEFAULT_APP_DATA_DIR);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &link)?;
+    Ok((td.path().to_path_buf(), Some(td)))
+}
+
+/// Parses `agy usage --json` output (`command.data.groups[]` with `buckets[]`).
+/// Preserves every group and every bucket (including missing `reset_time`, `disabled`,
+/// `3p-*`, and any new bucket id). Returns `None` on invalid or empty JSON.
+pub fn parse_agy_usage_json(raw: &str, checked_at: DateTime<Utc>) -> Option<StoredUsage> {
+    let v: Value = serde_json::from_str(raw.trim()).ok()?;
+    let groups_val = v
+        .get("command")
+        .and_then(|c| c.get("data"))
+        .and_then(|d| d.get("groups"))
+        .or_else(|| v.get("data").and_then(|d| d.get("groups")))
+        .or_else(|| v.get("groups"))
+        .and_then(Value::as_array)?;
+    let mut groups = Vec::with_capacity(groups_val.len());
+    for g in groups_val {
+        let name = g
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Unknown")
+            .to_string();
+        let description = g
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut buckets = Vec::new();
+        for b in g
+            .get("buckets")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(id) = b
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let window = b
+                .get("window")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let disabled = b.get("disabled").and_then(Value::as_bool).unwrap_or(false);
+            let remaining_fraction = b
+                .get("remaining_fraction")
+                .or_else(|| b.get("remainingFraction"))
+                .and_then(Value::as_f64)
+                .map(|f| f.clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+            let reset_time = b
+                .get("reset_time")
+                .or_else(|| b.get("resetTime"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|raw_ts| {
+                    parse_rfc3339(Some(raw_ts))
+                        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+                });
+            let b_desc = b
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            buckets.push(UsageBucket {
+                id: id.to_string(),
+                window,
+                remaining_fraction,
+                reset_time,
+                disabled,
+                description: b_desc,
+            });
+        }
+        groups.push(UsageGroup {
+            name,
+            description,
+            buckets,
+        });
+    }
+    Some(StoredUsage {
+        checked_at: checked_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        groups,
+    })
+}
+
+/// Runs `agy usage --json` for one account profile using a symlinked shim `HOME` (so no token
+/// file is read or copied) and blocking the host keyring for non-host profiles. Capped at
+/// [`USAGE_TIMEOUT`] (25 s).
+pub async fn fetch_usage_for_account(
+    home: &Path,
+    bin: &Path,
+    account_id: &str,
+    app_data_dir: &str,
+    checked_at: DateTime<Utc>,
+) -> Option<StoredUsage> {
+    let (run_home, _shim_guard) = profile_shim_home(home, account_id, app_data_dir).ok()?;
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(["usage", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env_clear()
+        .envs(crate::env::scrubbed_env(&[]))
+        .env("HOME", &run_home)
+        .envs(keyring_env_for(account_id, app_data_dir));
+    let ran = tokio::time::timeout(USAGE_TIMEOUT, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !ran.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&ran.stdout);
+    parse_agy_usage_json(&text, checked_at)
+}
+
+/// Thinking levels recognized from `agy models` ids or an optional 3rd tab column.
+const AGY_THINKING_LEVELS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
+
+/// Parses `agy models` output into [`AccountModelView`] entries with id, name, and thinking levels.
+pub fn parse_account_models(stdout: &str) -> Vec<AccountModelView> {
+    let mut out = Vec::new();
+    for raw in stdout.lines() {
+        if out.len() >= MODELS_MAX {
+            break;
+        }
+        let line = raw.trim_end();
+        if line.is_empty() || line.starts_with("Fetching") {
+            continue;
+        }
+        let mut parts = line.split('\t');
+        let Some(id) = parts.next().map(str::trim) else {
+            continue;
+        };
+        let Some(name_raw) = parts.next().map(str::trim) else {
+            continue;
+        };
+        if !model_id_ok(id) || out.iter().any(|m: &AccountModelView| m.id == id) {
+            continue;
+        }
+        let shown: String = name_raw
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MODEL_LABEL_MAX)
+            .collect();
+        let name = if shown.is_empty() {
+            id.to_string()
+        } else {
+            shown
+        };
+        let thinking_levels = if let Some(col3) = parts.next() {
+            col3.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        } else {
+            let lower = id.to_ascii_lowercase();
+            AGY_THINKING_LEVELS
+                .iter()
+                .find(|lvl| lower.ends_with(&format!("-{lvl}")))
+                .map(|lvl| vec![(*lvl).to_string()])
+                .unwrap_or_default()
+        };
+        out.push(AccountModelView {
+            id: id.to_string(),
+            name,
+            thinking_levels,
+        });
+    }
+    out
+}
+
+/// Runs `agy models` for one account profile using a symlinked shim `HOME` and blocking the host
+/// keyring for non-host profiles.
+pub async fn fetch_models_for_account(
+    home: &Path,
+    bin: &Path,
+    account_id: &str,
+    app_data_dir: &str,
+) -> Option<Vec<AccountModelView>> {
+    let (run_home, _shim_guard) = profile_shim_home(home, account_id, app_data_dir).ok()?;
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.arg("models")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env_clear()
+        .envs(crate::env::scrubbed_env(&[]))
+        .env("HOME", &run_home)
+        .envs(keyring_env_for(account_id, app_data_dir));
+    let ran = tokio::time::timeout(MODELS_TIMEOUT, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !ran.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&ran.stdout);
+    let models = parse_account_models(&text);
+    (!models.is_empty()).then_some(models)
+}
+
 /// The models `agy` answers with, or `None` when the CLI is not there, does not answer in time, or
 /// says nothing that can be read. Nothing of its output is kept beyond the parsed list.
 async fn fetch_models(bin: &Path) -> Option<Vec<ModelInfo>> {
+    let home = home_dir();
+    let active_dir = active_app_data_dir_at(&home);
+    let active_id = if active_dir == DEFAULT_APP_DATA_DIR {
+        DEFAULT_ACCOUNT_ID
+    } else {
+        active_dir.as_str()
+    };
+    let (run_home, _shim_guard) =
+        profile_shim_home(&home, active_id, &active_dir).unwrap_or_else(|_| (home.clone(), None));
     let ran = tokio::time::timeout(MODELS_TIMEOUT, async {
         tokio::process::Command::new(bin)
             .arg("models")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .kill_on_drop(true)
             .env_clear()
             .envs(crate::env::scrubbed_env(&[]))
+            .env("HOME", &run_home)
+            .envs(keyring_env_for(active_id, &active_dir))
             .output()
             .await
     })
@@ -551,7 +961,12 @@ async fn fetch_models(bin: &Path) -> Option<Vec<ModelInfo>> {
 
 /// What the picker is offered: the CLI's list, with [`DEFAULT_MODEL`] first and the only default, so
 /// what a run asks for is what the picker says it gets.
+#[cfg_attr(not(test), allow(dead_code))]
 fn advertised(models: &Arc<Mutex<ModelCacheState>>) -> Vec<ModelInfo> {
+    advertised_with(models, false)
+}
+
+fn advertised_with(models: &Arc<Mutex<ModelCacheState>>, allow_non_gemini: bool) -> Vec<ModelInfo> {
     let cached = lock_models(models).models.clone();
     let mut out: Vec<ModelInfo> = cached
         .iter()
@@ -562,7 +977,7 @@ fn advertised(models: &Arc<Mutex<ModelCacheState>>) -> Vec<ModelInfo> {
                 label: m.label.clone(),
                 description: m.description.clone(),
                 is_default: id == DEFAULT_MODEL,
-                is_selectable: true,
+                is_selectable: allow_non_gemini || is_gemini_model(id),
                 default_thinking_option_id: None,
             })
         })
@@ -735,6 +1150,8 @@ fn discover_stored(home: &Path) -> (AccountManifest, Vec<StoredAccount>) {
                 exhausted_until: None,
                 reason: None,
                 last_used: None,
+                run_timestamps: Vec::new(),
+                usage: None,
             },
         );
     }
@@ -1397,6 +1814,10 @@ pub async fn complete_account_login(
             exhausted_until: None,
             reason: None,
             last_used: existing_idx.and_then(|i| manifest.accounts[i].last_used.clone()),
+            run_timestamps: existing_idx
+                .map(|i| manifest.accounts[i].run_timestamps.clone())
+                .unwrap_or_default(),
+            usage: existing_idx.and_then(|i| manifest.accounts[i].usage.clone()),
         };
         match existing_idx {
             Some(at) => manifest.accounts[at] = stored,
@@ -1954,17 +2375,94 @@ pub fn is_held(acc: &AccountView, now: DateTime<Utc>) -> bool {
     parse_rfc3339(acc.exhausted_until.as_deref()).is_some_and(|u| u > now)
 }
 
+/// Finds a specific usage bucket by id (case-insensitive) inside `usage`.
+pub fn find_usage_bucket<'a>(usage: &'a UsageView, id: &str) -> Option<&'a UsageBucket> {
+    usage
+        .groups
+        .iter()
+        .flat_map(|g| g.buckets.iter())
+        .find(|b| b.id.eq_ignore_ascii_case(id))
+}
+
+/// Whether `acc` has less than 3% left (or is disabled) on either `gemini-weekly` or `gemini-5h`.
+/// The 3p / other-makers group is never used here (owner rule: Gemini models only).
+pub fn has_low_gemini_quota(acc: &AccountView, now: DateTime<Utc>) -> bool {
+    let Some(usage) = acc.usage.as_ref() else {
+        return false;
+    };
+    for id in ["gemini-weekly", "gemini-5h"] {
+        if let Some(b) = find_usage_bucket(usage, id) {
+            let reset_passed = parse_rfc3339(b.reset_time.as_deref()).is_some_and(|t| t <= now);
+            if !reset_passed && (b.disabled || b.remaining_fraction < LOW_QUOTA_THRESHOLD) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether a Gemini bucket (`gemini-weekly` or `gemini-5h`) is completely exhausted or disabled
+/// and has not yet passed its reset time.
+pub fn is_gemini_usage_exhausted(acc: &AccountView, now: DateTime<Utc>) -> bool {
+    let Some(usage) = acc.usage.as_ref() else {
+        return false;
+    };
+    for id in ["gemini-weekly", "gemini-5h"] {
+        if let Some(b) = find_usage_bucket(usage, id) {
+            let reset_passed = parse_rfc3339(b.reset_time.as_deref()).is_some_and(|t| t <= now);
+            if !reset_passed && (b.disabled || b.remaining_fraction <= 0.0) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Next renewal time for the `gemini-weekly` bucket when known (in UTC).
+pub fn gemini_weekly_reset(acc: &AccountView) -> Option<DateTime<Utc>> {
+    let usage = acc.usage.as_ref()?;
+    let bucket = find_usage_bucket(usage, "gemini-weekly")?;
+    parse_rfc3339(bucket.reset_time.as_deref())
+}
+
+/// Earliest future renewal time for an account that is held or out of Gemini quota.
+pub fn account_renewal_at(acc: &AccountView, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let mut best: Option<DateTime<Utc>> = None;
+    let mut consider = |dt: DateTime<Utc>| {
+        if dt > now && best.is_none_or(|b| dt < b) {
+            best = Some(dt);
+        }
+    };
+    if let Some(dt) = parse_rfc3339(acc.exhausted_until.as_deref()) {
+        consider(dt);
+    }
+    if let Some(usage) = acc.usage.as_ref() {
+        for id in ["gemini-weekly", "gemini-5h"] {
+            if let Some(b) = find_usage_bucket(usage, id) {
+                if b.disabled || b.remaining_fraction <= 0.0 {
+                    if let Some(dt) = parse_rfc3339(b.reset_time.as_deref()) {
+                        consider(dt);
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
 /// Pure account-selection decision for a new Antigravity session.
 ///
 /// - When `requested` is `Some`, finds that account by id, label, or email and refuses it if it
 ///   is unknown, ambiguous, signed out, held, or at `max_per_account`.
 /// - When `requested` is `None`, considers all signed-in accounts not in `exclude_ids` and not
-///   held, with `running < max_per_account`, and orders them by:
-///   1. host default profile last when `cfg.keep_host_profile_for_owner` is enabled,
-///   2. fewest running sessions,
-///   3. `preferred_id` (set by `switch`) preferred on ties,
-///   4. least recently used (`lastUsed` oldest first, never-used first),
-///   5. deterministic id order.
+///   held, with `running.count < max_per_account`, and orders them by:
+///   1. low Gemini quota (< 3% of `gemini-weekly` or `gemini-5h`, or disabled) taken last,
+///   2. host default profile last when `cfg.keep_host_profile_for_owner` is enabled,
+///   3. fewest running sessions,
+///   4. soonest `gemini-weekly` renewal first (what is left is lost at renewal),
+///   5. `preferred_id` (set by `switch`) preferred on ties,
+///   6. least recently used (`lastUsed` oldest first, never-used first),
+///   7. deterministic id order.
 pub fn choose_account<'a>(
     accounts: &'a [AccountView],
     requested: Option<&str>,
@@ -1988,10 +2486,10 @@ pub fn choose_account<'a>(
                     .unwrap_or_else(|| "out of quota".to_string()),
             });
         }
-        if cfg.max_per_account > 0 && acc.running >= cfg.max_per_account {
+        if cfg.max_per_account > 0 && acc.running.count >= cfg.max_per_account {
             return Err(PickError::AccountFull {
                 account: acc.entry.label.clone(),
-                running: acc.running,
+                running: acc.running.count,
                 max_per_account: cfg.max_per_account,
             });
         }
@@ -2040,7 +2538,7 @@ pub fn choose_account<'a>(
 
     let mut free: Vec<&AccountView> = not_held
         .into_iter()
-        .filter(|a| cfg.max_per_account == 0 || a.running < cfg.max_per_account)
+        .filter(|a| cfg.max_per_account == 0 || a.running.count < cfg.max_per_account)
         .collect();
     if free.is_empty() {
         return Err(PickError::AllFull {
@@ -2048,15 +2546,21 @@ pub fn choose_account<'a>(
         });
     }
     free.sort_by(|a, b| {
-        let host_a = cfg.keep_host_profile_for_owner && a.entry.is_default;
-        let host_b = cfg.keep_host_profile_for_owner && b.entry.is_default;
+        let low_a = has_low_gemini_quota(a, now);
+        let low_b = has_low_gemini_quota(b, now);
+        let host_a = cfg.keep_host_profile_for_owner && a.is_host_profile;
+        let host_b = cfg.keep_host_profile_for_owner && b.is_host_profile;
+        let reset_a = gemini_weekly_reset(a);
+        let reset_b = gemini_weekly_reset(b);
         let pref_a = preferred_id != Some(a.entry.id.as_str());
         let pref_b = preferred_id != Some(b.entry.id.as_str());
         let used_a = parse_rfc3339(a.last_used.as_deref());
         let used_b = parse_rfc3339(b.last_used.as_deref());
-        host_a
-            .cmp(&host_b)
-            .then_with(|| a.running.cmp(&b.running))
+        low_a
+            .cmp(&low_b)
+            .then_with(|| host_a.cmp(&host_b))
+            .then_with(|| a.running.count.cmp(&b.running.count))
+            .then_with(|| (reset_a.is_none(), reset_a).cmp(&(reset_b.is_none(), reset_b)))
             .then_with(|| pref_a.cmp(&pref_b))
             .then_with(|| used_a.cmp(&used_b))
             .then_with(|| a.entry.id.cmp(&b.entry.id))
@@ -2077,15 +2581,26 @@ pub struct BoundAccount {
 struct PoolState {
     running: HashMap<String, usize>,
     signed_out_runtime: HashSet<String>,
+    usage: HashMap<String, StoredUsage>,
+    models: HashMap<String, Vec<AccountModelView>>,
+    last_usage_attempt: HashMap<String, DateTime<Utc>>,
 }
 
-/// Tracks live running sessions per Antigravity account, manifest persistence, and account binding.
+/// Whether an interactive Antigravity sign-in is currently waiting for the owner's code.
+pub fn has_open_login() -> bool {
+    prune_pending();
+    !lock_pending().is_empty()
+}
+
+/// Tracks live running sessions per Antigravity account, usage polling, manifest persistence,
+/// and account binding.
 pub struct AccountPool {
     home: PathBuf,
     custom_home: bool,
     config: AntigravityConfig,
     clock: Clock,
     state: Mutex<PoolState>,
+    usage_poll_lock: tokio::sync::Mutex<()>,
 }
 
 impl AccountPool {
@@ -2096,6 +2611,7 @@ impl AccountPool {
             config,
             clock,
             state: Mutex::new(PoolState::default()),
+            usage_poll_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -2156,6 +2672,140 @@ impl AccountPool {
         classify_error(text, self.now())
     }
 
+    /// Checks whether `model` is allowed under the owner's Gemini-only rule (`allowNonGemini`
+    /// is off by default).
+    pub fn check_model(&self, model: Option<&str>) -> Result<(), String> {
+        let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let manifest = load_account_manifest(&self.home);
+        let cfg = self.effective_config(&manifest);
+        if cfg.allow_non_gemini || is_gemini_model(m) {
+            return Ok(());
+        }
+        Err(format!(
+            "antigravity refuses non-Gemini model `{m}` (owner rule: Gemini models only; enable allowNonGemini to override)"
+        ))
+    }
+
+    /// Stores a good usage snapshot in memory and persists it in the manifest.
+    pub fn set_usage(&self, account_id: &str, usage: StoredUsage) {
+        self.lock_state()
+            .usage
+            .insert(account_id.to_string(), usage.clone());
+        if self.home.as_os_str().is_empty() {
+            return;
+        }
+        let _guard = lock_manifest();
+        let (mut manifest, discovered) = discover_stored(&self.home);
+        if let Some(acc) = manifest
+            .accounts
+            .iter_mut()
+            .find(|a| a.entry.id == account_id)
+        {
+            acc.usage = Some(usage);
+        } else if let Some(mut disc) = discovered.into_iter().find(|a| a.entry.id == account_id) {
+            disc.usage = Some(usage);
+            manifest.accounts.push(disc);
+        } else {
+            return;
+        }
+        let _ = save_account_manifest(&self.home, &manifest);
+    }
+
+    /// Stores the per-account models discovered via `agy models`.
+    pub fn set_account_models(&self, account_id: &str, models: Vec<AccountModelView>) {
+        self.lock_state()
+            .models
+            .insert(account_id.to_string(), models);
+    }
+
+    /// Whether `account_id` is due for a usage poll: every 15 minutes while an agent runs on it,
+    /// every 6 hours otherwise.
+    pub fn usage_poll_due(&self, account_id: &str) -> bool {
+        let now = self.now();
+        let st = self.lock_state();
+        let running = st.running.get(account_id).copied().unwrap_or(0) > 0;
+        let interval = if running {
+            chrono::Duration::seconds(USAGE_POLL_ACTIVE_SECS)
+        } else {
+            chrono::Duration::seconds(USAGE_POLL_IDLE_SECS)
+        };
+        match st.last_usage_attempt.get(account_id) {
+            None => true,
+            Some(prev) => now.signed_duration_since(*prev) >= interval,
+        }
+    }
+
+    /// Polls `agy usage --json` (and `agy models` if not yet cached) for one signed-in account,
+    /// serialized one at a time, capped at 25 s, and skipped whenever a sign-in is open.
+    /// Keeps the last good answer on failure.
+    pub async fn poll_account_usage(&self, bin: &Path, account_id: &str) -> bool {
+        if has_open_login() || !bin.is_file() {
+            return false;
+        }
+        let _poll_guard = self.usage_poll_lock.lock().await;
+        if has_open_login() {
+            return false;
+        }
+        let (app_data_dir, signed_in, need_models) = {
+            let st = self.lock_state();
+            let (_, stored) = discover_stored(&self.home);
+            let Some(acc) = stored.into_iter().find(|a| a.entry.id == account_id) else {
+                return false;
+            };
+            let need_models = !st.models.contains_key(account_id);
+            (acc.entry.app_data_dir, acc.entry.signed_in, need_models)
+        };
+        if !signed_in {
+            return false;
+        }
+        let checked_at = self.now();
+        self.lock_state()
+            .last_usage_attempt
+            .insert(account_id.to_string(), checked_at);
+        let fetched =
+            fetch_usage_for_account(&self.home, bin, account_id, &app_data_dir, checked_at).await;
+        let ok = if let Some(usage) = fetched {
+            self.set_usage(account_id, usage);
+            true
+        } else {
+            false
+        };
+        if need_models && !has_open_login() {
+            if let Some(models) =
+                fetch_models_for_account(&self.home, bin, account_id, &app_data_dir).await
+            {
+                self.set_account_models(account_id, models);
+            }
+        }
+        ok
+    }
+
+    /// Polls every signed-in account sequentially (one at a time). When `force` is false, polls
+    /// only accounts whose 15-minute (active) or 6-hour (idle) interval has elapsed.
+    pub async fn poll_all_accounts(&self, bin: &Path, force: bool) {
+        if has_open_login() || !bin.is_file() {
+            return;
+        }
+        let ids: Vec<String> = {
+            let (_, stored) = discover_stored(&self.home);
+            stored
+                .into_iter()
+                .filter(|a| a.entry.signed_in)
+                .map(|a| a.entry.id)
+                .collect()
+        };
+        for id in ids {
+            if has_open_login() {
+                break;
+            }
+            if force || self.usage_poll_due(&id) {
+                let _ = self.poll_account_usage(bin, &id).await;
+            }
+        }
+    }
+
     /// Marks `account_id` out of quota until `until` with `reason`, persisted whole and renamed
     /// into `antigravity-accounts.json`.
     pub fn mark_exhausted(
@@ -2205,13 +2855,21 @@ impl AccountPool {
             .min_by_key(|(dt, _)| *dt)
     }
 
-    /// Stamps `lastUsed` on `account_id` in the manifest atomically (creating an entry for the
-    /// discovered host default profile when needed so its `lastUsed` survives restarts).
+    /// Stamps `lastUsed` and appends a weekly run timestamp on `account_id` in the manifest
+    /// atomically (creating an entry for the discovered host default profile when needed so its
+    /// `lastUsed` and `runsThisWeek` survive restarts).
     pub fn record_last_used(&self, account_id: &str, at: DateTime<Utc>) {
         if self.home.as_os_str().is_empty() {
             return;
         }
         let iso = at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let cutoff = at - chrono::Duration::days(7);
+        let push_run = |acc: &mut StoredAccount| {
+            acc.last_used = Some(iso.clone());
+            acc.run_timestamps
+                .retain(|ts| parse_rfc3339(Some(ts)).is_some_and(|dt| dt >= cutoff));
+            acc.run_timestamps.push(iso.clone());
+        };
         let _guard = lock_manifest();
         let (mut manifest, discovered) = discover_stored(&self.home);
         if let Some(acc) = manifest
@@ -2219,9 +2877,9 @@ impl AccountPool {
             .iter_mut()
             .find(|a| a.entry.id == account_id)
         {
-            acc.last_used = Some(iso);
+            push_run(acc);
         } else if let Some(mut disc) = discovered.into_iter().find(|a| a.entry.id == account_id) {
-            disc.last_used = Some(iso);
+            push_run(&mut disc);
             manifest.accounts.push(disc);
         } else {
             return;
@@ -2239,6 +2897,9 @@ impl AccountPool {
             keep_host_profile_for_owner: manifest
                 .keep_host_profile_for_owner
                 .unwrap_or(self.config.keep_host_profile_for_owner),
+            allow_non_gemini: manifest
+                .allow_non_gemini
+                .unwrap_or(self.config.allow_non_gemini),
         }
     }
 
@@ -2247,13 +2908,18 @@ impl AccountPool {
         st: &PoolState,
         has_bin: bool,
         for_picking: bool,
+        running_agents: &HashMap<String, Vec<RunningAgentRef>>,
+        fallback_models: &[AccountModelView],
     ) -> Result<(AccountManifest, AccountsView), AccountError> {
         if self.home.as_os_str().is_empty() {
             return Err(AccountError::Internal(
                 "HOME is not set: no Antigravity profile can be found".into(),
             ));
         }
+        let now = self.now();
+        let cutoff = now - chrono::Duration::days(7);
         let (manifest, stored) = discover_stored(&self.home);
+        let cfg = self.effective_config(&manifest);
         let active_id = manifest
             .active_id
             .clone()
@@ -2265,36 +2931,110 @@ impl AccountPool {
                     .map(|a| a.entry.id.clone())
             })
             .unwrap_or_else(|| DEFAULT_ACCOUNT_ID.to_string());
-        let accounts = stored
+        let accounts: Vec<AccountView> = stored
             .into_iter()
             .map(|mut s| {
                 s.entry.active = s.entry.id == active_id;
+                let preferred = s.entry.active;
+                let host_profile = is_host_profile(&s.entry.id, &s.entry.app_data_dir);
                 if for_picking && st.signed_out_runtime.contains(&s.entry.id) {
                     s.entry.signed_in = false;
                 }
-                let r = st.running.get(&s.entry.id).copied().unwrap_or(0);
+                let agents = running_agents.get(&s.entry.id).cloned().unwrap_or_default();
+                let count = st
+                    .running
+                    .get(&s.entry.id)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(agents.len());
+                let held_dt = parse_rfc3339(s.exhausted_until.as_deref()).filter(|dt| *dt > now);
+                let held = held_dt.map(|_| HeldInfo {
+                    until: s.exhausted_until.clone().unwrap_or_default(),
+                    reason: s
+                        .reason
+                        .clone()
+                        .unwrap_or_else(|| "out of quota".to_string()),
+                });
+                let exhausted_until = held.as_ref().map(|h| h.until.clone());
+                let reason = held.as_ref().map(|h| h.reason.clone());
+                let runs_this_week = s
+                    .run_timestamps
+                    .iter()
+                    .filter(|ts| parse_rfc3339(Some(ts)).is_some_and(|dt| dt >= cutoff))
+                    .count();
+                let stored_usage = if s.entry.signed_in {
+                    st.usage.get(&s.entry.id).or(s.usage.as_ref())
+                } else {
+                    None
+                };
+                let usage = stored_usage.map(|u| UsageView::from_stored(u, now));
+                let models = st
+                    .models
+                    .get(&s.entry.id)
+                    .cloned()
+                    .unwrap_or_else(|| fallback_models.to_vec());
                 AccountView {
                     entry: s.entry,
-                    running: r,
-                    exhausted_until: s.exhausted_until,
-                    reason: s.reason,
+                    preferred,
+                    is_host_profile: host_profile,
+                    running: RunningView { count, agents },
+                    runs_this_week,
+                    held,
+                    exhausted_until,
+                    reason,
                     last_used: s.last_used,
+                    models,
+                    usage,
                 }
             })
             .collect();
+        let total = accounts.len();
+        let signed_in = accounts.iter().filter(|a| a.entry.signed_in).count();
+        let free_now = accounts
+            .iter()
+            .filter(|a| {
+                a.entry.signed_in
+                    && !is_held(a, now)
+                    && !is_gemini_usage_exhausted(a, now)
+                    && (cfg.max_per_account == 0 || a.running.count < cfg.max_per_account)
+            })
+            .count();
+        let earliest_renewal = accounts
+            .iter()
+            .filter(|a| a.entry.signed_in && (is_held(a, now) || is_gemini_usage_exhausted(a, now)))
+            .filter_map(|a| account_renewal_at(a, now))
+            .min()
+            .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
         let view = AccountsView {
             provider: ID.into(),
             installed: has_bin,
             active_id: Some(active_id),
+            summary: AccountsSummary {
+                total,
+                signed_in,
+                free_now,
+                earliest_renewal,
+            },
             accounts,
         };
         Ok((manifest, view))
     }
 
-    /// Lists every account with live `running`, `exhaustedUntil`, `reason`, and `lastUsed`.
+    /// Lists every account with live runtime, usage, models, and summary.
     pub fn list_view(&self, has_bin: bool) -> Result<AccountsView, AccountError> {
+        self.list_view_with_agents(has_bin, &HashMap::new(), &[])
+    }
+
+    /// Lists every account enriched with live running agent `(id, title)` refs and fallback models.
+    pub fn list_view_with_agents(
+        &self,
+        has_bin: bool,
+        running_agents: &HashMap<String, Vec<RunningAgentRef>>,
+        fallback_models: &[AccountModelView],
+    ) -> Result<AccountsView, AccountError> {
         let st = self.lock_state();
-        let (_, view) = self.build_snapshot(&st, has_bin, false)?;
+        let (_, view) =
+            self.build_snapshot(&st, has_bin, false, running_agents, fallback_models)?;
         Ok(view)
     }
 
@@ -2302,7 +3042,7 @@ impl AccountPool {
     pub fn check_availability(&self, requested: Option<&str>) -> Result<(), PickError> {
         let st = self.lock_state();
         let (manifest, view) = self
-            .build_snapshot(&st, true, true)
+            .build_snapshot(&st, true, true, &HashMap::new(), &[])
             .map_err(|e| PickError::Internal(e.to_string()))?;
         let cfg = self.effective_config(&manifest);
         let preferred = manifest.active_id.as_deref();
@@ -2313,7 +3053,8 @@ impl AccountPool {
     /// non-held accounts when `requested` is `None`), used by the manager's FIFO queue admission.
     pub fn free_slots(&self, requested: Option<&str>) -> usize {
         let st = self.lock_state();
-        let Ok((manifest, view)) = self.build_snapshot(&st, true, true) else {
+        let Ok((manifest, view)) = self.build_snapshot(&st, true, true, &HashMap::new(), &[])
+        else {
             return 0;
         };
         let cfg = self.effective_config(&manifest);
@@ -2328,7 +3069,7 @@ impl AccountPool {
             if cfg.max_per_account == 0 {
                 return usize::MAX;
             }
-            return cfg.max_per_account.saturating_sub(acc.running);
+            return cfg.max_per_account.saturating_sub(acc.running.count);
         }
         let eligible = view
             .accounts
@@ -2338,7 +3079,7 @@ impl AccountPool {
             return if eligible.count() > 0 { usize::MAX } else { 0 };
         }
         eligible
-            .map(|a| cfg.max_per_account.saturating_sub(a.running))
+            .map(|a| cfg.max_per_account.saturating_sub(a.running.count))
             .sum()
     }
 
@@ -2351,7 +3092,7 @@ impl AccountPool {
     ) -> Result<BoundAccount, PickError> {
         let mut st = self.lock_state();
         let (manifest, view) = self
-            .build_snapshot(&st, true, true)
+            .build_snapshot(&st, true, true, &HashMap::new(), &[])
             .map_err(|e| PickError::Internal(e.to_string()))?;
         let cfg = self.effective_config(&manifest);
         let preferred = manifest.active_id.as_deref();
@@ -2457,7 +3198,7 @@ impl AccountPool {
     pub fn resolve_named(&self, want: &str) -> Result<BoundAccount, PickError> {
         let st = self.lock_state();
         let (_, view) = self
-            .build_snapshot(&st, true, true)
+            .build_snapshot(&st, true, true, &HashMap::new(), &[])
             .map_err(|e| PickError::Internal(e.to_string()))?;
         let acc = find_named_account(&view.accounts, want)?;
         if !acc.entry.signed_in {
@@ -2588,10 +3329,12 @@ impl Session for AntigravitySession {
     }
 }
 
-/// Forwards ACP stream events while releasing the account's running slot as soon as a turn ends.
+/// Forwards ACP stream events while releasing the account's running slot as soon as a turn ends
+/// and scheduling an asynchronous usage refresh for that account.
 fn wrap_events(
     downstream: EventSink,
     pool: Arc<AccountPool>,
+    bin: PathBuf,
     account_id: String,
     turn_active: Arc<AtomicBool>,
 ) -> EventSink {
@@ -2604,8 +3347,18 @@ fn wrap_events(
                     | StreamEvent::TurnFailed { .. }
                     | StreamEvent::TurnCanceled { .. }
             );
-            if ended && turn_active.swap(false, Ordering::SeqCst) {
-                pool.release_running(&account_id);
+            if ended {
+                if turn_active.swap(false, Ordering::SeqCst) {
+                    pool.release_running(&account_id);
+                }
+                if !pool.custom_home && bin.is_file() {
+                    let pool = pool.clone();
+                    let bin = bin.clone();
+                    let account_id = account_id.clone();
+                    tokio::spawn(async move {
+                        let _ = pool.poll_account_usage(&bin, &account_id).await;
+                    });
+                }
             }
             if downstream.send(ev).is_err() {
                 break;
@@ -2669,6 +3422,26 @@ impl AntigravityProvider {
         &self.pool
     }
 
+    /// Fallback model list in [`AccountModelView`] form (from the provider's cached `agy models`).
+    pub fn fallback_account_models(&self) -> Vec<AccountModelView> {
+        advertised_with(&self.models, self.pool.config.allow_non_gemini)
+            .into_iter()
+            .map(|m| {
+                let lower = m.id.to_ascii_lowercase();
+                let thinking_levels = AGY_THINKING_LEVELS
+                    .iter()
+                    .find(|lvl| lower.ends_with(&format!("-{lvl}")))
+                    .map(|lvl| vec![(*lvl).to_string()])
+                    .unwrap_or_default();
+                AccountModelView {
+                    id: m.id,
+                    name: m.label,
+                    thinking_levels,
+                }
+            })
+            .collect()
+    }
+
     /// The agent a session runs: [`AcpProvider`] itself, launched under `app_data_dir`.
     fn agent_for(&self, app_data_dir: &str) -> AcpProvider {
         AcpProvider::for_command(
@@ -2728,12 +3501,16 @@ impl Provider for AntigravityProvider {
         if stale && !self.pool.custom_home {
             kick_models(&self.models, self.bin.clone());
         }
+        let allow_non_gemini = {
+            let manifest = load_account_manifest(&self.pool.home);
+            self.pool.effective_config(&manifest).allow_non_gemini
+        };
         ProviderInfo {
             id: ID.into(),
             label: LABEL.into(),
             default_mode_id: Some(DEFAULT_MODE_ID.into()),
             modes: modes(),
-            models: advertised(&self.models),
+            models: advertised_with(&self.models, allow_non_gemini),
             capabilities: Capabilities {
                 supports_streaming: true,
                 supports_session_persistence: true,
@@ -2756,6 +3533,9 @@ impl Provider for AntigravityProvider {
         config: SessionConfig,
         events: EventSink,
     ) -> Result<Arc<dyn Session>, ProviderError> {
+        self.pool
+            .check_model(config.model.as_deref())
+            .map_err(ProviderError::new)?;
         let account = self
             .pool
             .pick_and_reserve(config.account.as_deref(), &config.exclude_accounts)
@@ -2764,6 +3544,7 @@ impl Provider for AntigravityProvider {
         let wrapped_events = wrap_events(
             events,
             self.pool.clone(),
+            self.bin.clone(),
             account.id.clone(),
             turn_active.clone(),
         );
@@ -2813,6 +3594,7 @@ impl Provider for AntigravityProvider {
         let wrapped_events = wrap_events(
             events,
             self.pool.clone(),
+            self.bin.clone(),
             account.id.clone(),
             turn_active.clone(),
         );
