@@ -24,9 +24,16 @@ final class VoiceStartTests: XCTestCase {
         XCTAssertEqual(json["thread"] as? String, "main")
         XCTAssertEqual(json["text"] as? Bool, true)
         XCTAssertEqual(json["speak"] as? Bool, false)
-        XCTAssertEqual(json["lang"] as? String, "it")
+        // TC-C066: this expectation pinned `lang: "it"` as the command default, which is the fault.
+        // A command now carries no language, like a note, so the server detects the one it is spoken in.
+        XCTAssertNil(json["lang"], "no lang unless a caller gives one, so the server detects the language")
         XCTAssertNil(json["replyTo"], "note-only keys stay out of a command")
         XCTAssertNil(json["source"])
+    }
+
+    func testCommandStartKeepsALanguageGivenByTheCaller() throws {
+        let json = try object(VoiceStart.command(sessionId: "abc", speak: true, lang: "en").json())
+        XCTAssertEqual(json["lang"] as? String, "en")
     }
 
     func testUnsafeIdsAreLeftOutBecauseTheServerRefusesThem() throws {

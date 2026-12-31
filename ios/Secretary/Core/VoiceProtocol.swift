@@ -31,8 +31,9 @@ struct VoiceStart: Equatable, Sendable {
         VoiceStart(mode: .ptt, purpose: .note, thread: .main, lang: lang, sessionId: sessionId, replyTo: replyTo, source: "ios-chat")
     }
 
-    /// A spoken command from the Lucina tab: the server's VAD ends it.
-    static func command(sessionId: String?, speak: Bool, lang: String = "it") -> VoiceStart {
+    /// A spoken command from the Lucina tab: the server's VAD ends it. No `lang` unless a caller gives
+    /// one, exactly like `note`, so the server detects the language the owner spoke.
+    static func command(sessionId: String?, speak: Bool, lang: String? = nil) -> VoiceStart {
         VoiceStart(mode: .vad, purpose: .command, thread: .main, lang: lang, sessionId: sessionId, text: true, speak: speak)
     }
 
