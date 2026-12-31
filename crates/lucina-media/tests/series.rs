@@ -432,3 +432,330 @@ async fn the_owners_series_file_reaches_every_answer() {
         json!([{ "id": "disney", "name": "Disney", "films": 1, "items": 1 }])
     );
 }
+
+/// Write a distinct fake Matroska file under `root/rel` so `index_folder` treats it as an in-place video.
+fn write_episode(root: &Path, rel: &str, body: &[u8]) -> std::path::PathBuf {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, body).unwrap();
+    p
+}
+
+#[tokio::test]
+async fn episodes_and_shows_join_films_and_series_in_order() {
+    let (tmp, lib, app) = setup(None);
+    let film_dir = tmp.path().join("Film");
+    let tv_dir = tmp.path().join("TV Series");
+    let anime_dir = tmp.path().join("Anime");
+
+    // Films in Film (including one in a subfolder with no episode number).
+    write_episode(
+        &film_dir,
+        "Harry Potter/Harry Potter and the Chamber of Secrets (2002) - Dansk dub.mkv",
+        b"hp2",
+    );
+    write_episode(&film_dir, "Up (2009) - Dansk dub.mkv", b"up2009");
+
+    // Made-up show with two seasons and two files of one episode.
+    write_episode(
+        &tv_dir,
+        "Test Show/Season 01/Test Show - S01E02.mkv",
+        b"ts-s01e02-a",
+    );
+    write_episode(
+        &tv_dir,
+        "Test Show/Season 01/Test Show - S01E02 - Dansk dub.mkv",
+        b"ts-s01e02-b",
+    );
+    write_episode(
+        &tv_dir,
+        "Test Show/Season 02/Test Show - S02E03.mkv",
+        b"ts-s02e03",
+    );
+
+    // Show without season folders in Anime.
+    write_episode(&anime_dir, "Flat Show/Flat Show - Ep 01.mkv", b"flat-1");
+    write_episode(&anime_dir, "Flat Show/Flat Show - 02 (1080p).mkv", b"flat-2");
+
+    // A show whose name collides with a built-in film series must never join it.
+    write_episode(
+        &anime_dir,
+        "Pokémon/Season 01/Pokémon - S01E02.mkv",
+        b"pok-ep-2",
+    );
+
+    assert_eq!(ingest::index_folder(&lib, "Film", &film_dir).unwrap(), (2, 0));
+    assert_eq!(
+        ingest::index_folder(&lib, "TV Series", &tv_dir).unwrap(),
+        (3, 0)
+    );
+    assert_eq!(
+        ingest::index_folder(&lib, "Anime", &anime_dir).unwrap(),
+        (3, 0)
+    );
+
+    let list = get_json(&app, "/v1/media/items?scope=films").await;
+    let items = list["items"].as_array().unwrap();
+    assert_eq!(items.len(), 8, "all films, TV series, and anime episodes");
+
+    let item_by_title = |title: &str| -> &Value {
+        items
+            .iter()
+            .find(|i| i["title"].as_str() == Some(title))
+            .unwrap_or_else(|| panic!("`{title}` missing from {items:?}"))
+    };
+
+    // Season 1 episode: both `series` (Dec 23 shape) and `film` (episode in film object).
+    let s1e2 = item_by_title("Test Show - S01E02");
+    assert_eq!(
+        s1e2["series"],
+        json!({
+            "show": "Test Show",
+            "season": 1,
+            "episode": 2,
+            "folder": "Test Show/Season 01",
+        })
+    );
+    assert_eq!(
+        s1e2["film"],
+        json!({
+            "key": "test-show-s01e02",
+            "name": "Episode 2",
+            "year": Value::Null,
+            "edition": Value::Null,
+            "series": { "id": "test-show", "name": "Test Show", "order": 2 },
+        })
+    );
+
+    // Second file of the same episode shares the key and carries its edition.
+    let s1e2_dub = item_by_title("Test Show - S01E02 - Dansk dub");
+    assert_eq!(s1e2_dub["film"]["key"], "test-show-s01e02");
+    assert_eq!(s1e2_dub["film"]["edition"], "Dansk dub");
+    assert_eq!(s1e2_dub["film"]["series"]["order"], 2);
+
+    // Second season: "Season 2, episode 3" and order 203.
+    let s2e3 = item_by_title("Test Show - S02E03");
+    assert_eq!(
+        s2e3["film"],
+        json!({
+            "key": "test-show-s02e03",
+            "name": "Season 2, episode 3",
+            "year": Value::Null,
+            "edition": Value::Null,
+            "series": { "id": "test-show", "name": "Test Show", "order": 203 },
+        })
+    );
+
+    // Show without season folders: season 1, orders 1 and 2.
+    let flat1 = item_by_title("Flat Show - Ep 01");
+    assert_eq!(
+        flat1["film"],
+        json!({
+            "key": "flat-show-s01e01",
+            "name": "Episode 1",
+            "year": Value::Null,
+            "edition": Value::Null,
+            "series": { "id": "flat-show", "name": "Flat Show", "order": 1 },
+        })
+    );
+    let flat2 = item_by_title("Flat Show - 02 (1080p)");
+    assert_eq!(
+        flat2["film"],
+        json!({
+            "key": "flat-show-s01e02",
+            "name": "Episode 2",
+            "year": Value::Null,
+            "edition": Value::Null,
+            "series": { "id": "flat-show", "name": "Flat Show", "order": 2 },
+        })
+    );
+
+    // Film in a subfolder never becomes an episode.
+    let hp2 = item_by_title("Harry Potter and the Chamber of Secrets (2002) - Dansk dub");
+    assert_eq!(hp2["film"]["key"], "harry-potter-2");
+    assert_eq!(hp2["film"]["series"]["id"], "harry-potter");
+
+    // Episode named Pokémon never joins the Pokémon film series.
+    let pok_ep = item_by_title("Pokémon - S01E02");
+    assert_ne!(pok_ep["film"]["series"]["id"], "pokemon");
+    assert_eq!(pok_ep["film"]["series"]["name"], "Pokémon");
+    assert_eq!(pok_ep["film"]["series"]["order"], 2);
+
+    // Single-item endpoint returns the exact same `series` and `film`.
+    let s1e2_id = s1e2["id"].as_str().unwrap();
+    let single = get_json(&app, &format!("/v1/media/items/{s1e2_id}")).await;
+    assert_eq!(single["series"], s1e2["series"]);
+    assert_eq!(single["film"], s1e2["film"]);
+
+    // GET /v1/media/series: film series first in table order, then shows sorted by name.
+    let series = get_json(&app, "/v1/media/series?scope=films").await;
+    assert_eq!(
+        series["series"],
+        json!([
+            { "id": "harry-potter", "name": "Harry Potter", "films": 1, "items": 1 },
+            { "id": "disney", "name": "Disney", "films": 1, "items": 1 },
+            { "id": "flat-show", "name": "Flat Show", "films": 2, "items": 2 },
+            { "id": "pokemon-show", "name": "Pokémon", "films": 1, "items": 1 },
+            { "id": "test-show", "name": "Test Show", "films": 2, "items": 3 },
+        ])
+    );
+}
+
+#[tokio::test]
+async fn the_owners_series_file_wins_over_episodes_and_films() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("series.toml");
+    std::fs::write(
+        &file,
+        "[[series]]\nid = \"test-show\"\nname = \"The Owner's Show\"\n\n\
+         [[film]]\nmatch = \"Test Show - S01E02\"\nname = \"Special Episode\"\n\n\
+         [[film]]\nmatch = \"Up (2009)\"\nseries = \"test-show\"\norder = 99\n",
+    )
+    .unwrap();
+    let (tmp, lib, app) = setup(Some(&file));
+    let tv_dir = tmp.path().join("TV Series");
+    let film_dir = tmp.path().join("Film");
+    write_episode(
+        &tv_dir,
+        "Test Show/Season 01/Test Show - S01E02 - Dansk dub.mkv",
+        b"ep2",
+    );
+    write_episode(&film_dir, "Up (2009) - Dansk dub.mkv", b"up");
+    ingest::index_folder(&lib, "TV Series", &tv_dir).unwrap();
+    ingest::index_folder(&lib, "Film", &film_dir).unwrap();
+
+    let list = get_json(&app, "/v1/media/items?scope=films").await;
+    let by_title = films_by_title(&list);
+    let ep = by_title
+        .iter()
+        .find(|(t, _)| t == "Test Show - S01E02 - Dansk dub")
+        .unwrap()
+        .1
+        .clone();
+    assert_eq!(
+        ep,
+        json!({
+            "key": "test-show-s01e02",
+            "name": "Special Episode",
+            "year": Value::Null,
+            "edition": "Dansk dub",
+            "series": { "id": "test-show", "name": "The Owner's Show", "order": 2 },
+        })
+    );
+    let up = by_title
+        .iter()
+        .find(|(t, _)| t == "Up (2009) - Dansk dub")
+        .unwrap()
+        .1
+        .clone();
+    assert_eq!(up["key"], "test-show-99");
+    assert_eq!(up["series"]["name"], "The Owner's Show");
+
+    let series = get_json(&app, "/v1/media/series?scope=films").await;
+    assert_eq!(
+        series["series"],
+        json!([
+            { "id": "test-show", "name": "The Owner's Show", "films": 2, "items": 2 },
+        ])
+    );
+}
+
+#[tokio::test]
+async fn hidden_folder_is_never_indexed_and_old_hidden_items_are_not_shown() {
+    let (tmp, lib, app) = setup(None);
+    let film_dir = tmp.path().join("Film");
+
+    let real = write_episode(&film_dir, "Up (2009) - Dansk dub.mkv", b"real-up");
+    let hidden_new = write_episode(
+        &film_dir,
+        ".rip-new/Harry Potter and the Chamber of Secrets (2002).mkv",
+        b"rip-new",
+    );
+    let hidden_old_with_origin = write_episode(
+        &film_dir,
+        ".rip-old-origin/Toy Story (1995).mkv",
+        b"rip-old-origin",
+    );
+    let hidden_old_no_origin = write_episode(
+        &film_dir,
+        ".rip-old-plain/Finding Nemo (2003).mkv",
+        b"rip-old-plain",
+    );
+
+    // Simulate two items that were indexed from `.rip-…` before hidden folders were skipped:
+    // one that already has `origin_folder`, and one that predates provenance tracking.
+    let register_old = |p: &Path, title: &str, origin_folder: Option<&str>| {
+        let ext_id = blake3::hash(p.to_string_lossy().as_bytes()).to_hex()[..32].to_string();
+        ingest::register_external(
+            &lib,
+            "folder",
+            &ext_id,
+            &ingest::ExternalReq {
+                kind: Some("video".into()),
+                title: Some(title.into()),
+                caption: None,
+                created_at: None,
+                duration_ms: None,
+                mime: Some("video/x-matroska".into()),
+                path: p.to_string_lossy().to_string(),
+                links: Value::Null,
+                album: Some("Film".into()),
+                origin_root: Some("Film".into()),
+                origin_folder: origin_folder.map(Into::into),
+            },
+        )
+        .unwrap()
+    };
+    register_old(
+        &hidden_old_with_origin,
+        "Toy Story (1995)",
+        Some(".rip-old-origin"),
+    );
+    register_old(&hidden_old_no_origin, "Finding Nemo (2003)", None);
+
+    // Even before a rescan, the item with hidden `origin_folder` is already not shown.
+    let before = get_json(&app, "/v1/media/items?scope=films").await;
+    let before_titles: Vec<&str> = before["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["title"].as_str().unwrap())
+        .collect();
+    assert!(
+        !before_titles.contains(&"Toy Story (1995)"),
+        "hidden origin_folder must not be shown even before rescan: {before_titles:?}"
+    );
+
+    // Now run the indexer: hidden_new is never indexed, real is indexed, and old hidden items
+    // are cleaned up without touching the files on disk.
+    let (added, kept) = ingest::index_folder(&lib, "Film", &film_dir).unwrap();
+    assert_eq!((added, kept), (1, 0));
+    assert!(real.is_file());
+    assert!(hidden_new.is_file());
+    assert!(hidden_old_with_origin.is_file());
+    assert!(hidden_old_no_origin.is_file());
+
+    let after = get_json(&app, "/v1/media/items?scope=films").await;
+    let after_titles: Vec<&str> = after["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(after_titles, vec!["Up (2009) - Dansk dub"]);
+
+    let series = get_json(&app, "/v1/media/series?scope=films").await;
+    assert_eq!(
+        series["series"],
+        json!([{ "id": "disney", "name": "Disney", "films": 1, "items": 1 }])
+    );
+
+    let albums = get_json(&app, "/v1/media/albums?scope=films").await;
+    let film_album = albums["albums"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["title"] == "Film")
+        .unwrap();
+    assert_eq!(film_album["count"], 1);
+}
