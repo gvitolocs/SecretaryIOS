@@ -291,6 +291,7 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
     private var pendingFormat: AVAudioFormat?     // the microphone's hardware format, set once on the first buffer
     private var ring: [AVAudioPCMBuffer] = []
     private var ringSeconds = 0.0
+    private var ringDroppedSeconds = 0.0          // audio past the three-second store, counted to report once (N1)
     private var sfRequests: [SFSpeechAudioBufferRecognitionRequest] = []
     private var sfTasks: [SFSpeechRecognitionTask] = []
     private var servedFallback: Set<String> = []
@@ -337,6 +338,10 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
             if ringSeconds < Self.maxPendingSeconds, let copy {
                 ring.append(copy)
                 ringSeconds += Double(buffer.frameLength) / max(buffer.format.sampleRate, 1)
+            } else {
+                // The store is full: the newest audio is dropped and the oldest kept, so the start of the
+                // sentence survives. Count what was dropped to report it once the engines are up (N1).
+                ringDroppedSeconds += Double(buffer.frameLength) / max(buffer.format.sampleRate, 1)
             }
             lock.unlock()
             return
@@ -505,6 +510,7 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
         lock.lock()
         if closed { ready = true; lock.unlock(); return }   // discarded while coming up: nothing to flush
         let ring = drainRingLocked()
+        let dropped = ringDroppedSeconds
         let requests = sfRequests
         let currentPumps = pumps
         ready = true
@@ -513,6 +519,12 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
             if #available(iOS 26.0, *) { for pump in currentPumps as? [AnalyzerPump] ?? [] { pump.push(buffer) } }
         }
         lock.unlock()
+
+        // N1: report how much audio was beyond the three-second store while the engines came up (the oldest,
+        // the start of the sentence, was kept; the newest was dropped).
+        if dropped > 0 {
+            log.notice("live speech: dropped \(String(format: "%.1f", dropped), privacy: .public)s beyond the \(String(format: "%.0f", Self.maxPendingSeconds), privacy: .public)s held while the engines came up")
+        }
 
         // The held words go to the engines first, so a `finish` that arrived during the set-up now stops
         // them with everything they were given.
@@ -688,6 +700,7 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
         let buffers = ring
         ring.removeAll()
         ringSeconds = 0
+        ringDroppedSeconds = 0
         return buffers
     }
 
