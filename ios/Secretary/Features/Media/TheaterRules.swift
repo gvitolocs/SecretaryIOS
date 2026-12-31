@@ -36,6 +36,16 @@ enum TheaterChoice: Hashable, Sendable {
     case folder(String)
 }
 
+/// One folder's read as it lands on the page. `complete` is whether the read was made to the end: a folder
+/// whose pages could not be read, or whose read was cancelled with the page, has an answer that is not the
+/// folder's, and the films it happens to hold are only part of one.
+struct TheaterRead: Hashable, Sendable {
+    let id: String
+    let title: String
+    let films: [TheaterFilm]
+    let complete: Bool
+}
+
 /// The Theater's rules, out of the view (TC-C071): which film the hero is, which shelves show and in
 /// which order, how the folders arrive, and what the one line under a title says. Nothing here reads a
 /// view, so a test holds every one of them.
@@ -57,6 +67,20 @@ enum TheaterRules {
         var rank: [String: Int] = [:]
         for (at, id) in order.enumerated() { rank[id] = at }
         return arrived.sorted { (rank[$0.id] ?? Int.max) < (rank[$1.id] ?? Int.max) }
+    }
+
+    /// The page after one folder's read lands, in the fixed order. A read made to the end is the folder as
+    /// the server says it now, even when it says nothing: a folder emptied is a shelf that goes away. A
+    /// read with a problem, or one that was cancelled, is not the folder's answer — the folder already on
+    /// the page stays exactly as it is, so a shelf does not disappear because a refresh could not be made
+    /// — and the films such a read did get land only where that folder was not on the page yet.
+    static func landed(_ arrived: [TheaterFolder], in order: [String], _ read: TheaterRead) -> [TheaterFolder] {
+        let known = arrived.firstIndex { $0.id == read.id }
+        guard read.complete || known == nil else { return arranged(arrived, in: order) }
+        let folder = TheaterFolder(id: read.id, title: read.title, films: read.films)
+        var landed = arrived
+        if let at = known { landed[at] = folder } else { landed.append(folder) }
+        return arranged(landed, in: order)
     }
 
     /// The pills under the title bar: `All`, then one per folder, biggest first.

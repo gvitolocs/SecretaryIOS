@@ -125,6 +125,55 @@ final class TheaterTests: XCTestCase {
         XCTAssertEqual(TheaterRules.arranged(arrived, in: order).map(\.id), ["big", "mid", "small"])
     }
 
+    // MARK: A read landing
+
+    private func read(_ id: String, _ title: String, _ films: [TheaterFilm], complete: Bool = true) -> TheaterRead {
+        TheaterRead(id: id, title: title, films: films, complete: complete)
+    }
+
+    func testARefreshThatCouldNotBeMadeKeepsTheShelfItWas() {
+        let a = film("a", "A")
+        let b = film("b", "B")
+        let c = film("c", "C")
+        let onThePage = [folder("big", "Dansk film", [a, b]), folder("small", "Film", [c])]
+        // The folder read three pages and the fourth did not answer: what it got is not the folder's answer,
+        // and the page must not lose the shelf it already had.
+        let failed = TheaterRules.landed(onThePage, in: ["big", "small"], read("big", "Dansk film", [], complete: false))
+        XCTAssertEqual(failed.first { $0.id == "big" }?.films.map(\.id), ["a", "b"])
+        XCTAssertEqual(failed.map(\.id), ["big", "small"], "and the order is the page's")
+
+        // A partial answer is kept out too: the films it did get do not replace the whole folder.
+        let partial = TheaterRules.landed(onThePage, in: ["big", "small"], read("big", "Dansk film", [a], complete: false))
+        XCTAssertEqual(partial.first { $0.id == "big" }?.films.map(\.id), ["a", "b"])
+    }
+
+    func testTheFirstReadThatOnlyGotPartwayLandsWhatItGot() {
+        let a = film("a", "A")
+        let arrived = TheaterRules.landed([], in: ["big", "small"], read("big", "Dansk film", [a], complete: false))
+        XCTAssertEqual(arrived.map(\.id), ["big"], "a folder nobody has seen yet is better with what it has than with nothing")
+        XCTAssertEqual(arrived[0].films.map(\.id), ["a"])
+        XCTAssertEqual(arrived[0].title, "Dansk film")
+    }
+
+    func testAReadCancelledWithThePageKeepsTheFolderAsItWas() {
+        let a = film("a", "A")
+        let onThePage = [folder("big", "Dansk film", [a])]
+        // The owner left the page mid-read: the films in flight are not an answer, and the title too stays.
+        let cancelled = TheaterRules.landed(onThePage, in: ["big"], read("big", "Dansk film 2", [], complete: false))
+        XCTAssertEqual(cancelled.map(\.id), ["big"])
+        XCTAssertEqual(cancelled.first { $0.id == "big" }?.films.map(\.id), ["a"])
+        XCTAssertEqual(cancelled.first { $0.id == "big" }?.title, "Dansk film", "a read that did not finish says nothing")
+    }
+
+    func testAGoodReadThatFoundNothingEmptiesTheFolder() {
+        let a = film("a", "A")
+        let onThePage = [folder("big", "Dansk film", [a]), folder("small", "Film", [])]
+        let emptied = TheaterRules.landed(onThePage, in: ["big", "small"], read("big", "Dansk film", []))
+        XCTAssertTrue(emptied.first { $0.id == "big" }!.films.isEmpty, "the server said the folder is empty now")
+        XCTAssertFalse(TheaterRules.shelves(all: [], resumed: [], folders: emptied, hero: nil).contains { $0.id == "big" },
+                       "and the shelf of an empty folder is gone")
+    }
+
     // MARK: The pills and the filter
 
     func testThePillsAreAllAndEveryFolderBiggestFirst() {

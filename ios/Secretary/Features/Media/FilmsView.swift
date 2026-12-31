@@ -191,18 +191,20 @@ struct FilmsView: View {
 
     // MARK: Reading
 
-    /// One folder's read, from a task of its own: the films as the server gave them, and the line the
-    /// owner hears when it could not be made.
+    /// One folder's read, from a task of its own: the films as the server gave them, the line the owner
+    /// hears when it could not be made, and whether it stopped because the page went away.
     private struct FolderRead: Sendable {
         let id: String
         let title: String
         let items: [GalleryItem]
         let problem: String?
+        let cancelled: Bool
     }
 
     /// The folders at the same time, each shown when it arrives. Every album reads its own pages, so the
     /// biggest one no longer waits for the slowest, and each answer lands in the fixed order rather than in
-    /// the order it came. A folder already on the page keeps its place while its new read runs.
+    /// the order it came. A folder that could not be read keeps the films already on the page: a failed
+    /// refresh costs the page a line about the read, never a shelf (`TheaterRules.landed`).
     private func load() async {
         loading = true
         defer { loading = false }
@@ -224,20 +226,23 @@ struct FilmsView: View {
                                 items += page.items
                                 cursor = page.nextCursor
                             } catch is CancellationError {
-                                return FolderRead(id: album.id, title: album.title, items: items, problem: nil)
+                                return FolderRead(id: album.id, title: album.title, items: items, problem: nil, cancelled: true)
                             } catch {
                                 return FolderRead(id: album.id, title: album.title, items: items,
-                                                   problem: error.localizedDescription)
+                                                   problem: error.localizedDescription, cancelled: Task.isCancelled)
                             }
                         } while cursor != nil && items.count < Self.pageLimit && !Task.isCancelled
-                        return FolderRead(id: album.id, title: album.title, items: items, problem: nil)
+                        return FolderRead(id: album.id, title: album.title, items: items, problem: nil,
+                                          cancelled: Task.isCancelled)
                     }
                 }
                 for await read in group {
                     if let problemText = read.problem { problem = problemText }
-                    let landing = TheaterFolder(id: read.id, title: read.title, films: arranged(read.items))
-                    if let at = arrived.firstIndex(where: { $0.id == read.id }) { arrived[at] = landing } else { arrived.append(landing) }
-                    folders = TheaterRules.arranged(arrived, in: order)
+                    let films = films(of: read.items)
+                    arrived = TheaterRules.landed(arrived, in: order,
+                                                  TheaterRead(id: read.id, title: read.title, films: films,
+                                                              complete: read.problem == nil && !read.cancelled))
+                    folders = arrived
                 }
             }
             loadError = problem
@@ -252,7 +257,7 @@ struct FilmsView: View {
 
     /// The folder's films as the page keeps them: the library's date beside each, and the title order the
     /// shelves and the grid show.
-    private func arranged(_ items: [GalleryItem]) -> [TheaterFilm] {
+    private func films(of items: [GalleryItem]) -> [TheaterFilm] {
         var seen = Set<String>()
         var films = items.compactMap { item -> TheaterFilm? in
             guard seen.insert(item.id).inserted else { return nil }
