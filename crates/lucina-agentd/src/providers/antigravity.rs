@@ -1636,6 +1636,227 @@ pub fn find_named_account<'a>(
     }
 }
 
+/// Default hold duration when a quota error does not carry a reset time (5 hours).
+pub const DEFAULT_QUOTA_HOLD_HOURS: i64 = 5;
+/// Maximum same-account retries on a temporary rate limit.
+pub const MAX_RATE_LIMIT_RETRIES: u8 = 2;
+/// One sentence appended to the original task when continuing on another Antigravity account in
+/// the same directory.
+pub const CONTINUATION_SENTENCE: &str = "The work so far is already in this directory (check `git status` and `git log`); pick up from there and finish the task.";
+
+/// Classification of an Antigravity turn failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccountErrorKind {
+    /// Out of quota: hold the account until `until`, persist `exhaustedUntil` + `reason`, and
+    /// continue on another account.
+    OutOfQuota {
+        until: DateTime<Utc>,
+        reason: String,
+    },
+    /// Temporarily rate-limited: retry on the same account after `retry_after` (at most twice).
+    RateLimited {
+        retry_after: Duration,
+        reason: String,
+    },
+    /// Signed out / authentication expired: stop using this account until signed in again.
+    SignedOut { reason: String },
+    /// Anything else (task failure, build error, etc.): changes nothing on the account.
+    Other,
+}
+
+fn error_summary(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("unknown error")
+        .chars()
+        .take(200)
+        .collect()
+}
+
+/// Parses an explicit reset time from an error message: RFC 3339 / human `resets ...` forms from
+/// [`crate::manager::breaker::parse_reset`], or relative `resets in/after Xh Ym Zs`.
+pub fn parse_reset_time(text: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    if let Some(t) = crate::manager::parse_reset(text, now) {
+        return Some(t);
+    }
+    let rel = regex::Regex::new(
+        r"(?i)resets?\s+(?:in|after)\s+(?:(\d+)\s*h(?:ours?|rs?)?\s*)?(?:(\d+)\s*m(?:in(?:utes?|s)?)?\s*)?(?:(\d+)\s*s(?:ec(?:onds?|s)?)?)?",
+    )
+    .ok()?;
+    let caps = rel.captures(text)?;
+    let h: i64 = caps
+        .get(1)
+        .and_then(|m| m.as_str().parse().ok())
+        .unwrap_or(0);
+    let m: i64 = caps
+        .get(2)
+        .and_then(|m| m.as_str().parse().ok())
+        .unwrap_or(0);
+    let s: i64 = caps
+        .get(3)
+        .and_then(|m| m.as_str().parse().ok())
+        .unwrap_or(0);
+    let total = h
+        .saturating_mul(3600)
+        .saturating_add(m.saturating_mul(60))
+        .saturating_add(s);
+    if total > 0 {
+        Some(now + chrono::Duration::seconds(total))
+    } else {
+        None
+    }
+}
+
+/// Parses a retry-after backoff duration from a temporary rate-limit message (e.g.
+/// `retry after 30s`, `retry-after: 500ms`, `try again in 2m`). Bare numbers mean seconds.
+pub fn parse_retry_after(text: &str) -> Option<Duration> {
+    let re = regex::Regex::new(
+        r"(?i)(?:retry[-_ ]?after|try again in)\s*[:=]?\s*(\d+)\s*(ms|milliseconds?|s|sec(?:onds?|s)?|m|min(?:utes?|s)?|h|hours?|hrs?)?",
+    )
+    .ok()?;
+    let caps = re.captures(text)?;
+    let n: u64 = caps.get(1)?.as_str().parse().ok()?;
+    let unit = caps
+        .get(2)
+        .map(|u| u.as_str().to_ascii_lowercase())
+        .unwrap_or_else(|| "s".into());
+    let dur = if unit.starts_with("ms") || unit.starts_with("milli") {
+        Duration::from_millis(n)
+    } else if unit.starts_with('h') {
+        Duration::from_secs(n.saturating_mul(3600))
+    } else if unit.starts_with('m') {
+        Duration::from_secs(n.saturating_mul(60))
+    } else {
+        Duration::from_secs(n)
+    };
+    Some(dur)
+}
+
+/// Classifies an Antigravity turn error into out-of-quota, temporary rate limit, signed-out, or
+/// other.
+///
+/// Wordings grounded in existing code/tests:
+/// - Auth: `breaker.rs` (`failed to authenticate`, `not logged in`, `oauth session expired`,
+///   `please sign in`, `session token is invalid`, `401 unauthorized`), `qoder.rs` (`401`).
+/// - Quota: `acp.rs` (`upgrade your plan to continue`, `you have exceeded your monthly quota`,
+///   `you've hit your usage limit`, `you have hit your usage limit`, `usage limit reached`),
+///   `turn_watch.rs` (`free usage limit reached`, `usage limit`, `insufficient balance`,
+///   `insufficient_quota`, `quota exceeded`, `exceeded your current quota`, `payment required`),
+///   `lane.rs` (`you've hit your weekly limit`, `you've hit your session limit`), `breaker.rs`
+///   (`code: quota`, `credits`, `billing`).
+/// - Rate limit: `turn_watch.rs` (`rate limit`, `too many requests`), `breaker.rs`
+///   (`rate-limit`, `rate_limit`, `429`, `retry after`).
+/// - Google/Antigravity API wordings with no captured real `agy` sample in the repo yet:
+///   `resource_exhausted`, `quota_exhausted`, `out of quota`, `quota limit`,
+///   `model_capacity_exhausted`, `temporarily overloaded`, `unauthenticated`, `invalid_grant`,
+///   `login required`, `authentication required`, `try again in`.
+pub fn classify_error(text: &str, now: DateTime<Utc>) -> AccountErrorKind {
+    let lower = text.to_ascii_lowercase();
+    let reason = error_summary(text);
+
+    const SIGNED_OUT: &[&str] = &[
+        "failed to authenticate",
+        "not logged in",
+        "oauth session expired",
+        "please sign in",
+        "sign in again",
+        "session token is invalid",
+        "login required",
+        "authentication required",
+        "unauthenticated",
+        "invalid_grant",
+        "http 401",
+        "401 unauthorized",
+        "status 401",
+    ];
+    if SIGNED_OUT.iter().any(|p| lower.contains(p)) {
+        return AccountErrorKind::SignedOut { reason };
+    }
+
+    const QUOTA: &[&str] = &[
+        "code: quota",
+        "quota_exhausted",
+        "quota exceeded",
+        "insufficient_quota",
+        "exceeded your current quota",
+        "exceeded your monthly quota",
+        "out of quota",
+        "quota limit",
+        "you've hit your usage limit",
+        "you have hit your usage limit",
+        "you've hit your weekly limit",
+        "you've hit your session limit",
+        "free usage limit reached",
+        "usage limit reached",
+        "usage limit",
+        "upgrade your plan to continue",
+        "credit limit",
+        "credits exhausted",
+        "insufficient balance",
+        "payment required",
+        "billing",
+    ];
+    const RATE_LIMIT: &[&str] = &[
+        "rate limit",
+        "rate-limit",
+        "rate_limit",
+        "too many requests",
+        "http 429",
+        "status 429",
+        "retry after",
+        "retry-after",
+        "retry_after",
+        "try again in",
+        "model_capacity_exhausted",
+        "temporarily overloaded",
+        "overloaded",
+    ];
+
+    let retry_after = parse_retry_after(text);
+    let explicit_reset = parse_reset_time(text, now);
+    let has_quota = QUOTA.iter().any(|p| lower.contains(p));
+    let has_resource_exhausted = lower.contains("resource_exhausted");
+    let has_rate_limit = RATE_LIMIT.iter().any(|p| lower.contains(p));
+
+    // A short retry_after (<= 5 min) with no explicit quota exhaustion phrase is a temporary
+    // rate limit (including a transient RESOURCE_EXHAUSTED with a short backoff).
+    let short_backoff = retry_after.is_some_and(|d| d <= Duration::from_secs(300));
+    if has_quota || (has_resource_exhausted && !short_backoff) {
+        let until = explicit_reset
+            .unwrap_or_else(|| now + chrono::Duration::hours(DEFAULT_QUOTA_HOLD_HOURS));
+        return AccountErrorKind::OutOfQuota { until, reason };
+    }
+    if has_rate_limit || has_resource_exhausted {
+        if let Some(reset) = explicit_reset {
+            if reset > now + chrono::Duration::minutes(5) {
+                return AccountErrorKind::OutOfQuota {
+                    until: reset,
+                    reason,
+                };
+            }
+        }
+        if let Some(d) = retry_after {
+            if d > Duration::from_secs(300) {
+                let until = now
+                    + chrono::Duration::from_std(d)
+                        .unwrap_or_else(|_| chrono::Duration::hours(DEFAULT_QUOTA_HOLD_HOURS));
+                return AccountErrorKind::OutOfQuota { until, reason };
+            }
+            return AccountErrorKind::RateLimited {
+                retry_after: d,
+                reason,
+            };
+        }
+        return AccountErrorKind::RateLimited {
+            retry_after: Duration::from_secs(5),
+            reason,
+        };
+    }
+
+    AccountErrorKind::Other
+}
+
 /// Parses an RFC 3339 timestamp as UTC.
 fn parse_rfc3339(raw: Option<&str>) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(raw?)
@@ -1843,6 +2064,59 @@ impl AccountPool {
 
     pub fn is_signed_out_runtime(&self, account_id: &str) -> bool {
         self.lock_state().signed_out_runtime.contains(account_id)
+    }
+
+    pub fn classify_error(&self, text: &str) -> AccountErrorKind {
+        classify_error(text, self.now())
+    }
+
+    /// Marks `account_id` out of quota until `until` with `reason`, persisted whole and renamed
+    /// into `antigravity-accounts.json`.
+    pub fn mark_exhausted(
+        &self,
+        account_id: &str,
+        until: DateTime<Utc>,
+        reason: &str,
+    ) -> Result<(), AccountError> {
+        if self.home.as_os_str().is_empty() {
+            return Err(AccountError::Internal(
+                "HOME is not set: no Antigravity profile can be found".into(),
+            ));
+        }
+        let iso = until.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let _guard = lock_manifest();
+        let (mut manifest, discovered) = discover_stored(&self.home);
+        if let Some(acc) = manifest
+            .accounts
+            .iter_mut()
+            .find(|a| a.entry.id == account_id)
+        {
+            acc.exhausted_until = Some(iso);
+            acc.reason = Some(reason.to_string());
+        } else if let Some(mut disc) = discovered.into_iter().find(|a| a.entry.id == account_id) {
+            disc.exhausted_until = Some(iso);
+            disc.reason = Some(reason.to_string());
+            manifest.accounts.push(disc);
+        } else {
+            return Err(AccountError::NotFound(format!(
+                "no Antigravity account `{account_id}`"
+            )));
+        }
+        save_account_manifest(&self.home, &manifest)
+    }
+
+    /// Earliest `exhaustedUntil` among currently held signed-in accounts, with its reason.
+    pub fn earliest_reset(&self) -> Option<(DateTime<Utc>, String)> {
+        let now = self.now();
+        let view = self.list_view(true).ok()?;
+        view.accounts
+            .into_iter()
+            .filter(|a| a.entry.signed_in)
+            .filter_map(|a| {
+                let dt = parse_rfc3339(a.exhausted_until.as_deref())?;
+                (dt > now).then(|| (dt, a.reason.unwrap_or_else(|| "out of quota".to_string())))
+            })
+            .min_by_key(|(dt, _)| *dt)
     }
 
     /// Stamps `lastUsed` on `account_id` in the manifest atomically (creating an entry for the

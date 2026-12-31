@@ -611,7 +611,11 @@ impl Manager {
     /// that follows counts the failed probe and waits longer before the next one.
     pub(super) fn breaker_observe_failure(&self, agent: &Agent) {
         let r = &agent.record;
-        if r.external || ext::is_session(&r.provider) || r.provider == ext::PROVIDER {
+        if r.external
+            || ext::is_session(&r.provider)
+            || r.provider == ext::PROVIDER
+            || r.provider == crate::providers::antigravity::ID
+        {
             return;
         }
         self.inner.breaker.probe_done(&r.provider);
@@ -676,6 +680,7 @@ impl Manager {
         let r = &agent.record;
         if agent.k.status != AgentStatus::Error
             || agent.chain_active
+            || agent.antigravity_recovering
             || r.external
             || ext::is_session(&r.provider)
             || r.provider == ext::PROVIDER

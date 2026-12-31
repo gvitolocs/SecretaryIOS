@@ -49,7 +49,7 @@ mod sessions;
 mod work;
 mod workspaces;
 
-pub use breaker::{Breaker, CapsConfig, QueueConfig, Trip, CALLER_LABEL};
+pub use breaker::{parse_reset, Breaker, CapsConfig, QueueConfig, Trip, CALLER_LABEL};
 pub use gate::{GateConfig, GateRequest, CONFIG_FILE};
 pub use handoff::{
     CONTINUED_FROM_LABEL, CONTINUED_ON_LABEL, CONTINUED_PROVIDER_LABEL, HANDOFF_LABEL,
@@ -140,6 +140,10 @@ impl Default for Options {
         }
     }
 }
+
+/// Labels for Antigravity multi-account exhaustion state when no free account remains.
+pub const ANTIGRAVITY_STATE_LABEL: &str = "lucina.antigravity-state";
+pub const ANTIGRAVITY_EARLIEST_RESET_LABEL: &str = "lucina.antigravity-earliest-reset";
 
 /// The Antigravity account bound to this agent (id and display label).
 pub const ACCOUNT_ID_LABEL: &str = "lucina.account-id";
@@ -640,6 +644,28 @@ struct Agent {
     /// The agent failed and gave up its session (and its provider processes); a new
     /// prompt starts a new one.
     released: bool,
+    /// Antigravity rate-limit retry or cross-account failover is in flight: `wait` keeps waiting
+    /// and `release_if_errored` leaves the session alone until recovery finishes.
+    antigravity_recovering: bool,
+    /// Same-account temporary rate-limit retries already attempted on the current account (max 2).
+    antigravity_rate_retries: u8,
+    /// Antigravity account ids already tried during this run (at most once per account).
+    antigravity_tried: Vec<String>,
+}
+
+/// Recovery action for a failed Antigravity turn.
+enum AntigravityRecovery {
+    RetrySame {
+        account_label: String,
+        retry_after: Duration,
+        attempt: u8,
+        reason: String,
+    },
+    Failover {
+        from_label: String,
+        until: chrono::DateTime<chrono::Utc>,
+        tried: Vec<String>,
+    },
 }
 
 impl Agent {
@@ -1191,6 +1217,9 @@ impl Manager {
                 gate_again: false,
                 rewinding: false,
                 released: false,
+                antigravity_recovering: false,
+                antigravity_rate_retries: 0,
+                antigravity_tried: Vec::new(),
             };
             manager.lock().insert(agent.record.id.clone(), agent);
         }
@@ -2365,6 +2394,7 @@ impl Manager {
                     .map(|_| ());
                 agent.active_turn = None;
                 if r.is_ok() {
+                    agent.antigravity_rate_retries = 0;
                     self.breaker_observe_success(&agent.record.provider);
                 }
                 if r.is_ok() && agent.turn_base.is_some() && !agent.record.internal {
@@ -2386,8 +2416,12 @@ impl Manager {
                 agent.active_turn = None;
                 Self::gate_turn_ended(agent);
                 if r.is_ok() {
-                    if let Some((class, detector)) = self.handoff_check(agent) {
-                        self.spawn_handoff(agent_id.to_string(), class, detector);
+                    if let Some(recovery) = self.antigravity_recovery_check(agent) {
+                        self.spawn_antigravity_recovery(agent_id.to_string(), recovery);
+                    } else if agent.record.provider != crate::providers::antigravity::ID {
+                        if let Some((class, detector)) = self.handoff_check(agent) {
+                            self.spawn_handoff(agent_id.to_string(), class, detector);
+                        }
                     }
                     self.breaker_observe_failure(agent);
                     self.release_if_errored(agent);
@@ -2861,6 +2895,9 @@ impl Manager {
                 subagents: Vec::new(),
                 rewinding: false,
                 released: false,
+                antigravity_recovering: false,
+                antigravity_rate_retries: 0,
+                antigravity_tried: Vec::new(),
             };
             // What the new agent owes the store is taken under the lock and written once it
             // is dropped (LA-C169, P2-1).
@@ -3215,12 +3252,14 @@ impl Manager {
                     // those too, and its own version is what the record ends up naming.
                     agent.record.guidelines_hash = None;
                     agent.record.project_memory_hash = None;
-                    if let Some((class, detector)) =
-                        failed.then(|| self.handoff_check(agent)).flatten()
-                    {
-                        self.spawn_handoff(id.to_string(), class, detector);
-                    }
                     if failed {
+                        if let Some(recovery) = self.antigravity_recovery_check(agent) {
+                            self.spawn_antigravity_recovery(id.to_string(), recovery);
+                        } else if agent.record.provider != crate::providers::antigravity::ID {
+                            if let Some((class, detector)) = self.handoff_check(agent) {
+                                self.spawn_handoff(id.to_string(), class, detector);
+                            }
+                        }
                         self.breaker_observe_failure(agent);
                         self.release_if_errored(agent);
                         self.wake_queue();
@@ -3558,7 +3597,11 @@ impl Manager {
                     }
                 }
                 let gating = gate && a.pending.is_empty() && a.gate_pending;
-                let status = if gating || handing_off || (a.chain_active && a.pending.is_empty()) {
+                let status = if gating
+                    || handing_off
+                    || a.antigravity_recovering
+                    || (a.chain_active && a.pending.is_empty())
+                {
                     None
                 } else if !a.pending.is_empty() {
                     Some("permission")
@@ -3613,6 +3656,421 @@ impl Manager {
                 }
             }
         }
+    }
+
+    /// Classifies a failed Antigravity turn (called under the agents lock) and prepares either a
+    /// same-account rate-limit retry (up to twice) or an automatic failover to another account
+    /// (at most once per account). Returns `None` for signed-out or ordinary errors.
+    fn antigravity_recovery_check(&self, agent: &mut Agent) -> Option<AntigravityRecovery> {
+        use crate::providers::antigravity::{AccountErrorKind, ID, MAX_RATE_LIMIT_RETRIES};
+        let r = &agent.record;
+        if r.provider != ID
+            || r.internal
+            || r.external
+            || agent.chain_active
+            || agent.antigravity_recovering
+            || r.archived_at.is_some()
+        {
+            return None;
+        }
+        let provider = self.antigravity_provider()?;
+        let agy = provider.antigravity()?;
+        let last_system = Self::last_system_error(&agent.rows);
+        let text = format!(
+            "{}\n{}",
+            r.last_error.as_deref().unwrap_or_default(),
+            last_system.as_deref().unwrap_or_default()
+        );
+        let account_id = r
+            .labels
+            .get(ACCOUNT_ID_LABEL)
+            .cloned()
+            .or_else(|| {
+                r.persistence
+                    .as_ref()
+                    .and_then(|p| p.metadata.as_ref())
+                    .and_then(|m| m.get(crate::providers::antigravity::META_ACCOUNT_ID))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "default".into());
+        let account_label = r
+            .labels
+            .get(ACCOUNT_LABEL_LABEL)
+            .cloned()
+            .unwrap_or_else(|| account_id.clone());
+
+        match agy.pool().classify_error(&text) {
+            AccountErrorKind::Other => None,
+            AccountErrorKind::SignedOut { reason } => {
+                agy.pool().mark_signed_out(&account_id);
+                self.append(
+                    agent,
+                    TimelineItem::Notification {
+                        level: lucina_agents::timeline::NotificationLevel::Warning,
+                        message: format!(
+                            "Antigravity account {account_label} is signed out ({reason}); sign in again."
+                        ),
+                    },
+                    None,
+                );
+                None
+            }
+            AccountErrorKind::RateLimited {
+                retry_after,
+                reason,
+            } => {
+                if agent.antigravity_rate_retries >= MAX_RATE_LIMIT_RETRIES {
+                    return None;
+                }
+                agent.antigravity_rate_retries += 1;
+                agent.antigravity_recovering = true;
+                Some(AntigravityRecovery::RetrySame {
+                    account_label,
+                    retry_after,
+                    attempt: agent.antigravity_rate_retries,
+                    reason,
+                })
+            }
+            AccountErrorKind::OutOfQuota { until, reason } => {
+                if !agent.antigravity_tried.iter().any(|id| id == &account_id) {
+                    agent.antigravity_tried.push(account_id.clone());
+                }
+                if let Err(e) = agy.pool().mark_exhausted(&account_id, until, &reason) {
+                    tracing::warn!(
+                        agent = %r.id,
+                        account = %account_id,
+                        error = %e,
+                        "could not persist Antigravity quota hold"
+                    );
+                }
+                agent.antigravity_recovering = true;
+                Some(AntigravityRecovery::Failover {
+                    from_label: account_label,
+                    until,
+                    tried: agent.antigravity_tried.clone(),
+                })
+            }
+        }
+    }
+
+    fn spawn_antigravity_recovery(&self, id: String, recovery: AntigravityRecovery) {
+        let manager = self.clone();
+        tokio::spawn(async move {
+            manager.run_antigravity_recovery(id, recovery).await;
+        });
+    }
+
+    /// Reads the agent's original task (the first user message on its timeline, without any
+    /// continuation suffix).
+    fn antigravity_original_task(&self, id: &str) -> Option<String> {
+        self.hydrate(id);
+        let from_resident = {
+            let agents = self.lock();
+            let a = agents.get(id)?;
+            a.rows.iter().find_map(|r| match &r.item {
+                TimelineItem::UserMessage { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+        };
+        let raw = match from_resident {
+            Some(t) => Some(t),
+            None => self
+                .inner
+                .store
+                .load_rows_from(id, 0, 16)
+                .ok()
+                .and_then(|rows| {
+                    rows.into_iter().find_map(|r| match r.item {
+                        TimelineItem::UserMessage { text, .. } => Some(text),
+                        _ => None,
+                    })
+                }),
+        }?;
+        let cleaned = raw
+            .strip_suffix(crate::providers::antigravity::CONTINUATION_SENTENCE)
+            .unwrap_or(&raw)
+            .trim()
+            .to_string();
+        (!cleaned.is_empty()).then_some(cleaned)
+    }
+
+    fn antigravity_last_prompt(&self, id: &str) -> Option<String> {
+        self.hydrate(id);
+        let agents = self.lock();
+        let a = agents.get(id)?;
+        a.rows.iter().rev().find_map(|r| match &r.item {
+            TimelineItem::UserMessage { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+    }
+
+    async fn run_antigravity_recovery(&self, id: String, recovery: AntigravityRecovery) {
+        use lucina_agents::timeline::NotificationLevel::{Info, Warning};
+        match recovery {
+            AntigravityRecovery::RetrySame {
+                account_label,
+                retry_after,
+                attempt,
+                reason,
+            } => {
+                let secs = retry_after.as_secs_f64();
+                self.note(
+                    &id,
+                    Info,
+                    format!(
+                        "Account {account_label} hit a temporary rate limit ({reason}); retrying in {secs:.1}s (attempt {attempt}/{}).",
+                        crate::providers::antigravity::MAX_RATE_LIMIT_RETRIES
+                    ),
+                );
+                tokio::time::sleep(retry_after).await;
+                let prompt = self
+                    .antigravity_last_prompt(&id)
+                    .or_else(|| self.antigravity_original_task(&id));
+                let Some(prompt) = prompt else {
+                    self.finish_antigravity_recovery_error(&id, None, None);
+                    return;
+                };
+                let session = {
+                    let mut agents = self.lock();
+                    let Some(a) = agents.get_mut(&id) else {
+                        return;
+                    };
+                    if a.record.archived_at.is_some() || a.k.deleted {
+                        a.antigravity_recovering = false;
+                        return;
+                    }
+                    a.session.clone()
+                };
+                let session = match session {
+                    Some(s) => s,
+                    None => match self.ensure_loaded(&id).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            self.finish_antigravity_recovery_error(&id, Some(e.to_string()), None);
+                            return;
+                        }
+                    },
+                };
+                {
+                    let mut agents = self.lock();
+                    let Some(agent) = agents.get_mut(&id) else {
+                        return;
+                    };
+                    if self.transition(agent, Event::TurnStarted, None).is_err() {
+                        agent.antigravity_recovering = false;
+                        return;
+                    }
+                    agent.antigravity_recovering = false;
+                    self.persist(agent);
+                    self.publish_state(agent);
+                }
+                self.bump();
+                if let Err(e) = session.start_turn(&prompt, None).await {
+                    self.fail_antigravity_turn_start(&id, e.0);
+                }
+            }
+            AntigravityRecovery::Failover {
+                from_label,
+                until,
+                tried,
+            } => {
+                let until_iso = until.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let (old_session, record) = {
+                    let mut agents = self.lock();
+                    let Some(a) = agents.get_mut(&id) else {
+                        return;
+                    };
+                    if a.record.archived_at.is_some() || a.k.deleted {
+                        a.antigravity_recovering = false;
+                        return;
+                    }
+                    (a.session.take(), a.record.clone())
+                };
+                if let Some(s) = old_session {
+                    s.close().await;
+                }
+                let Some(task) = self.antigravity_original_task(&id) else {
+                    self.finish_antigravity_recovery_error(
+                        &id,
+                        Some(format!(
+                            "Account {from_label} ran out of quota (held until {until_iso}); no original task found to continue."
+                        )),
+                        None,
+                    );
+                    return;
+                };
+                let Some(provider) = self.antigravity_provider() else {
+                    self.finish_antigravity_recovery_error(
+                        &id,
+                        Some("Antigravity provider is not registered.".into()),
+                        None,
+                    );
+                    return;
+                };
+                let Some(agy) = provider.antigravity() else {
+                    self.finish_antigravity_recovery_error(
+                        &id,
+                        Some("Antigravity provider is unavailable.".into()),
+                        None,
+                    );
+                    return;
+                };
+                let mut env = vec![("LUCINA_AGENT_ID".into(), id.clone())];
+                if let Some(w) = &record.workspace_id {
+                    env.push(("LUCINA_WORKSPACE_ID".into(), w.clone()));
+                }
+                let mut config = session_config(&record, env);
+                config.account = None;
+                config.exclude_accounts = tried.clone();
+                config.has_initial_prompt = true;
+                config.remote = self.remote_of(&record);
+                let (tx, rx) = mpsc::unbounded_channel();
+                match provider.create_session(config, tx).await {
+                    Ok(new_session) => {
+                        let new_meta = new_session.persistence().metadata.unwrap_or_default();
+                        let new_id = new_meta
+                            .get(crate::providers::antigravity::META_ACCOUNT_ID)
+                            .and_then(Value::as_str)
+                            .unwrap_or("default")
+                            .to_string();
+                        let new_label = new_meta
+                            .get(crate::providers::antigravity::META_ACCOUNT_LABEL)
+                            .and_then(Value::as_str)
+                            .unwrap_or(&new_id)
+                            .to_string();
+                        let alive = {
+                            let mut agents = self.lock();
+                            match agents.get_mut(&id) {
+                                Some(agent)
+                                    if agent.record.archived_at.is_none() && !agent.k.deleted =>
+                                {
+                                    sync_account_labels(agent, new_session.as_ref());
+                                    agent.session = Some(new_session.clone());
+                                    agent.released = false;
+                                    agent.antigravity_rate_retries = 0;
+                                    if !agent.antigravity_tried.iter().any(|x| x == &new_id) {
+                                        agent.antigravity_tried.push(new_id.clone());
+                                    }
+                                    agent.record.labels.remove(ANTIGRAVITY_STATE_LABEL);
+                                    agent.record.labels.remove(ANTIGRAVITY_EARLIEST_RESET_LABEL);
+                                    self.append(
+                                        agent,
+                                        TimelineItem::Notification {
+                                            level: Info,
+                                            message: format!(
+                                                "Account {from_label} ran out of quota (held until {until_iso}); continuing on {new_label} in the same directory."
+                                            ),
+                                        },
+                                        None,
+                                    );
+                                    let _ = self.transition(agent, Event::TurnStarted, None);
+                                    agent.antigravity_recovering = false;
+                                    self.persist(agent);
+                                    self.publish_state(agent);
+                                    true
+                                }
+                                _ => false,
+                            }
+                        };
+                        if !alive {
+                            new_session.close().await;
+                            return;
+                        }
+                        self.spawn_pump(id.clone(), rx);
+                        self.bump();
+                        let cont_prompt = format!(
+                            "{task}\n\n{}",
+                            crate::providers::antigravity::CONTINUATION_SENTENCE
+                        );
+                        if let Err(e) = new_session.start_turn(&cont_prompt, None).await {
+                            self.fail_antigravity_turn_start(&id, e.0);
+                        }
+                    }
+                    Err(e) => {
+                        let earliest = agy.pool().earliest_reset();
+                        let (msg, earliest_iso) = match earliest {
+                            Some((dt, _)) => {
+                                let iso = dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                                (
+                                    format!(
+                                        "All Antigravity accounts are out of quota (all_accounts_exhausted); earliest free again at {iso}."
+                                    ),
+                                    Some(iso),
+                                )
+                            }
+                            None => (
+                                format!(
+                                    "Account {from_label} ran out of quota (held until {until_iso}) and no other Antigravity account is free ({e})."
+                                ),
+                                Some(until_iso),
+                            ),
+                        };
+                        self.finish_antigravity_recovery_error(
+                            &id,
+                            Some(msg.clone()),
+                            earliest_iso,
+                        );
+                        self.note(&id, Warning, msg);
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_antigravity_recovery_error(
+        &self,
+        id: &str,
+        error: Option<String>,
+        earliest_reset: Option<String>,
+    ) {
+        {
+            let mut agents = self.lock();
+            if let Some(agent) = agents.get_mut(id) {
+                agent.antigravity_recovering = false;
+                agent.record.labels.insert(
+                    ANTIGRAVITY_STATE_LABEL.into(),
+                    "all_accounts_exhausted".into(),
+                );
+                if let Some(iso) = earliest_reset {
+                    agent
+                        .record
+                        .labels
+                        .insert(ANTIGRAVITY_EARLIEST_RESET_LABEL.into(), iso);
+                }
+                if let Some(err) = error {
+                    agent.record.last_error = Some(err);
+                }
+                self.release_if_errored(agent);
+                self.persist(agent);
+                self.publish_state(agent);
+            }
+        }
+        self.bump();
+        self.wake_queue();
+    }
+
+    fn fail_antigravity_turn_start(&self, id: &str, err: String) {
+        let message = format_turn_failed(&err, None, None);
+        {
+            let mut agents = self.lock();
+            if let Some(agent) = agents.get_mut(id) {
+                let failed = self
+                    .transition(agent, Event::TurnFailed, Some(&message))
+                    .is_ok();
+                agent.record.last_error = Some(err);
+                if failed {
+                    if let Some(recovery) = self.antigravity_recovery_check(agent) {
+                        self.spawn_antigravity_recovery(id.to_string(), recovery);
+                    }
+                    self.release_if_errored(agent);
+                }
+                self.persist(agent);
+                self.publish_state(agent);
+            }
+        }
+        self.bump();
+        self.wake_queue();
     }
 
     /// Note something on an agent's timeline (lane decisions).
