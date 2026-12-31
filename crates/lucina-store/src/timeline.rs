@@ -1200,6 +1200,32 @@ fn lock_sidecar(path: &Path) -> Result<fs::File> {
     Ok(f)
 }
 
+/// Redact secrets from the text fields of a timeline item JSON object (`text`, rich `meta` text
+/// parts, and attachment transcripts), leaving ids, timestamps and structural fields untouched.
+fn redact_item_text(v: &mut serde_json::Value) {
+    let r = lucina_secrets::redactor();
+    if let Some(serde_json::Value::String(s)) = v.get_mut("text") {
+        r.redact_string(s);
+    }
+    if let Some(meta) = v.get_mut("meta").and_then(serde_json::Value::as_object_mut) {
+        for key in ["bubbles", "blocks", "actions", "transcript"] {
+            if let Some(field) = meta.get_mut(key) {
+                r.redact_json(field);
+            }
+        }
+    }
+    if let Some(attachments) = v
+        .get_mut("attachments")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for a in attachments {
+            if let Some(serde_json::Value::String(s)) = a.get_mut("transcript") {
+                r.redact_string(s);
+            }
+        }
+    }
+}
+
 /// The timeline store. Cheap to share behind an `Arc`.
 pub struct TimelineStore {
     inner: Mutex<Inner>,
@@ -1586,6 +1612,9 @@ impl TimelineStore {
                         "timeline: an edit may not change id, role or ts".into(),
                     ));
                 }
+                // The timeline is a sink: no secret reaches the file or the live stream,
+                // whichever caller edited the item.
+                redact_item_text(&mut v);
                 out.push_str(
                     &serde_json::to_string(&v)
                         .map_err(|e| StoreError::Invalid(format!("timeline: {e}")))?,
@@ -2243,5 +2272,76 @@ mod tests {
         }
         assert_eq!(fs::read(&file).unwrap(), bytes);
         assert!(s.get(&a.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn edit_redacts_secrets_in_text_fields() {
+        const INVENTED_KNOWN: &str = "Qv7mK2pX9nL4rT8wZ1bY";
+        const INVENTED_TOKEN: &str = "sk-invented0000000000000001";
+        assert!(
+            lucina_secrets::redactor().register("TEST_TIMELINE_EDIT_INVENTED", INVENTED_KNOWN) >= 1
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path(), DEFAULT_MAX_BYTES);
+        let a = s
+            .append(NewItem {
+                attachments: vec![Attachment {
+                    kind: "voice".into(),
+                    media_id: Some("itm_keep_me".into()),
+                    ..Attachment::default()
+                }],
+                ..item("initial plain text")
+            })
+            .unwrap();
+        let mut rx = s.subscribe();
+        let edited = s
+            .edit(&a.id, |v| {
+                v["text"] = serde_json::json!(format!("plain {INVENTED_KNOWN} {INVENTED_TOKEN}"));
+                v["meta"] = serde_json::json!({
+                    "format": "v1",
+                    "bubbles": [format!("bubble {INVENTED_KNOWN}")],
+                    "blocks": [{"type": "card", "title": "T", "body": format!("body {INVENTED_TOKEN}")}],
+                    "actions": [{"id": "a1", "label": format!("act {INVENTED_KNOWN}"), "kind": "reply", "payload": {"text": "ok"}}],
+                    "transcript": format!("heard {INVENTED_KNOWN}"),
+                });
+                v["attachments"][0]["transcript"] =
+                    serde_json::json!(format!("voice {INVENTED_TOKEN}"));
+                true
+            })
+            .unwrap();
+        assert!(edited);
+        let stored = s.get(&a.id).unwrap().unwrap();
+        let published = rx.try_recv().unwrap();
+        let disk = fs::read_to_string(dir.path().join("timeline.jsonl")).unwrap();
+        for surface in [&*stored.raw, &*published.raw, disk.as_str()] {
+            assert!(
+                !surface.contains(INVENTED_KNOWN),
+                "known secret leaked: {surface}"
+            );
+            assert!(
+                !surface.contains(INVENTED_TOKEN),
+                "token shape leaked: {surface}"
+            );
+        }
+        let v: serde_json::Value = serde_json::from_str(&stored.raw).unwrap();
+        assert_eq!(
+            v["text"],
+            "plain [secret:TEST_TIMELINE_EDIT_INVENTED] [secret:token]"
+        );
+        assert_eq!(
+            v["meta"]["bubbles"][0],
+            "bubble [secret:TEST_TIMELINE_EDIT_INVENTED]"
+        );
+        assert_eq!(v["meta"]["blocks"][0]["body"], "body [secret:token]");
+        assert_eq!(
+            v["meta"]["actions"][0]["label"],
+            "act [secret:TEST_TIMELINE_EDIT_INVENTED]"
+        );
+        assert_eq!(
+            v["meta"]["transcript"],
+            "heard [secret:TEST_TIMELINE_EDIT_INVENTED]"
+        );
+        assert_eq!(v["attachments"][0]["transcript"], "voice [secret:token]");
+        assert_eq!(v["attachments"][0]["mediaId"], "itm_keep_me");
     }
 }
