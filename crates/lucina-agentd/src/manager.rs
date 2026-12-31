@@ -480,9 +480,13 @@ impl BusEvent {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateRequest {
-    /// `provider` or `provider/model`. Empty or `auto` routes qoder-first with a qwen fallback.
+    /// `provider`, `provider/model`, `antigravity@<label>`, or `antigravity@<label>/<model>`.
+    /// Empty or `auto` routes qoder-first with a qwen fallback.
     #[serde(default)]
     pub provider: String,
+    /// Explicit provider account id or label (for `antigravity`; overrides `@<label>`).
+    #[serde(default)]
+    pub account: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     pub cwd: String,
@@ -750,10 +754,53 @@ pub struct Manager {
 }
 
 fn split_provider(spec: &str, model: Option<String>) -> (String, Option<String>) {
-    match spec.split_once('/') {
-        Some((p, m)) if !m.is_empty() => (p.to_string(), model.or_else(|| Some(m.to_string()))),
-        _ => (spec.to_string(), model),
+    let (base, embedded_model) = match spec.split_once('/') {
+        Some((p, m)) if !m.is_empty() => (p, Some(m.to_string())),
+        _ => (spec, None),
+    };
+    let provider = match base.strip_prefix("antigravity@") {
+        Some(_) => crate::providers::antigravity::ID.to_string(),
+        None => base.to_string(),
+    };
+    (provider, model.or(embedded_model))
+}
+
+/// Splits `spec` into `(provider_id, model, account)`. Supports `antigravity@<label>` (including
+/// labels that contain `@`, such as email addresses) and `antigravity@<label>/<model>`, as well as
+/// an explicit `account` field.
+pub(crate) fn split_provider_with_account(
+    spec: &str,
+    model: Option<String>,
+    account: Option<String>,
+) -> Result<(String, Option<String>, Option<String>), ManagerError> {
+    let (base, embedded_model) = match spec.split_once('/') {
+        Some((p, m)) if !m.is_empty() => (p, Some(m.to_string())),
+        _ => (spec, None),
+    };
+    let explicit = account
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(after) = base.strip_prefix("antigravity@") {
+        let embedded = after.trim();
+        if embedded.is_empty() {
+            return Err(ManagerError::Invalid(
+                "Antigravity account name after `@` cannot be empty".into(),
+            ));
+        }
+        return Ok((
+            crate::providers::antigravity::ID.to_string(),
+            model.or(embedded_model),
+            explicit.or_else(|| Some(embedded.to_string())),
+        ));
     }
+    if base != crate::providers::antigravity::ID && explicit.is_some() {
+        return Err(ManagerError::Invalid(format!(
+            "`account` is only supported for provider `antigravity`, not `{base}`"
+        )));
+    }
+    Ok((base.to_string(), model.or(embedded_model), explicit))
 }
 
 /// The installed binary of a provider id, when agentd can name one (for `GET /capabilities`).
@@ -1173,6 +1220,14 @@ impl Manager {
     /// Becomes `true` at shutdown.
     pub fn closing(&self) -> watch::Receiver<bool> {
         self.inner.closing.subscribe()
+    }
+
+    /// The registered Antigravity provider, when `agy` is installed or registered in a test.
+    pub(crate) fn antigravity_provider(&self) -> Option<Arc<dyn Provider>> {
+        self.inner
+            .providers
+            .get(crate::providers::antigravity::ID)
+            .cloned()
     }
 
     pub fn providers(&self) -> Vec<ProviderInfo> {
@@ -2533,7 +2588,8 @@ impl Manager {
             return self.snapshot(&snap.id);
         }
         self.resolve_provider_alias(&mut req)?;
-        let (provider_id, model) = split_provider(&req.provider, req.model.clone());
+        let (provider_id, model, requested_account) =
+            split_provider_with_account(&req.provider, req.model.clone(), req.account.clone())?;
         if !req.claude_session
             && (req.external || provider_id == ext::PROVIDER || ext::is_session(&provider_id))
         {
@@ -2599,6 +2655,13 @@ impl Manager {
             .get(&provider_id)
             .cloned()
             .ok_or_else(|| ManagerError::UnknownProvider(provider_id.clone()))?;
+        if let Some(agy) = provider.antigravity() {
+            if let Some(want) = requested_account.as_deref() {
+                if let Err(e) = agy.pool().resolve_named(want) {
+                    return Err(ManagerError::Invalid(e.to_string()));
+                }
+            }
+        }
         self.check_breaker(&provider_id)?;
         // Caps (see `breaker`): only a create from the create route, for an agent whose provider
         // process agentd spawns. The slot is held from here until the agent is in the table.
@@ -2732,6 +2795,7 @@ impl Manager {
         }
         let mut config = session_config(&record, env);
         config.remote = remote_session.clone();
+        config.account = requested_account.clone();
         config.has_initial_prompt = req.prompt.as_deref().is_some_and(|p| !p.trim().is_empty());
         let owed = {
             let mut agents = self.lock();

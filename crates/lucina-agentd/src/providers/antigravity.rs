@@ -1544,6 +1544,98 @@ fn clear_registered_signed_out(account_id: &str) {
     }
 }
 
+/// Why an account could not be picked for a session.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PickError {
+    #[error("unknown Antigravity account `{0}`")]
+    UnknownAccount(String),
+    #[error("ambiguous Antigravity account `{want}`: matches {matches}")]
+    AmbiguousAccount { want: String, matches: String },
+    #[error("Antigravity account `{0}` is signed out; sign in first")]
+    SignedOut(String),
+    #[error("Antigravity account `{account}` is held until {until} ({reason})")]
+    Held {
+        account: String,
+        until: String,
+        reason: String,
+    },
+    #[error("no signed-in Antigravity account on this host")]
+    NoneSignedIn,
+    #[error("all Antigravity accounts are held until {earliest_until} ({reason})")]
+    AllHeld {
+        earliest_until: String,
+        reason: String,
+    },
+    #[error("all Antigravity accounts are full (max {max_per_account} running per account)")]
+    AllFull { max_per_account: usize },
+    #[error("Antigravity account `{account}` is full ({running}/{max_per_account} running)")]
+    AccountFull {
+        account: String,
+        running: usize,
+        max_per_account: usize,
+    },
+    #[error("{0}")]
+    Internal(String),
+}
+
+/// Finds a single account matching `want` by exact id, then case-insensitive label, then
+/// case-insensitive email.
+pub fn find_named_account<'a>(
+    accounts: &'a [AccountView],
+    want: &str,
+) -> Result<&'a AccountView, PickError> {
+    let want = want.trim();
+    if want.is_empty() {
+        return Err(PickError::UnknownAccount(String::new()));
+    }
+    if let Some(exact) = accounts.iter().find(|a| a.entry.id == want) {
+        return Ok(exact);
+    }
+    let by_label: Vec<&AccountView> = accounts
+        .iter()
+        .filter(|a| a.entry.label.eq_ignore_ascii_case(want))
+        .collect();
+    match by_label.as_slice() {
+        [one] => return Ok(*one),
+        many if many.len() > 1 => {
+            let ids = many
+                .iter()
+                .map(|a| a.entry.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(PickError::AmbiguousAccount {
+                want: want.to_string(),
+                matches: ids,
+            });
+        }
+        _ => {}
+    }
+    let by_email: Vec<&AccountView> = accounts
+        .iter()
+        .filter(|a| {
+            a.entry
+                .email
+                .as_deref()
+                .is_some_and(|em| em.eq_ignore_ascii_case(want))
+        })
+        .collect();
+    match by_email.as_slice() {
+        [one] => Ok(*one),
+        many if many.len() > 1 => {
+            let ids = many
+                .iter()
+                .map(|a| a.entry.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(PickError::AmbiguousAccount {
+                want: want.to_string(),
+                matches: ids,
+            })
+        }
+        _ => Err(PickError::UnknownAccount(want.to_string())),
+    }
+}
+
 /// Chosen account details bound to one Antigravity session for its whole life.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundAccount {
@@ -1773,9 +1865,31 @@ impl AccountPool {
         })
     }
 
-    /// Selects a signed-in account for a new session (simple default selection; full naming,
-    /// load-balancing, and quota-hold rules are layered on top in Points 2-4).
-    fn pick_default_for_create(&self) -> Result<BoundAccount, ProviderError> {
+    /// Resolves an explicitly requested account (`--account` / `antigravity@<label>`), refusing
+    /// unknown or signed-out accounts by name.
+    pub fn resolve_named(&self, want: &str) -> Result<BoundAccount, PickError> {
+        let view = self
+            .list_view(true)
+            .map_err(|e| PickError::Internal(e.to_string()))?;
+        let acc = find_named_account(&view.accounts, want)?;
+        if !acc.entry.signed_in || self.is_signed_out_runtime(&acc.entry.id) {
+            return Err(PickError::SignedOut(want.trim().to_string()));
+        }
+        Ok(BoundAccount {
+            id: acc.entry.id.clone(),
+            label: acc.entry.label.clone(),
+            app_data_dir: acc.entry.app_data_dir.clone(),
+        })
+    }
+
+    /// Selects a signed-in account for a new session: honors explicit `requested` account when
+    /// given; otherwise falls back to pool selection (refined in Point 3).
+    fn pick_for_create(&self, requested: Option<&str>) -> Result<BoundAccount, ProviderError> {
+        if let Some(want) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+            return self
+                .resolve_named(want)
+                .map_err(|e| ProviderError::new(e.to_string()));
+        }
         let dir = active_app_data_dir_at(&self.home);
         let (_, stored) = discover_stored(&self.home);
         let matched = stored.iter().find(|a| a.entry.app_data_dir == dir);
@@ -2065,7 +2179,7 @@ impl Provider for AntigravityProvider {
         config: SessionConfig,
         events: EventSink,
     ) -> Result<Arc<dyn Session>, ProviderError> {
-        let account = self.pool.pick_default_for_create()?;
+        let account = self.pool.pick_for_create(config.account.as_deref())?;
         self.pool.acquire_running(&account.id);
         let turn_active = Arc::new(AtomicBool::new(true));
         let wrapped_events = wrap_events(

@@ -378,9 +378,12 @@ pub struct RunArgs {
     pub prompt: String,
     #[arg(long)]
     pub title: Option<String>,
-    /// Agent provider, or provider/model
+    /// Agent provider, provider/model, or antigravity@<label>
     #[arg(long, default_value = "claude")]
     pub provider: String,
+    /// Antigravity account id or label
+    #[arg(long)]
+    pub account: Option<String>,
     #[arg(long)]
     pub model: Option<String>,
     #[arg(long)]
@@ -1041,6 +1044,7 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
             let (workspace_id, cwd) = ws::for_run(&client, a, &cwd).await?;
             let body = json!({
                 "provider": a.provider,
+                "account": a.account,
                 "model": a.model,
                 "cwd": cwd,
                 "workspaceId": workspace_id,
