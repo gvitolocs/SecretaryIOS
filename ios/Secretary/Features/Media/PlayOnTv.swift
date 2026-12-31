@@ -158,7 +158,7 @@ final class ScreensStore {
 
     /// What a screen answered to a press: it took the item, so the *On TV* mark goes up on it; any other
     /// answer is the next answer the mark waits for, and it comes down.
-    func answered(_ result: CastResult, screen name: String, at: Date = Date(), ttl: TimeInterval = Self.onTvTTL) {
+    func answered(_ result: CastResult, screen name: String, at: Date = Date(), ttl: TimeInterval = ScreensStore.onTvTTL) {
         switch result {
         case let .cast(_, item):
             let mark = CastOnScreen(item: item, screen: name, at: at)
