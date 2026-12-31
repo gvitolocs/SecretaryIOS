@@ -738,6 +738,8 @@ async fn purge_never_deletes_a_file_another_service_owns() {
             path: memo.to_string_lossy().to_string(),
             links: Value::Null,
             album: None,
+            origin_root: None,
+            origin_folder: None,
         },
     )
     .unwrap();

@@ -119,6 +119,7 @@ pub fn router(lib: Library, extra: Option<Router>) -> Router {
             post(ack_deletions),
         )
         .route("/v1/media/sources", get(list_sources))
+        .route("/v1/media/series", get(list_series))
         .merge(crate::browse::routes())
         .route("/v1/media/events", get(events))
         .merge(uploads)
@@ -201,6 +202,13 @@ pub struct ItemOut {
     /// Text around the search words, when a search matched the file's content.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snippet: Option<String>,
+    /// For a video that is one episode of a show: the parsed series/season/episode (`episodes.rs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub series: Option<crate::episodes::SeriesInfo>,
+    /// The film's own title, its edition and its series — only for an item of a film album, which is
+    /// what `scope=films` lists (`series.rs`). Absent for every other item.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub film: Option<crate::series::FilmOut>,
 }
 
 pub fn item_out(lib: &Library, it: Item, album: Option<String>) -> ItemOut {
@@ -284,10 +292,22 @@ pub fn item_out_full(
             .then(|| format!("/v1/media/items/{id}/archive"))
     );
     let origin = gallery::origin_of(&it.origin_cols, &it.title, &it.source, drive.as_ref());
+    // A video that reads as one episode of a show gets a shared, canonical series/season/episode.
+    let series = (it.kind == "video")
+        .then(|| {
+            crate::episodes::parse_series_info(
+                album.as_deref(),
+                origin.folder.as_deref(),
+                &it.title,
+                origin.filename.as_deref(),
+            )
+        })
+        .flatten();
     let trash_expires_at = it
         .trashed_at
         .as_deref()
         .and_then(|t| trash::trash_expiry(t, lib.cfg.trash_days));
+    let film = film_in_album(lib, album.as_deref(), &it.title, series.as_ref());
     ItemOut {
         item: it,
         urls,
@@ -299,7 +319,46 @@ pub fn item_out_full(
         trash_expires_at,
         edited: edit_stamp.is_some(),
         snippet,
+        series,
+        film,
     }
+}
+
+/// The `film` object of an item answered under the album label `album` (`series.rs`): only a film
+/// album — one of `LUCINA_MEDIA_FILM_FOLDERS`, which is what `scope=films` lists — gives one, and it
+/// is worked out from the title (and parsed episode info, when it is an episode) as the answer is
+/// made, so a rename needs nothing stored.
+pub(crate) fn film_in_album(
+    lib: &Library,
+    album: Option<&str>,
+    title: &str,
+    episode: Option<&crate::episodes::SeriesInfo>,
+) -> Option<crate::series::FilmOut> {
+    let is_film = |a: &str| {
+        lib.cfg
+            .film_folders
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(a))
+    };
+    album
+        .is_some_and(is_film)
+        .then(|| crate::series::film_for(&lib.cfg, title, episode))
+}
+
+/// An item answered on its own, with its `film` object when the album it stands in is a film album.
+/// The label is read for that decision alone: an answer that never named an album still names none.
+pub(crate) fn film_answer(lib: &Library, it: crate::db::Item, album: Option<&str>) -> ItemOut {
+    let mut out = item_out(lib, it, None);
+    if out.series.is_none() && out.item.kind == "video" {
+        out.series = crate::episodes::parse_series_info(
+            album,
+            out.origin.folder.as_deref(),
+            &out.item.title,
+            out.origin.filename.as_deref(),
+        );
+    }
+    out.film = film_in_album(lib, album, &out.item.title, out.series.as_ref());
+    out
 }
 
 pub(crate) fn rendition_url(lib: &Library, id: &str, which: &str, v: &str) -> String {
@@ -309,8 +368,9 @@ pub(crate) fn rendition_url(lib: &Library, id: &str, which: &str, v: &str) -> St
     }
 }
 
-/// Album titles for items, user albums first, for `ItemOut.album`.
-fn first_album_titles(
+/// Album titles for items, user albums first, for `ItemOut.album` (and for the `film` object, which
+/// an item carries when that album is a film album).
+pub(crate) fn first_album_titles(
     c: &rusqlite::Connection,
     items: &[Item],
 ) -> rusqlite::Result<Vec<Option<String>>> {
@@ -474,7 +534,7 @@ async fn patch_item(
     }
     .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
     let iid = id.clone();
-    let it = lib
+    let (it, album) = lib
         .db
         .call(move |c| {
             let tx = c.transaction()?;
@@ -485,7 +545,7 @@ async fn patch_item(
                 params![iid, p.title, p.caption, p.favorite.map(|f| f as i64), taken, now_str(), p.rotation],
             )?;
             if n == 0 {
-                return Ok(None);
+                return Ok((None, None));
             }
             match p.favorite {
                 Some(true) => {
@@ -498,13 +558,20 @@ async fn patch_item(
             }
             db::reindex(&tx, &iid)?;
             let it = db::get_item(&tx, &iid)?;
+            // The album travels with the item, so a renamed film answers with its new `film` too.
+            let album = match &it {
+                Some(i) => first_album_titles(&tx, std::slice::from_ref(i))?
+                    .pop()
+                    .flatten(),
+                None => None,
+            };
             tx.commit()?;
-            Ok(it)
+            Ok((it, album))
         })
-        .await?
-        .ok_or_else(not_found)?;
+        .await?;
+    let it = it.ok_or_else(not_found)?;
     lib.emit("item.updated", &id);
-    Ok(Json(item_out(&lib, it, None)))
+    Ok(Json(film_answer(&lib, it, album.as_deref())))
 }
 
 /// Soft delete: the original stays on disk; the item leaves the timeline. Never touches phones.
@@ -531,19 +598,26 @@ async fn restore_item(
     Path(id): Path<String>,
 ) -> ApiResult<Json<ItemOut>> {
     let iid = id.clone();
-    let it = lib
+    let (it, album) = lib
         .db
         .call(move |c| {
             c.execute(
                 "UPDATE items SET trashed_at = NULL, updated_at = ?2 WHERE id = ?1",
                 params![iid, now_str()],
             )?;
-            db::get_item(c, &iid)
+            let it = db::get_item(c, &iid)?;
+            let album = match &it {
+                Some(i) => first_album_titles(c, std::slice::from_ref(i))?
+                    .pop()
+                    .flatten(),
+                None => None,
+            };
+            Ok((it, album))
         })
-        .await?
-        .ok_or_else(not_found)?;
+        .await?;
+    let it = it.ok_or_else(not_found)?;
     lib.emit("item.updated", &id);
-    Ok(Json(item_out(&lib, it, None)))
+    Ok(Json(film_answer(&lib, it, album.as_deref())))
 }
 
 pub async fn serve_file(
@@ -1388,6 +1462,39 @@ async fn list_albums(
         })
         .await?;
     Ok(Json(json!({ "albums": albums })))
+}
+
+#[derive(Deserialize)]
+struct SeriesQuery {
+    /// `gallery`, `films` or `drive`, read exactly as the item list reads it: only films have a
+    /// series, so a scope that asks for the Gallery or the Drive answers with none.
+    scope: Option<String>,
+}
+
+/// `GET /v1/media/series?scope=films`: the series the films belong to, in the order of the table
+/// (`series.rs`), as `{series: [{id, name, films, items}]}` — `films` different films, `items` files —
+/// and only the series with at least one film. The same authentication as the item list, and the same
+/// reading the items answer with in their `film` object.
+async fn list_series(
+    State(lib): State<Library>,
+    Query(q): Query<SeriesQuery>,
+) -> ApiResult<Json<Value>> {
+    match q.scope.as_deref().filter(|s| !s.is_empty()) {
+        None | Some("films") => {}
+        Some(other) => {
+            if crate::drive_kernel::Scope::parse(other).is_none() {
+                return Err(bad("unknown scope"));
+            }
+            return Ok(Json(json!({ "series": [] })));
+        }
+    }
+    let films = lib.cfg.film_folders.clone();
+    let ov = crate::series::overlay_of(&lib.cfg);
+    let series = lib
+        .db
+        .call(move |c| crate::series::counts(c, &films, ov.as_deref()))
+        .await?;
+    Ok(Json(json!({ "series": series })))
 }
 
 #[derive(Deserialize)]
