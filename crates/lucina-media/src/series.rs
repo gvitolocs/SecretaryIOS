@@ -1081,7 +1081,8 @@ mod tests {
             "an ordinary word needs its year to be right"
         );
         assert_eq!(film("Upgrade (2018)").key, "upgrade-2018");
-        assert_eq!(film("Cinderella (1950) - Dansk dub").key, "cinderella-1950");
+        let dubbed = film("Cinderella (1950) - Dansk dub");
+        assert_eq!(dubbed.key, ["cinderella", "1950"].join("-"));
         assert_eq!(
             film("Cinderella (1950)").series.map(|s| s.id).as_deref(),
             Some("disney")
