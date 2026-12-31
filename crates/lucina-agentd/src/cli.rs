@@ -1580,23 +1580,42 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
         Command::Providers(_) => {
             let v = client.get("/providers").await?;
             let list = v.as_array().cloned().unwrap_or_default();
-            let rows: Vec<Vec<String>> = list
+            let has_accounts = list
                 .iter()
-                .map(|p| {
-                    vec![
-                        s(&p["id"]),
-                        s(&p["label"]),
-                        s(&p["defaultModeId"]),
-                        breaker_cell(&p["breaker"]),
-                        provider_accounts_cell(p),
-                    ]
-                })
-                .collect();
-            Ok(Output {
-                text: table(
-                    &["PROVIDER", "LABEL", "DEFAULT MODE", "BREAKER", "ACCOUNTS"],
+                .any(|p| p.get("accountsSummary").is_some_and(Value::is_object));
+            let text = if has_accounts {
+                let rows: Vec<Vec<String>> = list
+                    .iter()
+                    .map(|p| {
+                        vec![
+                            s(&p["id"]),
+                            s(&p["label"]),
+                            s(&p["defaultModeId"]),
+                            provider_accounts_cell(p),
+                            breaker_cell(&p["breaker"]),
+                        ]
+                    })
+                    .collect();
+                table(
+                    &["PROVIDER", "LABEL", "DEFAULT MODE", "ACCOUNTS", "BREAKER"],
                     &rows,
-                ),
+                )
+            } else {
+                let rows: Vec<Vec<String>> = list
+                    .iter()
+                    .map(|p| {
+                        vec![
+                            s(&p["id"]),
+                            s(&p["label"]),
+                            s(&p["defaultModeId"]),
+                            breaker_cell(&p["breaker"]),
+                        ]
+                    })
+                    .collect();
+                table(&["PROVIDER", "LABEL", "DEFAULT MODE", "BREAKER"], &rows)
+            };
+            Ok(Output {
+                text,
                 json: Some(Value::Array(list)),
             })
         }
