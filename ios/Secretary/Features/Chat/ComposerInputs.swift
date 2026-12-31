@@ -257,8 +257,10 @@ enum AudioTranscriber {
             for await one in group { if let one { results.append(one) } }
             return results
         }
-        guard let winner = LiveSpeechChoice.winner(of: heard, current: nil) else { return nil }
-        return heard.first(where: { $0.language == winner })?.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Order by the candidate list so the choice's tie-break is deterministic, not completion order.
+        let ordered = VoiceLanguages.candidates().compactMap { language in heard.first { $0.language == language } }
+        guard let winner = LiveSpeechChoice.winner(of: ordered, current: nil) else { return nil }
+        return ordered.first(where: { $0.language == winner })?.text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Transcribes the file on-device in one candidate language; nil when that language cannot be heard
