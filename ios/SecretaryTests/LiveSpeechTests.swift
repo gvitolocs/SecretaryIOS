@@ -77,3 +77,66 @@ final class LiveSpeechChoiceTests: XCTestCase {
         XCTAssertNil(LiveSpeechChoice.winner(of: candidates, current: nil))
     }
 }
+
+/// The turn accumulator both live engines feed: the text is finals plus the volatile tail, a volatile
+/// result replaces only the tail, and the confidence is the length-weighted mean of the scored stretches.
+final class LiveSpeechTurnTests: XCTestCase {
+    /// A Confidence over stretches built from `(score, length)` pairs.
+    private func confidence(_ pairs: [(Double, Double)]) -> LiveSpeechTurn.Confidence {
+        var confidence = LiveSpeechTurn.Confidence()
+        for (score, length) in pairs { confidence.add(score, length: length) }
+        return confidence
+    }
+
+    func testFinalsAccumulateAndTheTailSitsAfterThem() {
+        var turn = LiveSpeechTurn()
+        turn.apply(text: "ciao", confidence: confidence([(0.9, 4)]), isFinal: true)
+        turn.apply(text: "come", confidence: confidence([(0.6, 4)]), isFinal: false)
+        XCTAssertEqual(turn.text, "ciao come", "the words are the finals then the tail")
+        XCTAssertEqual(turn.finals, ["ciao"])
+        XCTAssertEqual(turn.tail, "come")
+    }
+
+    func testAVolatileResultReplacesOnlyTheTailNotTheFinals() {
+        var turn = LiveSpeechTurn()
+        turn.apply(text: "ciao", confidence: confidence([(0.9, 4)]), isFinal: true)
+        turn.apply(text: "m", confidence: confidence([(0.2, 1)]), isFinal: false)
+        turn.apply(text: "mondo", confidence: confidence([(0.7, 5)]), isFinal: false)
+        XCTAssertEqual(turn.tail, "mondo", "the newest volatile tail supersedes the previous one")
+        XCTAssertEqual(turn.finals, ["ciao"], "the tail being revised never disturbs the finals")
+        XCTAssertEqual(turn.text, "ciao mondo")
+    }
+
+    func testAFinalResultMovesTheTailIntoTheFinals() {
+        var turn = LiveSpeechTurn()
+        turn.apply(text: "ciao", confidence: confidence([(0.5, 4)]), isFinal: false)
+        turn.apply(text: "ciao", confidence: confidence([(0.5, 4)]), isFinal: true)
+        XCTAssertEqual(turn.finals, ["ciao"], "the tail is finalised once, not kept twice")
+        XCTAssertEqual(turn.tail, "")
+    }
+
+    func testConfidenceIsWeightedByLengthNotASimpleAverage() {
+        var turn = LiveSpeechTurn()
+        turn.apply(text: "x", confidence: confidence([(1.0, 1)]), isFinal: true)      // short, very sure
+        turn.apply(text: "yyyy", confidence: confidence([(0.5, 4)]), isFinal: true)   // long, less sure
+        // (1.0*1 + 0.5*4) / 5 = 0.6, where an unweighted average of the scores would be 0.75.
+        XCTAssertEqual(turn.confidence ?? -1, 0.6, accuracy: 0.0001)
+    }
+
+    func testConfidenceIsNilWhenNothingWasScored() {
+        var turn = LiveSpeechTurn()
+        turn.apply(text: "ciao", confidence: LiveSpeechTurn.Confidence(), isFinal: false)
+        XCTAssertEqual(turn.text, "ciao", "the words are still there")
+        XCTAssertNil(turn.confidence, "no run carried a score, so no confidence is claimed")
+    }
+
+    func testWholeTurnSnapshotFromTheSFSpeechEngine() {
+        let turn = LiveSpeechTurn.whole("hello there", meanConfidence: 0.8, length: 11)
+        XCTAssertEqual(turn.text, "hello there")
+        XCTAssertEqual(turn.confidence ?? -1, 0.8, accuracy: 0.0001)
+
+        let unscored = LiveSpeechTurn.whole("ciao", meanConfidence: nil, length: 4)
+        XCTAssertEqual(unscored.text, "ciao")
+        XCTAssertNil(unscored.confidence)
+    }
+}
