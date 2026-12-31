@@ -604,6 +604,111 @@ async fn a_throttled_backend_sends_the_owner_nothing() {
     }
 }
 
+// ---- told means delivered (TC-C070) -------------------------------------------------------------------
+
+/// A delivery that fails does not count: the notice stays owed, is asked again with the next pass, and
+/// only once it lands is the end of the stretch his too (TC-C070).
+#[tokio::test]
+async fn a_notice_that_cannot_be_delivered_is_tried_again() {
+    let e = env_with(Opts {
+        health_interval: Duration::ZERO,
+        ..Default::default()
+    })
+    .await;
+    let svc = &e.st.service;
+    let ago = chrono::Utc::now().timestamp() - 700;
+    // The backend refuses once — the outage is found — and secretary-server answers `500` twice. Those
+    // two asks are mounted first, so they take them, and the `201` under it is what the third meets.
+    refuse_n(
+        &e.server,
+        json!({"state": "needs_account_check", "since": ago}),
+        1,
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/notify"))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(2)
+        .mount(&e.server)
+        .await;
+    assert_eq!(stories(&e, "natgeo").await.status, StatusCode::BAD_GATEWAY);
+    // Two passes: queued once, asked twice, and still in the queue.
+    svc.watch_tick().await;
+    svc.watch_tick().await;
+    assert_eq!(asked(&e, "/v1/notify").await, 2, "tried again, not dropped");
+    assert_eq!(svc.watch.notices().len(), 1, "and still owed");
+    // The answer that succeeds: it lands, and from here the queue is empty.
+    mount_notify(&e).await;
+    svc.watch_tick().await;
+    assert_eq!(
+        svc.watch.notices().len(),
+        0,
+        "delivered, so it stops being owed"
+    );
+    svc.watch_tick().await;
+    svc.watch_tick().await;
+    assert_eq!(
+        asked(&e, "/v1/notify").await,
+        3,
+        "and never a second delivery"
+    );
+    // Only now is the end of the stretch his too.
+    mount_json(&e.server, "/api/v1/users/back/stories", page(vec![], None)).await;
+    assert_eq!(stories(&e, "back").await.status, StatusCode::OK);
+    svc.watch_tick().await;
+    let sent = notified(&e).await;
+    assert_eq!(sent.len(), 4);
+    let body: Value = serde_json::from_slice(&sent[3].body).unwrap();
+    assert_eq!(body["body"], "Instagram is refreshing again");
+}
+
+/// With no destination the episode is not told and the notice is not dropped: it stands in the queue,
+/// retried with every pass, and the backend answer says what is wrong (PLUG-13, TC-C070).
+#[tokio::test]
+async fn a_service_with_no_destination_keeps_the_notice_owed_and_says_so() {
+    let e = env_with(Opts {
+        notify: false,
+        ..Default::default()
+    })
+    .await;
+    let b = backend(&e).await;
+    assert_eq!(b["noticesConfigured"], json!(false));
+    let words = serde_json::to_string(&b).unwrap();
+    assert!(
+        !words.contains("http") && !words.contains("svc_"),
+        "{words}"
+    );
+    let svc = &e.st.service;
+    let ago = chrono::Utc::now().timestamp() - 700;
+    refuse(
+        &e.server,
+        json!({"state": "needs_account_check", "since": ago}),
+    )
+    .await;
+    assert_eq!(stories(&e, "natgeo").await.status, StatusCode::BAD_GATEWAY);
+    svc.watch_tick().await;
+    assert_eq!(svc.watch.notices().len(), 1, "queued, not dropped");
+    for _ in 0..3 {
+        svc.watch_tick().await;
+    }
+    assert_eq!(
+        svc.watch.notices().len(),
+        1,
+        "and still owed after every retry"
+    );
+    assert_eq!(asked(&e, "/v1/notify").await, 0, "with nothing sent");
+    // A service that does have a destination says `true`, and still names nothing of it.
+    let wired = env().await;
+    mount_notify(&wired).await;
+    let b = backend(&wired).await;
+    assert_eq!(b["noticesConfigured"], json!(true));
+    let words = serde_json::to_string(&b).unwrap();
+    assert!(
+        !words.contains("http") && !words.contains("svc_"),
+        "{words}"
+    );
+}
+
 // ---- the fixes from the review -------------------------------------------------------------------
 
 /// A restart in the middle of an outage must not send "Instagram is refreshing again" when nothing
