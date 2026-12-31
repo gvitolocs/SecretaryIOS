@@ -10776,6 +10776,46 @@ mod composer_clock_tests {
         assert!(f.reply.contains("seabed depths"), "{:?}", f.reply);
     }
 
+    /// TC-C068 round 2 §5: a picture turn answered by `one_call` whose model timed out, returned
+    /// nothing, or errored tags the finish `share_error`, just as the tool loop does.
+    #[tokio::test(start_paused = true)]
+    async fn a_one_call_picture_turn_that_gets_nothing_back_tags_share_error() {
+        struct Hang;
+        #[async_trait::async_trait]
+        impl lucina_llm::ChatModel for Hang {
+            async fn complete(
+                &self,
+                _: lucina_llm::ChatRequest,
+            ) -> Result<lucina_llm::ChatResponse, lucina_llm::LlmError> {
+                std::future::pending().await
+            }
+        }
+
+        let cases: Vec<(&str, Arc<dyn lucina_llm::ChatModel>)> = vec![
+            ("timeout", Arc::new(Hang)),
+            ("empty", Words::saying("   ")),
+            ("error", Arc::new(FailNow)),
+        ];
+        for (label, model) in cases {
+            let (st, _d) = cut_state(model);
+            let mut t = turn_saying(&st, "what is this?");
+            t.share_note = "what is this?".to_owned();
+            t.picture_only = true;
+            let f = share_turn::one_call(&t, "", &chat_words())
+                .await
+                .unwrap_or_else(|| panic!("{label}: expected one_call to handle picture turn"));
+            assert_eq!(
+                f.action, "share_error",
+                "{label}: nothing-came-back must keep the share_error tag: {:?}",
+                f.reply
+            );
+            assert!(
+                !f.reply.trim().is_empty(),
+                "{label}: error reply should still explain what happened"
+            );
+        }
+    }
+
     /// Review 8, finding 1, driven: the reach loop writes to a Mistral thread that is not there, so the
     /// tool answers with `{"status": "failed"}` inside its `Ok`, and the clock then cuts the loop. The
     /// send did not go out, so the arm does not say it did: it falls through as it did before.

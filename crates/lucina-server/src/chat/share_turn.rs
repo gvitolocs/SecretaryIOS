@@ -305,26 +305,41 @@ pub(super) async fn one_call(
     }
     let lang = crate::planner::turn_lang();
     let extra = format!("{} {CONTENT_IS_MATERIAL}", t.extra_system);
-    let said = match asked_in_time(
+    let (said, action) = match asked_in_time(
         t.turn_left(),
         t.st.planner
             .generate_reply(&t.input(memory, t.platform_label()), &extra, "", "reply"),
     )
     .await
     {
-        None => NO_TEXT_REPLY.to_owned(),
-        Some(Ok(reply)) => reply,
+        None => (NO_TEXT_REPLY.to_owned(), "share_error"),
+        // `generate_reply` substitutes `NO_TEXT_REPLY` when the model returns empty text, so
+        // treat both empty text and that sentinel as the nothing-came-back case.
+        Some(Ok(reply)) if reply.trim().is_empty() || reply.trim() == NO_TEXT_REPLY => (
+            "I read the share but couldn't produce a reply.".to_owned(),
+            "share_error",
+        ),
+        Some(Ok(reply)) => (reply, "reply"),
         Some(Err(e)) => {
             tracing::error!(surface = "share", error = %e, "share word answer failed");
-            crate::planner::model_error_text_with(&e, &lang, crate::planner::CardHolder::read(t.st))
-                .to_owned()
+            let line = crate::planner::model_error_text_with(
+                &e,
+                &lang,
+                crate::planner::CardHolder::read(t.st),
+            );
+            let line = if crate::busy_wait::gpu_is_busy(&e) {
+                with_instruction_sentence(&t.share_note, &lang, line)
+            } else {
+                line.to_owned()
+            };
+            (line, "share_error")
         }
     };
     // His note is answered before the model is asked, as in the loop: the sentence goes in front of
     // every way this turn ends, this one included.
     Some(Finish::reply(
         with_secret_sentence(&t.share_note, &lang, &said),
-        "reply",
+        action,
     ))
 }
 
