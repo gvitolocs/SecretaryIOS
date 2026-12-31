@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -59,6 +59,9 @@ pub(super) struct Server {
     log: std::path::PathBuf,
     /// Started through `gpu-lease`, so it holds the lease the text model needs. The CPU start holds none.
     leased: bool,
+    /// Set while the server was started by [`Warming::ask`] and no read has used it yet; cleared as
+    /// soon as any real read borrows the server through [`running`].
+    unused_warm_id: Option<u64>,
     /// Where this server's group goes when it is dropped, so a release can wait for it.
     ending: Arc<Ending>,
 }
@@ -426,6 +429,7 @@ async fn start(st: &AppState, gpu: bool) -> anyhow::Result<Server> {
         last_use: Instant::now(),
         log,
         leased: gpu,
+        unused_warm_id: None,
         ending: st.share.ending.clone(),
     })
 }
@@ -546,6 +550,10 @@ async fn completion_timed(
 /// The running server's address, marking it used. The lock is held only for this: a turn that stalls
 /// while starting the server or waiting for an answer must not stop every later picture (2 Nov 2026).
 pub(super) async fn running(st: &AppState) -> Option<String> {
+    running_inner(st, true).await
+}
+
+async fn running_inner(st: &AppState, mark_used: bool) -> Option<String> {
     let mut slot = st.share.vision.lock().await;
     // Seen without reaping, so the drop below still signals the group under a reserved id and the release
     // waits for it.
@@ -554,6 +562,9 @@ pub(super) async fn running(st: &AppState) -> Option<String> {
     }
     slot.as_mut().map(|s| {
         s.last_use = Instant::now();
+        if mark_used {
+            s.unused_warm_id = None;
+        }
         s.url.clone()
     })
 }
@@ -575,7 +586,16 @@ fn idle_wait(last_use: Instant, in_use: bool) -> Option<Duration> {
 
 /// The server's address, starting it when none runs. One start at a time; a wait for another's start is bounded.
 async fn server_url(st: &AppState, cpu_too: bool, timing: &ShareTiming) -> anyhow::Result<String> {
-    if let Some(url) = running(st).await {
+    server_url_inner(st, cpu_too, timing, None).await
+}
+
+async fn server_url_inner(
+    st: &AppState,
+    cpu_too: bool,
+    timing: &ShareTiming,
+    warm_id: Option<u64>,
+) -> anyhow::Result<String> {
+    if let Some(url) = running_inner(st, warm_id.is_none()).await {
         return Ok(url);
     }
     // A picture queued behind another's start waits here, up to START_WAIT.
@@ -589,7 +609,7 @@ async fn server_url(st: &AppState, cpu_too: bool, timing: &ShareTiming) -> anyho
         Sizes::NONE,
     );
     let _start = start_lock.context("another start of the vision server is taking too long")?;
-    if let Some(url) = running(st).await {
+    if let Some(url) = running_inner(st, warm_id.is_none()).await {
         return Ok(url);
     }
     let spawn = timing.begin("vision_spawn", false);
@@ -609,6 +629,7 @@ async fn server_url(st: &AppState, cpu_too: bool, timing: &ShareTiming) -> anyho
         server = started?;
         ready(&mut server, 100, false, timing).await?;
     }
+    server.unused_warm_id = warm_id;
     let url = server.url.clone();
     *st.share.vision.lock().await = Some(server);
     let weak = std::sync::Arc::downgrade(&st.0);
@@ -1401,12 +1422,44 @@ pub(crate) fn choose_reader(
 /// nothing because it needs no local model. The handle dies with the read that asked for it: a cancelled
 /// read, or one that never reached the model, stops the child it started the way a cancelled `describe`
 /// stops its own.
-pub(crate) struct Warming(Option<tokio::task::JoinHandle<()>>);
+static NEXT_WARM_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) struct Warming {
+    handle: Option<tokio::task::JoinHandle<()>>,
+    warm: Option<(AppState, u64)>,
+}
 
 impl Drop for Warming {
     fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
+        if let Some(handle) = self.handle.take() {
             handle.abort();
+        }
+        let Some((st, warm_id)) = self.warm.take() else {
+            return;
+        };
+        // If warming finished installing a server before this read ended and no read ever used it,
+        // stop it now rather than leaving it holding the GPU for the idle window.
+        if let Ok(mut slot) = st.share.vision.try_lock() {
+            if slot
+                .as_ref()
+                .is_some_and(|s| s.unused_warm_id == Some(warm_id))
+                && st.share.vision_use.is_idle()
+            {
+                drop(slot.take());
+            }
+            return;
+        }
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let mut slot = st.share.vision.lock().await;
+                if slot
+                    .as_ref()
+                    .is_some_and(|s| s.unused_warm_id == Some(warm_id))
+                    && st.share.vision_use.is_idle()
+                {
+                    drop(slot.take());
+                }
+            });
         }
     }
 }
@@ -1429,18 +1482,25 @@ impl Warming {
         timing: &ShareTiming,
     ) -> Warming {
         if !Self::wanted(st, route, from_owner_share) {
-            return Warming(None);
+            return Warming {
+                handle: None,
+                warm: None,
+            };
         }
-        let st = st.clone();
+        let warm_id = NEXT_WARM_ID.fetch_add(1, Ordering::Relaxed);
+        let st_task = st.clone();
         let timing = timing.clone();
         tracing::debug!("this machine's picture model is starting while the picture is prepared");
-        Warming(Some(tokio::spawn(async move {
-            // No CPU fallback here: a start that cannot have the card is left to the read that knows
-            // whether minutes on the CPU are worth having.
-            if let Err(e) = server_url(&st, false, &timing).await {
-                tracing::debug!(error = %e, "the picture model was warmed and did not come up");
-            }
-        })))
+        Warming {
+            handle: Some(tokio::spawn(async move {
+                // No CPU fallback here: a start that cannot have the card is left to the read that knows
+                // whether minutes on the CPU are worth having.
+                if let Err(e) = server_url_inner(&st_task, false, &timing, Some(warm_id)).await {
+                    tracing::debug!(error = %e, "the picture model was warmed and did not come up");
+                }
+            })),
+            warm: Some((st.clone(), warm_id)),
+        }
     }
 }
 
@@ -2416,6 +2476,7 @@ impl Server {
             last_use: Instant::now(),
             log: std::path::PathBuf::new(),
             leased,
+            unused_warm_id: None,
             ending,
         }
     }
@@ -3501,6 +3562,54 @@ mod tests {
             Warming::wanted(&reachable, Route::ThisMachine, true),
             "a notebook's page is this machine's model and no other"
         );
+    }
+
+    /// TC-C068 round 2 §6: a picture model that `Warming` finished starting into the slot, and that
+    /// no read ever used, is stopped when `Warming` drops; one that a read used stays warm.
+    #[tokio::test]
+    async fn a_warmed_picture_model_that_no_read_used_is_stopped_when_warming_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = app(&dir, "http://127.0.0.1:1/v1", None, None);
+
+        // Unused warmed server: stopped on drop.
+        let (child, pid) = test_support::server_child();
+        let warm_id = NEXT_WARM_ID.fetch_add(1, Ordering::Relaxed);
+        let mut server = Server::for_test(st.share.ending.clone(), child, Some(pid as i32), true);
+        server.unused_warm_id = Some(warm_id);
+        *st.share.vision.lock().await = Some(server);
+        let warming = Warming {
+            handle: None,
+            warm: Some((st.clone(), warm_id)),
+        };
+        drop(warming);
+        assert!(
+            st.share.vision.lock().await.is_none(),
+            "a warmed server that no read used must be stopped when the read ends"
+        );
+        // Settle the dying child cleanly.
+        let _ = release_for_reader(&st).await;
+
+        // Used warmed server: kept warm on drop.
+        let (child2, pid2) = test_support::server_child();
+        let warm_id2 = NEXT_WARM_ID.fetch_add(1, Ordering::Relaxed);
+        let mut server2 =
+            Server::for_test(st.share.ending.clone(), child2, Some(pid2 as i32), true);
+        server2.unused_warm_id = Some(warm_id2);
+        *st.share.vision.lock().await = Some(server2);
+        let warming2 = Warming {
+            handle: None,
+            warm: Some((st.clone(), warm_id2)),
+        };
+        assert!(
+            running(&st).await.is_some(),
+            "read borrows the warmed server"
+        );
+        drop(warming2);
+        assert!(
+            st.share.vision.lock().await.is_some(),
+            "a warmed server that a read actually used must stay up for the share"
+        );
+        let _ = release_for_reader(&st).await;
     }
 
     /// A state with the free picture reader reachable, the switch on, and no picture address of the owner's

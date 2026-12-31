@@ -2048,7 +2048,7 @@ async fn run_turn_scoped(
     // (TC-C068 §1).
     restyle_later(
         &st,
-        &t.session,
+        timeline.store(),
         lucina_item.as_ref(),
         late,
         &finish.blocks,
@@ -2369,7 +2369,7 @@ fn restyle_item(item: &mut Value, m: &lucina_store::rich::RichMessage, text: &st
 /// item simply drops what the composer owes.
 fn restyle_later(
     st: &AppState,
-    session: &str,
+    store: &Arc<lucina_store::TimelineStore>,
     item: Option<&lucina_store::timeline::TimelineItem>,
     late: Option<crate::rich::Late>,
     blocks: &[Value],
@@ -2379,7 +2379,7 @@ fn restyle_later(
     let (Some(mut late), Some(item)) = (late, item) else {
         return;
     };
-    let (id, store) = (item.id.clone(), st.timeline_for(session));
+    let (id, store) = (item.id.clone(), store.clone());
     let geocoder = st.geocoder.clone();
     let blocks = blocks.to_vec();
     let routes = routes.to_vec();
@@ -5238,7 +5238,7 @@ async fn tools_turn(
     // The reply is his; a composer still working on it replaces this same item (TC-C068 §1).
     restyle_later(
         &st,
-        &session,
+        turn.store(),
         lucina_item.as_ref(),
         late,
         &finish.blocks,

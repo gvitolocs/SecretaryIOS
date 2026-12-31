@@ -1739,6 +1739,11 @@ impl TimelineTurn {
         &self.channel
     }
 
+    /// The store this turn records its items into.
+    pub fn store(&self) -> &Arc<TimelineStore> {
+        &self.store
+    }
+
     /// Write the owner's message (once). Returns the item.
     pub fn record_user(&self, text: &str, attachments: Vec<Attachment>) -> Option<TimelineItem> {
         let mut slot = self.user_item.lock().unwrap_or_else(|e| e.into_inner());
