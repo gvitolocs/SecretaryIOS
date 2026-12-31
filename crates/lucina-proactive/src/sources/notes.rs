@@ -14,11 +14,29 @@ use super::Source;
 use crate::config::Config;
 use crate::model::{Event, Kind};
 use crate::score;
-use crate::secretary::SecretaryApi;
+use crate::secretary::{CalEvent, SecretaryApi};
 use crate::store::Store;
 use crate::text;
 
 pub const HORIZON_HOURS: i64 = 36;
+
+/// Names of the subscribed calendars that list public holidays and name days.
+const DAY_CALENDARS: &[&str] = &[
+    "holiday",
+    "festivit",
+    "helligdag",
+    "mærkedag",
+    "navnedag",
+    "onomastic",
+    "name day",
+];
+
+/// A public holiday or a name day: nothing to prepare for. An all-day event of
+/// his own calendar (a trip, a deadline) is.
+fn is_calendar_day(e: &CalEvent) -> bool {
+    let calendar = e.calendar.as_deref().unwrap_or_default().to_lowercase();
+    e.all_day && DAY_CALENDARS.iter().any(|name| calendar.contains(name))
+}
 
 pub struct NotesSource {
     pub cfg: Arc<Config>,
@@ -61,7 +79,10 @@ impl Source for NotesSource {
                 n.slug.replace('-', " "),
                 n.tags.join(" ")
             );
-            for e in events.iter().filter(|e| text::related(&e.title, &topic)) {
+            for e in events
+                .iter()
+                .filter(|e| !is_calendar_day(e) && text::related(&e.title, &topic))
+            {
                 let Some(start) = e.starts() else { continue };
                 let hours = (start - now).num_hours();
                 out.push(
