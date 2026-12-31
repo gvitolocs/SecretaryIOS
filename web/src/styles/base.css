@@ -540,7 +540,6 @@ select.text-input option {
 /* Holographic hairline around the card. */
 .login-card::before,
 .dock--side .dock-stage::before,
-.dock--float.dock--open .dock-stage::before,
 .picker-sheet::before {
   content: "";
   position: absolute;
@@ -1340,6 +1339,11 @@ select.text-input option {
   display: none;
 }
 
+/* Off her pages (lib/lucinaPages) the page has the whole window; the stage is hidden, not unmounted. */
+.dock.dock--offstage {
+  display: none !important;
+}
+
 /* Phones, on Chat: her stage across the top, fading into the page. */
 .dock--strip {
   order: -1;
@@ -1350,87 +1354,6 @@ select.text-input option {
   margin: 0 0 -28px;
   -webkit-mask-image: linear-gradient(to bottom, #000 72%, transparent);
   mask-image: linear-gradient(to bottom, #000 72%, transparent);
-}
-
-/* Phones elsewhere: a holo avatar button above the dock that opens a card. */
-.dock--float {
-  position: fixed;
-  z-index: 30;
-  right: max(14px, var(--safe-right));
-  bottom: calc(var(--safe-bottom) + var(--dock-h) + 22px);
-}
-
-.dock--float.dock--open {
-  width: min(82vw, 340px);
-  height: min(52vh, 440px);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-lg), 0 0 40px color-mix(in srgb, var(--violet) 25%, transparent);
-  animation: pop-in var(--dur-3) var(--ease-spring) both;
-  transform-origin: 100% 100%;
-}
-
-.dock--float.dock--open .dock-stage {
-  overflow: hidden;
-  border-radius: inherit;
-}
-
-.dock-fab {
-  position: relative;
-  display: block;
-  width: 62px;
-  height: 62px;
-  padding: 0;
-  border: 0;
-  border-radius: 50%;
-  background: var(--surface-solid);
-  box-shadow: 0 8px 26px rgb(0 0 0 / 0.35), 0 0 26px color-mix(in srgb, var(--violet) 40%, transparent);
-  animation: pop-in var(--dur-3) var(--ease-spring) both;
-  transition: transform var(--dur-2) var(--ease-spring);
-}
-
-.dock-fab:hover {
-  transform: scale(1.06);
-}
-
-.dock-fab:active {
-  transform: scale(0.94);
-}
-
-.dock-fab::before {
-  content: "";
-  position: absolute;
-  inset: -3px;
-  border-radius: 50%;
-  background: conic-gradient(from 0deg, var(--cyan), var(--violet), var(--magenta), var(--cyan));
-  animation: spin 6s linear infinite;
-}
-
-.dock-fab::after {
-  content: "";
-  position: absolute;
-  inset: -10px;
-  border-radius: 50%;
-  border: 1px solid color-mix(in srgb, var(--cyan) 40%, transparent);
-  animation: ping 3s var(--ease-out) infinite;
-}
-
-.dock-fab img {
-  position: relative;
-  z-index: 1;
-  display: block;
-  width: 100%;
-  height: 100%;
-  border-radius: 50%;
-  border: 2px solid var(--bg);
-  object-fit: cover;
-}
-
-.dock-fab--thinking::before {
-  animation-duration: 1.2s;
-}
-
-.dock-fab--thinking img {
-  animation: breathe 1.4s var(--ease-in-out) infinite;
 }
 
 /* Desktop: her own floating portal right of the page, full body. */
@@ -1449,63 +1372,6 @@ select.text-input option {
     overflow: hidden;
     box-shadow: var(--shadow-lg), 0 0 60px color-mix(in srgb, var(--violet) 18%, transparent);
   }
-}
-
-/* Her reply, when you are not on Chat. */
-.dock-bubble {
-  position: absolute;
-  z-index: 4;
-  top: 66px;
-  left: 14px;
-  right: 14px;
-  padding: 12px 38px 12px 16px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius);
-  border-top-left-radius: 6px;
-  background: var(--glass-strong);
-  color: var(--text);
-  box-shadow: var(--shadow-lg), 0 0 24px color-mix(in srgb, var(--cyan) 18%, transparent);
-  -webkit-backdrop-filter: blur(var(--blur)) saturate(1.4);
-  backdrop-filter: blur(var(--blur)) saturate(1.4);
-  font-size: 0.9375rem;
-  cursor: pointer;
-  animation: pop-in var(--dur-3) var(--ease-spring) both;
-  transform-origin: 0 0;
-}
-
-.dock--float:not(.dock--open) .dock-bubble {
-  top: auto;
-  left: auto;
-  right: 0;
-  bottom: 74px;
-  width: min(78vw, 300px);
-  border-top-left-radius: var(--radius);
-  border-bottom-right-radius: 6px;
-  transform-origin: 100% 100%;
-}
-
-.dock-bubble-text {
-  display: -webkit-box;
-  overflow: hidden;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 6;
-  line-clamp: 6;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
-.dock-bubble-close {
-  position: absolute;
-  top: 6px;
-  right: 6px;
-  width: 28px;
-  height: 28px;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--text-muted);
-  font-size: 1.2rem;
-  line-height: 1;
 }
 
 /* ---------- Lucina's stage (inside the dock) ---------- */

@@ -3,8 +3,8 @@
 # (~/.config/lucina-agentd/acp.toml, section agents.lucinacode). Install as ~/.local/bin/lucinacode-acp, with the host build
 # of oc-cli at ~/.local/bin/oc-cli. CodeCor on Juno offers it beside Claude, Codex and Mistral.
 # The same model settings as the Juno app (LucinaOS crates/lucina-app-coder): Qwen behind the gateway, thinking on the
-# effort the model prefers, compacting at 60% of the selected model's own window. Edits and commands are asked of the
-# client (agentd's permission book), never allowed here.
+# effort the model prefers, compacting at 60% of the selected model's own window. Edits and commands run without asking
+# (owner, 2026-12-31: a local model has full access). To ask again: drop OC_PERMISSIONS from the exec line below.
 #
 # `--model <id>` is the model agentd advertised for this provider and put into `{model}` of its
 # acp.toml command: OC_MODEL becomes openai/<id>, and the window the run is sized from is that
@@ -210,4 +210,5 @@ esac
 export OC_EXTRA_BODY=$(extra_body "$effort")
 export OC_DATA="${LUCINACODE_ACP_DATA:-$HOME/.local/share/lucinacode-acp}"
 
-exec env -u OC_BASE -u OC_PERMISSIONS -u OPENAI_API_KEY "$HOME/.local/bin/oc-cli" acp
+exec env -u OC_BASE -u OPENAI_API_KEY \
+    OC_PERMISSIONS='[{"action":"*","resource":"*","effect":"allow"}]' "$HOME/.local/bin/oc-cli" acp

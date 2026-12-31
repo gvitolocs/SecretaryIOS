@@ -13,7 +13,7 @@ final class StreamedCommand {
         case speaking
         /// Over; the text is a problem to show (nil: it went well).
         case finished(String?)
-        /// The server predates section 10: the caller uses SFSpeech and `/v1/chat`.
+        /// The server predates section 10: the caller uses the live recogniser and `/v1/chat`.
         case oldServer
     }
 
@@ -24,7 +24,11 @@ final class StreamedCommand {
     private let player: PCMStreamPlayer
     private let sessionId: String?
     private let speak: Bool
+    /// The language last delivered, seeds this turn's on-screen tie-break.
+    private let seedLanguage: String?
     private var partials: LivePartials?
+    /// The language the live recogniser last chose, for the caller to seed the next turn with.
+    private(set) var lastChosenLanguage: String?
     private var rate = 24_000
     private var replyText = ""
     private var heardServerTranscript = false
@@ -32,29 +36,34 @@ final class StreamedCommand {
     private var over = false
     private var timings = VoiceTimings()
 
-    /// The words on screen: SFSpeech's partials while talking, then the server's transcript.
+    /// The words on screen: the live recogniser's best candidate while talking, then the server's transcript.
     var onTranscript: ((String) -> Void)?
     /// The reply as written so far.
     var onReply: ((String) -> Void)?
     var onPhase: ((Phase) -> Void)?
 
-    init(socket: VoiceSocket, capture: VoiceCapture, player: PCMStreamPlayer, sessionId: String?, speak: Bool) {
+    init(socket: VoiceSocket, capture: VoiceCapture, player: PCMStreamPlayer, sessionId: String?, speak: Bool, seedLanguage: String? = nil) {
         self.socket = socket
         self.capture = capture
         self.player = player
         self.sessionId = sessionId
         self.speak = speak
+        self.seedLanguage = seedLanguage
     }
 
     /// Opens the turn and the microphone. False when the socket is busy or the microphone did not start.
     func start() async -> Bool {
         guard socket.begin(.command(sessionId: sessionId, speak: speak), handler: { [weak self] in self?.handle($0) }) else { return false }
         let pipe = socket.pipe
-        let partials = LivePartials { [weak self] text in
+        // Build the recogniser synchronously and open the microphone next: it comes up in the background and
+        // holds the buffers that arrive meanwhile, so his first words are not lost waiting on it.
+        let partials = LivePartials(current: seedLanguage) { [weak self] text in
             Task { @MainActor in self?.partial(text) }
         }
         self.partials = partials
-        let onBuffer: (@Sendable (AVAudioPCMBuffer) -> Void)? = partials.map { live in { live.append($0) } }
+        let onBuffer: (@Sendable (AVAudioPCMBuffer) -> Void)? = partials.map { live -> @Sendable (AVAudioPCMBuffer) -> Void in
+            { buffer in live.append(buffer) }
+        }
         let started = await capture.start(category: .playAndRecord, options: [.defaultToSpeaker, .duckOthers, .allowBluetoothHFP],
                                           releasesSession: false, onFrame: { pipe.send($0) }, onBuffer: onBuffer)
         guard started, !over else {
@@ -89,6 +98,7 @@ final class StreamedCommand {
     }
 
     private func stopMicrophone(flush: Bool) {
+        if let partials { lastChosenLanguage = partials.language }
         partials?.finish()
         partials = nil
         if capture.isActive {

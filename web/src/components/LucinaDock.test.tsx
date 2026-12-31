@@ -7,10 +7,9 @@ import { chat, reloadChatFromStorage } from "../state/chat";
 import { reloadStageFromStorage } from "../state/stage";
 import { deferred, stubFetch, type Call, type Handler } from "../test/fetch";
 import { fake, fakeApplyLook, FakeVoiceError, loadStage, resetFakeStage } from "../test/stage";
-import { loadAvatar } from "../state/wardrobe";
+import { closeWardrobe, loadAvatar, openWardrobe } from "../state/wardrobe";
 import ChatView from "../views/Chat";
 import Shell from "../views/Shell";
-import { bubbleDuration } from "./LucinaDock";
 
 // No WebGL or audio in tests: the Lucina stage is a fake.
 vi.mock("../lib/stageLoader", () => import("../test/stage"));
@@ -46,8 +45,10 @@ function serve(chatReply: Handler = () => ({ status: 404 })): Call[] {
 
 const posts = (calls: Call[]) => calls.filter((c) => c.url === "/v1/chat");
 
+let history = createMemoryHistory();
+
 function renderShell(path = "/") {
-  const history = createMemoryHistory();
+  history = createMemoryHistory();
   history.set({ value: path, scroll: false, replace: true });
   render(() => (
     <MemoryRouter history={history} root={(p) => <Shell>{p.children}</Shell>}>
@@ -55,6 +56,9 @@ function renderShell(path = "/") {
       <Route path="/shopping" component={() => <p>Shopping page</p>} />
       <Route path="/training" component={() => <p>Training page</p>} />
       <Route path="/plugins" component={() => <p>Plugins page</p>} />
+      <Route path="/films" component={() => <p>Theater page</p>} />
+      <Route path="/calendar" component={() => <p>Calendar page</p>} />
+      <Route path="/chats/:id?" component={() => <p>Chats page</p>} />
     </MemoryRouter>
   ));
 }
@@ -118,7 +122,30 @@ describe("Lucina in the shell", () => {
     expect(document.querySelectorAll("canvas.stage-canvas")).toHaveLength(1);
   });
 
-  it("inside Secretary Code: hidden on plugin pages, the stage still mounted", async () => {
+  // Owner, 2026-12-31: "remove the lucina tab and chat from every other tab" (TC-C079).
+  for (const wide of [true, false]) {
+    it(`${wide ? "desktop" : "phone"}: on her chat and the chats, and on no other page`, async () => {
+      viewport(wide);
+      serve();
+      const stage = await mounted("/");
+      expect(dock()).not.toHaveAttribute("hidden");
+      for (const page of ["/plugins", "/films", "/calendar", "/shopping", "/training"]) {
+        history.set({ value: page, scroll: false, replace: true });
+        await waitFor(() => expect(dock()).toHaveAttribute("hidden"));
+        expect(dock()).toHaveClass("dock--offstage");
+        expect(screen.queryByRole("complementary", { name: "Lucina" })).toBeNull();
+        expect(screen.queryByRole("button", { name: "Talk to Lucina" })).toBeNull();
+      }
+      history.set({ value: "/chats/x", scroll: false, replace: true });
+      await waitFor(() => expect(dock()).not.toHaveAttribute("hidden"));
+      history.set({ value: "/", scroll: false, replace: true });
+      await waitFor(() => expect(dock()).not.toHaveAttribute("hidden"));
+      expect(fake.stages).toEqual([stage]);
+      expect(stage.dispose).not.toHaveBeenCalled();
+    });
+  }
+
+  it("inside Secretary Code: the same rule, the stage still mounted", async () => {
     viewport(true);
     serve();
     window.secretaryShell = { version: 1, showCode: vi.fn() };
@@ -127,38 +154,38 @@ describe("Lucina in the shell", () => {
       expect(dock()).toHaveAttribute("hidden");
       expect(dock()).toHaveClass("dock--offstage");
       expect(stage.dispose).not.toHaveBeenCalled();
+      history.set({ value: "/", scroll: false, replace: true });
+      await waitFor(() => expect(dock()).not.toHaveAttribute("hidden"));
     } finally {
       delete window.secretaryShell;
     }
   });
 
-  it("inside Secretary Code: on stage in the chat", async () => {
+  it("the wardrobe shows her from another page, and she leaves with it", async () => {
     viewport(true);
     serve();
-    window.secretaryShell = { version: 1, showCode: vi.fn() };
-    try {
-      await mounted("/");
-      expect(dock()).not.toHaveAttribute("hidden");
-      expect(dock()).not.toHaveClass("dock--offstage");
-    } finally {
-      delete window.secretaryShell;
-    }
+    await mounted("/films");
+    expect(dock()).toHaveAttribute("hidden");
+    openWardrobe();
+    await waitFor(() => expect(dock()).not.toHaveAttribute("hidden"));
+    expect(dock()).toHaveClass("dock--wardrobe");
+    closeWardrobe();
+    await waitFor(() => expect(dock()).toHaveAttribute("hidden"));
   });
 
   it("desktop: a full-body column beside the page, which keeps its own column", async () => {
     viewport(true);
     serve();
-    const stage = await mounted("/gym");
+    const stage = await mounted("/chats");
     expect(dock()).toHaveClass("dock--side");
     expect(stage.options.framing).toBe("full");
     // The page and Lucina are siblings in the shell body: nothing overlays the page.
     const body = document.querySelector(".shell-body")!;
     expect([...body.children].map((c) => c.tagName)).toEqual(["MAIN", "ASIDE"]);
-    expect(dock()!.querySelector(".dock-stage")).not.toHaveAttribute("hidden");
-    expect(screen.queryByRole("button", { name: "Open Lucina" })).toBeNull();
+    expect(dock()).not.toHaveAttribute("hidden");
   });
 
-  it("mobile: a bust strip on Chat, a floating avatar elsewhere that expands", async () => {
+  it("phone: a bust strip on Chat, and no round button on another page", async () => {
     viewport(false);
     serve();
     const stage = await mounted("/");
@@ -167,15 +194,8 @@ describe("Lucina in the shell", () => {
 
     go("Shopping");
     await screen.findByText("Shopping page");
-    expect(dock()).toHaveClass("dock--float");
-    expect(dock()!.querySelector(".dock-stage")).toHaveAttribute("hidden");
-    fireEvent.click(screen.getByRole("button", { name: "Open Lucina" }));
-    expect(dock()).toHaveClass("dock--open");
-    expect(dock()!.querySelector(".dock-stage")).not.toHaveAttribute("hidden");
-
-    fireEvent.click(screen.getByRole("button", { name: "Minimize Lucina" }));
-    expect(dock()).not.toHaveClass("dock--open");
-    expect(screen.getByRole("button", { name: "Open Lucina" })).toBeInTheDocument();
+    expect(dock()).toHaveAttribute("hidden");
+    expect(dock()!.querySelectorAll(":scope > button")).toHaveLength(0);
     expect(fake.stages).toHaveLength(1);
     expect(stage.dispose).not.toHaveBeenCalled();
   });
@@ -183,46 +203,36 @@ describe("Lucina in the shell", () => {
   it("follows the breakpoint live without re-creating the stage", async () => {
     const vp = viewport(false);
     serve();
-    const stage = await mounted("/gym");
-    expect(dock()).toHaveClass("dock--float");
+    const stage = await mounted("/chats");
+    expect(dock()).toHaveClass("dock--strip");
     vp.set(true);
     expect(dock()).toHaveClass("dock--side");
     expect(stage.setFraming).toHaveBeenLastCalledWith("full");
     vp.set(false);
-    expect(dock()).toHaveClass("dock--float");
+    expect(dock()).toHaveClass("dock--strip");
     expect(stage.setFraming).toHaveBeenLastCalledWith("bust");
     expect(fake.stages).toHaveLength(1);
   });
 
-  it("talks from any page: the reply shows as a bubble and lands in the timeline", async () => {
+  it("a reply that arrives on another page is in the chat, and shows nothing there", async () => {
     viewport(true);
-    const calls = serve(() => ({ body: { reply: "Latte aggiunto.", job: null } }));
-    fake.listen.mockImplementation(async () => "aggiungi il latte");
-    const stage = await mounted("/shopping");
-    fireEvent.click(screen.getByRole("button", { name: "Talk to Lucina" }));
-    expect(await screen.findByText("Latte aggiunto.")).toBeInTheDocument();
-    expect((posts(calls)[0]!.body as { message: string }).message).toBe("aggiungi il latte");
-    expect(chat.messages.map((m) => [m.role, m.text])).toEqual([
+    const gate = deferred<void>();
+    serve(async () => {
+      await gate.promise;
+      return { body: { reply: "Latte aggiunto.", job: null } };
+    });
+    await mounted("/");
+    say("aggiungi il latte");
+    go("Shopping");
+    await screen.findByText("Shopping page");
+    gate.resolve();
+    await waitFor(() => expect(chat.messages.map((m) => [m.role, m.text])).toEqual([
       ["user", "aggiungi il latte"],
       ["lucina", "Latte aggiunto."],
-    ]);
-    expect(stage.states).toContain("thinking");
-
-    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    ]));
     expect(screen.queryByText("Latte aggiunto.")).toBeNull();
-
-    // On Chat the transcript shows it; no bubble.
     go("Chat");
-    await screen.findByLabelText("Message Lucina");
-    say("ancora");
-    await waitFor(() => expect(screen.getAllByText("Latte aggiunto.")).toHaveLength(2));
-    expect(document.querySelector(".dock-bubble")).toBeNull();
-  });
-
-  it("dismisses the bubble by itself after a while", () => {
-    expect(bubbleDuration("ok")).toBe(6_000);
-    expect(bubbleDuration("x".repeat(200))).toBe(12_000);
-    expect(bubbleDuration("x".repeat(5_000))).toBe(20_000);
+    expect(await screen.findByText("Latte aggiunto.")).toBeInTheDocument();
   });
 
   it("loads the stage lazily with the private assets, muted on a first visit", async () => {
@@ -318,7 +328,7 @@ describe("Lucina in the shell", () => {
     viewport(true);
     fake.listen.mockRejectedValue(new FakeVoiceError("not-supported"));
     serve();
-    await mounted("/gym");
+    await mounted("/chats");
     fireEvent.click(screen.getByRole("button", { name: "Talk to Lucina" }));
     await waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText("Message Lucina")));
     expect(await screen.findByText(/Type your message instead/)).toBeInTheDocument();
@@ -336,7 +346,10 @@ describe("Lucina in the shell", () => {
     go("Shopping");
     await screen.findByText("Shopping page");
     expect(fake.stages).toHaveLength(1);
-    fireEvent.click(screen.getByRole("button", { name: "Show Lucina" }));
+    // The button is where she can be shown, so not here.
+    expect(screen.queryByRole("button", { name: "Show Lucina" })).toBeNull();
+    go("Chat");
+    fireEvent.click(await screen.findByRole("button", { name: "Show Lucina" }));
     await waitFor(() => expect(fake.stages).toHaveLength(2));
   });
 

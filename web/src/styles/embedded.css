@@ -20,11 +20,6 @@ html[data-shell="desktop"]
   border: 0;
 }
 
-/* Lucina's stage is in the chat only (components/LucinaDock: offstage); the page takes its width. */
-html[data-shell="desktop"] .dock.dock--offstage {
-  display: none !important;
-}
-
 /* Its rail replaces hers, so her grid drops the rail column too (else every page starts 118px in). */
 html[data-shell="desktop"] .shell {
   grid-template-columns: minmax(0, 1fr);

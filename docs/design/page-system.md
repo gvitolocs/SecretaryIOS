@@ -5,7 +5,10 @@ It is the desktop Training page (web-live df2635eb) turned into shared parts:
 `web/src/components/page/` (components) and `web/src/styles/page.css` (tokens and styles, classes `pg-*`).
 
 Applies wherever the page's own slot is at least **880 px** wide (the Secretary Code window, a wide
-browser with Lucina's stage hidden). Below that the phone layouts stay as they are unless noted.
+browser). Below that the phone layouts stay as they are unless noted.
+
+Lucina's stage and her chat are on the Chat tab and the chats only (`web/src/lib/lucinaPages.ts`; owner, 2026-12-31):
+every other page has the whole window, at every width.
 
 ## Page anatomy
 

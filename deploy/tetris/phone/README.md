@@ -19,10 +19,19 @@ Xvfb :100, 540x1200 (the phone's own aspect), -nolisten tcp                     
 | `lucina-android-session-run` | the launcher, in two runs of one file: Xvfb `:100` at 540x1200x24 with `-nolisten tcp`, cage on it, and — as cage's own client, `--inside-cage` — the Waydroid session and its UI; it owns its children and stops what it started |
 | `lucina-android-session.service` | user unit for that launcher (`~/.config/systemd/user/`) |
 | `lucina-spacesd-android.service` | user unit for `/usr/local/bin/cua-spacesd` on `:100`, loopback `:3213`, QUIC and the mesh off, audio off |
+| `lucina-phone-touch@.service` | system unit for `/usr/local/bin/lucina-phone-touch` (`crates/lucina-phone-touch`): a press on `:100` reaches Android's touch device as a finger, so web pages scroll; the instance name is the account |
 | `install-user-phone.sh` | the installer: **no sudo**, and it does nothing outside the home of the account running it |
 
-Nothing here is built from this tree and nothing is pushed: `cua-spacesd`, Waydroid, cage and Xvfb are tetris's own
+Apart from that helper nothing here is built from this tree, and nothing is pushed: `cua-spacesd`, Waydroid, cage and Xvfb are tetris's own
 software, already installed on the phone (lineage-20.0 arm64, `MAINLINE`). `tetris-receive` does not take them.
+
+## The finger (one step as root)
+
+`cargo zigbuild --release -p lucina-phone-touch --target aarch64-unknown-linux-gnu.2.36`, the binary to
+`/usr/local/bin/lucina-phone-touch`, the unit to `/etc/systemd/system/`, then
+`systemctl enable --now lucina-phone-touch@<account>`. Android's `/dev` is in another mount namespace, which is why
+this one is a system unit. `persist.waydroid.fake_touch` is not enough on its own: it changes the event's source but not
+its tool, and a web view goes by the tool.
 
 ## On tetris: install it (no root)
 

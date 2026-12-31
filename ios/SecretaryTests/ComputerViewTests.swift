@@ -487,6 +487,48 @@ final class ComputerViewTests: XCTestCase {
                    "and it ends the same way: with the keyframe that rescues it")
     }
 
+    // MARK: - Her phone under one finger, and the picture through a take over
+
+    /// Her phone takes the finger itself. A double-tap recognizer there would hold every tap back until it had
+    /// failed, and a long press would arrive as a right click, which Android reads as Back.
+    func testHerPhoneTakesTheFingerAndHerDesktopKeepsItsPointer() {
+        let view = RemoteScreenView(frame: CGRect(x: 0, y: 0, width: 270, height: 600))
+        func on(_ type: UIGestureRecognizer.Type) -> Bool {
+            (view.gestureRecognizers ?? []).contains { $0.isKind(of: type) && $0.isEnabled }
+        }
+        func dragFingers() -> Int? {
+            (view.gestureRecognizers ?? []).compactMap { $0 as? UIPanGestureRecognizer }.first?.minimumNumberOfTouches
+        }
+
+        XCTAssertTrue(on(UITapGestureRecognizer.self), "her desktop is clicked")
+        XCTAssertTrue(on(UILongPressGestureRecognizer.self), "and right-clicked")
+        XCTAssertFalse(on(RemoteFingerGesture.self))
+        checkEqual(dragFingers(), 1, "one finger drags her pointer")
+
+        view.phone = true
+        XCTAssertTrue(on(RemoteFingerGesture.self), "her phone gets the finger as it lands")
+        XCTAssertFalse(on(UITapGestureRecognizer.self), "nothing holds a tap back")
+        XCTAssertFalse(on(UILongPressGestureRecognizer.self), "a hold stays a hold")
+        checkEqual(dragFingers(), 2, "one finger is never taken for a drag of the picture")
+        XCTAssertTrue(on(UIPinchGestureRecognizer.self), "two fingers still zoom")
+
+        view.phone = false
+        XCTAssertTrue(on(UITapGestureRecognizer.self))
+        XCTAssertFalse(on(RemoteFingerGesture.self))
+    }
+
+    /// The first live frame is what a take over may keep on the glass; leaving the screen forgets it.
+    func testAPictureIsKeptOnlyOnceThereIsOne() {
+        let session = RcdpSession()
+        XCTAssertFalse(session.hasPicture)
+        XCTAssertFalse(session.switching)
+        session.handleBinary(videoFrame(sequence: 1, keyframe: true, epoch: 1))
+        XCTAssertTrue(session.hasPicture)
+        XCTAssertFalse(session.switching, "a live picture is not a switch")
+        XCTAssertLessThan(RcdpSession.quietAfter * 2, RcdpSession.stallTimeout,
+                          "a still screen is asked for a frame, twice, before it is called dead")
+    }
+
     // MARK: - Input sequence, ticket, geometry
 
     func testInputBatchesAreNumberedUpToTheGap() {

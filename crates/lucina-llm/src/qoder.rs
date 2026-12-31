@@ -881,6 +881,15 @@ impl QoderFree {
         });
     }
 
+    /// What a run says about its own failure: the CLI leaves `result` empty and names the refusal in `errors`.
+    fn failure_text(parsed: &Value, result: &str) -> String {
+        let errors = parsed.get("errors").and_then(Value::as_array);
+        std::iter::once(result)
+            .chain(errors.into_iter().flatten().filter_map(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     fn error_from_output(
         status: std::process::ExitStatus,
         stderr: &str,
@@ -900,6 +909,7 @@ impl QoderFree {
             || combined.contains("unauthorized")
             || combined.contains("401")
             || combined.contains("403")
+            || combined.contains("no models available")
         {
             LlmError::Status {
                 status: 401,
@@ -1097,7 +1107,7 @@ impl QoderFree {
             return Err(Self::error_from_output(
                 output.status,
                 &stderr,
-                &result_text,
+                &Self::failure_text(&parsed, &result_text),
             ));
         }
         if result_text.trim().is_empty() {
@@ -1205,7 +1215,10 @@ impl ChatModel for QoderFree {
             return Err(Self::error_from_output(
                 output.status,
                 &stderr,
-                &result_text,
+                &parsed
+                    .as_ref()
+                    .map(|v| Self::failure_text(v, &result_text))
+                    .unwrap_or_default(),
             ));
         }
 

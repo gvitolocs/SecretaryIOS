@@ -209,17 +209,25 @@ struct PillButtonRow: View {
 
 /// A section title over cards (the cards' own titles use `headline`).
 struct SectionHeader<Trailing: View>: View {
-    let title: LocalizedStringKey
+    let title: Text
     @ViewBuilder var trailing: Trailing
 
     init(_ title: LocalizedStringKey, @ViewBuilder trailing: () -> Trailing = { EmptyView() }) {
-        self.title = title
+        self.title = Text(title)
+        self.trailing = trailing()
+    }
+
+    /// A name somebody else gave — a folder on the server, a device in the house — shown as it is. With a
+    /// catalog this big a name like *Resume* or *Search films* would otherwise be answered with the app's own
+    /// Danish word for it (TC-C071 fix2).
+    init(verbatim title: String, @ViewBuilder trailing: () -> Trailing = { EmptyView() }) {
+        self.title = Text(verbatim: title)
         self.trailing = trailing()
     }
 
     var body: some View {
         HStack {
-            Text(title).font(LucinaTokens.Fonts.title3)
+            title.font(LucinaTokens.Fonts.title3)
             Spacer()
             trailing
         }

@@ -442,6 +442,40 @@ pub struct Notice {
 /// clears in a minute is not his business; one that has stood for ten is.
 pub const OWNER_NOTICE_SECS: i64 = 600;
 
+/// The prefix of a notice about the backend's own stretch, as opposed to one about an account's change
+/// (`instagram:{user}:…`).
+pub const BACKEND_NOTICE_PREFIX: &str = "instagram:backend:";
+
+/// The dedup key of the owner's notice about a stretch: what it was called and when it began.
+fn backend_notice_key(state: &str, since: i64) -> String {
+    format!("{BACKEND_NOTICE_PREFIX}{state}:{since}")
+}
+
+/// Whether a delivered notice was the one this stretch owes. Its key names the state as it was first
+/// heard, and the same stretch can be heard under another name, so what identifies it is when it began.
+/// A notice about the end of it (`ok`) tells him nothing new about the stretch, so it is not one (TC-C070).
+fn backend_notice_for(key: &str, since: i64) -> bool {
+    let Some(rest) = key.strip_prefix(BACKEND_NOTICE_PREFIX) else {
+        return false;
+    };
+    match rest.split_once(':') {
+        Some((state, stamp)) => backend_needs_owner(state) && stamp == since.to_string(),
+        None => false,
+    }
+}
+
+/// Whether a queued notice asks the owner about a backend stretch at all — under whatever name it was
+/// heard, and so of a stretch that has since ended. Not the notice that ends one, and not one about an
+/// account's change (TC-C070).
+fn backend_needs_owner_notice(key: &str) -> bool {
+    match key.strip_prefix(BACKEND_NOTICE_PREFIX) {
+        Some(rest) => {
+            matches!(rest.split_once(':'), Some((state, _)) if backend_needs_owner(state))
+        }
+        None => false,
+    }
+}
+
 /// What the backend's state means for the owner: it needs him, or it is refreshing again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendAlert {
@@ -470,13 +504,20 @@ pub struct BackendEpisode {
     pub state: String,
     /// When that state began (UTC seconds), as the backend said or as we first heard it.
     pub since: i64,
-    /// The owner was told about this stretch.
+    /// A notice about this stretch was raised, so the ten minutes are not counted again. Not that he got
+    /// one: that is `delivered`.
     pub told: bool,
+    /// The notice reached secretary-server with a success answer (TC-C070). Absent — so `false` — in a
+    /// file written before this change, where a notice that could not be delivered was dropped all the
+    /// same.
+    pub delivered: bool,
 }
 
 /// Fold what the backend says into the episode: `Some` when that means a notice now. At most one of
 /// each per stretch: the ten minutes are counted from `since`, and a state that only changes its
-/// name for the same problem does not tell again (TC-C052).
+/// name for the same problem does not tell again (TC-C052). `Some` here is what is *owed*: this fold
+/// never saw an answer, so only the store can tell a notice that was delivered from one that merely
+/// left the queue (TC-C070).
 pub fn note_backend_state(
     ep: &mut BackendEpisode,
     state: &str,
@@ -502,10 +543,12 @@ pub fn note_backend_state(
             since
         };
         let told = ep.told;
+        let delivered = ep.delivered;
         *ep = BackendEpisode {
             state: state.to_string(),
             since,
             told,
+            delivered,
         };
     }
     // Count the ten minutes from the episode's own (clamped) start, not from the stamp this call
@@ -558,10 +601,19 @@ impl WatchStore {
     /// where they can be looked at and put back (IGB-04). A file that is simply not there is a
     /// clean first start, and says so with an empty list.
     pub fn open(path: Option<PathBuf>) -> std::io::Result<WatchStore> {
-        let state = match &path {
+        let mut state = match &path {
             Some(p) => crate::cache::read_state::<State>(p, "watch")?,
             None => State::default(),
         };
+        // A file written before TC-C070 can say `told: true` for a stretch the owner never heard
+        // about: that code dropped the notice when there was nowhere to deliver it. While the stretch
+        // is still open it is read as not told, so the notice is owed again (TC-C070).
+        if state.backend.told
+            && !state.backend.delivered
+            && backend_needs_owner(&state.backend.state)
+        {
+            state.backend.told = false;
+        }
         Ok(WatchStore {
             path,
             state: Mutex::new(state),
@@ -718,31 +770,62 @@ impl WatchStore {
         });
     }
 
-    /// Fold the backend's state in and queue what it means for the owner: one notice when it has
-    /// been waiting on him for ten minutes, one when it is refreshing again, never a second of
-    /// either for the same stretch (TC-C052). Answers the alert queued, if any.
+    /// Fold the backend's state in and queue what it means for the owner: one notice when it has been
+    /// waiting on him for ten minutes, one when it is refreshing again, never a second of either for
+    /// the same stretch (TC-C052). What is owed is what was not delivered: the notice stands in the
+    /// queue through a restart and a refused send, and comes back if it aged out of it, and the end of
+    /// the stretch is owed only after its notice reached him (TC-C070). A notice whose stretch has ended
+    /// without ever reaching him is dropped with it rather than told late (TC-C070). Answers the alert
+    /// this pass put in the queue, which is the one thing the caller can still act on.
     pub fn note_backend(&self, state: &str, since: i64, now: i64) -> Option<BackendAlert> {
         self.with_if_changed(|s| {
-            let before = s.backend.clone();
+            let before = (s.backend.clone(), s.notices.clone());
+            // Whether the notice about this stretch reached him. The fold forgets the episode on the
+            // way back to `ok`, so this is the last moment it can be asked (TC-C070).
+            let delivered = s.backend.delivered;
             let alert = note_backend_state(&mut s.backend, state, since, now);
-            match alert {
-                Some(alert) => {
-                    // It is about the service, not one account: the notice routes to the plugin's screen.
-                    let (kind, stamp) = match alert {
-                        BackendAlert::NeedsOwner => (state, s.backend.since),
-                        BackendAlert::Recovered => ("ok", now),
-                    };
+            // He is owed the end of the stretch only if he was told about the stretch itself. The
+            // episode is still closed: what follows is a new one (TC-C070).
+            let alert = match alert {
+                Some(BackendAlert::Recovered) if !delivered => None,
+                other => other,
+            };
+            // Asking him to confirm an account that has been checked, or to renew a sign-in that is
+            // already back, is worse than not asking: a notice for a stretch that is over leaves with
+            // it. Only the stretch standing now has a notice owed (TC-C070).
+            let standing = backend_needs_owner(&s.backend.state).then_some(s.backend.since);
+            s.notices.retain(|n| {
+                !backend_needs_owner_notice(&n.key)
+                    || matches!(standing, Some(began) if backend_notice_for(&n.key, began))
+            });
+            let mut queued = None;
+            // The notice the standing episode owes, put back if the queue lost it to its own age: one
+            // notice per stretch, however the backend named it while it lasted (TC-C070).
+            if s.backend.told && !s.backend.delivered && backend_needs_owner(&s.backend.state) {
+                let began = s.backend.since;
+                let key = backend_notice_key(&s.backend.state, began);
+                if !s.notices.iter().any(|n| backend_notice_for(&n.key, began)) {
                     s.notices.push(Notice {
-                        key: format!("instagram:backend:{kind}:{stamp}"),
-                        text: alert.text(state),
+                        text: BackendAlert::NeedsOwner.text(&s.backend.state),
                         route: "/instagram".into(),
                         at: now,
+                        key,
                     });
-                    (Some(alert), true)
+                    queued = Some(BackendAlert::NeedsOwner);
                 }
-                // No notice this pass: rewrite the file only if the episode itself moved.
-                None => (None, s.backend != before),
             }
+            if let Some(BackendAlert::Recovered) = alert {
+                // The end of it: the episode is gone by now, so this key cannot be the one above.
+                s.notices.push(Notice {
+                    key: backend_notice_key("ok", now),
+                    text: BackendAlert::Recovered.text(state),
+                    route: "/instagram".into(),
+                    at: now,
+                });
+                queued = Some(BackendAlert::Recovered);
+            }
+            let changed = s.backend != before.0 || s.notices != before.1;
+            (queued, changed)
         })
     }
 
@@ -751,15 +834,23 @@ impl WatchStore {
         g.notices.clone()
     }
 
-    /// Drop a notice that was delivered, and any that are too old to matter. The file moves only when
-    /// one actually left the queue: `flush_notices` calls this for every notice it looks at, once per
-    /// warmer pass, and `watch.json` is the owner's list (TC-C052, N4).
+    /// Drop a notice that was delivered, and any that are too old to matter. A delivered notice about
+    /// the backend's stretch is also what counts that stretch as told: until this happens the owner is
+    /// owed it, and the recovery is owed only after it (TC-C070). The file moves only when one actually
+    /// left the queue: `flush_notices` calls this for every notice it looks at, once per warmer pass,
+    /// and `watch.json` is the owner's list (TC-C052, N4).
     pub fn settle_notice(&self, key: &str, now: i64) {
         self.with_if_changed(|s| {
             let before = s.notices.len();
+            let his_stretch =
+                backend_needs_owner(&s.backend.state) && backend_notice_for(key, s.backend.since);
             s.notices
                 .retain(|n| n.key != key && now - n.at < NOTICE_MAX_AGE_SECS);
-            ((), s.notices.len() != before)
+            let left = s.notices.len() != before;
+            if left && his_stretch {
+                s.backend.delivered = true;
+            }
+            ((), left)
         });
     }
 
@@ -1496,12 +1587,28 @@ mod tests {
             .note_backend("needs_account_check", 1_000, 9_000)
             .is_none());
         assert_eq!(again.notices().len(), 1);
-        // And the recovery tells once, then is quiet.
-        again.note_backend("ok", 9_500, 9_500).unwrap();
-        assert_eq!(again.notices().len(), 2);
-        assert_eq!(again.notices()[1].text, "Instagram is refreshing again");
-        assert!(again.note_backend("ok", 9_600, 9_600).is_none());
-        assert_eq!(again.notices().len(), 2);
+        // TC-C070 changed what the end of a stretch owes: he is told the backend is refreshing again
+        // only if he was told it had stopped, and this stretch's notice never left the queue.
+        assert!(again.note_backend("ok", 9_500, 9_500).is_none());
+        // Round 2 of TC-C070, and the notice he never got goes with the stretch instead of standing in
+        // the queue to reach him after the account had been checked.
+        assert!(again.notices().is_empty());
+        // The recovery, on its own file: told, delivered, and only then is the end of it his too.
+        let told = WatchStore::open(Some(dir.path().join("told.json"))).unwrap();
+        told.note_backend("needs_account_check", 9_700, 9_700);
+        assert!(told
+            .note_backend("needs_account_check", 9_700, 10_400)
+            .is_some());
+        let key = told.notices()[0].key.clone();
+        told.settle_notice(&key, 10_400);
+        assert!(told.notices().is_empty(), "the notice landed");
+        assert_eq!(
+            told.note_backend("ok", 10_500, 10_500),
+            Some(BackendAlert::Recovered)
+        );
+        assert_eq!(told.notices()[0].text, "Instagram is refreshing again");
+        assert!(told.note_backend("ok", 10_600, 10_600).is_none());
+        assert_eq!(told.notices().len(), 1, "one recovery per stretch");
     }
 
     /// A warmer pass folds the backend's state in at its head every ≤30 s. When the fold changes
@@ -1526,6 +1633,199 @@ mod tests {
             ino,
             "a note that changes nothing must not rewrite watch.json"
         );
+    }
+
+    // ---- told means delivered (TC-C070) ------------------------------------------------------------
+
+    /// The send failed and the service was restarted: the notice is still owed, and being owed is what
+    /// the queue says — not a second notice beside it.
+    #[test]
+    fn a_notice_that_was_never_delivered_is_still_owed_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("watch.json");
+        let store = WatchStore::open(Some(p.clone())).unwrap();
+        store
+            .note_backend("needs_account_check", 1_000, 1_700)
+            .unwrap();
+        let again = WatchStore::open(Some(p)).unwrap();
+        assert_eq!(again.notices().len(), 1, "the queue survives the restart");
+        assert_eq!(
+            again.notices()[0].key,
+            "instagram:backend:needs_account_check:1000"
+        );
+        for t in [1_800, 2_000, 60_000] {
+            assert!(
+                again
+                    .note_backend("needs_account_check", 1_000, t)
+                    .is_none(),
+                "owed once at {t}"
+            );
+        }
+        assert_eq!(
+            again.notices().len(),
+            1,
+            "and owed once, however many passes retry it"
+        );
+    }
+
+    /// A success answer is what tells him. After that the stretch is quiet for good, through another
+    /// restart, and nothing is queued again.
+    #[test]
+    fn a_delivered_notice_is_told_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("watch.json");
+        let store = WatchStore::open(Some(p.clone())).unwrap();
+        store.note_backend("session_expired", 1_000, 1_700).unwrap();
+        let key = store.notices()[0].key.clone();
+        store.settle_notice(&key, 1_701);
+        assert!(store.notices().is_empty());
+        let again = WatchStore::open(Some(p)).unwrap();
+        assert!(again.notices().is_empty(), "delivered, so nothing is owed");
+        for t in [1_800, 60_000] {
+            assert!(
+                again.note_backend("session_expired", 1_000, t).is_none(),
+                "he was told about this stretch"
+            );
+        }
+        assert!(again.notices().is_empty(), "and it is not queued again");
+    }
+
+    /// The recovery is the end of the same conversation: he is told the backend refreshes again only
+    /// when he was told it had stopped. Nothing landed here, so neither end of the stretch is told, and
+    /// the notice that never left goes with it (TC-C070).
+    #[test]
+    fn the_end_of_a_stretch_is_told_only_when_its_notice_landed() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("watch.json");
+        let store = WatchStore::open(Some(p)).unwrap();
+        store
+            .note_backend("needs_account_check", 1_000, 1_700)
+            .unwrap();
+        assert_eq!(
+            store.note_backend("ok", 2_000, 2_000),
+            None,
+            "nothing reached him, so the end of it is not news"
+        );
+        assert!(
+            store.notices().is_empty(),
+            "and the notice he never got is dropped with the stretch"
+        );
+        // A new stretch, told and delivered: now both ends of it are his.
+        assert_eq!(
+            store.note_backend("needs_account_check", 3_000, 3_700),
+            Some(BackendAlert::NeedsOwner)
+        );
+        let key = store.notices()[0].key.clone();
+        store.settle_notice(&key, 3_701);
+        assert_eq!(
+            store.note_backend("ok", 4_000, 4_000),
+            Some(BackendAlert::Recovered)
+        );
+        assert_eq!(store.notices().len(), 1);
+        assert_eq!(store.notices()[0].text, "Instagram is refreshing again");
+    }
+
+    /// The gateway was away for the whole stretch and came back only after it ended. A "confirm the
+    /// account" that reaches him now asks for something that is already done, so it is dropped with the
+    /// stretch — and a notice about an account's change, which is his business whatever the backend has
+    /// been doing, stays (TC-C070).
+    #[test]
+    fn a_notice_that_outlived_its_stretch_is_not_told_late() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("watch.json");
+        let store = WatchStore::open(Some(p.clone())).unwrap();
+        store.note_backend("session_expired", 1_000, 1_700).unwrap();
+        store.queue_notice("a", &Change::BecamePublic, 1_700);
+        assert_eq!(store.notices().len(), 2);
+        assert!(store.note_backend("ok", 2_000, 2_000).is_none());
+        let left = store.notices();
+        assert_eq!(left.len(), 1, "the backend's notice went with its stretch");
+        assert_eq!(left[0].key, "instagram:a:public:1700");
+        // The queue on disk says so too: a restart cannot wake the dropped notice up again.
+        let again = WatchStore::open(Some(p)).unwrap();
+        assert_eq!(again.notices().len(), 1);
+        assert!(again.note_backend("ok", 2_100, 2_100).is_none());
+        assert_eq!(again.notices().len(), 1);
+    }
+
+    /// Two stretches with no send between them: what he is owed is the notice of the stretch standing
+    /// now, however many ended without one, and one stretch is never told twice because the backend
+    /// changed what it called the problem (TC-C070).
+    #[test]
+    fn a_stretch_after_an_undelivered_one_owes_only_its_own_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("watch.json");
+        let store = WatchStore::open(Some(p)).unwrap();
+        store
+            .note_backend("needs_account_check", 1_000, 1_700)
+            .unwrap();
+        assert!(store.note_backend("ok", 2_000, 2_000).is_none());
+        assert_eq!(
+            store.note_backend("session_expired", 2_500, 3_200),
+            Some(BackendAlert::NeedsOwner),
+            "the new stretch is owed its own notice"
+        );
+        let q = store.notices();
+        assert_eq!(
+            q.len(),
+            1,
+            "one notice, not one for every stretch there was"
+        );
+        assert_eq!(q[0].key, "instagram:backend:session_expired:2500");
+        assert_eq!(q[0].text, "The Instagram sign-in expired");
+        // The same stretch under the other name: the queue keeps the notice it holds rather than
+        // adding a second one for the minute it began.
+        assert!(store
+            .note_backend("needs_account_check", 3_400, 3_500)
+            .is_none());
+        assert_eq!(store.notices().len(), 1);
+        // And when this one ends undelivered, it leaves the queue the same way.
+        assert!(store.note_backend("ok", 3_600, 3_600).is_none());
+        assert!(store.notices().is_empty());
+    }
+
+    /// A `watch.json` written before TC-C070: `told: true` with no notice in the queue, because that
+    /// code dropped the notice when there was nowhere to deliver it. While the stretch is open it is
+    /// read as not told, and the notice goes back.
+    #[test]
+    fn a_saved_told_that_was_never_delivered_is_read_as_not_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("watch.json");
+        std::fs::write(
+            &p,
+            serde_json::json!({"accounts": {}, "notices": [], "settings": {},
+                               "backend": {"state": "needs_account_check", "since": 1_000, "told": true}})
+                .to_string(),
+        )
+        .unwrap();
+        let store = WatchStore::open(Some(p)).unwrap();
+        assert_eq!(
+            store.note_backend("needs_account_check", 1_000, 2_000),
+            Some(BackendAlert::NeedsOwner),
+            "the notice he was told about is owed again"
+        );
+        assert_eq!(
+            store.notices()[0].key,
+            "instagram:backend:needs_account_check:1000",
+            "the same stretch, so the same dedup key"
+        );
+        let key = store.notices()[0].key.clone();
+        store.settle_notice(&key, 2_100);
+        assert_eq!(
+            store.note_backend("ok", 2_200, 2_200),
+            Some(BackendAlert::Recovered),
+            "and delivered at last, so the end of it is owed too"
+        );
+        // A stretch that is already over stays over: nothing is owed for it, old file or not.
+        let p2 = dir.path().join("watch-2.json");
+        std::fs::write(
+            &p2,
+            serde_json::json!({"backend": {"state": "ok", "since": 0, "told": true}}).to_string(),
+        )
+        .unwrap();
+        let closed = WatchStore::open(Some(p2)).unwrap();
+        assert!(closed.note_backend("ok", 5_000, 5_000).is_none());
+        assert!(closed.notices().is_empty());
     }
 
     #[test]

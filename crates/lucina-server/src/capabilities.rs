@@ -48,7 +48,8 @@ pub fn subloop_extra(guide: &str, mcp_note: &str) -> String {
 /// The flags the block reads, with Node's env names.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Capabilities {
-    /// `LUCINA_DEEPSEEK_ONLY`.
+    /// `LUCINA_DEEPSEEK_ONLY`, and DeepSeek is the provider the owner named: the flag alone outlived the
+    /// change to the free models, and she went on calling herself DeepSeek.
     pub deepseek_only: bool,
     /// `DEEPSEEK_MODEL` (default `deepseek-flash`).
     pub deepseek_model: String,
@@ -102,7 +103,9 @@ impl Capabilities {
         let not_false = |k: &str| get(k).is_none_or(|v| v.trim() == "true");
         let num = |k: &str, d: u32| get(k).and_then(|v| v.trim().parse().ok()).unwrap_or(d);
         Self {
-            deepseek_only: is_true("LUCINA_DEEPSEEK_ONLY"),
+            deepseek_only: is_true("LUCINA_DEEPSEEK_ONLY")
+                && get("LUCINA_MODEL_PROVIDER")
+                    .is_some_and(|p| p.trim().eq_ignore_ascii_case("deepseek")),
             deepseek_model: get("DEEPSEEK_MODEL")
                 .map(|m| m.trim().to_owned())
                 .filter(|m| !m.is_empty())
@@ -196,11 +199,11 @@ impl Capabilities {
         let reasoning = if self.deepseek_only {
             format!("My reasoning (planning and every reply) runs only on the DeepSeek API (model {}). No local Qwen or Gemma and no Gemini/OpenAI chain answer my chat.", self.deepseek_model)
         } else {
-            "My reasoning runs on the planner chain: hosted providers first, local fallbacks after, DeepSeek last.".to_owned()
+            "My reasoning runs on the first free model that is available: Qoder, then Mistral, then a local one. Which one answers changes by itself, so when I am asked which model I am I say that, and name no model I have not been told about.".to_owned()
         };
         // TypeSafe Jev (crate lucina_jev), when its key is present.
         let reasoning = if lucina_jev::shared().configured() {
-            format!("{reasoning} Routine decisions (which kind of request a message is, which tool to try first, each click or tap on my computer and phone) are made by TypeSafe Jev, a fast decision model; DeepSeek writes my words, and takes over whenever Jev is unsure or unavailable.")
+            format!("{reasoning} Routine decisions (which kind of request a message is, which tool to try first, each click or tap on my computer and phone) are made by TypeSafe Jev, a fast decision model; my language model writes my words, and takes over whenever Jev is unsure or unavailable.")
         } else {
             reasoning
         };
@@ -327,9 +330,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn she_names_deepseek_only_when_it_is_the_provider() {
+        for provider in [None, Some("auto"), Some("mistral")] {
+            let c = Capabilities::from_lookup(&|k: &str| match k {
+                "LUCINA_DEEPSEEK_ONLY" => Some("true".to_owned()),
+                "LUCINA_MODEL_PROVIDER" => provider.map(str::to_owned),
+                _ => None,
+            });
+            let reasoning = c.describe().0;
+            assert!(!reasoning.contains("DeepSeek"), "{provider:?}: {reasoning}");
+            assert!(reasoning.contains("first free model that is available"));
+        }
+    }
+
+    #[test]
     fn block_from_flags() {
         let env: std::collections::HashMap<&str, &str> = [
             ("LUCINA_DEEPSEEK_ONLY", "true"),
+            ("LUCINA_MODEL_PROVIDER", "deepseek"),
             ("SECRETARY_API_ENABLED", "true"),
             ("LUCINA_APP_NOTIFY", "true"),
             ("LUCINA_NOTES", "true"),

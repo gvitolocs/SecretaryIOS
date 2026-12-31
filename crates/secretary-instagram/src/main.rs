@@ -203,6 +203,14 @@ async fn main() -> anyhow::Result<()> {
         svc_cfg,
     )?;
     let service = Arc::new(service);
+    // The one WARN about a service that cannot reach its owner: the notice about the backend's stretch
+    // is owed until it is delivered, so with no destination it stays owed and nothing more is said
+    // about it in the log (TC-C070). The answer of `GET /backend` carries the same fact.
+    if !service.notices_configured() {
+        tracing::warn!(
+            "instagram notices: no destination configured, so the owner is not told when the backend waits on him"
+        );
+    }
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let warmer = {
         let (service, stop) = (service.clone(), stop_rx.clone());
