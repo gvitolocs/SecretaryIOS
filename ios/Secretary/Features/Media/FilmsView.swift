@@ -23,6 +23,10 @@ struct FilmsView: View {
     @State private var query = ""
     @State private var loading = false
     @State private var loadError: String?
+    /// The read of the folders in flight, or nil. The page reads once and whoever asks during it waits for
+    /// that read: a pull-to-refresh mid-read started a second read of its own, and a folder could then show
+    /// the films of whichever of the two finished last (TC-C071 fix2).
+    @State private var reading: Task<Void, Never>?
 
     /// Where the page begins: a chosen pill brings the owner back to the top of it.
     private static let topID = "theater-top"
@@ -206,11 +210,36 @@ struct FilmsView: View {
         let cancelled: Bool
     }
 
-    /// The folders at the same time, each shown when it arrives. Every album reads its own pages, so the
-    /// biggest one no longer waits for the slowest, and each answer lands in the fixed order rather than in
-    /// the order it came. A folder that could not be read keeps the films already on the page: a failed
-    /// refresh costs the page a line about the read, never a shelf (`TheaterRules.landed`).
+    /// The folders at the same time, each shown when it arrives — one read at a time. Whoever asks while one
+    /// is going on waits for that read rather than starting another, and the wait gives the read its
+    /// cancellation: the page going away, or a refresh let go of, is what stops the folder tasks
+    /// (`TheaterRules.landed` keeps the shelves a stopped read did not answer for).
     private func load() async {
+        if let read = reading {
+            await Self.wait(read)
+            return
+        }
+        let read = Task { @MainActor in await self.readFolders() }
+        reading = read
+        await Self.wait(read)
+        if reading === read { reading = nil }
+    }
+
+    /// Awaits a read of the folders, and cancels it if the one waiting is itself cancelled. `Task.value` on
+    /// its own would leave a read running that nobody is watching any more.
+    private static func wait(_ read: Task<Void, Never>) async {
+        await withTaskCancellationHandler {
+            await read.value
+        } onCancel: {
+            read.cancel()
+        }
+    }
+
+    /// The read itself: every album at once, each shown when it arrives. Every album reads its own pages, so
+    /// the biggest one no longer waits for the slowest, and each answer lands in the fixed order rather than
+    /// in the order it came. A folder that could not be read keeps the films already on the page: a failed
+    /// refresh costs the page a line about the read, never a shelf (`TheaterRules.landed`).
+    private func readFolders() async {
         loading = true
         defer { loading = false }
         do {
