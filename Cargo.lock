@@ -3582,6 +3582,7 @@ dependencies = [
  "nom-exif",
  "pdf-extract 0.9.0",
  "png",
+ "regex",
  "reqwest 0.12.28",
  "reverse_geocoder",
  "rusqlite",
