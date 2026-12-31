@@ -660,6 +660,11 @@ final class RemoteScreenView: UIView, UIGestureRecognizerDelegate {
         dragging = false
         let point = content(here) ?? dragPoint ?? CGPoint(x: 0.5, y: 0.5)
         dragPoint = nil
+        if cancelled, phone {
+            // Her screen has no word for a touch that was called off, and a finger lifted where it landed is a
+            // tap: the first finger of a pinch slides aside before it goes.
+            session?.pointer(.move, button: .left, at: CGPoint(x: point.x, y: point.y < 0.5 ? point.y + 0.03 : point.y - 0.03))
+        }
         session?.pointer(cancelled ? .cancel : .up, button: .left, at: point)
     }
 

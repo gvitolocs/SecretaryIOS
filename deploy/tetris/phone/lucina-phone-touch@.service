@@ -1,0 +1,29 @@
+# Takes every press on her Phone's screen (:100) and hands it to Android's own touch device, so a drag over a web
+# page scrolls it instead of selecting its text. Stopped, the presses reach Android as a mouse, as before.
+#
+# A system unit, not one of the account's own: Android's /dev lives in another mount namespace, and the way in
+# (/proc/<pid>/root) asks for CAP_SYS_PTRACE. It runs as the account her Phone runs under, which is the instance
+# name (`lucina-phone-touch@<account>`), with that one capability and nothing else.
+[Unit]
+Description=Her Phone: a press on the screen reaches Android as a finger
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=%i
+Environment=DISPLAY=:100
+ExecStart=/usr/local/bin/lucina-phone-touch
+AmbientCapabilities=CAP_SYS_PTRACE
+CapabilityBoundingSet=CAP_SYS_PTRACE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=no
+RestrictAddressFamilies=AF_UNIX
+MemoryMax=32M
+# The screen is gone while her Phone restarts: this ends with it and comes back on the next one.
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
