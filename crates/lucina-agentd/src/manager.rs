@@ -1314,7 +1314,12 @@ impl Manager {
     /// overrun the cap. A reservation is a start about to happen, so the total it claims must not
     /// exceed the cap (`<=`): filling the last slot exactly is allowed. A cap of `0` means no
     /// limit. Locks the agents table, then the reservation map — never both at once (LA-C156).
-    fn try_reserve_start(&self, caller: &str, provider: &str) -> Option<StartReservation> {
+    fn try_reserve_start(
+        &self,
+        caller: &str,
+        provider: &str,
+        account: Option<&str>,
+    ) -> Option<StartReservation> {
         let caps = self.inner.options.caps;
         let queue = self.inner.options.queue;
         // The executing counts now (agents lock taken and dropped above, before the reservation
@@ -1333,7 +1338,7 @@ impl Manager {
             if p == provider {
                 i_provider += 1;
             }
-            if c == caller {
+            if !caller.is_empty() && c == caller {
                 i_mine += 1;
             }
         }
@@ -1341,15 +1346,24 @@ impl Manager {
         let mine = e_mine + i_mine + 1;
         let host = e_host + i_host + 1;
         let on_provider = e_provider + i_provider + 1;
-        let provider_cap = match provider {
-            "lucinacode" => queue.qwen_max_concurrent,
-            "qoder" => queue.qoder_max_concurrent,
-            _ => 0,
+        let provider_ok = if provider == crate::providers::antigravity::ID {
+            match self
+                .antigravity_provider()
+                .and_then(|p| p.antigravity().map(|a| a.pool().free_slots(account)))
+            {
+                Some(free) => free > i_provider,
+                None => true,
+            }
+        } else {
+            let provider_cap = match provider {
+                "lucinacode" => queue.qwen_max_concurrent,
+                "qoder" => queue.qoder_max_concurrent,
+                _ => 0,
+            };
+            provider_cap == 0 || on_provider <= provider_cap
         };
-        let provider_ok = provider_cap == 0 || on_provider <= provider_cap;
-        let fits = (caps.per_caller == 0 || mine <= caps.per_caller)
-            && (caps.host == 0 || host <= caps.host)
-            && provider_ok;
+        let caller_ok = caller.is_empty() || caps.per_caller == 0 || mine <= caps.per_caller;
+        let fits = caller_ok && (caps.host == 0 || host <= caps.host) && provider_ok;
         if !fits {
             return None;
         }
@@ -1364,15 +1378,15 @@ impl Manager {
     /// starts when an execution slot is free — the per-minute burst cap does not apply to a
     /// batch, which is bounded by `max_queued_per_caller` and by the caller's own budget — and
     /// otherwise takes the next place in the queue, unless that queue is full too.
-    fn acquire_slot(&self, caller: &str, provider: &str) -> SlotAcquire {
-        if let Some(reservation) = self.try_reserve_start(caller, provider) {
+    fn acquire_slot(&self, caller: &str, provider: &str, account: Option<&str>) -> SlotAcquire {
+        if let Some(reservation) = self.try_reserve_start(caller, provider, account) {
             return SlotAcquire::Start(reservation);
         }
         let queue = self.inner.options.queue;
         let caller_queued = {
             let q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
             q.iter()
-                .filter(|qa| qa.caller.as_deref() == Some(caller))
+                .filter(|qa| qa.caller.as_deref().unwrap_or("") == caller)
                 .count()
         };
         if queue.max_queued_per_caller == 0 || caller_queued >= queue.max_queued_per_caller {
@@ -1401,8 +1415,11 @@ impl Manager {
             let Some((next, reservation)) = waiting.into_iter().find_map(|qa| {
                 // The reservation (M2) and the take are one step: whoever reserves first owns
                 // the start, and a slot that is gone by then is skipped, not retried in a loop.
-                let reservation =
-                    self.try_reserve_start(qa.caller.as_deref().unwrap_or(""), &qa.provider)?;
+                let reservation = self.try_reserve_start(
+                    qa.caller.as_deref().unwrap_or(""),
+                    &qa.provider,
+                    qa.config.account.as_deref(),
+                )?;
                 // It left the queue meanwhile (stopped, archived or deleted while it waited);
                 // the reservation goes back with it.
                 let next = self.take_queued(&qa.id)?;
@@ -2656,10 +2673,25 @@ impl Manager {
             .cloned()
             .ok_or_else(|| ManagerError::UnknownProvider(provider_id.clone()))?;
         if let Some(agy) = provider.antigravity() {
-            if let Some(want) = requested_account.as_deref() {
-                if let Err(e) = agy.pool().resolve_named(want) {
-                    return Err(ManagerError::Invalid(e.to_string()));
+            use crate::providers::antigravity::PickError;
+            match agy.pool().check_availability(requested_account.as_deref()) {
+                Ok(()) => {}
+                Err(
+                    e @ (PickError::UnknownAccount(_)
+                    | PickError::AmbiguousAccount { .. }
+                    | PickError::SignedOut(_)),
+                ) => return Err(ManagerError::Invalid(e.to_string())),
+                Err(
+                    e @ (PickError::Held { .. }
+                    | PickError::AllHeld { .. }
+                    | PickError::NoneSignedIn),
+                ) => return Err(ManagerError::ProviderUnavailable(e.to_string())),
+                Err(e @ (PickError::AllFull { .. } | PickError::AccountFull { .. })) => {
+                    if !req.queue {
+                        return Err(ManagerError::TooManyAgents(e.to_string()));
+                    }
                 }
+                Err(PickError::Internal(msg)) => return Err(ManagerError::Provider(msg)),
             }
         }
         self.check_breaker(&provider_id)?;
@@ -2681,7 +2713,7 @@ impl Manager {
             if let Some(caller) = req.created_by.clone() {
                 req.labels.insert(CALLER_LABEL.into(), caller.clone());
                 if req.queue {
-                    match self.acquire_slot(&caller, &provider_id) {
+                    match self.acquire_slot(&caller, &provider_id, requested_account.as_deref()) {
                         SlotAcquire::Start(reservation) => in_flight = Some(reservation),
                         SlotAcquire::Queue => {
                             queued = true;
@@ -2691,6 +2723,15 @@ impl Manager {
                     }
                 } else {
                     slot = Some(self.reserve_slot(&caller)?);
+                }
+            } else if req.queue && provider_id == crate::providers::antigravity::ID {
+                match self.acquire_slot("", &provider_id, requested_account.as_deref()) {
+                    SlotAcquire::Start(reservation) => in_flight = Some(reservation),
+                    SlotAcquire::Queue => {
+                        queued = true;
+                        req.labels.insert(QUEUED_LABEL.into(), "true".into());
+                    }
+                    SlotAcquire::Full(msg) => return Err(ManagerError::TooManyAgents(msg)),
                 }
             }
         }

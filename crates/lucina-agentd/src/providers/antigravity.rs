@@ -1636,6 +1636,128 @@ pub fn find_named_account<'a>(
     }
 }
 
+/// Parses an RFC 3339 timestamp as UTC.
+fn parse_rfc3339(raw: Option<&str>) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(raw?)
+        .ok()
+        .map(|d| d.with_timezone(&Utc))
+}
+
+/// Whether `acc` is currently held out of quota at `now`.
+pub fn is_held(acc: &AccountView, now: DateTime<Utc>) -> bool {
+    parse_rfc3339(acc.exhausted_until.as_deref()).is_some_and(|u| u > now)
+}
+
+/// Pure account-selection decision for a new Antigravity session.
+///
+/// - When `requested` is `Some`, finds that account by id, label, or email and refuses it if it
+///   is unknown, ambiguous, signed out, held, or at `max_per_account`.
+/// - When `requested` is `None`, considers all signed-in accounts not in `exclude_ids` and not
+///   held, with `running < max_per_account`, and orders them by:
+///   1. host default profile last when `cfg.keep_host_profile_for_owner` is enabled,
+///   2. fewest running sessions,
+///   3. `preferred_id` (set by `switch`) preferred on ties,
+///   4. least recently used (`lastUsed` oldest first, never-used first),
+///   5. deterministic id order.
+pub fn choose_account<'a>(
+    accounts: &'a [AccountView],
+    requested: Option<&str>,
+    exclude_ids: &[String],
+    preferred_id: Option<&str>,
+    cfg: AntigravityConfig,
+    now: DateTime<Utc>,
+) -> Result<&'a AccountView, PickError> {
+    if let Some(want) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        let acc = find_named_account(accounts, want)?;
+        if !acc.entry.signed_in {
+            return Err(PickError::SignedOut(want.to_string()));
+        }
+        if is_held(acc, now) {
+            return Err(PickError::Held {
+                account: acc.entry.label.clone(),
+                until: acc.exhausted_until.clone().unwrap_or_default(),
+                reason: acc
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "out of quota".to_string()),
+            });
+        }
+        if cfg.max_per_account > 0 && acc.running >= cfg.max_per_account {
+            return Err(PickError::AccountFull {
+                account: acc.entry.label.clone(),
+                running: acc.running,
+                max_per_account: cfg.max_per_account,
+            });
+        }
+        return Ok(acc);
+    }
+
+    let signed_in: Vec<&AccountView> = accounts.iter().filter(|a| a.entry.signed_in).collect();
+    if signed_in.is_empty() {
+        return Err(PickError::NoneSignedIn);
+    }
+    let candidates: Vec<&AccountView> = signed_in
+        .iter()
+        .copied()
+        .filter(|a| !exclude_ids.iter().any(|x| x == &a.entry.id))
+        .collect();
+    let not_held: Vec<&AccountView> = candidates
+        .iter()
+        .copied()
+        .filter(|a| !is_held(a, now))
+        .collect();
+    if not_held.is_empty() {
+        let held_source = if candidates.is_empty() {
+            &signed_in
+        } else {
+            &candidates
+        };
+        if let Some((earliest_dt, acc)) = held_source
+            .iter()
+            .filter_map(|a| parse_rfc3339(a.exhausted_until.as_deref()).map(|dt| (dt, *a)))
+            .filter(|(dt, _)| *dt > now)
+            .min_by_key(|(dt, _)| *dt)
+        {
+            return Err(PickError::AllHeld {
+                earliest_until: earliest_dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                reason: acc
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "out of quota".to_string()),
+            });
+        }
+        return Err(PickError::AllHeld {
+            earliest_until: now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            reason: "no other signed-in account is free".into(),
+        });
+    }
+
+    let mut free: Vec<&AccountView> = not_held
+        .into_iter()
+        .filter(|a| cfg.max_per_account == 0 || a.running < cfg.max_per_account)
+        .collect();
+    if free.is_empty() {
+        return Err(PickError::AllFull {
+            max_per_account: cfg.max_per_account,
+        });
+    }
+    free.sort_by(|a, b| {
+        let host_a = cfg.keep_host_profile_for_owner && a.entry.is_default;
+        let host_b = cfg.keep_host_profile_for_owner && b.entry.is_default;
+        let pref_a = preferred_id != Some(a.entry.id.as_str());
+        let pref_b = preferred_id != Some(b.entry.id.as_str());
+        let used_a = parse_rfc3339(a.last_used.as_deref());
+        let used_b = parse_rfc3339(b.last_used.as_deref());
+        host_a
+            .cmp(&host_b)
+            .then_with(|| a.running.cmp(&b.running))
+            .then_with(|| pref_a.cmp(&pref_b))
+            .then_with(|| used_a.cmp(&used_b))
+            .then_with(|| a.entry.id.cmp(&b.entry.id))
+    });
+    Ok(free[0])
+}
+
 /// Chosen account details bound to one Antigravity session for its whole life.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundAccount {
@@ -1749,8 +1871,23 @@ impl AccountPool {
         }
     }
 
-    /// Lists every account with live `running`, `exhaustedUntil`, `reason`, and `lastUsed`.
-    pub fn list_view(&self, has_bin: bool) -> Result<AccountsView, AccountError> {
+    fn effective_config(&self, manifest: &AccountManifest) -> AntigravityConfig {
+        AntigravityConfig {
+            max_per_account: manifest
+                .max_per_account
+                .unwrap_or(self.config.max_per_account),
+            keep_host_profile_for_owner: manifest
+                .keep_host_profile_for_owner
+                .unwrap_or(self.config.keep_host_profile_for_owner),
+        }
+    }
+
+    fn build_snapshot(
+        &self,
+        st: &PoolState,
+        has_bin: bool,
+        for_picking: bool,
+    ) -> Result<(AccountManifest, AccountsView), AccountError> {
         if self.home.as_os_str().is_empty() {
             return Err(AccountError::Internal(
                 "HOME is not set: no Antigravity profile can be found".into(),
@@ -1759,6 +1896,7 @@ impl AccountPool {
         let (manifest, stored) = discover_stored(&self.home);
         let active_id = manifest
             .active_id
+            .clone()
             .filter(|id| stored.iter().any(|a| &a.entry.id == id))
             .or_else(|| {
                 stored
@@ -1767,12 +1905,14 @@ impl AccountPool {
                     .map(|a| a.entry.id.clone())
             })
             .unwrap_or_else(|| DEFAULT_ACCOUNT_ID.to_string());
-        let running = self.lock_state().running.clone();
         let accounts = stored
             .into_iter()
             .map(|mut s| {
                 s.entry.active = s.entry.id == active_id;
-                let r = running.get(&s.entry.id).copied().unwrap_or(0);
+                if for_picking && st.signed_out_runtime.contains(&s.entry.id) {
+                    s.entry.signed_in = false;
+                }
+                let r = st.running.get(&s.entry.id).copied().unwrap_or(0);
                 AccountView {
                     entry: s.entry,
                     running: r,
@@ -1782,12 +1922,94 @@ impl AccountPool {
                 }
             })
             .collect();
-        Ok(AccountsView {
+        let view = AccountsView {
             provider: ID.into(),
             installed: has_bin,
             active_id: Some(active_id),
             accounts,
-        })
+        };
+        Ok((manifest, view))
+    }
+
+    /// Lists every account with live `running`, `exhaustedUntil`, `reason`, and `lastUsed`.
+    pub fn list_view(&self, has_bin: bool) -> Result<AccountsView, AccountError> {
+        let st = self.lock_state();
+        let (_, view) = self.build_snapshot(&st, has_bin, false)?;
+        Ok(view)
+    }
+
+    /// Pre-flight check before creating an agent: verifies an account is eligible and has room.
+    pub fn check_availability(&self, requested: Option<&str>) -> Result<(), PickError> {
+        let st = self.lock_state();
+        let (manifest, view) = self
+            .build_snapshot(&st, true, true)
+            .map_err(|e| PickError::Internal(e.to_string()))?;
+        let cfg = self.effective_config(&manifest);
+        let preferred = manifest.active_id.as_deref();
+        choose_account(&view.accounts, requested, &[], preferred, cfg, self.now()).map(|_| ())
+    }
+
+    /// How many additional sessions can start right now on `requested` (or across all signed-in,
+    /// non-held accounts when `requested` is `None`), used by the manager's FIFO queue admission.
+    pub fn free_slots(&self, requested: Option<&str>) -> usize {
+        let st = self.lock_state();
+        let Ok((manifest, view)) = self.build_snapshot(&st, true, true) else {
+            return 0;
+        };
+        let cfg = self.effective_config(&manifest);
+        let now = self.now();
+        if let Some(want) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+            let Ok(acc) = find_named_account(&view.accounts, want) else {
+                return 0;
+            };
+            if !acc.entry.signed_in || is_held(acc, now) {
+                return 0;
+            }
+            if cfg.max_per_account == 0 {
+                return usize::MAX;
+            }
+            return cfg.max_per_account.saturating_sub(acc.running);
+        }
+        let eligible = view
+            .accounts
+            .iter()
+            .filter(|a| a.entry.signed_in && !is_held(a, now));
+        if cfg.max_per_account == 0 {
+            return if eligible.count() > 0 { usize::MAX } else { 0 };
+        }
+        eligible
+            .map(|a| cfg.max_per_account.saturating_sub(a.running))
+            .sum()
+    }
+
+    /// Atomically chooses an account and increments its `running` count so concurrent session
+    /// creates spread evenly and never exceed `max_per_account`.
+    fn pick_and_reserve(
+        &self,
+        requested: Option<&str>,
+        exclude_ids: &[String],
+    ) -> Result<BoundAccount, PickError> {
+        let mut st = self.lock_state();
+        let (manifest, view) = self
+            .build_snapshot(&st, true, true)
+            .map_err(|e| PickError::Internal(e.to_string()))?;
+        let cfg = self.effective_config(&manifest);
+        let preferred = manifest.active_id.as_deref();
+        let chosen = choose_account(
+            &view.accounts,
+            requested,
+            exclude_ids,
+            preferred,
+            cfg,
+            self.now(),
+        )?;
+        let bound = BoundAccount {
+            id: chosen.entry.id.clone(),
+            label: chosen.entry.label.clone(),
+            app_data_dir: chosen.entry.app_data_dir.clone(),
+        };
+        *st.running.entry(bound.id.clone()).or_default() += 1;
+        Ok(bound)
     }
 
     /// Resolves the account bound to a persisted session handle. A session keeps the exact profile
@@ -1868,41 +2090,18 @@ impl AccountPool {
     /// Resolves an explicitly requested account (`--account` / `antigravity@<label>`), refusing
     /// unknown or signed-out accounts by name.
     pub fn resolve_named(&self, want: &str) -> Result<BoundAccount, PickError> {
-        let view = self
-            .list_view(true)
+        let st = self.lock_state();
+        let (_, view) = self
+            .build_snapshot(&st, true, true)
             .map_err(|e| PickError::Internal(e.to_string()))?;
         let acc = find_named_account(&view.accounts, want)?;
-        if !acc.entry.signed_in || self.is_signed_out_runtime(&acc.entry.id) {
+        if !acc.entry.signed_in {
             return Err(PickError::SignedOut(want.trim().to_string()));
         }
         Ok(BoundAccount {
             id: acc.entry.id.clone(),
             label: acc.entry.label.clone(),
             app_data_dir: acc.entry.app_data_dir.clone(),
-        })
-    }
-
-    /// Selects a signed-in account for a new session: honors explicit `requested` account when
-    /// given; otherwise falls back to pool selection (refined in Point 3).
-    fn pick_for_create(&self, requested: Option<&str>) -> Result<BoundAccount, ProviderError> {
-        if let Some(want) = requested.map(str::trim).filter(|s| !s.is_empty()) {
-            return self
-                .resolve_named(want)
-                .map_err(|e| ProviderError::new(e.to_string()));
-        }
-        let dir = active_app_data_dir_at(&self.home);
-        let (_, stored) = discover_stored(&self.home);
-        let matched = stored.iter().find(|a| a.entry.app_data_dir == dir);
-        let id = matched
-            .map(|m| m.entry.id.clone())
-            .unwrap_or_else(|| DEFAULT_ACCOUNT_ID.into());
-        let label = matched
-            .map(|m| m.entry.label.clone())
-            .unwrap_or_else(|| DEFAULT_LABEL.into());
-        Ok(BoundAccount {
-            id,
-            label,
-            app_data_dir: dir,
         })
     }
 }
@@ -2179,8 +2378,10 @@ impl Provider for AntigravityProvider {
         config: SessionConfig,
         events: EventSink,
     ) -> Result<Arc<dyn Session>, ProviderError> {
-        let account = self.pool.pick_for_create(config.account.as_deref())?;
-        self.pool.acquire_running(&account.id);
+        let account = self
+            .pool
+            .pick_and_reserve(config.account.as_deref(), &config.exclude_accounts)
+            .map_err(|e| ProviderError::new(e.to_string()))?;
         let turn_active = Arc::new(AtomicBool::new(true));
         let wrapped_events = wrap_events(
             events,
