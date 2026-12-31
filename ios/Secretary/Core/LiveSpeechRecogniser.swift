@@ -23,7 +23,7 @@ enum VoiceLanguages {
     /// A speech tag (`"it-IT"`, `"en_US"`, `"da"`) to a bare ISO 639-1 code.
     static func normalize(_ language: String) -> String {
         let separators = CharacterSet(charactersIn: "-_ ")
-        let head = language.lowercased().split(omittingEmptySubsequences: true, whereSeparator: separators.contains(_:)).first ?? Substring()
+        let head = language.lowercased().components(separatedBy: separators).first ?? ""
         return String(head.prefix(2))
     }
 
@@ -318,13 +318,20 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
         // A language the iOS 26 engine could not hear at all (or below iOS 26) is heard by `SFSpeechRecognizer`.
         startFallbacks(fallbackLanguages)
 
+        // Hand the captured audio to the engines and start streaming (a synchronous, locked step; Swift 6
+        // forbids calling `lock()` directly from this async function).
+        activate()
+    }
+
+    /// Flips the recogniser live and delivers the buffers held meanwhile, in order, to every engine, all
+    /// under one lock so the held buffers are handed over strictly before any live buffer that arrives
+    /// afterwards. Synchronous: it takes the lock, which an `async` function may not do directly.
+    private func activate() {
         lock.lock()
         if finished { let reqs = sfRequests, tasks = sfTasks, ps = pumps; ready = true; lock.unlock(); endEngines(requests: reqs, tasks: tasks, pumps: ps); return }
         let ring = drainRingLocked()
         let requests = sfRequests
         let currentPumps = pumps
-        // Flip to live and deliver what was captured meanwhile while still holding the lock, so the held
-        // buffers are handed to every engine strictly before any live buffer that arrives after this point.
         ready = true
         for buffer in ring {
             for request in requests { request.append(buffer) }
@@ -360,7 +367,7 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
 
         let combined = AnalyzerPump(modules: transcribers, languages: languages, report: report, onStartFailed: onFailed)
         if await combined.prepare(sourceFormat: sourceFormat) {
-            lock.lock(); pumps.append(combined); lock.unlock()
+            addPump(combined)
             return
         }
 
@@ -370,11 +377,18 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
                                            reportingOptions: [.volatileResults], attributeOptions: [.transcriptionConfidence])
             let single = AnalyzerPump(modules: [module], languages: [entry.language], report: report, onStartFailed: onFailed)
             if await single.prepare(sourceFormat: sourceFormat) {
-                lock.lock(); pumps.append(single); lock.unlock()
+                addPump(single)
             } else {
                 startFallbacks([entry.language])
             }
         }
+    }
+
+    /// Registers a pump with the recogniser. Synchronous: it takes the lock.
+    private func addPump(_ pump: AnyObject) {
+        lock.lock()
+        pumps.append(pump)
+        lock.unlock()
     }
 
     /// A last-resort fallback used when an analyser came up but then refused to start mid-turn: those
@@ -387,8 +401,15 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
     /// holding up this turn; returns whether the analyser can be used now.
     @available(iOS 26.0, *)
     private func installIfNeeded(_ modules: [any SpeechModule], languages: [String]) async -> Bool {
-        guard let install = try? await AssetInventory.assetInstallationRequest(supporting: modules) else { return true }
-        Task { await installModels(modules) }   // off the critical path; the owner is not waiting
+        // A request is returned only when a model is still missing. It is built again inside the `Task`:
+        // an `AssetInstallationRequest` is not `Sendable`, so it must not be captured across the Task boundary.
+        let request = try? await AssetInventory.assetInstallationRequest(supporting: modules)
+        guard request != nil else { return true }
+        Task {
+            if let install = try? await AssetInventory.assetInstallationRequest(supporting: modules) {
+                try? await install.downloadAndInstall()   // off the critical path; the owner is not waiting
+            }
+        }
         for language in languages {
             log.notice("live speech: engine=SpeechAnalyzer language=\(language, privacy: .public) — model installing, fallback this turn")
         }
@@ -476,19 +497,12 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
         var total = 0.0
         for segment in segments {
             let span = segment.duration > 0 ? segment.duration : 1
-            weighted += segment.confidence * span
+            weighted += Double(segment.confidence) * span   // the engine scores each segment in Float
             total += span
         }
-        guard total > 0 else { return segments.map(\.confidence).reduce(0, +) / Double(segments.count) }
+        guard total > 0 else { return segments.reduce(0.0) { $0 + Double($1.confidence) } / Double(segments.count) }
         return weighted / total
     }
-}
-
-/// Installs missing iOS 26 speech models in the background (the owner is not waiting on this).
-@available(iOS 26.0, *)
-private func installModels(_ modules: [any SpeechModule]) async {
-    guard let install = try? await AssetInventory.assetInstallationRequest(supporting: modules) else { return }
-    try? await install.downloadAndInstall()
 }
 
 /// Owns one iOS 26 `SpeechAnalyzer` and its transcriber modules, feeding every module the same audio.
@@ -548,14 +562,9 @@ private final class AnalyzerPump: @unchecked Sendable {
         // The results sequences must be read before and while the analyser runs.
         readResults()
 
-        lock.lock()
-        live = true
-        self.converter = converter
-        let queued = pending
-        pending.removeAll()
-        pendingSeconds = 0
-        lock.unlock()
-        for buffer in queued { push(buffer) }
+        // Go live and take the buffers held meanwhile (a synchronous, locked step; Swift 6 forbids calling
+        // `lock()` directly from this async function), then hand them over in order.
+        for buffer in goLive(converter) { push(buffer) }
 
         let analyzer = self.analyzer
         let stream = self.stream
@@ -564,6 +573,19 @@ private final class AnalyzerPump: @unchecked Sendable {
             catch { self?.handleStartFailed(error) }
         }
         return true
+    }
+
+    /// Marks the analyser live with its converter and returns the buffers queued before live, so the caller
+    /// can push them in order. Synchronous: it takes the lock, which an `async` function may not do directly.
+    private func goLive(_ converter: FormatConverter?) -> [AVAudioPCMBuffer] {
+        lock.lock()
+        live = true
+        self.converter = converter
+        let queued = pending
+        pending.removeAll()
+        pendingSeconds = 0
+        lock.unlock()
+        return queued
     }
 
     /// Hands one microphone buffer to the analyser (converted and copied, since a tap may reuse it), or
@@ -601,10 +623,11 @@ private final class AnalyzerPump: @unchecked Sendable {
     private func readResults() {
         let report = self.report
         for (module, language) in zip(modules, languages) {
+            let results = module.results   // capture the (Sendable) stream, not the module
             resultsTasks.append(Task { [weak self] in
                 var turn = LiveSpeechTurn()
                 do {
-                    for try await result in module.results {
+                    for try await result in results {
                         let (text, confidence) = AnalyzerPump.stats(result.text)
                         turn.apply(text: text, confidence: confidence, isFinal: result.isFinal)
                         report(language, turn)
@@ -653,7 +676,8 @@ private final class AnalyzerPump: @unchecked Sendable {
         var confidence = LiveSpeechTurn.Confidence()
         for run in text.runs {
             guard let score = run.transcriptionConfidence else { continue }
-            confidence.add(Double(score), length: Double(run.characters.count))
+            // A Run has no `characters` view; take the characters over its range.
+            confidence.add(Double(score), length: Double(text[run.range].characters.count))
         }
         return (String(text.characters).trimmingCharacters(in: .whitespacesAndNewlines), confidence)
     }
@@ -708,7 +732,10 @@ private extension AVAudioPCMBuffer {
         copy.frameLength = frameLength
         // Read from the buffer's own AudioBufferList (a value copy of `audioBufferList` carries only the
         // first AudioBuffer inline, so a stereo/non-interleaved tap buffer would be read past its end).
-        guard frameLength > 0, let source = mutableAudioBufferList, let target = copy.mutableAudioBufferList else { return copy }
+        // `mutableAudioBufferList` is a non-optional pointer, so it is taken directly, not unwrapped.
+        guard frameLength > 0 else { return copy }
+        let source = mutableAudioBufferList
+        let target = copy.mutableAudioBufferList
         let count = Int(source.pointee.mNumberBuffers)
         guard count > 0, count == Int(target.pointee.mNumberBuffers),
               let offset = MemoryLayout<AudioBufferList>.offset(of: \.mBuffers) else { return copy }
