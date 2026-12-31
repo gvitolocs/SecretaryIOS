@@ -26,8 +26,9 @@ struct FilmsView: View {
 
     /// Where the page begins: a chosen pill brings the owner back to the top of it.
     private static let topID = "theater-top"
-    /// The most films read out of one folder, as before.
-    private static let pageLimit = 2000
+    /// The most films read out of one folder, as before. Nonisolated: a folder's pages are read in a task of
+    /// its own, off the main actor, and that task is what counts them.
+    private nonisolated static let pageLimit = 2000
     /// The hero's height as a share of the page.
     private static let heroShare: CGFloat = 0.46
 

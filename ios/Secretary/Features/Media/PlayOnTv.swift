@@ -38,8 +38,9 @@ final class ScreensStore {
     /// request that cannot succeed into every card. A refresh still re-reads: a TV that woke up is found.
     static let failureTTL: TimeInterval = 45
 
-    /// How long the *On TV* mark stays when no answer follows it (TC-C071).
-    static let onTvTTL: TimeInterval = 600
+    /// How long the *On TV* mark stays when no answer follows it (TC-C071). Nonisolated: `showsOnTv` takes
+    /// it as a default argument, and a default argument is read where the call is made, not on the main actor.
+    nonisolated static let onTvTTL: TimeInterval = 600
 
     init(api: @escaping () -> ScreensAPI) {
         self.api = api
