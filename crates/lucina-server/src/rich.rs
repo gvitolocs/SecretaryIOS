@@ -499,9 +499,7 @@ fn prepare<'a>(d: &Draft<'a>) -> Option<Prepared<'a>> {
 
 /// Turn a finished reply into a v1 message. `None`: send it as plain text (empty, or v1 would cut it).
 pub async fn compose(model: &Arc<dyn ChatModel>, d: Draft<'_>, c: Composer) -> Option<RichMessage> {
-    let Some(p) = prepare(&d) else {
-        return None;
-    };
+    let p = prepare(&d)?;
     let mut message = None;
     if let Some(why) = p.skip(&c) {
         p.told_skipping(why);
