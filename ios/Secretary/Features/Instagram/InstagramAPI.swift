@@ -25,9 +25,8 @@ struct InstagramAPI: Sendable {
     func page(_ tab: IgTab, username: String, cursor: String? = nil) async throws -> IgPage {
         try await read("/\(tab.rawValue)/" + Self.segment(username), query: Self.cursorQuery(cursor))
     }
-    func highlights(_ username: String) async throws -> [IgHighlight] {
-        let result: IgList<IgHighlight> = try await read("/highlights/" + Self.segment(username))
-        return result.items
+    func highlights(_ username: String) async throws -> IgList<IgHighlight> {
+        try await read("/highlights/" + Self.segment(username))
     }
     func highlightItems(_ id: String, cursor: String? = nil) async throws -> IgPage {
         try await read("/highlights/items", query: [URLQueryItem(name: "id", value: id)] + Self.cursorQuery(cursor))
@@ -40,6 +39,8 @@ struct InstagramAPI: Sendable {
     func watchList() async throws -> [IgWatch] { try await read("/watch") }
     func badges() async throws -> IgBadges { try await read("/badges") }
     func watchSettings() async throws -> IgWatchSettings { try await read("/watch-settings") }
+    /// What the backend's own service says about itself: `ok`, or why it is standing down (TC-C052).
+    func backend() async throws -> IgBackend { try await read("/backend") }
     func watch(_ username: String, autoSave: Bool? = nil) async throws -> IgWatch {
         try await write("PUT", "/watch/" + Self.segment(username), IgWatchBody(autoSave: autoSave))
     }
@@ -112,9 +113,28 @@ private extension KeyedDecodingContainer where Key == IgKey {
 }
 struct IgList<T: Decodable>: Decodable {
     let items: [T]
+    /// Only while the backend's state is not `ok`: the highlights tray says why its items are the saved ones.
+    let backend: IgBackend?
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: IgKey.self)
         items = c.value("items", [])
+        backend = c.optional("backend")
+    }
+}
+
+/// What the backend's service said about itself (TC-C052): the state and when it began. A page or
+/// profile answer carries one while the state is not `ok`, and `GET /backend` always answers one.
+struct IgBackend: Decodable, Equatable, Sendable {
+    var state: String = "unknown"
+    var since: Double = 0
+    init(state: String, since: Double) {
+        self.state = state
+        self.since = since
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: IgKey.self)
+        state = c.value("state", "unknown")
+        since = c.value("since", 0)
     }
 }
 
@@ -180,16 +200,20 @@ struct IgPage: Decodable, Equatable, Sendable {
     var items: [IgItem] = []
     var nextCursor: String? = nil
     var exhausted: Bool = false
-    init(items: [IgItem] = [], nextCursor: String? = nil, exhausted: Bool = false) {
+    /// Only while the backend's state is not `ok`: why this page is the saved one (TC-C052, TC-C070).
+    var backend: IgBackend? = nil
+    init(items: [IgItem] = [], nextCursor: String? = nil, exhausted: Bool = false, backend: IgBackend? = nil) {
         self.items = items
         self.nextCursor = nextCursor
         self.exhausted = exhausted
+        self.backend = backend
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: IgKey.self)
         items = c.value("items", [])
         nextCursor = c.optional("nextCursor")
         exhausted = c.value("exhausted", false)
+        backend = c.optional("backend")
     }
 }
 
@@ -274,12 +298,15 @@ struct IgProfileBundle: Decodable, Equatable, Sendable {
     var profile: IgProfile = IgProfile()
     var posts: IgPage = IgPage()
     var highlights: [IgHighlight] = []
+    /// Only while the backend's state is not `ok` (TC-C052, TC-C070).
+    var backend: IgBackend? = nil
     /// The server answered from its store and is asking the backend behind it: ask again shortly.
     var refreshing = false
-    init(profile: IgProfile = IgProfile(), posts: IgPage = IgPage(), highlights: [IgHighlight] = []) {
+    init(profile: IgProfile = IgProfile(), posts: IgPage = IgPage(), highlights: [IgHighlight] = [], backend: IgBackend? = nil) {
         self.profile = profile
         self.posts = posts
         self.highlights = highlights
+        self.backend = backend
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: IgKey.self)
@@ -287,6 +314,7 @@ struct IgProfileBundle: Decodable, Equatable, Sendable {
         profile = c.value("profile", IgProfile())
         posts = c.value("posts", IgPage())
         highlights = c.value("highlights", [])
+        backend = c.optional("backend")
     }
 }
 
