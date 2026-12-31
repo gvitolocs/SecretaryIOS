@@ -263,6 +263,19 @@ async fn providers(State(m): State<Manager>) -> ApiResult {
                     }
                 }
             }
+            if p.id == crate::providers::antigravity::ID {
+                if let Ok(view) = m.antigravity_accounts_view() {
+                    obj.insert(
+                        "accountsSummary".into(),
+                        json!({
+                            "freeNow": view.summary.free_now,
+                            "signedIn": view.summary.signed_in,
+                            "total": view.summary.total,
+                            "earliestRenewal": view.summary.earliest_renewal,
+                        }),
+                    );
+                }
+            }
         }
         out.push(v);
     }

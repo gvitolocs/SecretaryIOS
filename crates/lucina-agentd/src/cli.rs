@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use crate::client::{Client, ClientError};
 use crate::config::{default_socket, shorten_path};
 
+pub mod accounts;
 mod attest;
 mod device;
 mod ids;
@@ -73,6 +74,8 @@ pub enum Command {
     Inspect { id: String },
     /// List providers; `providers clear <provider>` clears a provider whose breaker tripped
     Providers(ProvidersArgs),
+    /// Manage Antigravity Google accounts (usage, refresh, add, dirs, switch, remove)
+    Accounts(accounts::AccountsArgs),
     /// Manage permission requests
     #[command(subcommand)]
     Permit(PermitCommand),
@@ -637,19 +640,37 @@ fn resolved_model(snap: &Value) -> Option<String> {
     normalize_model(&snap["runtimeInfo"]["model"]).or_else(|| normalize_model(&snap["model"]))
 }
 
-/// Paseo `toListItem`.
+/// Paseo `toListItem`, enriched with Antigravity account label beside the provider and
+/// non-mock run mode.
 fn ls_item(snap: &Value) -> Value {
     let provider = snap["provider"].as_str().unwrap_or_default();
-    json!({
+    let account_label = snap["labels"][crate::manager::ACCOUNT_LABEL_LABEL]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let provider_base = match account_label {
+        Some(lbl) => format!("{provider}@{lbl}"),
+        None => provider.to_string(),
+    };
+    let mut item = json!({
         "id": snap["id"],
         "shortId": snap["id"].as_str().unwrap_or_default().chars().take(7).collect::<String>(),
         "name": snap["title"].as_str().unwrap_or("-"),
-        "provider": match resolved_model(snap) { Some(m) => format!("{provider}/{m}"), None => provider.to_string() },
+        "provider": match resolved_model(snap) {
+            Some(m) => format!("{provider_base}/{m}"),
+            None => provider_base,
+        },
         "thinking": snap["effectiveThinkingOptionId"].as_str().unwrap_or("auto"),
         "status": snap["status"],
         "cwd": shorten_path(snap["cwd"].as_str().unwrap_or_default()),
         "created": relative_time(snap["createdAt"].as_str().unwrap_or_default()),
-    })
+    });
+    if provider != "mock" {
+        if let Some(mode) = snap["currentModeId"].as_str() {
+            item["mode"] = json!(mode);
+        }
+    }
+    item
 }
 
 /// Paseo `toInspectData`.
@@ -747,6 +768,17 @@ fn breaker_cell(b: &Value) -> String {
         out.push_str(&format!(" until {}", s(&b["until"])));
     }
     out
+}
+
+/// Renders the `ACCOUNTS` cell for `lagent providers` (e.g. `"3 of 4 accounts free"` for
+/// Antigravity, `"-"` for single-account providers).
+pub fn provider_accounts_cell(p: &Value) -> String {
+    let Some(summary) = p.get("accountsSummary").filter(|s| s.is_object()) else {
+        return "-".into();
+    };
+    let free = summary["freeNow"].as_u64().unwrap_or(0);
+    let total = summary["total"].as_u64().unwrap_or(0);
+    format!("{free} of {total} accounts free")
 }
 
 fn single(v: Value, keys: &[&str]) -> Output {
@@ -1156,15 +1188,21 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
                     .then_with(|| y["createdAt"].as_str().cmp(&x["createdAt"].as_str()))
             });
             let items: Vec<Value> = agents.iter().map(ls_item).collect();
-            let rows: Vec<Vec<String>> = items
+            let rows: Vec<Vec<String>> = agents
                 .iter()
-                .map(|i| {
-                    [
-                        "shortId", "name", "provider", "thinking", "status", "cwd", "created",
+                .zip(items.iter())
+                .map(|(snap, i)| {
+                    let mode = snap["currentModeId"].as_str().unwrap_or("-").to_string();
+                    vec![
+                        s(&i["shortId"]),
+                        s(&i["name"]),
+                        s(&i["provider"]),
+                        mode,
+                        s(&i["thinking"]),
+                        s(&i["status"]),
+                        s(&i["cwd"]),
+                        s(&i["created"]),
                     ]
-                    .iter()
-                    .map(|k| s(&i[*k]))
-                    .collect()
                 })
                 .collect();
             // One line the list cannot say: the runs that go through `lane` are not in it.
@@ -1178,7 +1216,7 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
                 .unwrap_or(false);
             let text = table(
                 &[
-                    "AGENT ID", "NAME", "PROVIDER", "THINKING", "STATUS", "CWD", "CREATED",
+                    "AGENT ID", "NAME", "PROVIDER", "MODE", "THINKING", "STATUS", "CWD", "CREATED",
                 ],
                 &rows,
             );
@@ -1550,14 +1588,19 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
                         s(&p["label"]),
                         s(&p["defaultModeId"]),
                         breaker_cell(&p["breaker"]),
+                        provider_accounts_cell(p),
                     ]
                 })
                 .collect();
             Ok(Output {
-                text: table(&["PROVIDER", "LABEL", "DEFAULT MODE", "BREAKER"], &rows),
+                text: table(
+                    &["PROVIDER", "LABEL", "DEFAULT MODE", "BREAKER", "ACCOUNTS"],
+                    &rows,
+                ),
                 json: Some(Value::Array(list)),
             })
         }
+        Command::Accounts(a) => accounts::accounts(&client, a).await,
         Command::Permit(PermitCommand::Ls { external }) => {
             let v = client.get("/agents?archived=true").await.map_err(|e| {
                 CmdError::new(
