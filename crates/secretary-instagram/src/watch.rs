@@ -1565,12 +1565,26 @@ mod tests {
             .note_backend("needs_account_check", 1_000, 9_000)
             .is_none());
         assert_eq!(again.notices().len(), 1);
-        // And the recovery tells once, then is quiet.
-        again.note_backend("ok", 9_500, 9_500).unwrap();
-        assert_eq!(again.notices().len(), 2);
-        assert_eq!(again.notices()[1].text, "Instagram is refreshing again");
-        assert!(again.note_backend("ok", 9_600, 9_600).is_none());
-        assert_eq!(again.notices().len(), 2);
+        // TC-C070 changed what the end of a stretch owes: he is told the backend is refreshing again
+        // only if he was told it had stopped, and this stretch's notice never left the queue.
+        assert!(again.note_backend("ok", 9_500, 9_500).is_none());
+        // The recovery, on its own file so what the rule above leaves in this queue is not what is
+        // being looked at: told, delivered, and only then is the end of it his too.
+        let told = WatchStore::open(Some(dir.path().join("told.json"))).unwrap();
+        told.note_backend("needs_account_check", 9_700, 9_700);
+        assert!(told
+            .note_backend("needs_account_check", 9_700, 10_400)
+            .is_some());
+        let key = told.notices()[0].key.clone();
+        told.settle_notice(&key, 10_400);
+        assert!(told.notices().is_empty(), "the notice landed");
+        assert_eq!(
+            told.note_backend("ok", 10_500, 10_500),
+            Some(BackendAlert::Recovered)
+        );
+        assert_eq!(told.notices()[0].text, "Instagram is refreshing again");
+        assert!(told.note_backend("ok", 10_600, 10_600).is_none());
+        assert_eq!(told.notices().len(), 1, "one recovery per stretch");
     }
 
     /// A warmer pass folds the backend's state in at its head every ≤30 s. When the fold changes
