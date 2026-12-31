@@ -325,6 +325,13 @@ struct PlayOnTvButton: View {
             control(for: asked)
                 .accessibilityIdentifier("playOnTv")
                 .sheet(isPresented: $noTvSheet) { NoTvSheet() }
+                // A press made before the house had answered: SwiftUI has no way to open a `Menu` by itself, so
+                // the same rows come up as a dialog once the answer is a list (TC-C071 fix3).
+                .confirmationDialog("Choose a screen", isPresented: $listOpen, titleVisibility: .visible) {
+                    ForEach(store.playableScreens(for: asked.kind)) { screen in row(screen) }
+                } message: {
+                    if let title { Text(title) }
+                }
         }
     }
 
@@ -336,7 +343,7 @@ struct PlayOnTvButton: View {
             styled(Button { press(screen) } label: { label })
                 .disabled(busy)
         case .openList:
-            styled(Menu(isExpanded: $listOpen) {
+            styled(Menu {
                 Section {
                     ForEach(store.playableScreens(for: req.kind)) { screen in row(screen) }
                 } header: {

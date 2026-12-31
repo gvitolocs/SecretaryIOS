@@ -264,7 +264,7 @@ struct FilmsView: View {
         let read = Task { @MainActor in await self.readFolders() }
         reading = read
         await Self.wait(read)
-        if reading === read { reading = nil }
+        if reading == read { reading = nil }
     }
 
     /// Awaits a read of the folders, and cancels it if the one waiting is itself cancelled. `Task.value` on
@@ -384,7 +384,8 @@ private struct TheaterPills: View {
             .foregroundStyle(pick == chosen ? Theme.onAccent : Theme.text)
             .lineLimit(1)
             .padding(.horizontal, LucinaTokens.Space.md)
-            .frame(minWidth: LucinaTokens.Space.tap, height: LucinaTokens.Space.xxl)
+            .frame(minWidth: LucinaTokens.Space.tap)
+            .frame(height: LucinaTokens.Space.xxl)
         if pick == chosen {
             pill.background(Theme.accentFill, in: Capsule())
         } else {
