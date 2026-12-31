@@ -226,6 +226,18 @@ async fn a_composer_that_answers_late_replaces_that_one_item() {
     };
     assert_eq!(item["meta"]["bubbles"], composed["bubbles"]);
     assert_eq!(shape(&item["meta"]["blocks"]), shape(&composed["blocks"]));
+    let action_ids: Vec<&str> = item["meta"]["actions"]
+        .as_array()
+        .expect("late rewrite must preserve actions")
+        .iter()
+        .filter_map(|a| a["id"].as_str())
+        .collect();
+    assert_eq!(
+        action_ids,
+        vec!["hint-reminder", "next"],
+        "late rewrite must keep preset actions ahead of composer actions: {}",
+        item["meta"]["actions"]
+    );
     assert_ne!(
         item["text"],
         json!(d["reply"].as_str().unwrap()),

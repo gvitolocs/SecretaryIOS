@@ -404,7 +404,9 @@ impl Prepared<'_> {
     }
 
     /// The same ask as a future nobody has started yet, holding its own copy of the draft: the reply
-    /// goes out first, and this is driven after it (TC-C068 §1).
+    /// goes out first, and this is driven after it (TC-C068 §1). The resolved answer is dressed with
+    /// the same `prepare` language and preset actions (e.g. confirmation Yes/No and hint buttons) as
+    /// the in-time path.
     fn owed(&self, model: &Arc<dyn ChatModel>, c: Composer) -> Late {
         let model = model.clone();
         let body = self.body.clone();
@@ -412,18 +414,16 @@ impl Prepared<'_> {
         let lang = self.lang.to_owned();
         let preset = self.preset.clone();
         Box::pin(async move {
-            compose_with_model(&model, &body, &user_text, &lang, &preset, &c, 2).await
+            compose_with_model(&model, &body, &user_text, &lang, &preset, &c, 2)
+                .await
+                .map(|m| dress(m, &lang, preset))
         })
     }
 
     /// The reply as v1: the draft's language and the app's own buttons, on an answer the model made as
     /// well as on the deterministic split.
-    fn dressed(&self, mut m: RichMessage) -> RichMessage {
-        if m.lang.is_none() {
-            m.lang = Some(self.lang.to_owned());
-        }
-        m.actions = rich::merge_actions(self.preset.clone(), std::mem::take(&mut m.actions));
-        m
+    fn dressed(&self, m: RichMessage) -> RichMessage {
+        dress(m, self.lang, self.preset.clone())
     }
 
     /// The reply as v1: the composed answer when there is one, the deterministic split otherwise, then
@@ -440,6 +440,15 @@ impl Prepared<'_> {
             }
         }
     }
+}
+
+/// Apply the prepared language and preset buttons (confirmations, capability hints) to a v1 message.
+fn dress(mut m: RichMessage, lang: &str, preset: Vec<Value>) -> RichMessage {
+    if m.lang.is_none() {
+        m.lang = Some(lang.to_owned());
+    }
+    m.actions = rich::merge_actions(preset, std::mem::take(&mut m.actions));
+    m
 }
 
 /// The draft as the composer may read it, or `None` when there is nothing to format: empty, code, or
@@ -551,7 +560,8 @@ pub async fn deliver(
     // of the timeout whole and driven on by whoever holds the reply it belongs to.
     let within = tokio::time::timeout(fast, late.as_mut()).await;
     match within {
-        Ok(Some(m)) => Delivery::Rich(p.dressed(m)),
+        // `owed` already dressed the answer with the same `prepare(&d)` lang and preset actions.
+        Ok(Some(m)) => Delivery::Rich(m),
         // The composer's own wall, its floor or a failed call ended it: the fallback is the reply, and
         // `compose_with_model` already wrote which of the three it was.
         Ok(None) => Delivery::Plain(p.finished(None)),
@@ -1374,6 +1384,65 @@ mod tests {
             began.elapsed(),
             Duration::from_secs(3),
             "driven on, it kept the wall it started under"
+        );
+        // The late answer must be dressed identically to the in-time answer (same preset actions and lang).
+        let fast: Arc<dyn ChatModel> = Arc::new(Slowly {
+            after: Duration::from_secs(0),
+            answer: r#"{"bubbles":["ricco"]}"#,
+        });
+        let in_time = compose(&fast, draft(WALL), composer(Duration::from_secs(10)))
+            .await
+            .expect("in-time compose");
+        assert_eq!(rich.actions, in_time.actions);
+        assert_eq!(rich.lang, in_time.lang);
+        assert!(
+            rich.actions
+                .iter()
+                .any(|a| a["id"].as_str() == Some("hint-reminder")),
+            "late rewrite lost preset hint action: {:?}",
+            rich.actions
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_answer_keeps_the_waiting_confirmation_actions() {
+        let m: Arc<dyn ChatModel> = Arc::new(Slowly {
+            after: Duration::from_secs(3),
+            answer: r#"{"bubbles":["Add dentist on Monday at 10:00?"]}"#,
+        });
+        let waiting = Draft {
+            text: "**Pending calendar event**\n- Title: Dentist appointment\n- When: Monday at 10:00–11:00\n- Location: Aarhus Dental Clinic\n\nReply yes or no.",
+            user_text: "add dentist Monday at 10",
+            action: "calendar_confirm",
+            action_result: "awaiting confirmation",
+            use_model: true,
+            over_budget: false,
+        };
+        let d = deliver(
+            &m,
+            waiting,
+            composer(Duration::from_secs(10)),
+            Duration::from_secs(2),
+        )
+        .await;
+        let Delivery::Late { plain, mut late } = d else {
+            panic!("expected late delivery for slow composer")
+        };
+        fn ids(actions: &[Value]) -> Vec<&str> {
+            actions.iter().filter_map(|a| a["id"].as_str()).collect()
+        }
+        assert_eq!(
+            ids(&plain.actions),
+            vec!["confirm-yes", "confirm-no", "confirm-edit"],
+            "plain delivery carries confirmation buttons"
+        );
+        let rich = late.as_mut().await.expect("late composed answer");
+        assert_eq!(rich.bubbles, ["Add dentist on Monday at 10:00?"]);
+        assert_eq!(
+            ids(&rich.actions),
+            vec!["confirm-yes", "confirm-no", "confirm-edit"],
+            "late rewrite must keep the Yes/No confirmation actions: {:?}",
+            rich.actions
         );
     }
 
