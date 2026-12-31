@@ -1,7 +1,6 @@
 import AVFoundation
 import Foundation
 import Observation
-import Speech
 
 // The audio side of the streaming voice socket: one engine tap at the hardware format, converted to 16 kHz mono
 // s16le, cut into 60 ms frames for the socket and written to a WAV file as well (the pending bubble and the
