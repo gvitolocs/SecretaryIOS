@@ -137,8 +137,12 @@ final class TheaterTests: XCTestCase {
 
     // MARK: A read landing
 
-    private func read(_ id: String, _ title: String, _ films: [TheaterFilm], complete: Bool = true) -> TheaterRead {
-        TheaterRead(id: id, title: title, films: films, complete: complete)
+    /// A read that did not answer is one of two facts: a read that could not be made, which the owner hears
+    /// about, and a read that stopped because the page went away, which says nothing at all. Both are told
+    /// here as themselves, not as one "incomplete" flag (TC-C071 fix2).
+    private func read(_ id: String, _ title: String, _ films: [TheaterFilm], problem: String? = nil,
+                      cancelled: Bool = false) -> TheaterRead {
+        TheaterRead(id: id, title: title, films: films, problem: problem, cancelled: cancelled)
     }
 
     func testARefreshThatCouldNotBeMadeKeepsTheShelfItWas() {
@@ -148,18 +152,18 @@ final class TheaterTests: XCTestCase {
         let onThePage = [folder("big", "Dansk film", [a, b]), folder("small", "Film", [c])]
         // The folder read three pages and the fourth did not answer: what it got is not the folder's answer,
         // and the page must not lose the shelf it already had.
-        let failed = TheaterRules.landed(onThePage, in: ["big", "small"], read("big", "Dansk film", [], complete: false))
+        let failed = TheaterRules.landed(onThePage, in: ["big", "small"], read("big", "Dansk film", [], problem: "no route"))
         XCTAssertEqual(failed.first { $0.id == "big" }?.films.map(\.id), ["a", "b"])
         XCTAssertEqual(failed.map(\.id), ["big", "small"], "and the order is the page's")
 
         // A partial answer is kept out too: the films it did get do not replace the whole folder.
-        let partial = TheaterRules.landed(onThePage, in: ["big", "small"], read("big", "Dansk film", [a], complete: false))
+        let partial = TheaterRules.landed(onThePage, in: ["big", "small"], read("big", "Dansk film", [a], problem: "no route"))
         XCTAssertEqual(partial.first { $0.id == "big" }?.films.map(\.id), ["a", "b"])
     }
 
     func testTheFirstReadThatOnlyGotPartwayLandsWhatItGot() {
         let a = film("a", "A")
-        let arrived = TheaterRules.landed([], in: ["big", "small"], read("big", "Dansk film", [a], complete: false))
+        let arrived = TheaterRules.landed([], in: ["big", "small"], read("big", "Dansk film", [a], problem: "no route"))
         XCTAssertEqual(arrived.map(\.id), ["big"], "a folder nobody has seen yet is better with what it has than with nothing")
         XCTAssertEqual(arrived[0].films.map(\.id), ["a"])
         XCTAssertEqual(arrived[0].title, "Dansk film")
@@ -169,10 +173,23 @@ final class TheaterTests: XCTestCase {
         let a = film("a", "A")
         let onThePage = [folder("big", "Dansk film", [a])]
         // The owner left the page mid-read: the films in flight are not an answer, and the title too stays.
-        let cancelled = TheaterRules.landed(onThePage, in: ["big"], read("big", "Dansk film 2", [], complete: false))
+        let cancelled = TheaterRules.landed(onThePage, in: ["big"], read("big", "Dansk film 2", [], cancelled: true))
         XCTAssertEqual(cancelled.map(\.id), ["big"])
         XCTAssertEqual(cancelled.first { $0.id == "big" }?.films.map(\.id), ["a"])
         XCTAssertEqual(cancelled.first { $0.id == "big" }?.title, "Dansk film", "a read that did not finish says nothing")
+    }
+
+    func testACancelledReadIsItsOwnFactAndNotAFailedOne() {
+        // Both reads keep the shelf, and the old single flag could not tell them apart. The one that could not
+        // be made has the line the owner reads; the one that stopped with the page has nothing to say
+        // (TC-C071 fix2).
+        let stopped = read("big", "Dansk film 2", [], cancelled: true)
+        let broken = read("big", "Dansk film 2", [], problem: "no route")
+        XCTAssertFalse(stopped.complete, "a read that stopped with the page answers for nothing")
+        XCTAssertNil(stopped.problem, "…and there is nothing to tell the owner about it")
+        XCTAssertFalse(broken.complete)
+        XCTAssertEqual(broken.problem, "no route", "the read that could not be made is the one with a line")
+        XCTAssertFalse(broken.cancelled)
     }
 
     func testAGoodReadThatFoundNothingEmptiesTheFolder() {
@@ -213,6 +230,21 @@ final class TheaterTests: XCTestCase {
         XCTAssertEqual(TheaterRules.filtered(shelves, query: "dune").first?.films.map(\.id), ["d"])
         XCTAssertEqual(TheaterRules.filtered(shelves, query: "").count, 2, "no search, nothing filtered")
         XCTAssertTrue(TheaterRules.matches(dune, query: "   "))
+    }
+
+    func testTheSearchFiltersTheGridsFilmsAndNotOnlyTheShelves() {
+        let dune = film("d", "Dune - Dansk subs")
+        let arrival = film("a", "Arrival")
+        let folders = [folder("big", "Dansk film", [dune, arrival]), folder("small", "Film", [arrival])]
+        let all = [dune, arrival]
+        // The grid is `films(for:)` alone: it has no `filtered` behind it, so this is the only place the
+        // search of a chosen folder is pinned. Delete the filter there and the shelves still pass (fix2).
+        XCTAssertEqual(TheaterRules.films(for: .folder("big"), in: folders, all: all, query: "dune").map(\.id), ["d"])
+        XCTAssertEqual(TheaterRules.films(for: .folder("big"), in: folders, all: all, query: "  DUNE ").map(\.id), ["d"],
+                       "the spaces around the word and its case are not part of it")
+        XCTAssertTrue(TheaterRules.films(for: .folder("big"), in: folders, all: all, query: "nobody").isEmpty)
+        XCTAssertEqual(TheaterRules.films(for: .all, in: folders, all: all, query: "arrival").map(\.id), ["a"],
+                       "and the same word on the whole page")
     }
 
     // MARK: The lines under a title

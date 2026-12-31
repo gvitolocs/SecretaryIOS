@@ -40,14 +40,21 @@ enum TheaterChoice: Hashable, Sendable {
     case folder(String)
 }
 
-/// One folder's read as it lands on the page. `complete` is whether the read was made to the end: a folder
-/// whose pages could not be read, or whose read was cancelled with the page, has an answer that is not the
-/// folder's, and the films it happens to hold are only part of one.
+/// One folder's read as it lands on the page. Only a read made to the end is the folder's answer: a folder
+/// whose pages could not be read, or whose read was cancelled with the page, holds films that are part of a
+/// folder and a title that is as likely the old one. The two are told apart because the owner hears about
+/// one of them and not the other (TC-C071 fix2).
 struct TheaterRead: Hashable, Sendable {
     let id: String
     let title: String
     let films: [TheaterFilm]
-    let complete: Bool
+    /// The line the owner reads about a read that could not be made; nil when the read was made.
+    var problem: String?
+    /// It stopped because the page went away. Nothing to tell the owner, and nothing to land.
+    var cancelled = false
+
+    /// Whether the read answered for the whole folder, as the server says it now.
+    var complete: Bool { problem == nil && !cancelled }
 }
 
 /// The Theater's rules, out of the view (TC-C071): which film the hero is, which shelves show and in

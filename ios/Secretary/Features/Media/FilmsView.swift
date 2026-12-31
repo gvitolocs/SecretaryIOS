@@ -316,7 +316,7 @@ struct FilmsView: View {
                     let films = films(of: read.items)
                     arrived = TheaterRules.landed(arrived, in: order,
                                                   TheaterRead(id: read.id, title: read.title, films: films,
-                                                              complete: read.problem == nil && !read.cancelled))
+                                                            problem: read.problem, cancelled: read.cancelled))
                     folders = arrived
                     remap(arrived)
                 }
