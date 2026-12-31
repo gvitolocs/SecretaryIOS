@@ -580,6 +580,7 @@ private final class AnalyzerPump: @unchecked Sendable {
     private var pending: [AVAudioPCMBuffer] = []      // microphone buffers held until live, in order
     private var pendingSeconds = 0.0
     private var resultsTasks: [Task<Void, Never>] = []
+    private var startTask: Task<Void, Never>?         // the task that calls `start(inputSequence:)`; finalize waits on it
 
     /// The languages this pump covers, for the caller to see which are already heard by an analyser.
     var covered: [String] { languages }
@@ -621,7 +622,7 @@ private final class AnalyzerPump: @unchecked Sendable {
 
         let analyzer = self.analyzer
         let stream = self.stream
-        Task { [weak self] in
+        startTask = Task { [weak self] in
             do { try await analyzer.start(inputSequence: stream) }
             catch { self?.handleStartFailed(error) }
         }
@@ -667,10 +668,18 @@ private final class AnalyzerPump: @unchecked Sendable {
         live = false
         pending.removeAll()
         pendingSeconds = 0
+        let analyzer = self.analyzer
+        let start = self.startTask
         lock.unlock()
         continuation.finish()
-        let analyzer = self.analyzer
-        Task { try? await analyzer.finalizeAndFinishThroughEndOfInput() }
+        // B1: `start(inputSequence:)` returns at once and only `finalize` emits the last results, and
+        // unstructured tasks have no ordering — so wait for the pump's own start task to reach the analyser
+        // before telling it there is no more input. Never rely on the end of the stream alone.
+        Task { [analyzer] in
+            guard let start else { return }   // never started: nothing to finalise
+            _ = await start.value
+            try? await analyzer.finalizeAndFinishThroughEndOfInput()
+        }
     }
 
     private func readResults() {
