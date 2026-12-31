@@ -170,6 +170,9 @@ final class RcdpSession {
     nonisolated static let connectTimeout: TimeInterval = 20
     /// Live and no frame this long: her screen fell over without closing the socket.
     nonisolated static let stallTimeout: TimeInterval = 12
+    /// A screen that stands still may send nothing: after this long she is asked for a frame, so a quiet
+    /// picture is not taken for a dead one.
+    nonisolated static let quietAfter: TimeInterval = 4
     /// A view ticket is renewed this long before it expires.
     nonisolated static let ticketEarlySecs = 60
     /// How many input batches may wait for the HTTP route before a new one is dropped: a route that is not
@@ -181,6 +184,10 @@ final class RcdpSession {
     private(set) var contentSize: CGSize = RcdpGeometry.defaultSize(phone: false)
     private(set) var codecLabel = ""
     private(set) var fps = 0
+    /// Her last live picture is still on the glass while a new media session comes up (a take over, a drop).
+    private(set) var hasPicture = false
+    /// Between watching and driving: the same picture, a new media session under it.
+    private(set) var switching = false
     /// Her screen as one PNG, for the moments there is no stream.
     private(set) var still: UIImage?
     /// One line for the screen: what a clipboard pull did, and nothing else.
@@ -212,6 +219,7 @@ final class RcdpSession {
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var openedAt = Date.distantPast
     @ObservationIgnored private var lastFrameAt = Date.distantPast
+    @ObservationIgnored private var askedQuietAt = Date.distantPast
     @ObservationIgnored private var framesInWindow = 0
     @ObservationIgnored private var windowStart = Date()
     @ObservationIgnored private var sequencer = RcdpInputSequencer()
@@ -246,6 +254,7 @@ final class RcdpSession {
             stopMedia()
             viewId = nil
             envTicket = ""
+            hasPicture = false
             contentSize = RcdpGeometry.defaultSize(phone: sandbox == "android")
         }
         guard case .idle = phase else { return }
@@ -260,6 +269,7 @@ final class RcdpSession {
         self.mode = mode
         if mode == "watch" { audio?.stop() }
         attempt = 0
+        switching = hasPicture
         open(fresh: viewId == nil || envTicket.isEmpty)
     }
 
@@ -278,6 +288,8 @@ final class RcdpSession {
         phase = .idle
         attempt = 0
         fps = 0
+        hasPicture = false
+        switching = false
         closeSocket()
         cancelJobs()
         retryJob?.cancel()
@@ -488,6 +500,8 @@ final class RcdpSession {
             phase = .live
             attempt = 0
             still = nil
+            hasPicture = true
+            switching = false
         }
         if frame.codecEpoch != epoch {
             epoch = frame.codecEpoch
@@ -815,7 +829,13 @@ final class RcdpSession {
         }
         switch phase {
         case .live:
-            if now.timeIntervalSince(lastFrameAt) > Self.stallTimeout { failed(reason: "the picture stopped", ended: false) }
+            let quiet = now.timeIntervalSince(lastFrameAt)
+            if quiet > Self.stallTimeout {
+                failed(reason: "the picture stopped", ended: false)
+            } else if quiet > Self.quietAfter, now.timeIntervalSince(askedQuietAt) > Self.quietAfter {
+                askedQuietAt = now
+                requestKeyframe()
+            }
         case .connecting, .reconnecting:
             if now.timeIntervalSince(openedAt) > Self.connectTimeout { failed(reason: "her screen did not answer", ended: false) }
         case .idle, .failed:
@@ -837,6 +857,7 @@ final class RcdpSession {
         }
         generation &+= 1
         closeSocket()
+        switching = false
         attempt += 1
         guard attempt <= Self.delays.count else {
             fps = 0

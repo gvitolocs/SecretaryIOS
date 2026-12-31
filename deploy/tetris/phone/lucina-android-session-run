@@ -105,6 +105,26 @@ align_size_prop() { # align_size_prop <suffix> <want>: persist.waydroid.<suffix>
 # session's ipc socket is there to speak over, and stops saying it the moment the session process is gone.
 waydroid_running() { waydroid status 2> /dev/null | grep -q '^Session:[[:space:]]*RUNNING'; }
 
+# Opening one app in a window of its own (`waydroid app launch`) takes the whole screen away: Waydroid then
+# draws only that app, and once it closes the display is black and swallows every touch, while Android itself
+# runs on. So who is drawn is looked at once in a while, and the full screen is asked for again when it is not
+# the one. No answer is not a reason to act.
+ui_check_secs=${ANDROID_UI_CHECK_SECS:-60}
+keep_full_ui() {
+    trap - EXIT INT TERM
+    while alive "$session"; do
+        sleep "$ui_check_secs"
+        shown=$(waydroid prop get waydroid.active_apps 2> /dev/null) || continue
+        case $shown in
+            '' | Waydroid) ;;
+            *)
+                printf 'lucina-android-session: only %s was on the screen; showing the whole phone again\n' "$shown"
+                waydroid show-full-ui > /dev/null 2>&1 || true
+                ;;
+        esac
+    done
+}
+
 inside_cage() {
     [ -n "${WAYLAND_DISPLAY:-}" ] || {
         printf 'lucina-android-session: cage handed us no WAYLAND_DISPLAY; there is no socket to show on\n' >&2
@@ -192,7 +212,12 @@ inside_cage() {
     printf 'lucina-android-session: her Phone is on %s over %s; cua-spacesd may serve it\n' "$display" "$WAYLAND_DISPLAY"
     # The session is this run's own, so it is up exactly as long as she has a screen: waiting on it keeps the
     # display alive for the whole session rather than the 20 s show-full-ui happens to take.
-    wait "$session"
+    keep_full_ui &
+    ui_watch=$!
+    ended=0
+    wait "$session" || ended=$?
+    kill "$ui_watch" 2> /dev/null || true
+    return "$ended"
 }
 
 # ---- run by the unit: the display, and cage upon it -------------------------------------------------------

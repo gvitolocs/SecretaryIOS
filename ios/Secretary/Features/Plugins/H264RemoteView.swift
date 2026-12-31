@@ -2,6 +2,7 @@ import AVFoundation
 import CoreMedia
 import SwiftUI
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 
 // The picture and the touch, with no web view anywhere: H.264 goes from the rcdp.v2 socket straight into an
 // `AVSampleBufferDisplayLayer` (the hardware decoder CoreMedia picks), and every gesture becomes one input
@@ -296,6 +297,47 @@ final class RemoteKeyboardInputView: UIView, UIKeyInput {
     func command(_ command: RemoteKeyCommand) { onCommand?(command) }
 }
 
+// MARK: - One finger on her phone
+
+/// One finger, from the moment it lands: her phone gets down, move and up as they happen, so a tap is not held
+/// back for a second one, a hold is a hold and a swipe is a swipe. A second finger ends it (`cancelled`): two
+/// fingers zoom and pan the picture, and must not leave a finger resting on her screen.
+final class RemoteFingerGesture: UIGestureRecognizer {
+    private weak var finger: UITouch?
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard finger == nil, touches.count == 1, let first = touches.first else {
+            state = state == .possible ? .failed : .cancelled
+            return
+        }
+        finger = first
+        state = .began
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let finger, touches.contains(finger) else { return }
+        state = .changed
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let finger, touches.contains(finger) else { return }
+        state = .ended
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        state = .cancelled
+    }
+
+    override func location(in view: UIView?) -> CGPoint {
+        finger?.location(in: view) ?? super.location(in: view)
+    }
+
+    override func reset() {
+        super.reset()
+        finger = nil
+    }
+}
+
 // MARK: - The screen
 
 @MainActor
@@ -347,8 +389,14 @@ final class RemoteScreenView: UIView, UIGestureRecognizerDelegate {
         didSet {
             guard phone != oldValue else { return }
             keys.phone = phone
+            applyTouchStyle()
         }
     }
+
+    /// Her desktop's gestures (clicks, right clicks, a dragged pointer) and her phone's one finger.
+    private var desktopGestures: [UIGestureRecognizer] = []
+    private let finger = RemoteFingerGesture()
+    private let drag = UIPanGestureRecognizer()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -561,15 +609,58 @@ final class RemoteScreenView: UIView, UIGestureRecognizerDelegate {
         hold.minimumPressDuration = 0.5
         hold.delegate = self
 
-        let drag = UIPanGestureRecognizer(target: self, action: #selector(dragged(_:)))
-        drag.minimumNumberOfTouches = 1
+        drag.addTarget(self, action: #selector(dragged(_:)))
         drag.maximumNumberOfTouches = 2
         drag.delegate = self
 
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:)))
         pinch.delegate = self
 
-        for gesture in [double, single, pair, hold, drag, pinch] { addGestureRecognizer(gesture) }
+        finger.addTarget(self, action: #selector(fingered(_:)))
+        finger.delegate = self
+
+        desktopGestures = [double, single, pair, hold]
+        for gesture in desktopGestures + [finger, drag, pinch] {
+            // A touch is passed on when it happens, not once every other gesture has given up on it.
+            gesture.delaysTouchesEnded = false
+            addGestureRecognizer(gesture)
+        }
+        applyTouchStyle()
+    }
+
+    /// Her phone takes the finger itself; her desktop has a pointer with buttons.
+    private func applyTouchStyle() {
+        for gesture in desktopGestures { gesture.isEnabled = !phone }
+        finger.isEnabled = phone
+        drag.minimumNumberOfTouches = phone ? 2 : 1
+    }
+
+    /// One finger on her phone, passed on as it moves.
+    @objc private func fingered(_ gesture: RemoteFingerGesture) {
+        let here = gesture.location(in: self)
+        switch gesture.state {
+        case .began:
+            guard let point = content(here) else { return }
+            dragging = true
+            dragPoint = point
+            lastMove = Date()
+            ripple(at: here)
+            session?.pointer(.down, button: .left, at: point)
+        case .changed:
+            draggedTo(here)
+        case .ended, .cancelled, .failed:
+            liftFinger(at: here, cancelled: gesture.state != .ended)
+        default:
+            break
+        }
+    }
+
+    private func liftFinger(at here: CGPoint, cancelled: Bool) {
+        guard dragging else { return }
+        dragging = false
+        let point = content(here) ?? dragPoint ?? CGPoint(x: 0.5, y: 0.5)
+        dragPoint = nil
+        session?.pointer(cancelled ? .cancel : .up, button: .left, at: point)
     }
 
     /// One finger: a left click, with the ripple to show where it went.
@@ -629,11 +720,8 @@ final class RemoteScreenView: UIView, UIGestureRecognizerDelegate {
         case .ended, .cancelled, .failed:
             if twoFingers {
                 twoFingers = false
-            } else if dragging {
-                dragging = false
-                let point = content(here) ?? dragPoint ?? CGPoint(x: 0.5, y: 0.5)
-                dragPoint = nil
-                session?.pointer(gesture.state == .ended ? .up : .cancel, button: .left, at: point)
+            } else {
+                liftFinger(at: here, cancelled: gesture.state != .ended)
             }
         default:
             break
@@ -677,13 +765,18 @@ final class RemoteScreenView: UIView, UIGestureRecognizerDelegate {
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         // Holding still mid-drag is a drag, not a right click.
         if gestureRecognizer is UILongPressGestureRecognizer { return !dragging }
+        // While she is only being watched, a finger on the picture scrolls the page around it.
+        if gestureRecognizer === finger { return acceptsClicks }
         return true
     }
 
     /// A pinch has to keep working while the fingers are also dragging, or zooming feels broken.
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-        gestureRecognizer is UIPinchGestureRecognizer || other is UIPinchGestureRecognizer
+        let pair = [gestureRecognizer, other]
+        if pair.contains(where: { $0 is UIPinchGestureRecognizer }) { return true }
+        // The second finger has to be seen by the two-finger drag while the first one is still on her phone.
+        return pair.contains { $0 === finger } && pair.contains { $0 === drag }
     }
 
     // MARK: Keyboard
