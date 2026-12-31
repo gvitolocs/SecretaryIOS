@@ -67,6 +67,23 @@ final class TvPressTests: XCTestCase {
                        "with no screen the button is still there and says what a TV needs")
     }
 
+    func testAHouseNobodyHasAskedIsNotAHouseWithoutATV() {
+        let stue = screen("tv-stue", "Stue", online: true)
+        // The list is empty until it has been read, and an empty list that was never asked about is not the
+        // answer "no TV": the press waits for that read and then follows the rule.
+        XCTAssertEqual(ScreensStore.pressRule(playable: [], known: false), .wait)
+        XCTAssertEqual(ScreensStore.pressRule(playable: [stue], known: false), .wait)
+        XCTAssertEqual(ScreensStore.pressRule(playable: [], known: true), .noTvScreen, "the same house after an answer")
+        XCTAssertEqual(ScreensStore.pressRule(playable: [stue], known: true), .playOn(stue))
+    }
+
+    func testTheHouseIsUnknownUntilTheStoreHasReadIt() async {
+        let store = makeStore { _ in .init(body: Self.listing) }
+        XCTAssertEqual(store.press(for: .video), .wait, "nothing has been read, so nothing is said about the house")
+        _ = await store.load()
+        XCTAssertEqual(store.press(for: .video), .playOn(store.screens[0]), "and the answer is the ordinary rule")
+    }
+
     func testTheHouseOfTheListingPlaysOnTheOneAwakeFilmScreen() async {
         // The house every cast test uses: Stue awake for films, Sovn asleep for films, a photo speaker.
         let store = makeStore { _ in .init(body: Self.listing) }

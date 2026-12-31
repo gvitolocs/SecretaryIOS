@@ -10,6 +10,9 @@ enum TvPress: Equatable {
     case playOn(CastScreen)
     case openList
     case noTvScreen
+    /// The house has not answered yet: the press reads it and then follows the rule, rather than answering
+    /// "no TV" about a house nobody has asked (TC-C071 fix2).
+    case wait
 }
 
 /// A film a screen has taken, for the small *On TV* mark on its card and on the hero.
@@ -121,13 +124,23 @@ final class ScreensStore {
         return mine.count == 1 ? mine[0] : nil
     }
 
-    /// What a press does with an item of this kind, read from the house as the store has it.
-    func press(for kind: ScreenKind) -> TvPress { Self.pressRule(playable: playableScreens(for: kind)) }
+    /// Whether the house has been asked at all: a list that landed, or a read remembered as one that could
+    /// not be made. While neither is true the list is empty because nobody knows, which is not an answer
+    /// about the house (TC-C071 fix2).
+    var houseRead: Bool { cached != nil || rememberingFailure }
 
-    /// The rule itself, out of the state: one screen awake starts the film, several open the list, and a
-    /// house with a screen that is only asleep opens the same list because its name is what the owner
-    /// needs to read. No screen for this kind at all is the sheet that says what a TV needs.
-    static func pressRule(playable: [CastScreen]) -> TvPress {
+    /// What a press does with an item of this kind, read from the house as the store has it. `known` is
+    /// whether the house has answered at all: before it has, a press waits for that answer.
+    func press(for kind: ScreenKind) -> TvPress {
+        Self.pressRule(playable: playableScreens(for: kind), known: houseRead)
+    }
+
+    /// The rule itself, out of the state: a house that has not answered yet is not a house without a TV, so
+    /// the press waits for the read. Then one screen awake starts the film, several open the list, and a
+    /// house with a screen that is only asleep opens the same list because its name is what the owner needs
+    /// to read. No screen for this kind at all is the sheet that says what a TV needs.
+    static func pressRule(playable: [CastScreen], known: Bool = true) -> TvPress {
+        guard known else { return .wait }
         let awake = playable.filter(\.online)
         if awake.count == 1 { return .playOn(awake[0]) }
         if !awake.isEmpty { return .openList }
@@ -252,6 +265,9 @@ struct PlayOnTvButton: View {
     var glass = false
 
     @State private var busy = false
+    /// The list of screens, when a press opens it by itself — a press made before the house had answered
+    /// opens what the answer turned out to be (TC-C071 fix2).
+    @State private var listOpen = false
     /// The sheet a press gives when the house has no screen for films.
     @State private var noTvSheet = false
 
@@ -275,7 +291,7 @@ struct PlayOnTvButton: View {
             styled(Button { press(screen) } label: { label })
                 .disabled(busy)
         case .openList:
-            styled(Menu {
+            styled(Menu(isExpanded: $listOpen) {
                 Section {
                     ForEach(store.playableScreens(for: req.kind)) { screen in row(screen) }
                 } header: {
@@ -291,6 +307,32 @@ struct PlayOnTvButton: View {
             .disabled(busy)
         case .noTvScreen:
             styled(Button { noTvSheet = true } label: { label })
+        case .wait:
+            // The house has not answered yet: pressing reads it and then does what the rule says with the
+            // answer, so *No TV is set up for films yet* is only ever said after an answer (TC-C071 fix2).
+            styled(Button { askHouse(for: req) } label: { label })
+                .disabled(busy)
+        }
+    }
+
+    /// A press of a house nobody has asked: the button says it is busy, `load` waits for the one read every
+    /// button shares, and the answer is what the rule runs on. A read that could not be made is remembered,
+    /// so this returns at once and the sheet with *Check again* is what the owner gets — a house that cannot
+    /// be reached is said as one, and it is said after the attempt rather than before it.
+    private func askHouse(for req: CastRequest) {
+        guard item != nil, !busy else { return }
+        busy = true
+        notice = nil
+        Task { @MainActor in
+            await store.load()
+            busy = false
+            switch store.press(for: req.kind) {
+            case let .playOn(screen): press(screen)
+            case .openList: listOpen = true
+            // The read is over either way — it landed, or it is remembered as one that could not be made —
+            // so the sheet is what says the house has no TV here, and *Check again* asks it once more.
+            case .noTvScreen, .wait: noTvSheet = true
+            }
         }
     }
 
@@ -312,7 +354,7 @@ struct PlayOnTvButton: View {
         }
     }
 
-    @ViewBuilder private var label: some View {
+    @ViewBuilder private var face: some View {
         if showsTitle {
             // The words where they fit, the icon alone at the biggest text sizes.
             ViewThatFits(in: .horizontal) {
@@ -326,6 +368,14 @@ struct PlayOnTvButton: View {
             Image(systemName: "tv")
                 .accessibilityLabel("Play on TV")
                 .frame(width: glass ? LucinaTokens.Space.tap : nil, height: glass ? LucinaTokens.Space.tap : nil)
+        }
+    }
+
+    /// The face with the spinner over it while a press is out: the button says it is waiting for the house
+    /// rather than looking idle, and it does not change size to say it (TC-C071 fix2).
+    private var label: some View {
+        face.overlay {
+            if busy { ProgressView().controlSize(.small) }
         }
     }
 
