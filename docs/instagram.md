@@ -434,8 +434,11 @@ notice was raised, and whether one was **delivered** — secretary-server's succ
 list, so one stretch of trouble tells once per kind even across a restart. An undelivered notice stays owed and is
 tried again with the warmer's own spacing — its pass runs at most every 30 s, and the queue's 24-hour age cap is
 what bounds the trying — and a `watch.json` written before this rule that says `told: true` while nothing was
-delivered is read as not told while the stretch is still open. With no notice destination the notice is kept
-rather than dropped, and the service says so once at start (a `WARN`) and in `GET /backend`
+delivered is read as not told while the stretch is still open. A notice whose stretch has ended without ever
+reaching him is dropped with it rather than told late — he would be asked to confirm an account that has been
+checked — and what is owed is the notice of the stretch standing now, one per stretch however the backend
+named it while it lasted. With no notice destination the notice is kept rather than
+dropped, and the service says so once at start (a `WARN`) and in `GET /backend`
 (`noticesConfigured: false`); neither names an address or a token. The recovery notice is owed only when the
 first one was delivered. A recovery is only a state the backend *named*: an answer that named none (a `404` for a
 handle, a bare `502`) is contact but not a recovery, so a restart inside an outage is not told *"refreshing
@@ -487,7 +490,8 @@ is what such checks look for, so it can happen again.
 
 **Done when:** a notice counts as told only after it was delivered, and stays owed until then (tried again with
 the warmer's spacing, across a restart); an old `watch.json` that says `told` for a stretch still open is read as
-not told; the recovery notice is owed only when the first one landed; a service with no destination says so once
+not told; the recovery notice is owed only when the first one landed, and a notice whose stretch ended before it
+landed is dropped with it instead of reaching him late; a service with no destination says so once
 at start and in `GET /backend`, without naming an address or a token; and the iPhone's Instagram screens show the
 web's line while an answer carries a state that is not `ok`.
 
