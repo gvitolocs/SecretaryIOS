@@ -587,6 +587,103 @@ final class InstagramTests: XCTestCase {
         XCTAssertEqual(IgSlide.mediaWindow(in: mixed, selection: 2), ["c:0", "c:1", "y:0"])
     }
 
+    // MARK: - What the backend says about itself (TC-C070)
+
+    func testABackendStateIsReadOffEveryAnswer() throws {
+        let bundle = try Fixtures.decode(IgProfileBundle.self, """
+        {"profile":{"username":"natgeo"},
+         "posts":{"items":[{"id":"p1"}],"backend":{"state":"throttled","since":1700000000}},
+         "highlights":[],"backend":{"state":"throttled","since":1700000000}}
+        """)
+        XCTAssertEqual(bundle.backend, IgBackend(state: "throttled", since: 1_700_000_000))
+        XCTAssertEqual(bundle.posts.backend?.state, "throttled")
+        let tray = try Fixtures.decode(IgList<IgHighlight>.self,
+            #"{"items":[{"id":"h1","title":"Best of"}],"backend":{"state":"needs_account_check","since":5}}"#)
+        XCTAssertEqual(tray.items.map(\.id), ["h1"])
+        XCTAssertEqual(tray.backend, IgBackend(state: "needs_account_check", since: 5))
+        let page = try Fixtures.decode(IgPage.self, #"{"items":[{"id":"s1"}],"backend":{"state":"session_expired"}}"#)
+        XCTAssertEqual(page.backend, IgBackend(state: "session_expired", since: 0))
+        // A healthy backend's answer is byte for byte what it was: nothing there to read.
+        let plain = try Fixtures.decode(IgProfileBundle.self, #"{"profile":{"username":"natgeo"},"posts":{"items":[]}}"#)
+        XCTAssertNil(plain.backend)
+        XCTAssertNil(plain.posts.backend)
+    }
+    func testTheQuietLineNamesTheStateSinceWhenAndTheSavedPages() throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_600)
+        let locale = Locale(identifier: "en_US")
+        XCTAssertNil(InstagramText.backendLine(nil, now: now, locale: locale))
+        XCTAssertNil(InstagramText.backendLine(IgBackend(state: "ok", since: 1_700_000_000), now: now, locale: locale))
+        XCTAssertNil(InstagramText.backendLine(IgBackend(state: "", since: 1), now: now, locale: locale))
+        let stuck = try XCTUnwrap(InstagramText.backendLine(IgBackend(state: "throttled", since: 1_700_000_000),
+                                                            now: now, locale: locale))
+        XCTAssertTrue(stuck.hasPrefix(String(localized: "Instagram answers too slowly, so nothing is being refreshed.")), stuck)
+        XCTAssertTrue(stuck.contains("Since 10 minutes ago."), stuck)
+        XCTAssertTrue(stuck.contains(String(localized: "What is shown here is what was saved earlier.")), stuck)
+        XCTAssertFalse(stuck.contains(String(localized: "Open the Instagram app and confirm the account.")),
+                       "only a state that waits on the owner tells him what to do")
+        let account = try XCTUnwrap(InstagramText.backendLine(IgBackend(state: "needs_account_check", since: 1_699_993_400),
+                                                              now: now, locale: locale))
+        XCTAssertTrue(account.hasPrefix(String(localized: "Instagram asks you to confirm the account in the Instagram app.")), account)
+        XCTAssertTrue(account.contains("Since 2 hours ago."), account)
+        XCTAssertTrue(account.hasSuffix(String(localized: "Open the Instagram app and confirm the account.")), account)
+        // A state the screens don't know is still worth saying: the service isn't answering.
+        let odd = try XCTUnwrap(InstagramText.backendLine(IgBackend(state: "locked_out", since: 1_699_993_400),
+                                                          now: now, locale: locale))
+        XCTAssertTrue(odd.hasPrefix(String(localized: "The Instagram service isn't answering, so nothing is being refreshed.")), odd)
+        let expired = try XCTUnwrap(InstagramText.backendLine(IgBackend(state: "session_expired", since: 1_699_993_400),
+                                                              now: now, locale: locale))
+        XCTAssertTrue(expired.hasPrefix(String(localized: "The Instagram sign-in expired.")), expired)
+        let noSignIn = try XCTUnwrap(InstagramText.backendLine(IgBackend(state: "no_session", since: 1_699_993_400),
+                                                               now: now, locale: locale))
+        XCTAssertTrue(noSignIn.hasPrefix(String(localized: "The Instagram service has no sign-in to refresh with.")), noSignIn)
+    }
+    /// An answer sets the line; the screens' own minute is what takes it away again.
+    func testABackendStateReadOffAnAnswerClearsItself() async throws {
+        StubURLProtocol.handler = igRoutes([
+            "GET /v1/instagram/profile/natgeo": .init(body: igOK(["profile": ["username": "natgeo"],
+                                                                  "posts": ["items": [["id": "p1"]]],
+                                                                  "backend": ["state": "session_expired", "since": 1_700_000_000]])),
+            "GET /v1/instagram/backend": .init(body: igOK(["state": "session_expired", "since": 1_700_000_000])),
+        ])
+        let store = makeStore()
+        XCTAssertNil(store.backend, "nothing has been read yet")
+        await store.open("natgeo")
+        XCTAssertEqual(store.backend?.state, "session_expired")
+        XCTAssertNotNil(InstagramText.backendLine(store.backend))
+        // The service answers `ok`: the line goes away with the owner doing nothing.
+        StubURLProtocol.handler = igRoutes(["GET /v1/instagram/backend": .init(body: igOK(["state": "ok", "since": 0]))])
+        await store.refreshBackend()
+        XCTAssertNil(store.backend)
+        XCTAssertNil(InstagramText.backendLine(store.backend))
+        // A call that does not answer at all is not news: nothing new is said and nothing is cleared.
+        StubURLProtocol.handler = igRoutes(["GET /v1/instagram/backend": .init(status: 503, body: #"{"ok":false,"error":"upstream_unavailable"}"#)])
+        await store.refreshBackend()
+        XCTAssertNil(store.backend)
+        // A page's own field sets it again, and a page without the field keeps what the last answer said.
+        StubURLProtocol.handler = igRoutes(["GET /v1/instagram/stories/natgeo":
+            .init(body: igOK(["items": [["id": "s1"]], "backend": ["state": "throttled", "since": 1_700_000_000]]))])
+        await store.load(.stories, username: "natgeo")
+        XCTAssertEqual(store.backend?.state, "throttled")
+        StubURLProtocol.handler = igRoutes(["GET /v1/instagram/stories/natgeo": .init(body: igOK(["items": [["id": "s2"]]]))])
+        await store.load(.stories, username: "natgeo", refresh: true)
+        XCTAssertEqual(store.backend?.state, "throttled", "an answer with nothing to say is not news either way")
+    }
+    /// A `GET /backend` that answers late, after a fresher answer, may not bring the line back.
+    func testALateBackendAnswerDoesNotBringTheLineBack() async throws {
+        StubURLProtocol.handler = igRoutes([
+            "GET /v1/instagram/backend": .init(body: igOK(["state": "no_session", "since": 1_700_000_000]), hold: "backend"),
+        ])
+        let store = makeStore()
+        let poll = Task { await store.refreshBackend() }
+        await waitUntil { !StubURLProtocol.requests(toPath: "/v1/instagram/backend").isEmpty }
+        // The page that arrives meanwhile says the pages are fresh again.
+        store.noteBackend(IgBackend(state: "ok", since: 0))
+        XCTAssertNil(store.backend)
+        StubURLProtocol.releaseGate("backend")
+        await poll.value
+        XCTAssertNil(store.backend, "an older read cannot bring a state back over a newer answer")
+    }
+
     // MARK: - Test support
 
     private func makeStore(settleInterval: Duration = .seconds(3), resignWindow: Duration = .milliseconds(50)) -> InstagramStore {

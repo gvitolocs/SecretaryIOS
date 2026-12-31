@@ -17,6 +17,7 @@ struct InstagramScreen: View {
             if let store {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: LucinaTokens.Space.lg) {
+                        IgBackendLine(store: store)
                         HStack {
                             TextField("Username or Instagram link", text: $query)
                                 .textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -73,12 +74,17 @@ struct InstagramScreen: View {
             if store == nil {
                 store = InstagramStore(api: { app.pluginClient.map { InstagramAPI(client: $0) } }, onSessionEnded: { app.handle($0) })
             }
+            guard let store else { return }
             openRequestedProfile()
-            await store?.loadHome()
+            await store.loadHome()
+            // What the backend says about itself, asked on entry and once a minute meanwhile: the line at
+            // the head of these screens goes away when it answers `ok` again (TC-C070).
+            let backend = Task { await store.watchBackend() }
+            defer { backend.cancel() }
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(120))
                 guard !Task.isCancelled else { break }
-                if scenePhase == .active { await store?.refreshWatching() }
+                if scenePhase == .active { await store.refreshWatching() }
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -173,6 +179,7 @@ private struct InstagramProfileView: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: LucinaTokens.Space.md) {
+                IgBackendLine(store: store)
                 if let profile = store.bundle?.profile, profile.username.lowercased() == username.lowercased() {
                     header(profile)
                     Picker("Content", selection: $tab) {
@@ -323,6 +330,7 @@ private struct InstagramHighlightView: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
+                IgBackendLine(store: store)
                 HStack {
                     if highlight.coverUrl != nil {
                         Button { coverOpen = true } label: {
@@ -416,6 +424,20 @@ private struct InstagramTileGrid: View {
         if let image = await InstagramPictureLoader.image(store: store, path: item.thumbUrl ?? item.url) {
             UIPasteboard.general.image = image; store.notice = String(localized: "Image copied")
         } else { store.notice = String(localized: "Couldn't copy the image.") }
+    }
+}
+
+/// One quiet line at the head of the Instagram screens while the backend's state is not `ok` (TC-C070):
+/// why nothing here is fresh. It goes away by itself — the screens ask the service once a minute — and it
+/// is the web banner's words, so the two say the same thing in the same order.
+struct IgBackendLine: View {
+    let store: InstagramStore
+    var body: some View {
+        if let line = InstagramText.backendLine(store.backend) {
+            Text(verbatim: line).font(.caption).foregroundStyle(Theme.textSecondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("instagram-backend-line")
+        }
     }
 }
 
