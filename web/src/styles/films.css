@@ -15,6 +15,19 @@
    from ever becoming a sideways page scroll (`clip`, not `hidden`, so the vertical scroll stays where it was). */
 .tv { position: relative; display: grid; gap: var(--lu-space-md); max-width: 1600px; margin: 0 auto; padding: var(--lu-space-lg) var(--lu-space-gutter) 150px; overflow-x: clip; color: var(--lu-text); font-family: var(--lu-font); }
 .tv > * { min-width: 0; }
+/* The character shell is always dark navy regardless of OS colour scheme (character-shell.css, glass.css), so inside
+   it the Theater's Lucina tokens follow the shell's dark text and surface tokens rather than flipping to dark text
+   on navy under prefers-color-scheme: light. */
+.shell--character .tv {
+  --lu-text: var(--text);
+  --lu-text-secondary: var(--text-muted);
+  --lu-text-tertiary: var(--text-dim);
+  --lu-field: var(--ui-fill);
+  --lu-card: var(--ui-raised);
+  --lu-separator: var(--ui-raised-border);
+  --lu-glass-border: var(--border);
+  --lu-glass-fallback: var(--glass-fallback);
+}
 .tv-head, .tv-hero, .tv-body, .tv-empty, .tv-error { position: relative; z-index: 1; }
 
 /* Behind the page's top: the hero's own picture again, blurred and dark. `min()` keeps the phone's 46 % of the screen
@@ -63,8 +76,9 @@
 
 /* The pills: one row, glass because it is a control, kept under the top of the page while the shelves run under it.
    `.tv-body` is what gives a sticky element room to stick in: a grid item of its own row has none. */
-.tv-body { display: grid; gap: var(--lu-space-xl); align-content: start; }
-.tv-pills { position: sticky; top: 0; z-index: 2; margin: 0 calc(-1 * var(--lu-space-gutter)); }
+.tv-body { display: grid; gap: var(--lu-space-xl); align-content: start; min-width: 0; }
+.tv-body > * { min-width: 0; }
+.tv-pills { position: sticky; top: 0; z-index: 2; min-width: 0; margin: 0 calc(-1 * var(--lu-space-gutter)); }
 .glass.tv-pills { border-radius: 0; border-left: 0; border-right: 0; }
 .tv-pills__row { display: flex; gap: var(--lu-space-sm); overflow-x: auto; padding: var(--lu-space-sm) var(--lu-space-gutter); overscroll-behavior-x: contain; scrollbar-width: none; }
 .tv-pills__row::-webkit-scrollbar { display: none; }
@@ -89,7 +103,7 @@
 .tv-shelf__arrow { position: absolute; top: 50%; left: var(--lu-space-sm); z-index: 3; translate: 0 -50%; }
 .tv-shelf__arrow--next { left: auto; right: var(--lu-space-sm); }
 .tv-shelf__arrow--next .icon { transform: scaleX(-1); }
-.tv-shelf__arrow:disabled { opacity: 0; pointer-events: none; }
+.tv-round.tv-shelf__arrow:disabled { opacity: 0; pointer-events: none; }
 /* A shelf read as a grid is the same films in the same order, in columns instead of a row. */
 .tv-shelf__grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 200px), 1fr)); gap: var(--lu-space-lg) var(--lu-space-grid-gap); }
 .tv-shelf__line { display: block; height: var(--lu-space-lg); width: 40%; border-radius: var(--lu-radius-pill); background: var(--lu-field); animation: tv-pulse var(--lu-motion-slow) ease-in-out infinite alternate; }
