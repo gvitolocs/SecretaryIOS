@@ -1,6 +1,24 @@
 import Observation
 import SwiftUI
 
+/// What a press of the television button does (TC-C071). The button is always there in the Theater and in
+/// the player, so the answer is never "nothing": with one screen awake a press starts the film there, with
+/// several it opens the list, and when the house has no screen for films at all it opens the sheet that
+/// says what a TV needs. One function rather than a line of a view, because the rule has to be one a test
+/// can hold — a button cannot be hosted, or tapped, in this target.
+enum TvPress: Equatable {
+    case playOn(CastScreen)
+    case openList
+    case noTvScreen
+}
+
+/// A film a screen has taken, for the small *On TV* mark on its card and on the hero.
+struct CastOnScreen: Equatable, Sendable {
+    let item: String
+    let screen: String
+    let at: Date
+}
+
 /// The screens of the house, read once and kept (web/src/api/screens.ts): every Theater card and every
 /// viewer asks the same question, so the list is cached for the session, a read that could not be made
 /// is remembered for a short window, and the callers waiting on one read share its answer.
@@ -8,6 +26,8 @@ import SwiftUI
 @MainActor
 final class ScreensStore {
     private(set) var screens: [CastScreen] = []
+    /// The film a screen last took, for the small *On TV* mark on its card and on the hero.
+    private(set) var onTv: CastOnScreen?
     @ObservationIgnored private var cached: [CastScreen]?
     @ObservationIgnored private var inflight: Task<[CastScreen], Never>?
     /// When a read last could not be made, so another card mounting asks again.
@@ -17,6 +37,9 @@ final class ScreensStore {
     /// How long a read that could not be made is remembered, so a house with no screen does not carry a
     /// request that cannot succeed into every card. A refresh still re-reads: a TV that woke up is found.
     static let failureTTL: TimeInterval = 45
+
+    /// How long the *On TV* mark stays when no answer follows it (TC-C071).
+    static let onTvTTL: TimeInterval = 600
 
     init(api: @escaping () -> ScreensAPI) {
         self.api = api
@@ -97,6 +120,40 @@ final class ScreensStore {
         return mine.count == 1 ? mine[0] : nil
     }
 
+    /// What a press does with an item of this kind, read from the house as the store has it.
+    func press(for kind: ScreenKind) -> TvPress { Self.pressRule(playable: playableScreens(for: kind)) }
+
+    /// The rule itself, out of the state: one screen awake starts the film, several open the list, and a
+    /// house with a screen that is only asleep opens the same list because its name is what the owner
+    /// needs to read. No screen for this kind at all is the sheet that says what a TV needs.
+    static func pressRule(playable: [CastScreen]) -> TvPress {
+        let awake = playable.filter(\.online)
+        if awake.count == 1 { return .playOn(awake[0]) }
+        if !awake.isEmpty { return .openList }
+        return playable.isEmpty ? .noTvScreen : .openList
+    }
+
+    /// What a screen answered to a press: it took the item, so the *On TV* mark goes up on it; any other
+    /// answer is the next answer the mark waits for, and it comes down.
+    func answered(_ result: CastResult, screen name: String, at: Date = Date()) {
+        switch result {
+        case let .cast(_, item): onTv = CastOnScreen(item: item, screen: name, at: at)
+        case .refused: onTv = nil
+        }
+    }
+
+    /// The screen this film plays on, while the mark shows for it.
+    func onTvScreen(for item: String, now: Date = Date()) -> String? {
+        Self.showsOnTv(onTv, for: item, now: now) ? onTv?.screen : nil
+    }
+
+    /// Whether the mark shows: the screen has this film, and the ten minutes are not up. The next answer
+    /// of any button takes it down before that, whatever it says.
+    static func showsOnTv(_ mark: CastOnScreen?, for item: String, now: Date, ttl: TimeInterval = ScreensStore.onTvTTL) -> Bool {
+        guard let mark, mark.item == item else { return false }
+        return now.timeIntervalSince(mark.at) < ttl
+    }
+
     /// Asks one screen to take the item. `not_a_screen` says the list this button was built from is a lie, so
     /// it is dropped and read again — behind the answer, which the owner sees at once and not after a second
     /// request that could itself take fifteen seconds (screens.ts:262, where `listScreens(true)` is fired and
@@ -165,8 +222,11 @@ extension View {
 }
 
 /// The "Play on TV" button (TC-C049). It lists the screens the gateway answers; one plays at once,
-/// more give a picker; a screen that is off is said so and cannot be picked. No screens: not shown.
-/// The screen that owns it reads the list (`ScreensReader`), so the button renders and nothing else.
+/// more give a picker; a screen that is off is said so and cannot be picked. The Theater and the player
+/// ask for it always (TC-C071): with no screen in the house a press opens the sheet that says what a TV
+/// needs, so the function is never missing. Where that is not asked for (the Gallery) a house with no
+/// screen shows no button at all. The screen that owns the button reads the list (`ScreensReader`), so
+/// the button renders and nothing else.
 struct PlayOnTvButton: View {
     @Environment(ScreensStore.self) private var store
     /// What a press would send, as the surface knows it: nil while there is nothing to cast. Reads
@@ -184,35 +244,37 @@ struct PlayOnTvButton: View {
     var title: String?
     /// The words beside the picture, for a card or a page; a toolbar's row of icons carries only the picture.
     var showsTitle = false
+    /// The Theater's cards and hero and the player keep this button whatever the house holds (TC-C071);
+    /// the Gallery still shows nothing where nothing could play.
+    var always = false
+    /// The button sits over a picture, so it carries its own glass rather than the row's colour.
+    var glass = false
 
     @State private var busy = false
+    /// The sheet a press gives when the house has no screen for films.
+    @State private var noTvSheet = false
 
-    /// Renders only: where the house has no screen for this item, nothing is mounted, and the row or stack
-    /// shows no gap and nothing to VoiceOver — no placeholder stands here for a list not read yet, because
-    /// the list is read by the screen (above) and not by the button.
+    /// Renders only: where the house has no screen for this item and the surface still asks for the old
+    /// rule, nothing is mounted, and the row or stack shows no gap and nothing to VoiceOver — no
+    /// placeholder stands here for a list not read yet, because the list is read by the screen (above)
+    /// and not by the button.
     @ViewBuilder var body: some View {
-        if let asked = item(), store.shows(for: asked) {
+        if let asked = item(), always || store.shows(for: asked) {
             control(for: asked)
                 .accessibilityIdentifier("playOnTv")
+                .sheet(isPresented: $noTvSheet) { NoTvSheet() }
         }
     }
 
+    /// Which control a press is: `ScreensStore.press(for:)` answers, so the card, the hero and the player
+    /// all do the same thing with the same house.
     @ViewBuilder private func control(for req: CastRequest) -> some View {
-        if showsTitle {
-            titled(button(for: req))
-        } else {
-            button(for: req)
-        }
-    }
-
-    /// One screen plays at once; more give a picker. An offline screen stays in the list where its name
-    /// can be read, and cannot be picked.
-    @ViewBuilder private func button(for req: CastRequest) -> some View {
-        if let only = store.onlyScreen(for: req.kind) {
-            Button { press(only) } label: { label }
-                .disabled(!only.online || busy)
-        } else {
-            Menu {
+        switch store.press(for: req.kind) {
+        case let .playOn(screen):
+            styled(Button { press(screen) } label: { label })
+                .disabled(busy)
+        case .openList:
+            styled(Menu {
                 Section {
                     ForEach(store.playableScreens(for: req.kind)) { screen in row(screen) }
                 } header: {
@@ -222,24 +284,47 @@ struct PlayOnTvButton: View {
                 }
             } label: {
                 label
-            }
-            .disabled(!store.awake(for: req.kind) || busy)
+            })
+            // An offline screen keeps its name in the list and cannot be picked (TC-C071): the list opens
+            // with every screen off, because the name is what the owner needs to read.
+            .disabled(busy)
+        case .noTvScreen:
+            styled(Button { noTvSheet = true } label: { label })
         }
     }
 
-    private func titled<V: View>(_ control: V) -> some View {
-        control
-            .buttonStyle(.plain)
-            .font(LucinaTokens.Fonts.footnote.weight(.medium))
-            .foregroundStyle(Theme.textSecondary)
+    /// How the control looks where it sits: its own glass over a picture, the row's words beside a
+    /// poster or in a page, or a bare icon in a toolbar.
+    @ViewBuilder private func styled<V: View>(_ control: V) -> some View {
+        if glass {
+            control
+                .buttonStyle(.plain)
+                .foregroundStyle(.white)
+                .theaterGlass(cornerRadius: LucinaTokens.Space.tap / 2)
+        } else if showsTitle {
+            control
+                .buttonStyle(.plain)
+                .font(LucinaTokens.Fonts.footnote.weight(.medium))
+                .foregroundStyle(Theme.textSecondary)
+        } else {
+            control
+        }
     }
 
     @ViewBuilder private var label: some View {
         if showsTitle {
-            Label("Play on TV", systemImage: "tv")
+            // The words where they fit, the icon alone at the biggest text sizes.
+            ViewThatFits(in: .horizontal) {
+                Label("Play on TV", systemImage: "tv")
+                Image(systemName: "tv").accessibilityLabel("Play on TV")
+            }
+            .font(LucinaTokens.Fonts.subheadline.weight(.semibold))
+            .padding(.horizontal, glass ? LucinaTokens.Space.md : 0)
+            .frame(height: glass ? LucinaTokens.Space.tap : nil)
         } else {
             Image(systemName: "tv")
                 .accessibilityLabel("Play on TV")
+                .frame(width: glass ? LucinaTokens.Space.tap : nil, height: glass ? LucinaTokens.Space.tap : nil)
         }
     }
 
@@ -280,8 +365,69 @@ struct PlayOnTvButton: View {
         Task { @MainActor in
             let result = await store.play(on: screen, req)
             notice = CastNotice(result, name: screen.name)
+            // The screen took it, so the film reads *On TV* on its card and in the hero until the next
+            // answer or ten minutes (TC-C071).
+            store.answered(result, screen: screen.name)
             if case let .cast(state, _) = result { onCast?(state) }
             busy = false
+        }
+    }
+}
+
+/// The sheet a press of the television button gives when the house has no screen for films (TC-C071): the
+/// words say what a TV needs and *Check again* reads the list anew. A wide web page shows the same as a
+/// popover; on the phone it is a small sheet.
+struct NoTvSheet: View {
+    @Environment(ScreensStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    @State private var checking = false
+
+    var body: some View {
+        VStack(spacing: LucinaTokens.Space.md) {
+            Image(systemName: "tv")
+                .font(.system(size: 30, weight: .semibold))
+                .foregroundStyle(Theme.textSecondary)
+                .accessibilityHidden(true)
+            Text("No TV is set up for films yet")
+                .font(LucinaTokens.Fonts.headline)
+                .foregroundStyle(Theme.text)
+                .multilineTextAlignment(.center)
+            Text("The TV needs the Vesta plugin with film playback.")
+                .font(LucinaTokens.Fonts.footnote)
+                .foregroundStyle(Theme.textSecondary)
+                .multilineTextAlignment(.center)
+            Button(action: check) {
+                Group {
+                    if checking { ProgressView().tint(Theme.onAccent) } else { Text("Check again") }
+                }
+                .font(LucinaTokens.Fonts.subheadline.weight(.semibold))
+                .foregroundStyle(Theme.onAccent)
+                .padding(.horizontal, LucinaTokens.Space.lg)
+                .frame(height: LucinaTokens.Space.tap)
+                .background(Theme.accentFill, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(checking)
+            .accessibilityIdentifier("checkScreensAgain")
+        }
+        .padding(.horizontal, LucinaTokens.Space.xl)
+        .padding(.top, LucinaTokens.Space.xxl)
+        .padding(.bottom, LucinaTokens.Space.xxxl)
+        .frame(maxWidth: .infinity)
+        .lucinaSheet()
+        .presentationDetents([.medium])
+        .presentationDragIndicator(.visible)
+        .accessibilityIdentifier("noTvSheet")
+    }
+
+    /// Reads the list again: a TV that has come up since the page was built answers, the sheet goes away,
+    /// and the button is the ordinary one from here.
+    private func check() {
+        checking = true
+        Task { @MainActor in
+            let found = await store.load(refresh: true)
+            checking = false
+            if found.contains(where: { $0.plays.contains(.video) }) { dismiss() }
         }
     }
 }

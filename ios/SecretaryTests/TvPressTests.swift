@@ -1,0 +1,112 @@
+import XCTest
+@testable import Secretary
+
+/// What a press of the television button does, and the *On TV* mark a screen's answer leaves behind
+/// (TC-C071). The button is always there in the Theater and in the player, so the rule has to say more
+/// than "no screens, no button": one screen online starts the film, several open the list, every screen
+/// asleep opens the same list because its name is what the owner reads, and no screen at all opens the
+/// sheet that says what a TV needs. `ScreensStore.pressRule(playable:)` is that rule as one function,
+/// because a button cannot be hosted, or tapped, in this target.
+@MainActor
+final class TvPressTests: XCTestCase {
+    override func setUp() {
+        StubURLProtocol.requests = []
+        StubURLProtocol.handler = nil
+        StubURLProtocol.resetGates()
+    }
+
+    private func screen(_ id: String, _ name: String, online: Bool, plays: [ScreenKind] = [.video]) -> CastScreen {
+        CastScreen(id: id, name: name, icon: "tv", plays: plays, online: online)
+    }
+
+    private func makeStore(_ reply: @escaping (URLRequest) -> StubURLProtocol.Reply) -> ScreensStore {
+        StubURLProtocol.handler = reply
+        return ScreensStore(api: { ScreensAPI(client: StubURLProtocol.makeClient()) })
+    }
+
+    private static let listing = """
+    {"ok":true,"screens":[
+      {"id":"tv-stue","name":"Stue","icon":"tv","plays":["video","photo"],"online":true},
+      {"id":"tv-sov","name":"Sovn","plays":["video"],"online":false},
+      {"id":"tv-ny","icon":"speaker","plays":["photo"],"online":true}]}
+    """
+
+    // MARK: The rule
+
+    func testOneScreenOnlineStartsTheFilmThere() {
+        let stue = screen("tv-stue", "Stue", online: true)
+        XCTAssertEqual(ScreensStore.pressRule(playable: [stue]), .playOn(stue))
+        // A screen that is only asleep does not make it a list: the awake one is the answer, and the
+        // asleep one keeps its name in the list for when a press does open it.
+        let sov = screen("tv-sov", "Sovn", online: false)
+        XCTAssertEqual(ScreensStore.pressRule(playable: [stue, sov]), .playOn(stue))
+    }
+
+    func testSeveralScreensOnlineOpenTheList() {
+        let stue = screen("tv-stue", "Stue", online: true)
+        let sofa = screen("tv-sofa", "Sofa", online: true)
+        XCTAssertEqual(ScreensStore.pressRule(playable: [stue, sofa, screen("tv-sov", "Sovn", online: false)]), .openList)
+    }
+
+    func testEveryScreenAsleepStillOpensTheList() {
+        let sov = screen("tv-sov", "Sovn", online: false)
+        let kontor = screen("tv-kontor", "Kontor", online: false)
+        XCTAssertEqual(ScreensStore.pressRule(playable: [sov, kontor]), .openList,
+                       "the list shows them by name, and the rows cannot be picked")
+        XCTAssertEqual(ScreensStore.pressRule(playable: [sov]), .openList, "one screen that is off is not one to play on")
+    }
+
+    func testNoScreenForFilmsIsTheSheetAndNotSilence() {
+        XCTAssertEqual(ScreensStore.pressRule(playable: []), .noTvScreen,
+                       "with no screen the button is still there and says what a TV needs")
+    }
+
+    func testTheHouseOfTheListingPlaysOnTheOneAwakeFilmScreen() async {
+        // The house every cast test uses: Stue awake for films, Sovn asleep for films, a photo speaker.
+        let store = makeStore { _ in .init(body: Self.listing) }
+        _ = await store.load()
+        XCTAssertEqual(store.playableScreens(for: .video).map(\.id), ["tv-stue", "tv-sov"])
+        XCTAssertEqual(store.press(for: .video), .playOn(store.screens[0]))
+        // Two awake photo screens, so a photo opens the list.
+        XCTAssertEqual(store.press(for: .photo), .openList)
+
+        // And a house whose screens play something else has no screen for films: the sheet.
+        let photos = [screen("p", "Picture", online: true, plays: [.photo])]
+        XCTAssertEqual(ScreensStore.pressRule(playable: photos), .noTvScreen)
+    }
+
+    // MARK: The On TV mark
+
+    func testTheMarkGoesUpWhenAScreenTakesTheFilmAndComesDownOnTheNextAnswer() async throws {
+        let store = makeStore { request in
+            request.httpMethod == "POST" ? .init(body: #"{"ok":true,"state":"playing","item":"f-1"}"#) : .init(body: Self.listing)
+        }
+        _ = await store.load()
+        let stue = try XCTUnwrap(store.screens.first { $0.id == "tv-stue" })
+        XCTAssertNil(store.onTvScreen(for: "f-1"), "nothing has been asked of a screen yet")
+
+        let took = await store.play(on: stue, CastRequest(kind: .video, item: "f-1", scope: .films))
+        XCTAssertEqual(took, .cast(state: .playing, item: "f-1"))
+        let pressed = Date(timeIntervalSince1970: 1_800_000_000)
+        store.answered(took, screen: stue.name, at: pressed)
+
+        XCTAssertEqual(store.onTvScreen(for: "f-1", now: pressed.addingTimeInterval(30)), "Stue")
+        XCTAssertNil(store.onTvScreen(for: "f-2", now: pressed.addingTimeInterval(30)), "another film shows no mark")
+        // The next answer is the next answer, whatever it says: the mark comes down with it.
+        StubURLProtocol.handler = { _ in .init(status: 409, body: #"{"ok":false,"error":"busy"}"#) }
+        let refused = await store.play(on: stue, CastRequest(kind: .video, item: "f-2", scope: .films))
+        store.answered(refused, screen: stue.name, at: pressed.addingTimeInterval(60))
+        XCTAssertNil(store.onTvScreen(for: "f-1", now: pressed.addingTimeInterval(90)))
+        XCTAssertNil(store.onTvScreen(for: "f-2", now: pressed.addingTimeInterval(90)), "a refusal never put one up")
+    }
+
+    func testTheMarkLastsTenMinutesAndNoLonger() {
+        let at = Date(timeIntervalSince1970: 1_800_000_000)
+        let mark = CastOnScreen(item: "f-1", screen: "Stue", at: at)
+        XCTAssertTrue(ScreensStore.showsOnTv(mark, for: "f-1", now: at))
+        XCTAssertTrue(ScreensStore.showsOnTv(mark, for: "f-1", now: at.addingTimeInterval(599)))
+        XCTAssertFalse(ScreensStore.showsOnTv(mark, for: "f-1", now: at.addingTimeInterval(601)))
+        XCTAssertFalse(ScreensStore.showsOnTv(mark, for: "f-2", now: at), "the mark is the film's, not the house's")
+        XCTAssertFalse(ScreensStore.showsOnTv(nil, for: "f-1", now: at))
+    }
+}
