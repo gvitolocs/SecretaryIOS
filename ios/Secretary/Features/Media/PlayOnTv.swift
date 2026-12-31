@@ -416,6 +416,9 @@ struct NoTvSheet: View {
         .padding(.bottom, LucinaTokens.Space.xxxl)
         .frame(maxWidth: .infinity)
         .lucinaSheet()
+        // The sheet belongs to the Theater, which is always dark; it is hosted in its own window, so the
+        // page's own `.preferredColorScheme` does not reach it.
+        .preferredColorScheme(.dark)
         .presentationDetents([.medium])
         .presentationDragIndicator(.visible)
         .accessibilityIdentifier("noTvSheet")

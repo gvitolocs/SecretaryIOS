@@ -115,6 +115,11 @@ struct FilmsView: View {
                 .fullScreenCover(isPresented: $media.presented) { MediaPlayerScreen() }
             }
         }
+        // A cinema is dark whatever the room is: the Theater sets its colour scheme once, here, and the
+        // navigation bar, the pills, the hero, the cards and the placeholders all read dark with it.
+        // Doing it colour by colour is what left the television button white on white and the pills dark on
+        // dark in the light appearance (TC-C071 review B3, B4).
+        .preferredColorScheme(.dark)
     }
 
     // MARK: What the page shows
