@@ -1,0 +1,4 @@
+# GitHub's standard hosted runner with Xcode 27 (macOS 27, arm64); actionlint 1.7.12 does not know the label yet.
+self-hosted-runner:
+  labels:
+    - xcode-27
