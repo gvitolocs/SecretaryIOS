@@ -182,20 +182,40 @@ struct LiveSpeechTurn: Equatable, Sendable {
     }
 }
 
-/// When a finished turn closes for good. `finish` means "no more audio", not "ignore what comes": every
-/// live engine is registered, the turn's audio then ends, and it closes — delivering once — when every
-/// registered engine has drained or the time limit has passed, whichever happens first. A cancel closes
-/// with nothing delivered. Pure (no timers, no concurrency) so the rule is unit-tested on its own; the
-/// recogniser drives it with `engineStarted`, `audioEnded`, `engineFinished`, `deadlineReached`, `cancel`.
+/// When a finished turn closes for good. `finish` means "no more audio", not "ignore what comes": results
+/// that arrive after it still update the text, and the turn closes — delivering once — when every live
+/// engine has drained or a time limit has passed, whichever happens first. The wait after the end has ONE
+/// bound, `waitSeconds`, measured from `finish`, and it holds even when the engines are still coming up: if
+/// `setUp` is slow (a model inventory or the analyser not answering) the turn still closes with the text it
+/// has, rather than hanging. Once the engines are known to be up a shorter `flushSeconds` window runs for
+/// their last words, but the turn never waits past `waitSeconds`. A cancel closes with nothing delivered.
+/// Pure (no timers, no concurrency) so the rule is unit-tested on its own; the recogniser drives it with
+/// `receiveFinish`, `engineStarted`, `audioEnded`, `engineFinished`, `deadlineReached`, `cancel`, and owns
+/// when each bound actually fires.
 struct LiveTurnClose {
+    /// How long to wait, once the engines are up, for their last words.
+    static let flushSeconds = 1.0
+    /// How long to wait in total from `finish`, including the engines coming up. The hard bound on the wait.
+    static let waitSeconds = 3.0
+
     /// True once the turn may no longer change (delivered, or cancelled with nothing delivered).
     private(set) var isClosed = false
     /// Whether the close carries the final text; false after a cancel ("nothing after a cancel").
     private(set) var delivers = true
     /// Engines still expected to report. A count suffices: each registers once and drains once.
     private var running = 0
-    /// Whether `audioEnded` has happened; a turn only closes after its own audio has ended.
+    /// Whether the live engines were told there is no more input; an engine started after that cannot hold
+    /// the close.
     private var ended = false
+    /// Whether `finish` was received; the bounded wait runs only after this.
+    private var finished = false
+
+    /// `finish` arrived: the bounded wait begins. True when the turn is already over (the audio had stopped
+    /// and nothing is draining), so it closed now.
+    mutating func receiveFinish() -> Bool {
+        finished = true
+        return ended && running == 0 ? close() : false
+    }
 
     /// An engine began that may still deliver its last words. Ignored once the audio has ended or the turn
     /// closed, so a late engine cannot extend a turn that is already over (the recogniser refuses it too).
@@ -204,22 +224,26 @@ struct LiveTurnClose {
         running += 1
     }
 
-    /// `finish`: no more audio and no more engines. True when nothing was running, so the turn closed now.
+    /// The live engines were told there is no more input. True when `finish` had already arrived and nothing
+    /// is draining, so the turn closed now.
     mutating func audioEnded() -> Bool {
         ended = true
-        return running == 0 ? close() : false
+        return finished && running == 0 ? close() : false
     }
 
-    /// A registered engine drained its stream. True when it was the last and the turn closed.
+    /// A registered engine drained its stream. True when it was the last after the audio had ended and
+    /// `finish` had arrived, so the turn closed now.
     mutating func engineFinished() -> Bool {
         guard !isClosed, running > 0 else { return false }
         running -= 1
-        return ended && running == 0 ? close() : false
+        return finished && ended && running == 0 ? close() : false
     }
 
-    /// The time limit passed with engines still silent. True when that closed the turn.
+    /// A bound the caller scheduled has fired — the `flushSeconds` window after the engines came up, or the
+    /// `waitSeconds` bound from `finish`. After `finish` this closes the turn with the text it has, whether or
+    /// not the engines ever came up. True when it closed here.
     mutating func deadlineReached() -> Bool {
-        guard ended, !isClosed else { return false }
+        guard finished, !isClosed else { return false }
         return close()
     }
 
@@ -229,6 +253,15 @@ struct LiveTurnClose {
         guard !isClosed else { return false }
         delivers = false
         return close()
+    }
+
+    /// When a deadline-driven close happens, in seconds after `finish`, given the engines came up at
+    /// `readyAfter` (nil if they never did): the earlier of the whole-wait bound and the flush window. The
+    /// recogniser schedules two timers — `waitSeconds` from `finish` and `flushSeconds` from ready — and
+    /// `deadlineReached` closes on whichever fires first, so the pair implements exactly this value.
+    static func deadline(readyAfter: TimeInterval?) -> TimeInterval {
+        guard let readyAfter else { return waitSeconds }
+        return min(waitSeconds, readyAfter + flushSeconds)
     }
 
     @discardableResult
@@ -263,14 +296,12 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
 
     /// How much audio to hold while the engines come up: three seconds, in order.
     static let maxPendingSeconds = 3.0
-    /// How long to wait after `finish` for the last words before the turn closes for good.
-    static let turnCloseLimit: TimeInterval = 1.0
 
     private let lock = NSLock()
     private let candidateOrder: [String]
     private let onUpdate: Update
-    /// `finish` waits up to `turnCloseLimit` for the last words when true (the offline `VoiceInput`);
-    /// false closes at once (`StreamedCommand`, which shows the server's transcript in the end).
+    /// `finish` waits up to `LiveTurnClose.waitSeconds` for the last words when true (the offline
+    /// `VoiceInput`); false closes at once (`StreamedCommand`, which shows the server's transcript in the end).
     private let flushOnFinish: Bool
     private let log = Logger(subsystem: "tech.getsecretary.voice", category: "live")
 
@@ -282,7 +313,8 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
     private var closed = false          // the turn closed for good; reports and new engines are ignored
     private var enginesStopped = false  // the engine-audio stop runs once, when the engines are actually up
     private var turnClose = LiveTurnClose()
-    private var deadlineTask: Task<Void, Never>?
+    private var flushDeadline: Task<Void, Never>?   // the 1 s window once the engines are up
+    private var waitDeadline: Task<Void, Never>?     // the 3 s bound from `finish`, even while they come up
 
     // The engines. Brought up by `setUp` (async) after the first buffer; a microphone buffer appended
     // before that is ring-buffered and flushed to them in order once `ready` flips.
@@ -353,25 +385,39 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
         if #available(iOS 26.0, *) { for pump in currentPumps as? [AnalyzerPump] ?? [] { pump.push(buffer) } }
     }
 
-    /// No more audio: end the engines' input so they can deliver their last words, then let the turn
-    /// close once every engine has drained or the limit has passed. A turn that shows the server's text
-    /// (`flushOnFinish` false) closes at once.
+    /// No more audio: end the engines' input so they can deliver their last words, then let the turn close
+    /// once every engine has drained or the wait's bound has passed. The bound runs from here even while the
+    /// engines are still coming up (`activate` opens the shorter flush window when they get there), so a slow
+    /// or never-answering `setUp` cannot hang the turn. A turn that shows the server's text (`flushOnFinish`
+    /// false) closes at once, also while the engines are coming up.
     func finish() {
         lock.lock()
         guard !finished else { lock.unlock(); return }
         finished = true
-        // If no buffer ever arrived, the engines were never brought up and none will be: there is nothing to
-        // flush, so close the turn now rather than wait on an `activate` that will never run.
-        let nothingToFlush = !setupStarted
+        let setupEver = setupStarted
+        let wait = flushOnFinish
+        let closing = turnClose.receiveFinish()   // the bounded wait begins; may already be over
         lock.unlock()
-        if nothingToFlush {
-            lock.lock()
-            let closing = turnClose.audioEnded()
-            lock.unlock()
-            if closing { closeTurn() }
+        if closing { closeTurn(); return }
+
+        // No buffer ever arrived: no engine is coming and there is nothing to flush, so close now rather than
+        // wait on an `activate` that will never run.
+        if !setupEver {
+            lock.lock(); let done = turnClose.deadlineReached(); lock.unlock()
+            if done { closeTurn() }
             return
         }
-        maybeStopEngines()   // runs here or from `activate`, once the engines are actually up
+
+        maybeStopEngines()   // ready: stop the engines and open the flush window; still coming up: no-op
+
+        if !wait {
+            // StreamedCommand shows the server's transcript: close at once, nothing waits on the last words.
+            lock.lock(); let done = turnClose.deadlineReached(); lock.unlock()
+            if done { closeTurn() }
+            return
+        }
+        // One bound for the whole wait, from now: close by `waitSeconds` even if the engines never come up.
+        scheduleWaitDeadline()
     }
 
     /// A discard (a new turn, or `stop(deliver: false)`): close now and deliver nothing.
@@ -387,30 +433,23 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
         if closing { closeTurn() }
     }
 
-    /// Once the audio is over (`finished`) and the engines are up (`ready`), end their input exactly once
-    /// and open the close window: `SFSpeechRecognizer` gets `endAudio()` (cancelled only at the close) and
-    /// each analyser finalizes after its own start (B1). `turnClose` decides whether the turn is already
-    /// over or must wait for the engines or the limit.
+    /// Once the audio is over (`finished`) and the engines are up (`ready`), end their input exactly once and
+    /// open the flush window: `SFSpeechRecognizer` gets `endAudio()` (cancelled only at the close) and each
+    /// analyser finalizes after its own start (B1). `turnClose.audioEnded` decides whether the turn is already
+    /// over; if not, `flushOnFinish` opens the 1 s window (the 3 s bound from `finish` is the backstop).
     private func maybeStopEngines() {
         lock.lock()
         guard ready, finished, !closed, !enginesStopped else { lock.unlock(); return }
         enginesStopped = true
         let requests = sfRequests
         let currentPumps = pumps
-        let wait = flushOnFinish
         let closing = turnClose.audioEnded()
+        let openWindow = flushOnFinish && !closing
         lock.unlock()
 
         stopEngineAudio(requests: requests, pumps: currentPumps)
         if closing { closeTurn(); return }
-        if !wait {
-            lock.lock()
-            let forced = turnClose.deadlineReached()
-            lock.unlock()
-            if forced { closeTurn() }
-            return
-        }
-        scheduleDeadline()
+        if openWindow { scheduleFlushDeadline() }
     }
 
     /// Tells every live engine there is no more input, so it can flush its last words. `SFSpeechRecognizer`
@@ -420,14 +459,30 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
         if #available(iOS 26.0, *) { for pump in pumps as? [AnalyzerPump] ?? [] { pump.finish() } }
     }
 
-    private func scheduleDeadline() {
+    /// The short flush window once the engines are up: close by `flushSeconds` if they have not drained.
+    private func scheduleFlushDeadline() {
         let task = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(LiveSpeechRecogniser.turnCloseLimit))
+            try? await Task.sleep(for: .seconds(LiveTurnClose.flushSeconds))
             guard !Task.isCancelled else { return }
             self?.deadlineElapsed()
         }
         lock.lock()
-        deadlineTask = task
+        guard !closed else { lock.unlock(); task.cancel(); return }
+        flushDeadline = task
+        lock.unlock()
+    }
+
+    /// The one bound on the whole wait after `finish`: close by `waitSeconds` even if the engines never come
+    /// up. The backstop that stops a slow or hanging `setUp` from stalling the turn.
+    private func scheduleWaitDeadline() {
+        let task = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(LiveTurnClose.waitSeconds))
+            guard !Task.isCancelled else { return }
+            self?.deadlineElapsed()
+        }
+        lock.lock()
+        guard !closed else { lock.unlock(); task.cancel(); return }
+        waitDeadline = task
         lock.unlock()
     }
 
@@ -438,23 +493,31 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
         if closing { closeTurn() }
     }
 
-    /// The turn is over for good: cancel the engines and hand the caller the final text once (a cancelled
-    /// turn hands nothing). Every report after this point is dropped. Never holds the lock across a call out.
+    /// The turn is over for good: stop the engines and hand the caller the final text once (a cancelled turn
+    /// hands nothing). Every report after this point is dropped. Never holds the lock across a call out.
     private func closeTurn() {
         lock.lock()
         guard !closed else { lock.unlock(); return }
         closed = true
         let tasks = sfTasks
+        let currentPumps = pumps
         let delivers = turnClose.delivers
         let finalText = chosenText
         let finalLanguage = chosenLanguage
         let callback = onUpdate
-        let deadline = deadlineTask
-        deadlineTask = nil
+        let flush = flushDeadline
+        let wait = waitDeadline
+        flushDeadline = nil
+        waitDeadline = nil
         lock.unlock()
 
-        deadline?.cancel()
+        flush?.cancel()
+        wait?.cancel()
         for task in tasks { task.cancel() }   // B2: `SFSpeechRecognizer` is cancelled only at the close
+        // A pump the close caught before its `maybeStopEngines` ran (the wait bound fired while it was still
+        // coming up) was never told to finalize; do it now so its analyser and result tasks do not linger.
+        // Idempotent: a pump already finished here returns.
+        if #available(iOS 26.0, *) { for pump in currentPumps as? [AnalyzerPump] ?? [] { pump.finish() } }
         if delivers { callback(finalText, finalLanguage, true) }   // the one delivery; a cancel delivers nothing
     }
 
