@@ -6,17 +6,19 @@ import SwiftUI
 // glass. The row grows with the text sizes: the title wraps and the block makes the hero taller.
 
 /// The film the page opens with: the most recently watched unfinished one, else the newest. The controls
-/// are three and no more: *Play* or *Resume* in accent, *Play on TV*, and — only when a minute is saved —
-/// the round button that starts the film from the beginning.
+/// are the film's: *Play* or *Resume* in accent, *Play on TV*, the round button that starts the film from the
+/// beginning where a minute is saved, and — where the film has more than one file — *Version* with the
+/// editions' own words (TC-C086).
 struct TheaterHero: View {
     @Environment(MediaPlayer.self) private var media
     @Environment(ScreensStore.self) private var screens
-    let film: TheaterFilm
+    let movie: TheaterMovie
     /// The folder the hero sits in: a screen asked for it keeps to that album for next and previous.
     let album: String?
     /// The height of the picture: 46 % of the page, and the block of words can ask for more.
     let height: CGFloat
-    let play: (_ fromStart: Bool) -> Void
+    /// A press: the edition to play, nil for the one that plays, and whether from the beginning.
+    let play: (_ edition: TheaterFilm?, _ fromStart: Bool) -> Void
     /// The line the screen answers with, beside the button and outside its guard.
     @State private var castNotice: CastNotice?
 
@@ -24,11 +26,11 @@ struct TheaterHero: View {
         ZStack(alignment: .bottom) {
             picture
             VStack(alignment: .leading, spacing: LucinaTokens.Space.xs) {
-                if screens.onTvScreen(for: film.id) != nil {
+                if screens.onTvScreen(for: movie.playing.id) != nil {
                     TheaterOnTvMark()
                         .padding(.bottom, LucinaTokens.Space.xs)
                 }
-                Text(name.name)
+                Text(verbatim: movie.name)
                     .font(LucinaTokens.Fonts.title)
                     .foregroundStyle(.white)
                     .lineLimit(3)
@@ -69,9 +71,9 @@ struct TheaterHero: View {
     /// How far the darkening reaches above the words.
     private static let floorFade: CGFloat = LucinaTokens.Space.xxxl
 
-    /// The picture edge to edge, filling whatever height the block of words asked for.
+    /// The picture edge to edge, filling whatever height the block of words asked for: the file that plays.
     private var picture: some View {
-        Poster(path: film.film.posterUrl, kind: film.film.kind)
+        Poster(path: movie.playing.film.posterUrl, kind: movie.playing.film.kind)
             .frame(maxWidth: .infinity, minHeight: height, maxHeight: .infinity)
             .clipped()
             .accessibilityHidden(true)
@@ -91,7 +93,7 @@ struct TheaterHero: View {
 
     /// The row of controls, in the three shapes it takes: every word while they fit across the page, the
     /// television without its words when a Danish or an Italian label no longer does at 375 points, and the
-    /// three stacked when the text sizes leave nothing across. `ViewThatFits` takes the first shape that
+    /// controls stacked when the text sizes leave nothing across. `ViewThatFits` takes the first shape that
     /// fits, and the television keeps its VoiceOver label in every one of them: the icon alone is not the
     /// fact. Nothing in a shape is flexible, so what it needs is what it asks for and the choice means
     /// something; the row is left-aligned by the block it sits in, not by a spacer.
@@ -116,17 +118,19 @@ struct TheaterHero: View {
 
     @ViewBuilder private func row(tvWords: Bool) -> some View {
         playButton
-        PlayOnTvButton(item: { castItem }, notice: $castNotice, title: film.film.title,
+        PlayOnTvButton(item: { castItem }, notice: $castNotice, title: movie.playing.film.title,
                        showsTitle: tvWords, always: true, surface: .glass)
         // Only when there is a saved minute: without one, *Play* already starts at the beginning.
-        if media.progress(of: film.film) != nil { fromStartButton }
+        if media.progress(of: movie.playing.film) != nil { fromStartButton }
+        // The film has more than one file: its editions, in their own words (TC-C086).
+        if movie.hasVersions { versionMenu }
     }
 
     /// *Play* or *Resume*: the one accent on the page's opener. The word stays on one line, so a long
     /// translation costs the row its width rather than a second line — which is what the shapes are for.
     private var playButton: some View {
-        Button { play(false) } label: {
-            Label(media.progress(of: film.film) == nil ? "Play" : "Resume", systemImage: "play.fill")
+        Button { play(nil, false) } label: {
+            Label(media.progress(of: movie.playing.film) == nil ? "Play" : "Resume", systemImage: "play.fill")
                 .font(LucinaTokens.Fonts.subheadline.weight(.semibold))
                 .foregroundStyle(Theme.onAccent)
                 .lineLimit(1)
@@ -140,7 +144,7 @@ struct TheaterHero: View {
 
     /// *From the beginning*: round, icon only, and only where a minute is saved.
     private var fromStartButton: some View {
-        Button { play(true) } label: {
+        Button { play(nil, true) } label: {
             Image(systemName: "backward.end.fill")
                 .font(LucinaTokens.Fonts.subheadline)
                 .foregroundStyle(.white)
@@ -152,20 +156,58 @@ struct TheaterHero: View {
         .accessibilityIdentifier("heroFromStart")
     }
 
+    /// *Version*: the editions as the file names say them, the one that plays marked. Choosing one plays it
+    /// now, and that file is what the film plays from then on (TC-C086).
+    private var versionMenu: some View {
+        Menu {
+            ForEach(movie.editions) { edition in
+                Button { play(edition, false) } label: {
+                    if edition.id == movie.playing.id {
+                        Label(words(edition), systemImage: "checkmark")
+                    } else {
+                        Text(verbatim: words(edition))
+                    }
+                }
+                .accessibilityIdentifier("heroVersion-\(edition.id)")
+            }
+        } label: {
+            Label("Version", systemImage: "rectangle.stack")
+                .font(LucinaTokens.Fonts.subheadline.weight(.medium))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .padding(.horizontal, LucinaTokens.Space.md)
+                .frame(height: LucinaTokens.Space.tap)
+        }
+        .buttonStyle(.plain)
+        .theaterGlass(cornerRadius: LucinaTokens.Space.tap / 2)
+        .accessibilityIdentifier("heroVersion")
+    }
+
+    /// What an edition is called: its own words, or the file's title when nothing says.
+    private func words(_ edition: TheaterFilm) -> String {
+        TheaterRules.editionWords(edition) ?? edition.film.title
+    }
+
     /// What a press here would send: this film, in the folder it sits in.
-    private var castItem: CastRequest? { CastRequest(kind: .video, item: film.id, scope: .films, album: album) }
+    private var castItem: CastRequest? {
+        CastRequest(kind: .video, item: movie.playing.id, scope: .films, album: album)
+    }
 
-    private var name: (name: String, edition: String?) { TheaterRules.split(film.film.title) }
-
-    /// The one quiet line: what is left of the film or its length, then the edition.
+    /// The one quiet line under the film's name: the year and the length, and what is left of it when the
+    /// player has a minute saved. Where the server says nothing about films the line is the one the card has
+    /// always shown: what is left or the length, then the edition after " - ".
     private var line: String {
+        let file = movie.playing.film
         var remaining: String?
-        if let p = media.progress(of: film.film), let d = film.film.duration, p < 1 {
+        if let p = media.progress(of: file), let d = file.duration, p < 1 {
             remaining = String(localized: "\(MediaFormat.time(d * (1 - p))) left")
         }
-        return TheaterRules.detail(remaining: remaining,
-                                   length: film.film.duration.map { MediaFormat.time($0) },
-                                   edition: name.edition)
+        let length = file.duration.map { MediaFormat.time($0) }
+        if let film = movie.film {
+            return TheaterRules.detail(year: film.year, remaining: remaining, length: length)
+        }
+        return TheaterRules.detail(remaining: remaining, length: length,
+                                  edition: TheaterRules.split(file.title).edition)
     }
 }
 
@@ -180,12 +222,12 @@ struct TheaterHeroBackdrop: View {
     /// the work is this size whatever the page is; 8 points of it is the 34 the full-width blur was.
     private static let edge: CGFloat = 96
 
-    let film: TheaterFilm
+    let movie: TheaterMovie
     /// The space behind the page's top, as the page measures it.
     let size: CGSize
 
     var body: some View {
-        Poster(path: film.film.thumbUrl ?? film.film.posterUrl, kind: film.film.kind)
+        Poster(path: movie.playing.film.thumbUrl ?? movie.playing.film.posterUrl, kind: movie.playing.film.kind)
             .frame(width: Self.edge, height: Self.edge)
             .clipped()
             .blur(radius: 8)

@@ -900,6 +900,22 @@
         }
       }
     },
+    "%lld films" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld film"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld film"
+          }
+        }
+      }
+    },
     "%lld from your list" : {
       "localizations" : {
         "da" : {
@@ -912,6 +928,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%lld dalla tua lista"
+          }
+        }
+      }
+    },
+    "%lld in the series" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld i serien"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld nella serie"
           }
         }
       }
