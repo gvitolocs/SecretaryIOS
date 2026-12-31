@@ -870,7 +870,14 @@ fn has_hidden_segment(rel: &str) -> bool {
 /// Trash any previously indexed folder item under `root` whose path or stored provenance sits
 /// inside a hidden folder (`.rip-…`, `.hidden`). Files on disk are never touched.
 fn trash_hidden_folder_items(lib: &Library, label: &str, root: &Path) -> anyhow::Result<usize> {
-    let rows: Vec<(String, String, Option<String>, Option<String>, bool)> = lib.db.with(|c| {
+    struct FolderItemRow {
+        ext_id: String,
+        item_id: String,
+        blob_path: Option<String>,
+        origin_folder: Option<String>,
+        in_album: bool,
+    }
+    let rows: Vec<FolderItemRow> = lib.db.with(|c| {
         let mut st = c.prepare(
             "SELECT e.ext_id, i.id, b.path, i.origin_folder,
                     EXISTS (
@@ -883,21 +890,28 @@ fn trash_hidden_folder_items(lib: &Library, label: &str, root: &Path) -> anyhow:
              WHERE e.source = 'folder' AND i.trashed_at IS NULL",
         )?;
         let rows = st.query_map([label], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok(FolderItemRow {
+                ext_id: r.get(0)?,
+                item_id: r.get(1)?,
+                blob_path: r.get(2)?,
+                origin_folder: r.get(3)?,
+                in_album: r.get(4)?,
+            })
         })?;
         rows.collect()
     })?;
     let mut trashed = Vec::new();
-    for (ext_id, item_id, blob_path, origin_folder, in_album) in rows {
-        let by_path = blob_path.as_deref().is_some_and(|p| {
+    for row in rows {
+        let by_path = row.blob_path.as_deref().is_some_and(|p| {
             let expected = blake3::hash(p.as_bytes()).to_hex()[..32].to_string();
-            expected == ext_id
+            expected == row.ext_id
                 && crate::drive_kernel::rel_of(root, Path::new(p))
                     .is_some_and(|rel| has_hidden_segment(&rel))
         });
-        let by_origin = in_album && origin_folder.as_deref().is_some_and(has_hidden_segment);
+        let by_origin =
+            row.in_album && row.origin_folder.as_deref().is_some_and(has_hidden_segment);
         if by_path || by_origin {
-            trashed.push((ext_id, item_id));
+            trashed.push((row.ext_id, row.item_id));
         }
     }
     if trashed.is_empty() {
