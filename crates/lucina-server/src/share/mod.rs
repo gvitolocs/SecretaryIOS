@@ -49,6 +49,41 @@ const PART_TEXT_MAX: usize = 12_000;
 /// Longest read of one file that is not audio or video: above `vision_budget` (360 s by default), so an
 /// image whose vision is slow still comes back with its OCR text.
 const READ_LIMIT_SECS: u64 = 420;
+/// TC-C068 §3: how long one part's read goes on before the manifest says what it is doing. The clients
+/// show a share at work already (`stage`, and each part's `state`); this is the word for the wait itself,
+/// written in the one field of the manifest that carries free text (`attachments[].summary`).
+const WORKING_WORD_AFTER: Duration = Duration::from_secs(5);
+/// What a read of this kind is doing, in the language of the note, and nothing else. `waiting` is the
+/// phase the read is inside at the moment the five seconds run out, from the share's own timing: a picture
+/// whose wait is the local reader coming up says so, and a picture read any other way says it is being
+/// read. `None` is a part the wait has no word for (a PDF, a link, a pasted text): the manifest then says
+/// no more than it did before. The words are the clients' own tense, and the same two languages the silent
+/// voice reply uses.
+fn working_word(kind: &str, waiting: Option<&str>, lang: &str) -> Option<&'static str> {
+    let da = lang == "da";
+    match kind {
+        "image" => match waiting {
+            Some("vision_start_lock") | Some("vision_spawn") | Some("gpu_lease") | Some("vision_ready") => {
+                Some(if da {
+                    "Starter billedmodellen…"
+                } else {
+                    "Starting the picture model…"
+                })
+            }
+            _ => Some(if da {
+                "Læser billedet…"
+            } else {
+                "Reading the picture…"
+            }),
+        },
+        "audio" | "video" | "voice" => Some(if da {
+            "Lytter til optagelsen…"
+        } else {
+            "Listening to the recording…"
+        }),
+        _ => None,
+    }
+}
 /// Lucina's reply to a voice note whose recording was silent (peak under -60 dBFS, or no frame above the noise gate), English
 /// and Danish; never Italian. The same text as the voice socket's `silent` error.
 pub const SILENT_REPLY: &str = "The recording was silent: check the microphone.";
@@ -1833,28 +1868,54 @@ async fn process_parts(st: &AppState, dir: &Path, job: &mut Job) -> anyhow::Resu
         )
         .code()
         .to_owned();
-        let result = tokio::time::timeout(
-            Duration::from_secs(seconds),
-            extract::read(
-                st,
-                dir,
-                &mut job.parts[i],
-                &extract::Reading {
-                    extract_files,
-                    on_device: on_device.as_deref(),
-                    lang: &lang,
-                    summarize: true,
-                    note: &job.note,
-                    source: original.as_deref(),
-                    // The one share whose pictures the owner handed over himself: this is what may be
-                    // read by the cloud reader, and only once nothing marks the picture private.
-                    from_owner_share: true,
-                    timing: &timing,
-                },
-            ),
-        )
-        .await;
+        // The read runs on a copy of the part and on copies of what the read reads out of the job, so the
+        // job stays free to write while it goes on: one writer of `status.json` is the rule, and it is this
+        // task (TC-C068 §3). The copy is adopted back when the read ends, so what it learned of its own
+        // path is kept.
+        let note = job.note.clone();
+        let mut read_part = job.parts[i].clone();
+        let reading = extract::Reading {
+            extract_files,
+            on_device: on_device.as_deref(),
+            lang: &lang,
+            summarize: true,
+            note: &note,
+            source: original.as_deref(),
+            // The one share whose pictures the owner handed over himself: this is what may be
+            // read by the cloud reader, and only once nothing marks the picture private.
+            from_owner_share: true,
+            timing: &timing,
+        };
+        let ends = tokio::time::Instant::now() + Duration::from_secs(seconds);
+        // The read's future is of this block: it is what holds the copies it works on, and the job takes
+        // them back only once it is gone.
+        let result = {
+            let mut going = std::pin::pin!(extract::read(st, dir, &mut read_part, &reading));
+            match tokio::time::timeout(
+                WORKING_WORD_AFTER.min(Duration::from_secs(seconds)),
+                going.as_mut(),
+            )
+            .await
+            {
+                Ok(read) => Ok(read),
+                Err(_waited) => {
+                    // Five seconds of it: say what the wait is, in the one field of the manifest that carries
+                    // a word of its own, and go on waiting. The phase the read is inside comes from the share's
+                    // timing, so the word and the log line agree on what is being waited for.
+                    let waiting = timing.waiting_on();
+                    let kind = job.parts[i].attachment.kind.clone();
+                    if let Some(word) = working_word(&kind, waiting.as_deref(), &lang) {
+                        job.parts[i].summary = Some(word.to_owned());
+                        let manifest = timing.begin("manifest", false);
+                        let saved = save(dir, job).await;
+                        manifest.finish(Outcome::of(&saved), Sizes::NONE);
+                    }
+                    tokio::time::timeout_at(ends, going.as_mut()).await
+                }
+            }
+        };
         // A fetched link file is new (keep it); a stored original keeps its real path.
+        job.parts[i] = read_part;
         if original.is_some() {
             job.parts[i].path = original;
         }
@@ -3783,5 +3844,59 @@ mod tests {
             "the fake qodercli was run for a bridge picture"
         );
         assert_eq!(test_support::kept(&dir.path().join("vision-qoder")), 0);
+    }
+
+    /// TC-C068 §3: the word a read over five seconds gives its wait. Three kinds of wait have one, and a
+    /// part that is waiting on none of them is left with the manifest exactly as it was. The phase named is
+    /// the one the share's timing is inside, so the word he sees and the line the lead reads are the same
+    /// fact.
+    #[test]
+    fn a_long_wait_says_what_it_is_waiting_on() {
+        for lang in ["en", "da"] {
+            let da = lang == "da";
+            // A picture: read, whatever the read is doing when the five seconds run out.
+            for waiting in [None, Some("ocr"), Some("vision"), Some("vision_request")] {
+                let said = working_word("image", waiting, lang).unwrap();
+                assert!(
+                    said.contains(if da { "billedet" } else { "picture" }),
+                    "{waiting:?}: {said}"
+                );
+                assert!(
+                    !said.contains(if da { "modellen" } else { "model" }),
+                    "{waiting:?}: {said}"
+                );
+            }
+            // The same picture, while the wait is the local reader coming up: that is said instead.
+            for waiting in [
+                Some("vision_start_lock"),
+                Some("vision_spawn"),
+                Some("gpu_lease"),
+                Some("vision_ready"),
+            ] {
+                let said = working_word("image", waiting, lang).unwrap();
+                assert!(
+                    said.contains(if da {
+                        "billedmodellen"
+                    } else {
+                        "picture model"
+                    }),
+                    "{waiting:?}: {said}"
+                );
+            }
+            // A recording, however it is being listened to.
+            for kind in ["audio", "video", "voice"] {
+                for waiting in [None, Some("frames"), Some("summary")] {
+                    let said = working_word(kind, waiting, lang).unwrap();
+                    assert!(
+                        said.contains(if da { "optagelsen" } else { "recording" }),
+                        "{kind} {waiting:?}: {said}"
+                    );
+                }
+            }
+            // A part with no word of its own says nothing.
+            for kind in ["file", "link", "text", "location", "document", ""] {
+                assert_eq!(working_word(kind, Some("ocr"), lang), None, "{kind}");
+            }
+        }
     }
 }
