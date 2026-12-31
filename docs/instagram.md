@@ -289,8 +289,8 @@ is pushed to the owner through secretary-server (`POST /v1/notify`, category `lu
 `/instagram/<user>`, with Lucina's `svc_…` service token read from `INSTAGRAM_NOTIFY_TOKEN_FILE`, the way
 lucina-meshy does it) and shows up as an iPhone push and in the app's inbox. A notice has its own
 `dedupKey` (`instagram:<user>:<change>:<time>`): a delivery that failed is retried at the next pass, and
-secretary-server drops a repeat, so one change notifies once. Not configured: the change is logged and
-dropped. The backend has no lookup by user id, so a renamed account shows as "gone" (404), not as a rename;
+secretary-server drops a repeat, so one change notifies once. Not configured: a change of an account is logged and
+dropped; the notice about the backend's own stretch is not — it stays owed (TC-C070, see "The owner is told once"). The backend has no lookup by user id, so a renamed account shows as "gone" (404), not as a rename;
 a name taken over by another account shows as "now belongs to a different account" (the user id changed).
 
 | Route | `data` |
@@ -416,23 +416,30 @@ asking its own health as soon as any request has reached it — even an answer t
 
 | Route | `data` |
 |---|---|
-| `GET /backend` | `{state, since, catch_up}` — always an answer, including `ok`, so a client can ask and learn it is well again. `catch_up` is how many watched accounts are overdue and waiting to be caught up (it says the backlog, not a new kind of state); a client that ignores it reads exactly what it did before |
+| `GET /backend` | `{state, since, catch_up, noticesConfigured}` — always an answer, including `ok`, so a client can ask and learn it is well again. `catch_up` is how many watched accounts are overdue and waiting to be caught up (it says the backlog, not a new kind of state); a client that ignores it reads exactly what it did before. `noticesConfigured` is whether the service has a destination for the owner's notices (TC-C070); no address or token appears in the answer |
 
 A page answer that already carries `refreshing` also carries `backend: {state, since}` while the
 state is not `ok`: the profile bundle (at its top and on `posts`), the posts/reels/stories/highlight
-pages and the highlight tray. For `ok` nothing is added, so those answers are what they were. iOS
-reads the same answers and needs no change to get the field; the web shows a quiet one-line banner on
-the Instagram screens while the state is not `ok` — what is wrong, since when, and that the pages
-shown are the saved ones — asked on entry and once a minute, so it disappears by itself.
+pages and the highlight tray. For `ok` nothing is added, so those answers are what they were. The web
+and the iPhone show the same quiet one line at the head of the Instagram screens while the state is not
+`ok` — what is wrong, since when, and that the pages shown are the saved ones, and for
+`needs_account_check` that he opens the Instagram app and confirms the account — read off the answers and
+asked on their own once a minute, so the line goes away by itself.
 
-**The owner is told once.** A `needs_account_check` or `session_expired` that has stood ten minutes
-queues one notice through the same `watch.json` notices as the change notices: *"Instagram asks you to
-confirm the account in the Instagram app."* / *"The Instagram sign-in expired."* — and one more on
-recovery, *"Instagram is refreshing again."* The episode (state, `since`, whether it was told) is
-saved with the watch list, so one stretch of trouble tells once per kind even across a restart. A
-recovery is only a state the backend *named*: an answer that named none (a `404` for a handle, a bare
-`502`) is contact but not a recovery, so a restart inside an outage is not told *"refreshing again"* mid-
-failure, and the stretch it was already told about is not told twice. A
+**The owner is told once, and *told* means delivered (TC-C070).** A `needs_account_check` or
+`session_expired` that has stood ten minutes queues one notice through the same `watch.json` notices as the
+change notices: *"Instagram asks you to confirm the account in the Instagram app."* / *"The Instagram sign-in
+expired."* — and one more on recovery, *"Instagram is refreshing again."* The episode (state, `since`, whether a
+notice was raised, and whether one was **delivered** — secretary-server's success answer) is saved with the watch
+list, so one stretch of trouble tells once per kind even across a restart. An undelivered notice stays owed and is
+tried again with the warmer's own spacing — its pass runs at most every 30 s, and the queue's 24-hour age cap is
+what bounds the trying — and a `watch.json` written before this rule that says `told: true` while nothing was
+delivered is read as not told while the stretch is still open. With no notice destination the notice is kept
+rather than dropped, and the service says so once at start (a `WARN`) and in `GET /backend`
+(`noticesConfigured: false`); neither names an address or a token. The recovery notice is owed only when the
+first one was delivered. A recovery is only a state the backend *named*: an answer that named none (a `404` for a
+handle, a bare `502`) is contact but not a recovery, so a restart inside an outage is not told *"refreshing
+again"* mid-failure, and the stretch it was already told about is not told twice. A
 state that passes in under ten minutes says nothing, and `throttled`/`no_session`/`unknown` send no
 push (they are the banner's business, not the owner's).
 
@@ -478,8 +485,11 @@ is what such checks look for, so it can happen again.
 3. *The iPhone app says nothing.* The answers carry the backend's state and the web shows a banner; the app ignores it.
 4. The state sat in the log and in `GET /v1/instagram/backend` for two and a half days before anyone looked.
 
-**Done when:** a notice counts as told only after it was delivered; a service with no destination says so at start and in
-its health answer; the iPhone app shows the same banner as the web.
+**Done when:** a notice counts as told only after it was delivered, and stays owed until then (tried again with
+the warmer's spacing, across a restart); an old `watch.json` that says `told` for a stretch still open is read as
+not told; the recovery notice is owed only when the first one landed; a service with no destination says so once
+at start and in `GET /backend`, without naming an address or a token; and the iPhone's Instagram screens show the
+web's line while an answer carries a state that is not `ok`.
 
 ## Deploy (nezopt + p1)
 
