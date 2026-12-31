@@ -278,7 +278,9 @@ pub(crate) fn answered_by_one_call(
         return true;
     }
     s.intent_router
+        && !c.needs_tools
         && c.reply_mode == "chat"
+        && lucina_intent::tier0::default_reply_mode(&c.intent) == "chat"
         && !lucina_intent::tier0::should_use_full_plan(c, note, s)
         && !crate::jev_route::acts(&c.intent)
 }
@@ -865,5 +867,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// TC-C068 round 2 §4: any verdict saying `needs_tools` runs the loop regardless of `reply_mode`
+    /// (including `direct`), and every non-chat direct/tool intent runs the loop too.
+    #[test]
+    fn a_verdict_that_needs_tools_runs_the_loop_in_every_mode() {
+        use lucina_intent::tier0::{Classification, Source};
+        let s = lucina_intent::heuristics::Settings::default();
+        for mode in ["direct", "chat", "after_tool", "full_plan"] {
+            let v = Classification {
+                intent: "chat".into(),
+                confidence: 0.95,
+                source: Source::Tier1,
+                needs_memory: false,
+                needs_tools: true,
+                reply_mode: mode.into(),
+                scope: "all".into(),
+            };
+            assert!(
+                !answered_by_one_call(&v, "look this up", &s),
+                "needs_tools with reply_mode={mode} must run the loop"
+            );
+        }
+        // Even if a classifier emits reply_mode="chat" and needs_tools=false on a tool/direct intent
+        // like list_reminders, default_reply_mode keeps it on the loop.
+        let direct_intent_as_chat = Classification {
+            intent: "list_reminders".into(),
+            confidence: 0.95,
+            source: Source::Tier1,
+            needs_memory: false,
+            needs_tools: false,
+            reply_mode: "chat".into(),
+            scope: "all".into(),
+        };
+        assert!(
+            !answered_by_one_call(
+                &direct_intent_as_chat,
+                "what reminders do I have about it",
+                &s
+            ),
+            "list_reminders must not bypass the tool loop"
+        );
     }
 }

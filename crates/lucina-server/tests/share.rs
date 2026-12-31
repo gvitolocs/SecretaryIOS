@@ -1949,3 +1949,98 @@ async fn a_picture_share_that_wants_no_tool_never_runs_the_loop() {
         "the turn did not answer with its one call: {kinds:?}"
     );
 }
+
+/// TC-C068 round 2 §4: a picture shared with any note whose verdict needs a tool (including
+/// `reply_mode: "direct"`) runs the tool loop; only a plain-words question like "what is this?"
+/// takes the single tool-less call.
+#[tokio::test]
+async fn a_picture_share_with_a_tool_note_runs_the_loop_and_only_plain_questions_take_one_call() {
+    let services = services().await;
+    let h = harness(
+        script(json!({"rules":[
+            {"kind":"intent", "contains":"what reminders do I have about it", "content":"{\"intent\":\"list_reminders\",\"confidence\":0.95,\"reply_mode\":\"direct\",\"needs_tools\":true}"},
+            {"kind":"intent", "contains":"check the logs", "content":"{\"intent\":\"lucina_log_inspect\",\"confidence\":0.95,\"reply_mode\":\"direct\",\"needs_tools\":true}"},
+            {"kind":"intent", "contains":"read his mail", "content":"{\"intent\":\"email.read\",\"confidence\":0.95,\"reply_mode\":\"direct\",\"needs_tools\":true}"},
+            {"kind":"intent", "contains":"add this to my shopping list", "content":"{\"intent\":\"grocery.shopping_list.add\",\"confidence\":0.95,\"reply_mode\":\"direct\",\"needs_tools\":true}"},
+            {"kind":"intent", "contains":"remind me of this tomorrow", "content":"{\"intent\":\"schedule_reminder\",\"confidence\":0.95,\"reply_mode\":\"direct\",\"needs_tools\":true}"},
+            {"kind":"intent", "contains":"look this up", "content":"{\"intent\":\"web_crawl\",\"confidence\":0.95,\"reply_mode\":\"direct\",\"needs_tools\":true}"},
+            {"kind":"intent", "contains":"what is this?", "content":"{\"intent\":\"chat\",\"confidence\":0.95,\"reply_mode\":\"chat\",\"needs_tools\":false}"},
+            {"kind":"agent", "content":"Handled by the tool loop."},
+            {"kind":"reply", "content":"A green square."}
+        ]})),
+        |c| {
+            c.share.dir = c.data_dir.join("shares");
+            c.share.key_file = Some(c.data_dir.join("share.key"));
+            std::fs::write(c.share.key_file.as_ref().unwrap(), "  gateway-test-secret\n").unwrap();
+            c.share.media_url = services.base.clone();
+            c.share.vision_url = Some(services.base.clone());
+            c.share.test_allow_loopback = true;
+        },
+    )
+    .await;
+
+    let cases = [
+        ("what reminders do I have about it", true),
+        ("check the logs", true),
+        ("read his mail", true),
+        ("add this to my shopping list", true),
+        ("remind me of this tomorrow", true),
+        ("look this up", true),
+        ("what is this?", false),
+    ];
+
+    for (idx, (note, wants_loop)) in cases.iter().enumerate() {
+        let png = h.dir.path().join(format!("case-{idx}.png"));
+        let color = format!("rgb({},200,80)", 20 + idx * 30);
+        assert!(tokio::process::Command::new("convert")
+            .args(["-size", "16x16", &format!("xc:{color}")])
+            .arg(&png)
+            .status()
+            .await
+            .unwrap()
+            .success());
+        let share_id = format!("share-r2-p4-{idx}");
+        let before = h.fake.requests().len();
+        let r = submit(
+            &h,
+            Form::new()
+                .text("shareId", share_id.clone())
+                .text("channel", "ios")
+                .text("note", (*note).to_owned())
+                .part(
+                    "file",
+                    Part::bytes(std::fs::read(&png).unwrap())
+                        .file_name(format!("case-{idx}.png"))
+                        .mime_str("image/png")
+                        .unwrap(),
+                ),
+        )
+        .await;
+        assert_eq!(r.status(), 202, "{note}");
+        assert_eq!(finished(&h, &share_id).await["status"], "done", "{note}");
+        let kinds: Vec<&str> = h.fake.requests()[before..]
+            .iter()
+            .map(lucina_server::fake::kind_of)
+            .collect();
+        if *wants_loop {
+            assert!(
+                kinds.contains(&"agent"),
+                "{note:?} should have run the tool loop, got {kinds:?}"
+            );
+            assert!(
+                !kinds.contains(&"reply"),
+                "{note:?} took the one-call shortcut instead of the loop: {kinds:?}"
+            );
+        } else {
+            assert!(
+                !kinds.contains(&"agent"),
+                "{note:?} should have taken one call, not the loop: {kinds:?}"
+            );
+            assert_eq!(
+                kinds.iter().filter(|k| **k == "reply").count(),
+                1,
+                "{note:?} did not make exactly one tool-less reply call: {kinds:?}"
+            );
+        }
+    }
+}
