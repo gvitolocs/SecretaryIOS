@@ -59,7 +59,8 @@ fn num(name: &str, default: usize) -> usize {
 /// The create caps. `0` turns a cap off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CapsConfig {
-    /// Live spawned agents one caller may hold (`LUCINA_AGENTD_MAX_AGENTS_PER_CALLER`, 4).
+    /// Running spawned agents one caller may hold (`LUCINA_AGENTD_MAX_AGENTS_PER_CALLER`, 4);
+    /// idle and errored agents hold no per-caller slot.
     pub per_caller: usize,
     /// Creates one caller may make in [`WINDOW`] (`LUCINA_AGENTD_MAX_CREATES_PER_MINUTE`, 4).
     pub per_minute: usize,
@@ -707,6 +708,7 @@ impl Manager {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let mut held: BTreeMap<String, usize> = BTreeMap::new();
+        let mut running_held: BTreeMap<String, usize> = BTreeMap::new();
         for a in agents.values().filter(|a| counts(a)) {
             let who = a
                 .record
@@ -714,10 +716,14 @@ impl Manager {
                 .get(CALLER_LABEL)
                 .cloned()
                 .unwrap_or_else(|| "(no caller)".into());
-            *held.entry(who).or_default() += 1;
+            *held.entry(who.clone()).or_default() += 1;
+            if is_executing(a) {
+                *running_held.entry(who).or_default() += 1;
+            }
         }
         for (who, n) in &st.reserved {
             *held.entry(who.clone()).or_default() += n;
+            *running_held.entry(who.clone()).or_default() += n;
         }
         let holders = || {
             held.iter()
@@ -725,12 +731,19 @@ impl Manager {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let mine = held.get(caller).copied().unwrap_or(0);
+        let running_holders = || {
+            running_held
+                .iter()
+                .map(|(w, n)| format!("{w} {n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mine = running_held.get(caller).copied().unwrap_or(0);
         if cfg.per_caller > 0 && mine >= cfg.per_caller {
             return Err(ManagerError::TooManyAgents(format!(
-                "Agent create refused: caller {caller} already holds {mine} live agents (cap {} per caller, LUCINA_AGENTD_MAX_AGENTS_PER_CALLER). Slots held: {}. Close, archive or delete some first.",
+                "Agent create refused: caller {caller} already runs {mine} live agents (cap {} per caller, LUCINA_AGENTD_MAX_AGENTS_PER_CALLER). Slots held: {}. Wait for some to finish, or stop/archive/delete them first.",
                 cfg.per_caller,
-                holders()
+                running_holders()
             )));
         }
         let in_flight = st.reserved.get(caller).copied().unwrap_or(0);
