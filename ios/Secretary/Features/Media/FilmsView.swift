@@ -10,6 +10,10 @@ import SwiftUI
 /// when it arrives, in the order of size. The television button is on every card, on the hero and in the
 /// player, so *Play on TV* is never missing. The rules of the page are `TheaterRules`, the card is
 /// `FilmCard`, the opener is `TheaterHero`; what is left here is the page and its reading.
+///
+/// Since TC-C086 the card is a *film*, not a file: the files the server says are the same film are one card,
+/// the editions are the *Version* menu, and the shelves carry one shelf per series between *Recently added*
+/// and the folders. A series pill opens its films in their place in it, numbered.
 struct FilmsView: View {
     @Environment(MediaPlayer.self) private var media
     @Environment(GalleryStore.self) private var gallery
@@ -38,6 +42,15 @@ struct FilmsView: View {
     @State private var albums: [String: String] = [:]
     @State private var newest: [TheaterFilm] = []
     @State private var started: [TheaterFilm] = []
+    /// The library grouped into the films the owner counts (TC-C086): the cards, the pills' series and a
+    /// `/films/play/<id>` link all ask for it, so it is kept with the library rather than grouped per pass.
+    @State private var movies: [TheaterMovie] = []
+    /// The series the page's films belong to, in the order of the server's table: the shelves, the pills and
+    /// the name of a chosen series' page.
+    @State private var seriesOnPage: [MediaSeries] = []
+    /// The server's series list as it arrived. Only its order is used — the names come from the films — so a
+    /// server that has no series to tell about leaves it empty and the page orders them by name.
+    @State private var seriesListed: [MediaSeries] = []
 
     /// Where the page begins: a chosen pill brings the owner back to the top of it.
     private static let topID = "theater-top"
@@ -52,9 +65,9 @@ struct FilmsView: View {
 
     var body: some View {
         @Bindable var media = media
-        let shown = TheaterRules.films(for: choice, in: folders, all: library, query: query)
-        let hero = heroFilm(in: shown)
+        let hero = heroFilm(of: choice)
         let pages = choice == .all ? shelves(hero: hero) : []
+        let shown = TheaterRules.films(for: choice, in: folders, all: library, query: query, watched: watched)
 
         GeometryReader { page in
             ScrollViewReader { edge in
@@ -65,19 +78,36 @@ struct FilmsView: View {
                                 .padding(.horizontal, LucinaTokens.Space.gutter)
                         }
                         if let hero {
-                            TheaterHero(film: hero, album: albums[hero.id], height: heroHeight(page)) { fromStart in
-                                play(hero, fromStart: fromStart)
+                            TheaterHero(movie: hero, album: albums[hero.playing.id],
+                                        height: heroHeight(page)) { edition, fromStart in
+                                play(hero, edition, fromStart: fromStart)
                             }
                         }
                         ForEach(pages) { shelf in
                             TheaterShelfRow(shelf: shelf, albums: albums,
-                                            play: { film, fromStart in play(film, fromStart: fromStart) }) { id in
-                                select(.folder(id), edge: edge)
+                                            play: { movie, edition, fromStart in
+                                play(movie, edition, fromStart: fromStart)
+                            }) { shelf in
+                                if let opens = shelf.opens { select(opens, edge: edge) }
                             }
                         }
                         if case let .folder(id) = choice {
-                            TheaterGrid(films: shown, album: id) { film, fromStart in
-                                play(film, fromStart: fromStart)
+                            TheaterGrid(films: shown, album: id) { movie, edition, fromStart in
+                                play(movie, edition, fromStart: fromStart)
+                            }
+                            .padding(.horizontal, LucinaTokens.Space.gutter)
+                        }
+                        // A series' page: its name as the server gives it, how many films, and the films in
+                        // their place in it (TC-C086).
+                        if case let .series(id) = choice, let one = seriesNamed(id) {
+                            SectionHeader(verbatim: one.name) {
+                                Text("\(shown.count) films")
+                                    .font(LucinaTokens.Fonts.footnote)
+                                    .foregroundStyle(Theme.textSecondary)
+                            }
+                            .padding(.horizontal, LucinaTokens.Space.gutter)
+                            TheaterGrid(films: shown, album: nil, showsPlace: true) { movie, edition, fromStart in
+                                play(movie, edition, fromStart: fromStart)
                             }
                             .padding(.horizontal, LucinaTokens.Space.gutter)
                         }
@@ -97,8 +127,8 @@ struct FilmsView: View {
                 // under the page's colour, which `lucinaScreen` puts in behind this.
                 .background(alignment: .top) {
                     if let hero {
-                        TheaterHeroBackdrop(film: hero, size: CGSize(width: page.size.width,
-                                                                     height: heroHeight(page) + LucinaTokens.Space.xxxl))
+                        TheaterHeroBackdrop(movie: hero, size: CGSize(width: page.size.width,
+                                                                      height: heroHeight(page) + LucinaTokens.Space.xxxl))
                             .frame(maxHeight: .infinity, alignment: .top)
                     }
                 }
@@ -108,7 +138,7 @@ struct FilmsView: View {
                     // way: the strip's place is part of the page, so the top inset does not grow by its 60
                     // points the moment the first folder lands and push the page down (TC-C071 fix2).
                     if loading || !folders.isEmpty {
-                        TheaterPills(folders: folders, chosen: choice) { select($0, edge: edge) }
+                        TheaterPills(folders: folders, series: seriesOnPage, chosen: choice) { select($0, edge: edge) }
                     }
                 }
                 .searchable(text: $query, prompt: Text("Search films"))
@@ -168,40 +198,69 @@ struct FilmsView: View {
         remapStarted()
     }
 
-    /// The films the player says are started and unfinished, in its order. Their own step because they are
-    /// the part the player changes: a saved minute lands without the library moving.
+    /// The films the player says are started and unfinished, in its order, and the films the page shows with
+    /// the edition each plays. Their own step because they are the part that moves without the library
+    /// changing: a saved minute landing, or the owner choosing a *Version*.
     private func remapStarted() {
         started = TheaterRules.resumed(all: library, recentIDs: media.continueItems(in: library.map(\.film)).map(\.id))
+        movies = TheaterRules.movies(from: library, watched: watched)
+        seriesOnPage = TheaterRules.series(of: movies, listed: seriesListed.map(\.id))
     }
 
+    /// The files the owner has played, the last first: the player's own memory of what it watched, then the
+    /// Theater's memory of the *Version* it played — which is what decides for a film the player no longer
+    /// has an unfinished minute on (TC-C086).
+    private var watched: [String] { started.map(\.id) + Array(app.theaterEditionByFilm.values) }
+
     /// The chosen pill: kept while the app is open. A folder still reading is the choice too — a page that
-    /// is not read yet shows its placeholders rather than the whole library.
+    /// is not read yet shows its placeholders rather than the whole library — and a series is only a choice
+    /// while the page has films in it.
     private var choice: TheaterChoice {
-        guard let id = app.theaterFolderID else { return .all }
-        if loading || folders.contains(where: { $0.id == id }) { return .folder(id) }
+        guard let pick = app.theaterChoice else { return .all }
+        switch pick {
+        case .all: return .all
+        case let .folder(id):
+            if loading || folders.contains(where: { $0.id == id }) { return pick }
+        case let .series(id):
+            if seriesOnPage.contains(where: { $0.id == id }) { return pick }
+        }
         return .all
     }
 
+    /// The series the page has, by id: a chosen series' page is named after it, as the server named it.
+    private func seriesNamed(_ id: String) -> MediaSeries? {
+        seriesOnPage.first { $0.id == id }
+    }
+
     /// The shelves of the *All* page, with the search on them.
-    private func shelves(hero: TheaterFilm?) -> [TheaterShelf] {
-        TheaterRules.filtered(TheaterRules.shelves(all: library, resumed: started, folders: folders, hero: hero,
-                                                   newest: newest),
+    private func shelves(hero: TheaterMovie?) -> [TheaterShelf] {
+        TheaterRules.filtered(TheaterRules.shelves(all: library, resumed: started, folders: folders,
+                                                   hero: hero?.playing, newest: newest,
+                                                   listed: seriesListed.map(\.id), watched: watched),
                               query: query)
     }
 
-    /// The film the page opens with, out of what the page shows. A search is the owner looking for
-    /// something, so the results carry it and the hero stands aside (as *Continue watching* did).
-    private func heroFilm(in films: [TheaterFilm]) -> TheaterFilm? {
-        guard query.trimmingCharacters(in: .whitespaces).isEmpty, !films.isEmpty else { return nil }
+    /// The film the page opens with, out of the files the page shows. A search is the owner looking for
+    /// something, so the results carry it and the hero stands aside (as *Continue watching* did), and a
+    /// series' page begins with the series rather than with one of its films.
+    private func heroFilm(of choice: TheaterChoice) -> TheaterMovie? {
+        guard query.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+        let here: [TheaterFilm]
+        switch choice {
+        case .all: here = library
+        case let .folder(id): here = folders.first { $0.id == id }?.films ?? []
+        case .series: return nil
+        }
+        guard !here.isEmpty else { return nil }
         // The films to go on with are the whole library's, in the player's order; a folder's page takes the
         // first of them that it shows. What the page shows is a part of the library, so the same count means
         // the same films and nothing is filtered.
         var resumed = started
-        if films.count != library.count {
-            let here = Set(films.map(\.id))
-            resumed = started.filter { here.contains($0.id) }
+        if here.count != library.count {
+            let ids = Set(here.map(\.id))
+            resumed = started.filter { ids.contains($0.id) }
         }
-        return TheaterRules.hero(all: films, resumed: resumed)
+        return TheaterRules.hero(all: here, resumed: resumed, watched: watched)
     }
 
     /// The hero's height: the page's share of itself, between 200 points and one screen's worth.
@@ -215,8 +274,8 @@ struct FilmsView: View {
     private func select(_ pick: TheaterChoice, edge: ScrollViewProxy) {
         guard pick != choice else { return }
         switch pick {
-        case .all: app.theaterFolderID = nil
-        case let .folder(id): app.theaterFolderID = id
+        case .all: app.theaterChoice = nil
+        case .folder, .series: app.theaterChoice = pick
         }
         withAnimation(reduceMotion ? nil : .easeInOut(duration: LucinaTokens.Motion.slow)) {
             edge.scrollTo(Self.topID, anchor: .top)
@@ -225,17 +284,25 @@ struct FilmsView: View {
 
     // MARK: Playing
 
-    /// The film a `/films/play/<id>` link asked for, once the folders are loaded.
+    /// The film a `/films/play/<id>` link asked for, once the folders are loaded. The link named a file, so
+    /// that file plays and is the film's watched-last edition from now on.
     private func playRequested() {
         guard let id = app.openFilmID, !loading else { return }
         app.openFilmID = nil
-        if let film = library.first(where: { $0.id == id }) { play(film, fromStart: false) }
+        guard let file = library.first(where: { $0.id == id }),
+              let movie = movies.first(where: { $0.contains(id) }) else { return }
+        play(movie, file, fromStart: false)
     }
 
-    /// One film at a time: the next file in a folder is another film, not a next episode.
-    private func play(_ film: TheaterFilm, fromStart: Bool) {
-        media.play([film.film], startAt: 0, fromStart: fromStart,
-                   cast: CastSource(scope: .films, album: albums[film.id]))
+    /// One film at a time: the next file in a folder is another film, not a next episode. The file that plays
+    /// is the edition the owner chose, else the one the rules name; either way it is remembered as the file
+    /// this film was watched in last, which is what it plays next time (TC-C086).
+    private func play(_ movie: TheaterMovie, _ edition: TheaterFilm?, fromStart: Bool) {
+        let file = edition ?? movie.playing
+        app.theaterEditionByFilm[movie.key] = file.id
+        remapStarted()
+        media.play([file.film], startAt: 0, fromStart: fromStart,
+                   cast: CastSource(scope: .films, album: albums[file.id]))
         media.presented = true
     }
 
@@ -285,6 +352,13 @@ struct FilmsView: View {
         defer { loading = false }
         do {
             let api = gallery.api()
+            // The series arrive on their own schedule and cost the page nothing when they do not: the list
+            // only says where the series shelves and pills stand, so the folders are not held up by it and a
+            // server before the contract leaves it empty (TC-C086).
+            Task { @MainActor in
+                seriesListed = await Self.seriesList(api)
+                remap(folders)
+            }
             let albums = TheaterRules.ordered(try await api.albums(scope: "films"))
             order = albums.map(\.id)
             var arrived = folders
@@ -334,7 +408,8 @@ struct FilmsView: View {
     }
 
     /// The folder's films as the page keeps them: the library's date beside each, and the title order the
-    /// shelves and the grid show.
+    /// shelves and the grid show. The films are still files here: the page groups them into films where it
+    /// shows them (`TheaterRules.movies`).
     private func films(of items: [GalleryItem]) -> [TheaterFilm] {
         var seen = Set<String>()
         var films = items.compactMap { item -> TheaterFilm? in
@@ -344,20 +419,30 @@ struct FilmsView: View {
         films.sort { $0.film.title.localizedStandardCompare($1.film.title) == .orderedAscending }
         return films
     }
+
+    /// The series the server's table lists, for the order of the series shelves and the pills. Nonisolated:
+    /// the read runs off the main actor. A server before the contract does not answer, and the page then
+    /// orders the series by name (`TheaterRules.series`).
+    private nonisolated static func seriesList(_ api: GalleryAPI) async -> [MediaSeries] {
+        (try? await MediaAPI(client: api.client).series(scope: "films")) ?? []
+    }
 }
 
-/// The filter under the title bar (TC-C071): `All`, then one pill per film folder as the server names it,
-/// biggest first. A pill filters the page; the choice is kept while the app is open, so the page comes
-/// back the way the owner left it. Glass because it is a control, accent because it is what is chosen.
+/// The filter under the title bar (TC-C071): `All`, then the series the page's films belong to in the order
+/// the server's table gives them, then one pill per film folder as the server names it, biggest first
+/// (TC-C086). A pill filters the page; the choice is kept while the app is open, so the page comes back the
+/// way the owner left it. Glass because it is a control, accent because it is what is chosen.
 private struct TheaterPills: View {
     let folders: [TheaterFolder]
+    /// The page's series, in the server's order: *All*, then these, then the folders.
+    let series: [MediaSeries]
     let chosen: TheaterChoice
     let select: (TheaterChoice) -> Void
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: LucinaTokens.Space.xs) {
-                ForEach(TheaterRules.choices(folders), id: \.self) { pick in
+                ForEach(TheaterRules.choices(folders, series: series), id: \.self) { pick in
                     Button { select(pick) } label: {
                         label(pick)
                             // The pill stays 28 and the finger still gets its 44.
@@ -399,6 +484,9 @@ private struct TheaterPills: View {
         // The folder's own name as the server gives it: these titles are nobody's translation key, and the
         // catalog is full of words like *Resume* and *Search films* (TC-C071 fix2).
         case let .folder(id): return Text(verbatim: folders.first { $0.id == id }?.title ?? "")
+        // A series' name the same way: the server's table holds it, and *Pokemon* is not a word the app
+        // owns a translation of (TC-C086).
+        case let .series(id): return Text(verbatim: series.first { $0.id == id }?.name ?? "")
         }
     }
 
@@ -406,6 +494,7 @@ private struct TheaterPills: View {
         switch pick {
         case .all: return "pill-all"
         case let .folder(id): return "pill-\(id)"
+        case let .series(id): return "pill-series-\(id)"
         }
     }
 }

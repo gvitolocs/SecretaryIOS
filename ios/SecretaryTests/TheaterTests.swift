@@ -269,4 +269,196 @@ final class TheaterTests: XCTestCase {
         XCTAssertEqual(TheaterRules.detail(remaining: nil, length: nil, edition: "Dansk subs"), "Dansk subs")
         XCTAssertEqual(TheaterRules.detail(remaining: nil, length: nil, edition: nil), "")
     }
+
+    // MARK: One film and its editions, and the series it stands in (TC-C086)
+
+    /// A file as a server that speaks the contract answers it: which film it is an edition of, and where that
+    /// film stands in its series.
+    private func edition(_ id: String, _ title: String, key: String, name: String, year: Int? = nil,
+                         words: String? = nil, one: MediaSeries? = nil, added: String? = nil,
+                         durationMs: Int? = 5_400_000) -> TheaterFilm {
+        let ofFilm = MediaFilm(key: key, name: name, year: year, edition: words, series: one)
+        return TheaterFilm(film: MediaItem(id: id, kind: "video", title: title, durationMs: durationMs, film: ofFilm),
+                           addedAt: added.flatMap(GalleryFormat.parse))
+    }
+
+    func testTheFilesOfOneFilmAreOneCard() {
+        let subs = edition("b", "Alien.1979.1080p - Dansk subs", key: "alien", name: "Alien", year: 1979, words: "Dansk subs")
+        let dub = edition("a", "Alien.1979.2160p - Dansk dub", key: "alien", name: "Alien", year: 1979, words: "Dansk dub")
+        let films = TheaterRules.movies(from: [dub, subs])
+        XCTAssertEqual(films.count, 1, "the same film in two editions is still one film")
+        XCTAssertEqual(films.first?.id, "alien", "the card is the film, and the server's key is what makes them one")
+        XCTAssertEqual(films.first?.name, "Alien", "the film's own clean name, not a file's title")
+        XCTAssertEqual(films.first?.editions.map(\.id), ["a", "b"], "every edition, in the order the files came")
+        XCTAssertEqual(films.first?.playing.id, "b", "nothing watched yet: the edition the words say the owner can read")
+        XCTAssertEqual(films.first?.year, 1979)
+        XCTAssertNil(films.first?.place, "a film in no series has no place")
+        XCTAssertTrue(films.first!.hasVersions, "two files, so the page has a *Version* to offer")
+        XCTAssertFalse(TheaterRules.movies(from: [dub]).first!.hasVersions, "one file offers nothing to choose")
+    }
+
+    func testTheFileThatPlaysIsTheOneWatchedLastThenTheOneWithSubtitlesThenTheFirstByName() {
+        let theatrical = edition("t", "Alien - Theatrical cut", key: "alien", name: "Alien", words: "Theatrical cut")
+        let director = edition("d", "Alien - Directors cut", key: "alien", name: "Alien", words: "Directors cut")
+        let subs = edition("s", "Alien - Dansk subs", key: "alien", name: "Alien", words: "Dansk subs")
+        let all = [theatrical, director, subs]
+        XCTAssertEqual(TheaterRules.playing(all, watched: ["d", "s"])?.id, "d", "what the owner played last wins them both")
+        XCTAssertEqual(TheaterRules.playing(all, watched: [])?.id, "s", "else the edition the words say the owner can read")
+        XCTAssertEqual(TheaterRules.playing([theatrical, director], watched: [])?.id, "d", "else the first by name")
+        XCTAssertNil(TheaterRules.playing([], watched: []), "a film with no file is no film")
+    }
+
+    func testTheVersionMenuSpeaksTheEditionsOwnWords() {
+        XCTAssertEqual(TheaterRules.editionWords(edition("a", "Up - Dansk dub + Dansk subs", key: "up", name: "Up")),
+                       "Dansk dub + Dansk subs", "the title after the dash says it when the server gives no word")
+        XCTAssertEqual(TheaterRules.editionWords(edition("a", "up.mkv", key: "up", name: "Up", words: "Criterion")),
+                       "Criterion", "and the server's own word comes first")
+        XCTAssertNil(TheaterRules.editionWords(edition("a", "up.mkv", key: "up", name: "Up")), "nothing says")
+        XCTAssertTrue(TheaterRules.hasSubtitles(edition("a", "Op - Dansk undertekster", key: "op", name: "Op")))
+        XCTAssertFalse(TheaterRules.hasSubtitles(edition("a", "Op - Dansk dub", key: "op", name: "Op")),
+                       "a dub is not something the owner reads")
+    }
+
+    func testTheQuietLineUnderAFilmsNameIsTheYearAndTheLength() {
+        XCTAssertEqual(TheaterRules.detail(year: 1979, remaining: nil, length: "1:57:00"), "1979 · 1:57:00")
+        XCTAssertEqual(TheaterRules.detail(year: 1979, remaining: "42 min left", length: "1:57:00"), "1979 · 42 min left",
+                       "what is left, or the length, never both")
+        XCTAssertEqual(TheaterRules.detail(year: nil, remaining: nil, length: "1:57:00"), "1:57:00",
+                       "a film the server gives no year for is not shown with a hole where it would be")
+        XCTAssertEqual(TheaterRules.detail(year: nil, remaining: nil, length: nil), "")
+    }
+
+    func testASeriesShelfStandsAfterContinueAndRecentlyAddedAndBeforeTheFolders() throws {
+        // Fourteen films so both built-in shelves are on, three of them Harry Potter with their places given
+        // backwards: the shelf has to put them right, and hold its place in the page's order.
+        let dated = (1...14).map { n -> TheaterFilm in
+            var place: Int?
+            if n <= 3 { place = 4 - n }
+            return edition("f\(n)", "Film \(n)", key: "k\(n)", name: "Film \(n)",
+                           one: place.map { MediaSeries(id: "hp", name: "Harry Potter", order: $0) },
+                           added: "2026-01-\(String(format: "%02d", n))T10:00:00Z")
+        }
+        let shelves = TheaterRules.shelves(all: dated, resumed: [dated[9]], folders: [folder("f-1", "Film", dated)],
+                                           hero: dated[0])
+        XCTAssertEqual(shelves.map(\.id), [TheaterShelf.continueID, TheaterShelf.recentID, "hp", "f-1"],
+                       "continue watching, recently added, the series, then the folders")
+        let shelf = try XCTUnwrap(shelves.first { $0.id == "hp" })
+        XCTAssertEqual(shelf.title, "Harry Potter")
+        XCTAssertTrue(shelf.verbatim, "the server's name is never looked up in the app's catalog")
+        XCTAssertTrue(shelf.showsAll, "*See all* opens the series")
+        XCTAssertEqual(shelf.opens, TheaterChoice.series("hp"), "and not the folder that happens to be called that")
+        XCTAssertEqual(shelf.films.map(\.id), ["k3", "k2", "k1"], "the films in their place in it")
+    }
+
+    func testASeriesOfOneFilmIsStillAShelf() {
+        let lone = edition("n", "nobody.mkv", key: "nobody", name: "Nobody", one: MediaSeries(id: "one", name: "Only one"))
+        let free = film("a", "Arrival")
+        XCTAssertEqual(TheaterRules.series(of: TheaterRules.movies(from: [lone, free]), listed: []).map(\.id), ["one"],
+                       "one film is still a series, and a film outside every series makes none")
+        let shelves = TheaterRules.shelves(all: [lone, free], resumed: [],
+                                           folders: [folder("f-1", "Film", [lone, free])], hero: nil)
+        XCTAssertEqual(shelves.map(\.id), ["one", "f-1"])
+        XCTAssertEqual(shelves.first?.films.map(\.id), ["nobody"])
+    }
+
+    func testASeriesStandsByItsPlaceThenItsYearThenItsName() {
+        func inIt(_ id: String, _ name: String, place: Int? = nil, year: Int? = nil) -> TheaterFilm {
+            edition(id, "\(name).mkv", key: id, name: name, year: year,
+                    one: place.map { MediaSeries(id: "hp", name: "Harry Potter", order: $0) })
+        }
+        // The list comes in backwards, and the two films the server says nothing about come in the wrong name
+        // order too: what shows is the place, then the year, then the name. The rule orders films, so the files
+        // are grouped into films first, as the page does.
+        let shown = TheaterRules.inOrder(TheaterRules.movies(from: [inIt("last", "Tales"), inIt("newer", "Quidditch", year: 1990),
+                                                                   inIt("two", "Chamber", place: 2), inIt("older", "Beedle", year: 1980),
+                                                                   inIt("one", "Philosopher", place: 1), inIt("amulet", "Amulet")]))
+        XCTAssertEqual(shown.map(\.id), ["one", "two", "older", "newer", "amulet", "last"],
+                       "the place the server gave, then the year, then the name")
+    }
+
+    func testTheSeriesKeepTheOrderOfTheServersTableAndTheOnesItMissesFollowByName() {
+        func ofOne(_ id: String, _ name: String) -> TheaterFilm {
+            edition(id, "\(id).mkv", key: id, name: name, one: MediaSeries(id: id, name: name))
+        }
+        let films = TheaterRules.movies(from: [ofOne("marvel", "MCU"), ofOne("disney", "Disney"), ofOne("hp", "Harry Potter")])
+        XCTAssertEqual(TheaterRules.series(of: films, listed: ["hp", "disney"]).map(\.id), ["hp", "disney", "marvel"],
+                       "the table's order first, and a series the table never named after them by name")
+        XCTAssertEqual(TheaterRules.series(of: films, listed: []).map(\.id), ["disney", "hp", "marvel"],
+                       "an older server names no order at all, so the names give it")
+    }
+
+    func testThePillsAreAllThenTheSeriesThenTheFolders() {
+        let folders = [folder("big", "Dansk film", []), folder("small", "Film", [])]
+        let ones = [MediaSeries(id: "hp", name: "Harry Potter"), MediaSeries(id: "dc", name: "DC")]
+        XCTAssertEqual(TheaterRules.choices(folders, series: ones),
+                       [.all, .series("hp"), .series("dc"), .folder("big"), .folder("small")])
+    }
+
+    func testAChosenSeriesShowsItsFilmsInTheirPlaceAndNumbered() {
+        let two = edition("b", "chamber.mkv", key: "k2", name: "Chamber",
+                          one: MediaSeries(id: "hp", name: "Harry Potter", order: 2))
+        let one = edition("a", "philosopher.mkv", key: "k1", name: "Philosopher",
+                          one: MediaSeries(id: "hp", name: "Harry Potter", order: 1))
+        let free = film("z", "Arrival")
+        let shown = TheaterRules.films(for: .series("hp"), in: [], all: [two, one, free], query: "")
+        XCTAssertEqual(shown.map(\.id), ["k1", "k2"], "in their place in it, and nothing from outside it")
+        XCTAssertEqual(shown.compactMap(\.place), [1, 2], "the page numbers them where the server knows the place")
+        XCTAssertNil(TheaterRules.movies(from: [free]).first?.series, "and a file the server says nothing about is in none")
+    }
+
+    func testTheSearchFindsAFilmOnceByItsCleanNameItsSeriesAndItsFilesTitle() throws {
+        let poke = MediaSeries(id: "poke", name: "Pokemon")
+        let subs = edition("s", "pokemon.1998.mkv - Dansk subs", key: "mew", name: "Mewtwo Strikes Back",
+                           words: "Dansk subs", one: poke)
+        let dub = edition("d", "pokemon.1998.mkv - Dansk dub", key: "mew", name: "Mewtwo Strikes Back",
+                          words: "Dansk dub", one: poke)
+        let movies = TheaterRules.movies(from: [subs, dub])
+        let one = try XCTUnwrap(movies.first)
+        XCTAssertTrue(TheaterRules.matches(one, query: "mewtwo"), "the clean name")
+        XCTAssertTrue(TheaterRules.matches(one, query: " POKEMON "), "the series' name, spaces and case aside")
+        XCTAssertTrue(TheaterRules.matches(one, query: "dansk dub"), "one file's own title")
+        XCTAssertFalse(TheaterRules.matches(one, query: "pikachu"))
+        XCTAssertEqual(TheaterRules.films(for: .all, in: [], all: [subs, dub], query: "1998").map(\.id), ["mew"],
+                       "both files say the year, and the film is found once")
+    }
+
+    func testAServerThatSaysNothingAboutFilmsIsShownAsItAlwaysWas() {
+        let dune = film("d", "Dune - Dansk subs")
+        let arrival = film("a", "Arrival")
+        let films = TheaterRules.movies(from: [dune, arrival])
+        XCTAssertEqual(films.map(\.id), ["d", "a"], "one card per file, in the order the files came")
+        XCTAssertEqual(films.map(\.name), ["Dune", "Arrival"], "the file's own title, its edition cut off as before")
+        XCTAssertNil(films.first?.film, "nothing to show the year from, so the card keeps the line it always had")
+        XCTAssertEqual(films.map(\.playing.id), ["d", "a"], "the file is its own")
+        XCTAssertFalse(films.first!.hasVersions)
+        XCTAssertTrue(TheaterRules.series(of: films, listed: []).isEmpty, "and no series to shelf")
+        XCTAssertEqual(TheaterRules.hero(all: [dune, arrival], resumed: [arrival])?.id, "a")
+    }
+
+    func testAnItemCarriesWhatTheServerSaysAboutItsFilmAndNoneWhereItSaysNothing() throws {
+        let item = try Fixtures.decode(MediaItem.self, """
+        {"id":"1","kind":"video","title":"pokemon.1998.mkv",
+         "film":{"key":"mew","name":"Mewtwo Strikes Back","year":1998,"edition":"Dansk subs",
+                 "series":{"id":"poke","name":"Pokemon","order":3}}}
+        """)
+        XCTAssertEqual(item.film, MediaFilm(key: "mew", name: "Mewtwo Strikes Back", year: 1998, edition: "Dansk subs",
+                                            series: MediaSeries(id: "poke", name: "Pokemon", order: 3)))
+
+        let plain = try Fixtures.decode(MediaItem.self, """
+        {"id":"2","kind":"video","title":"arrival.mkv",
+         "film":{"key":"a","name":"Arrival","year":null,"edition":null,"series":null}}
+        """)
+        XCTAssertEqual(plain.film, MediaFilm(key: "a", name: "Arrival", year: nil, edition: nil, series: nil))
+
+        let old = try Fixtures.decode(MediaItem.self, #"{"id":"3","kind":"video","title":"arrival.mkv"}"#)
+        XCTAssertNil(old.film, "a server before the contract sends no film, and the item reads that as nothing")
+    }
+
+    func testTheSeriesRowsCarryTheirNameAndNoneOfWhatThePageCounts() throws {
+        let rows = try Fixtures.decode([MediaSeries].self, """
+        [{"id":"hp","name":"Harry Potter","films":8,"items":21},{"id":"dc","name":"DC","films":2,"items":2}]
+        """)
+        XCTAssertEqual(rows, [MediaSeries(id: "hp", name: "Harry Potter"), MediaSeries(id: "dc", name: "DC")],
+                       "a row of the table says no place, and what it counts is the page's own business")
+    }
 }

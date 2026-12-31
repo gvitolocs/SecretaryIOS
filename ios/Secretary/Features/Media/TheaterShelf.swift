@@ -1,19 +1,22 @@
 import SwiftUI
 
 // The Theater's rows and cards (TC-C071). A shelf is a title with a count and a sideways row of cards;
-// a card is a 16:9 picture with the saved progress along its bottom edge, the title and one quiet line.
-// The television button is the card's *sibling* in a ZStack, never inside its play area: a button in a
-// button never gets the press.
+// a card is one *film* since TC-C086 — its editions are one card, and the file that plays is the card's
+// picture, length and saved minute. The card is a 16:9 picture with the saved progress along its bottom
+// edge, the film's name and one quiet line. The television button is the card's *sibling* in a ZStack,
+// never inside its play area: a button in a button never gets the press.
 
-/// One shelf: a title with a count and a sideways row. *See all* is that folder's pill chosen, so the
-/// shelf's grid is the same page with the filter on it.
+/// One shelf: a title with a count and a sideways row. *See all* opens what the shelf says it opens — that
+/// folder's pill or that series' — so the shelf's grid is the same page with the filter on it.
 struct TheaterShelfRow: View {
     let shelf: TheaterShelf
     /// The folder each film sits in: a screen asked for that film keeps to that album for next and previous.
-    /// The page's own map, read per card, not a lookup that works it out again for each one.
+    /// The page's own map, read per card, not a lookup that works it out again for each one. The map is by
+    /// file, so a card asks for the file it would play.
     let albums: [String: String]
-    let play: (TheaterFilm, Bool) -> Void
-    let seeAll: (String) -> Void
+    /// A press: the film, the edition to play (nil: the one that plays), and whether from the beginning.
+    let play: (TheaterMovie, TheaterFilm?, Bool) -> Void
+    let seeAll: (TheaterShelf) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: LucinaTokens.Space.sm) {
@@ -21,9 +24,10 @@ struct TheaterShelfRow: View {
                 .padding(.horizontal, LucinaTokens.Space.gutter)
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: LucinaTokens.Space.gridGap) {
-                    ForEach(shelf.films) { film in
-                        FilmCard(film: film, album: albums[film.id], showsRemaining: shelf.id == TheaterShelf.continueID) { fromStart in
-                            play(film, fromStart)
+                    ForEach(shelf.films) { movie in
+                        FilmCard(movie: movie, album: albums[movie.playing.id],
+                                 showsRemaining: shelf.id == TheaterShelf.continueID) { edition, fromStart in
+                            play(movie, edition, fromStart)
                         }
                         .frame(width: 220)
                     }
@@ -33,9 +37,9 @@ struct TheaterShelfRow: View {
         }
     }
 
-    /// The title, its count and *See all*. A folder's name is shown as the server gave it: with the app's
-    /// words in the catalog a folder called *Resume* or *Search films* would otherwise answer in Danish
-    /// (TC-C071 fix2). The two built-in shelves are the app's own words and stay localized.
+    /// The title, its count and *See all*. A folder's or a series' name is shown as the server gave it: with
+    /// the app's words in the catalog a folder called *Resume* or *Search films* would otherwise answer in
+    /// Danish (TC-C071 fix2). The two built-in shelves are the app's own words and stay localized.
     @ViewBuilder private var header: some View {
         if shelf.verbatim {
             SectionHeader(verbatim: shelf.title) { counts }
@@ -44,17 +48,19 @@ struct TheaterShelfRow: View {
         }
     }
 
+    /// How many films, which since TC-C086 is not how many files: a film with three editions counts once.
     @ViewBuilder private var counts: some View {
         HStack(spacing: LucinaTokens.Space.sm) {
             Text("\(shelf.films.count)")
                 .font(LucinaTokens.Fonts.footnote)
                 .foregroundStyle(Theme.textSecondary)
-            if shelf.showsAll { SeeAllButton { seeAll(shelf.id) } }
+            if shelf.showsAll { SeeAllButton { seeAll(shelf) } }
         }
     }
 }
 
-/// The quiet control on a shelf's title: the same page with that folder's pill chosen, as a grid.
+/// The quiet control on a shelf's title: the same page with that folder's or that series' pill chosen, as a
+/// grid.
 struct SeeAllButton: View {
     let action: () -> Void
 
@@ -81,34 +87,45 @@ struct SeeAllButton: View {
     }
 }
 
-/// The chosen folder as a grid. *See all* comes here, and so does a pill.
+/// The chosen pill as a grid: a folder's films, or a series' in their place in it. *See all* comes here, and
+/// so does a pill.
 struct TheaterGrid: View {
-    let films: [TheaterFilm]
+    let films: [TheaterMovie]
+    /// The album every card reports: the chosen folder. nil: each film's own, as the server gave it.
     let album: String?
-    let play: (TheaterFilm, Bool) -> Void
+    /// The series' page says where each film stands in it; a folder's page and a search do not.
+    var showsPlace = false
+    let play: (TheaterMovie, TheaterFilm?, Bool) -> Void
 
     var body: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: LucinaTokens.Space.gridGap)],
                   alignment: .leading, spacing: LucinaTokens.Space.lg) {
-            ForEach(films) { film in
-                FilmCard(film: film, album: album) { fromStart in play(film, fromStart) }
+            ForEach(films) { movie in
+                FilmCard(movie: movie, album: album, showsPlace: showsPlace) { edition, fromStart in
+                    play(movie, edition, fromStart)
+                }
             }
         }
     }
 }
 
-/// A film: its poster frame (16:9) with the saved progress along the bottom, the title, and the edition
-/// after " - " ("Dansk dub + Dansk subs") as the one quiet line. The television button shares the
-/// picture's corner from outside the play area, and press and hold has Play, From the beginning and the
-/// screens of the house.
+/// A film (TC-C086): its poster frame (16:9) with the saved progress along the bottom, the film's name, and
+/// under it the year and the length. The file that plays is the card's picture and its saved minute; the
+/// other editions are the *Version* menu's, in their own words. Where the server says nothing about films the
+/// card shows the file's own title and the edition after " - ", as it always did. The television button
+/// shares the picture's corner from outside the play area, and press and hold has Play, From the beginning,
+/// the versions and the screens of the house.
 struct FilmCard: View {
     @Environment(MediaPlayer.self) private var media
     @Environment(ScreensStore.self) private var screens
-    let film: TheaterFilm
+    let movie: TheaterMovie
     /// The folder this card sits in: a screen asked for this film stays inside that album.
     var album: String?
     var showsRemaining = false
-    let play: (_ fromStart: Bool) -> Void
+    /// The series' own page numbers its films; nowhere else does.
+    var showsPlace = false
+    /// A press: the edition to play, nil for the one that plays, and whether from the beginning.
+    let play: (_ edition: TheaterFilm?, _ fromStart: Bool) -> Void
     /// The line the screen answers with, beside the button and outside its guard.
     @State private var castNotice: CastNotice?
     /// The card's own hold-menu route to the sheet a house without a TV needs.
@@ -120,7 +137,7 @@ struct FilmCard: View {
                 card
                 // The television button, a sibling of the play area and not inside it. The plain material,
                 // not the hero's glass: a folder is one of these per card (TC-C071 fix2).
-                PlayOnTvButton(item: { castItem }, notice: $castNotice, title: film.film.title,
+                PlayOnTvButton(item: { castItem }, notice: $castNotice, title: movie.playing.film.title,
                                always: true, surface: .material)
                     .padding(LucinaTokens.Space.sm)
             }
@@ -131,24 +148,28 @@ struct FilmCard: View {
                     .accessibilityIdentifier("castNotice")
             }
         }
-        // The card's own body reads the house's screens, never the button: the grid's thirty cards ask once
-        // between them.
+        // The card's own body reads the house's screens, never the button: the grid's thirty cards mount
+        // together and ask once between them.
         .readsScreens(while: { castItem }, clearing: $castNotice)
         .sheet(isPresented: $noTvSheet) { NoTvSheet() }
     }
 
-    /// What a press on this card would send: this film, in the folder the card sits in.
-    private var castItem: CastRequest? { CastRequest(kind: .video, item: film.id, scope: .films, album: album) }
+    /// What a press on this card would send: the file that plays, in the folder the card sits in. A card with
+    /// no folder of its own — the series' page — keeps the album the server gave that file.
+    private var castItem: CastRequest? {
+        CastRequest(kind: .video, item: movie.playing.id, scope: .films, album: album ?? movie.playing.film.album)
+    }
 
     private var card: some View {
-        Button { play(false) } label: {
+        Button { play(nil, false) } label: {
             VStack(alignment: .leading, spacing: LucinaTokens.Space.xs) {
-                Poster(path: film.film.posterUrl, kind: film.film.kind)
+                Poster(path: movie.playing.film.posterUrl, kind: movie.playing.film.kind)
                     .aspectRatio(16 / 9, contentMode: .fit)
                     .clipShape(RoundedRectangle(cornerRadius: LucinaTokens.Radius.tile))
                     .overlay(alignment: .bottom) { progressBar }
                     .overlay(alignment: .topLeading) { cornerMark }
-                Text(name.name)
+                    .overlay(alignment: .bottomLeading) { placeMark }
+                Text(verbatim: movie.name)
                     .font(LucinaTokens.Fonts.subheadline.weight(.semibold))
                     .foregroundStyle(Theme.text)
                     .lineLimit(2)
@@ -161,16 +182,37 @@ struct FilmCard: View {
         }
         .buttonStyle(.plain)
         .contextMenu {
-            Button { play(false) } label: {
-                Label(media.progress(of: film.film) == nil ? "Play" : "Resume", systemImage: "play.fill")
+            Button { play(nil, false) } label: {
+                Label(media.progress(of: movie.playing.film) == nil ? "Play" : "Resume", systemImage: "play.fill")
             }
-            if media.progress(of: film.film) != nil || media.isFinished(film.film) {
-                Button { play(true) } label: { Label("Play from the beginning", systemImage: "backward.end.fill") }
+            if media.progress(of: movie.playing.film) != nil || media.isFinished(movie.playing.film) {
+                Button { play(nil, true) } label: { Label("Play from the beginning", systemImage: "backward.end.fill") }
+            }
+            // More than one file for the film: the editions in their own words, the one that plays marked.
+            if movie.hasVersions {
+                Divider()
+                Section("Version") {
+                    ForEach(movie.editions) { edition in
+                        Button { play(edition, false) } label: {
+                            if edition.id == movie.playing.id {
+                                Label(words(edition), systemImage: "checkmark")
+                            } else {
+                                Text(verbatim: words(edition))
+                            }
+                        }
+                        .accessibilityIdentifier("version-\(edition.id)")
+                    }
+                }
             }
             Divider()
             holdTvRows
         }
-        .accessibilityIdentifier("film-\(film.id)")
+        .accessibilityIdentifier("film-\(movie.key)")
+    }
+
+    /// What an edition is called in the *Version* menu: its own words, or the file's title when nothing says.
+    private func words(_ edition: TheaterFilm) -> String {
+        TheaterRules.editionWords(edition) ?? edition.film.title
     }
 
     /// Press and hold's third fact: the screens of the house by name, or the words about a TV that is not
@@ -190,7 +232,7 @@ struct FilmCard: View {
                             Text(screen.name) + Text(verbatim: " · ") + Text("Offline")
                         }
                     }
-                    .disabled(!screen.online || screens.pressing == film.id)
+                    .disabled(!screen.online || screens.pressing == movie.playing.id)
                     .accessibilityIdentifier("playOnTv-\(screen.id)")
                 }
             }
@@ -202,7 +244,7 @@ struct FilmCard: View {
     /// guard at all, so two quick picks of two rows were two requests and the answer of the first landed twice.
     private func cast(_ screen: CastScreen) {
         guard let asked = castItem,
-              PlayOnTvButton.canPress(screen: screen, busy: screens.pressing == film.id, item: asked) else { return }
+              PlayOnTvButton.canPress(screen: screen, busy: screens.pressing == movie.playing.id, item: asked) else { return }
         Task { @MainActor in
             // The line of the answer replaces the line of the press before it, not after.
             castNotice = nil
@@ -210,21 +252,25 @@ struct FilmCard: View {
         }
     }
 
-    private var name: (name: String, edition: String?) { TheaterRules.split(film.film.title) }
-
-    /// The one quiet line: what is left of the film or its length, then the edition.
+    /// The one quiet line: the film's year and its length, and what is left of it when the player has a minute
+    /// saved on the file that plays. A file the server says nothing about keeps the line it always had: what
+    /// is left or the length, then the edition after " - ".
     private var line: String {
+        let file = movie.playing.film
         var remaining: String?
-        if showsRemaining, let p = media.progress(of: film.film), let d = film.film.duration {
+        if showsRemaining, let p = media.progress(of: file), let d = file.duration {
             remaining = String(localized: "\(MediaFormat.time(d * (1 - p))) left")
         }
-        return TheaterRules.detail(remaining: remaining,
-                                   length: film.film.duration.map { MediaFormat.time($0) },
-                                   edition: name.edition)
+        let length = file.duration.map { MediaFormat.time($0) }
+        if let film = movie.film {
+            return TheaterRules.detail(year: film.year, remaining: remaining, length: length)
+        }
+        return TheaterRules.detail(remaining: remaining, length: length,
+                                  edition: TheaterRules.split(file.title).edition)
     }
 
     @ViewBuilder private var progressBar: some View {
-        if let p = media.progress(of: film.film) {
+        if let p = media.progress(of: movie.playing.film) {
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Rectangle().fill(.black.opacity(0.45))
@@ -240,17 +286,32 @@ struct FilmCard: View {
     /// The picture's other corner: *On TV* while a screen has the film, else what the phone itself is
     /// doing with it. The television button holds the corner opposite to this one.
     @ViewBuilder private var cornerMark: some View {
-        if screens.onTvScreen(for: film.id) != nil {
+        if screens.onTvScreen(for: movie.playing.id) != nil {
             TheaterOnTvMark().padding(LucinaTokens.Space.sm)
-        } else if media.current?.id == film.id {
+        } else if media.current?.id == movie.playing.id {
             Image(systemName: media.isPlaying ? "speaker.wave.2.fill" : "pause.fill")
                 .font(LucinaTokens.Fonts.caption).foregroundStyle(.white)
                 .padding(6).background(.black.opacity(0.55), in: Circle()).padding(6)
-        } else if media.isFinished(film.film) {
+        } else if media.isFinished(movie.playing.film) {
             Image(systemName: "checkmark.circle.fill")
                 .font(LucinaTokens.Fonts.callout).foregroundStyle(.white, Theme.accentFill)
                 .padding(6)
                 .accessibilityLabel("Watched")
+        }
+    }
+
+    /// Where the film stands in its series, on the series' own page: a quiet number in the corner of the
+    /// picture that is left to it, plain material like everything else a grid repeats.
+    @ViewBuilder private var placeMark: some View {
+        if showsPlace, let place = movie.place {
+            Text(verbatim: "\(place)")
+                .font(LucinaTokens.Fonts.caption2.weight(.semibold).monospacedDigit())
+                .foregroundStyle(.white)
+                .accessibilityLabel(Text("\(place) in the series"))
+                .padding(.horizontal, LucinaTokens.Space.xs)
+                .frame(height: LucinaTokens.Space.xxl)
+                .theaterMaterial(cornerRadius: LucinaTokens.Radius.field)
+                .padding(LucinaTokens.Space.sm)
         }
     }
 }
