@@ -61,7 +61,9 @@ final class StreamedCommand {
             Task { @MainActor in self?.partial(text) }
         }
         self.partials = partials
-        let onBuffer: (@Sendable (AVAudioPCMBuffer) -> Void)? = partials.map { live in { live.append($0) } }
+        let onBuffer: (@Sendable (AVAudioPCMBuffer) -> Void)? = partials.map { live -> @Sendable (AVAudioPCMBuffer) -> Void in
+            { buffer in live.append(buffer) }
+        }
         let started = await capture.start(category: .playAndRecord, options: [.defaultToSpeaker, .duckOthers, .allowBluetoothHFP],
                                           releasesSession: false, onFrame: { pipe.send($0) }, onBuffer: onBuffer)
         guard started, !over else {

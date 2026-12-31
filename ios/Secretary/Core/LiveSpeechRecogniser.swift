@@ -1020,7 +1020,7 @@ private final class AnalyzerPump: @unchecked Sendable {
         logFailure(reason)
         continuation.finish()
         for task in tasks { task.cancel() }   // their defers run `resultTaskEnded`, which fires `onDone`
-        Task { [analyzer] in try? await analyzer.cancelAndFinishNow() }
+        Task { [analyzer] in await analyzer.cancelAndFinishNow() }
         onStartFailed(langs)   // move these languages to SFSpeechRecognizer for the rest of the turn
     }
 
@@ -1039,7 +1039,7 @@ private final class AnalyzerPump: @unchecked Sendable {
         lock.unlock()
         continuation.finish()
         for task in tasks { task.cancel() }
-        Task { [analyzer] in try? await analyzer.cancelAndFinishNow() }
+        Task { [analyzer] in await analyzer.cancelAndFinishNow() }
     }
 
     private func logFailure(_ reason: String) {
