@@ -11,7 +11,8 @@ import WebKit
 // (LucinaTab.swift). Nothing of it exists before that tab first opens: the web view, the
 // model download and the voice engine are created then, and released again when memory is
 // tight while she is out of sight (or when WebKit drops the page); the next visit reloads her.
-// Voice input is native (SFSpeechRecognizer, it-IT); the transcript goes to /v1/chat like a
+// Voice input is native and bilingual (Italian and English, plus the app's language, heard at once by
+// `LiveSpeechRecogniser`); the transcript goes to /v1/chat like a
 // typed message; the reply is spoken through the stage only when the owner has turned the
 // sound on. Muted by default, never plays anything by itself.
 
@@ -130,7 +131,9 @@ final class LucinaSchemeHandler: NSObject, WKURLSchemeHandler {
     }
 }
 
-/// Native speech-to-text for one turn: starts on tap, ends after a short silence.
+/// Native speech-to-text for one turn: starts on tap, ends after a short silence. Listens in Italian
+/// and English (and the app's language) over `LiveSpeechRecogniser`, the same engine the on-screen
+/// words use, and keeps the audio on the phone wherever the language can be recognised there.
 @MainActor
 final class VoiceInput {
     enum VoiceError: LocalizedError {
@@ -143,13 +146,13 @@ final class VoiceInput {
         }
     }
 
-    private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "it-IT"))
     private let engine = AVAudioEngine()
-    private var request: SFSpeechAudioBufferRecognitionRequest?
-    private var task: SFSpeechRecognitionTask?
+    private var recogniser: LiveSpeechRecogniser?
     private var silence: Task<Void, Never>?
     private var finished: ((String) -> Void)?
     private(set) var transcript = ""
+    /// The language the recogniser last chose; kept so the next turn can seed the tie-break with it.
+    private(set) var lastLanguage: String?
     var onPartial: ((String) -> Void)?
 
     static func authorize() async -> Bool {
@@ -160,36 +163,34 @@ final class VoiceInput {
         return await AVAudioApplication.requestRecordPermission()
     }
 
-    func start(onFinish: @escaping (String) -> Void) throws {
-        guard let recognizer, recognizer.isAvailable else { throw VoiceError.unavailable }
+    /// Starts a turn, seeded with the language last delivered; throws when speech recognition is not
+    /// available. `onFinish` gets the transcript when a silence or a final result ends the turn.
+    func start(current: String?, onFinish: @escaping (String) -> Void) async throws {
         stop(deliver: false)
         transcript = ""
+        lastLanguage = current
         finished = onFinish
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .duckOthers, .allowBluetoothHFP])
         try session.setActive(true, options: .notifyOthersOnDeactivation)
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.shouldReportPartialResults = true
-        if recognizer.supportsOnDeviceRecognition { request.requiresOnDeviceRecognition = false }
-        self.request = request
+        let recogniser = await LiveSpeechRecogniser.make(current: current) { [weak self] text, language, isFinal in
+            Task { @MainActor in
+                guard let self else { return }
+                self.transcript = text
+                if let language { self.lastLanguage = language }
+                self.onPartial?(text)
+                if isFinal { self.stop(deliver: true); return }
+                self.armSilenceTimer()
+            }
+        }
+        guard let recogniser else { throw VoiceError.unavailable }
+        self.recogniser = recogniser
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         input.removeTap(onBus: 0)
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in request.append(buffer) }
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in recogniser.append(buffer) }
         engine.prepare()
         try engine.start()
-        task = recognizer.recognitionTask(with: request) { [weak self] result, error in
-            Task { @MainActor in
-                guard let self else { return }
-                if let result {
-                    self.transcript = result.bestTranscription.formattedString
-                    self.onPartial?(self.transcript)
-                    if result.isFinal { self.stop(deliver: true); return }
-                    self.armSilenceTimer()
-                }
-                if error != nil { self.stop(deliver: true) }
-            }
-        }
         armSilenceTimer(initial: true)
     }
 
@@ -210,10 +211,9 @@ final class VoiceInput {
             engine.stop()
             engine.inputNode.removeTap(onBus: 0)
         }
-        request?.endAudio()
-        task?.cancel()
-        request = nil
-        task = nil
+        lastLanguage = recogniser?.chosen.language ?? lastLanguage
+        recogniser?.finish()
+        recogniser = nil
         let callback = finished
         finished = nil
         if deliver { callback?(transcript.trimmingCharacters(in: .whitespacesAndNewlines)) }
@@ -278,6 +278,8 @@ final class LucinaStageController {
     @ObservationIgnored private var lookJSON = "{}"
     /// The speech recognizer and audio engine, made on the first voice turn.
     @ObservationIgnored private var voiceStorage: VoiceInput?
+    /// The language the live recogniser last chose, so the next turn's tie-break keeps holding.
+    @ObservationIgnored private var lastSpokenLanguage: String?
     private var voice: VoiceInput {
         if let voiceStorage { return voiceStorage }
         let voice = VoiceInput()
@@ -540,7 +542,8 @@ final class LucinaStageController {
         await startLegacyListening()
     }
 
-    /// The old path: SFSpeech ends the turn after a silence, the text goes to `/v1/chat`, her answer is fetched as MP3.
+    /// The offline path (no voice socket): `LiveSpeechRecogniser` ends the turn after a silence, the text goes
+    /// to `/v1/chat` like a typed message, her answer is fetched as MP3.
     private func startLegacyListening() async {
         guard await VoiceInput.authorize() else {
             message = VoiceInput.VoiceError.notAuthorized.errorDescription
@@ -553,7 +556,8 @@ final class LucinaStageController {
                 self?.transcript = text
                 self?.run("lucina.nod(0.3)")
             }
-            try voice.start { [weak self] text in
+            try await voice.start(current: lastSpokenLanguage) { [weak self] text in
+                self?.lastSpokenLanguage = self?.voice.lastLanguage ?? self?.lastSpokenLanguage
                 Task { await self?.finishTurn(text) }
             }
             listening = true
@@ -576,7 +580,7 @@ final class LucinaStageController {
         replyText = ""
         replyClear?.cancel()
         message = nil
-        let turn = StreamedCommand(socket: socket, capture: capture, player: player, sessionId: chat.sessionId, speak: !muted)
+        let turn = StreamedCommand(socket: socket, capture: capture, player: player, sessionId: chat.sessionId, speak: !muted, seedLanguage: lastSpokenLanguage)
         turn.onTranscript = { [weak self] in self?.transcript = $0 }
         turn.onReply = { [weak self] in self?.replyText = $0 }
         turn.onPhase = { [weak self, weak turn] phase in
@@ -607,6 +611,7 @@ final class LucinaStageController {
             // The stage takes a URL for lip sync; the streamed audio plays natively, so only her state follows.
             run("lucina.setState('speaking')")
         case let .finished(problem):
+            if let chosen = streamedTurn?.lastChosenLanguage { lastSpokenLanguage = chosen }
             streamedTurn = nil
             listening = false
             thinking = false
