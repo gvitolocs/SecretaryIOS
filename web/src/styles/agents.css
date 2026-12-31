@@ -31,9 +31,6 @@
 .ag-add { color: var(--lu-positive); }
 .ag-del { color: var(--lu-negative); }
 
-/* Lucina's side stage steps aside (components/LucinaDock: offstage), as for Keep. */
-.dock.dock--offstage { display: none !important; }
-
 /* Phone: list or page */
 .ag[data-pane="side"] .ag-main { display: none; }
 .ag[data-pane="main"] .ag-side { display: none; }

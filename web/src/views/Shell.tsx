@@ -12,6 +12,7 @@ import { StatusDot } from "../components/StatusDot";
 import { listShares } from "../lib/share";
 import { t } from "../i18n";
 import { showWebChrome } from "../lib/desktopShell";
+import { lucinaOnPage } from "../lib/lucinaPages";
 import "../styles/decisions.css";
 import "../styles/embedded.css";
 import { connectTimeline, resumeJobPolling } from "../state/chat";
@@ -167,7 +168,7 @@ export default function Shell(props: { children?: JSX.Element }) {
           <NavLinks class="tabs-top" />
           <div class="topbar-actions">
             <StatusDot />
-            <Show when={stageHidden()}>
+            <Show when={stageHidden() && lucinaOnPage(location.pathname)}>
               <button
                 type="button"
                 class="icon-btn"
