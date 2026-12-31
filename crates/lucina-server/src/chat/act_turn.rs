@@ -203,6 +203,7 @@ mod tests {
             reply_meta: None,
             share: crate::chat::ShareKind::NotShare,
             share_note: String::new(),
+            picture_only: false,
             origin: None,
         }
     }

@@ -1463,10 +1463,21 @@ async fn a_request_with_an_image_has_her_full_tools() {
     }
     // A bare file keeps the focused set.
     let before = h.fake.requests().len();
-    submit(&h, Form::new().text("shareId", "share-full-tools-3").text("text", "just a file")).await;
+    submit(
+        &h,
+        Form::new()
+            .text("shareId", "share-full-tools-3")
+            .text("text", "just a file"),
+    )
+    .await;
     finished(&h, "share-full-tools-3").await;
     let reqs = h.fake.requests();
-    let tools = offered_tools(reqs[before..].iter().find(|r| !offered_tools(r).is_empty()).unwrap());
+    let tools = offered_tools(
+        reqs[before..]
+            .iter()
+            .find(|r| !offered_tools(r).is_empty())
+            .unwrap(),
+    );
     assert!(tools.iter().any(|t| t == "notes"), "{tools:?}");
     assert!(!tools.iter().any(|t| t == "calendar"), "{tools:?}");
 }
@@ -1475,7 +1486,10 @@ async fn a_request_with_an_image_has_her_full_tools() {
 #[tokio::test]
 async fn slow_vision_costs_only_vision() {
     let services = services().await;
-    services.seen.pause_vision.store(true, std::sync::atomic::Ordering::SeqCst);
+    services
+        .seen
+        .pause_vision
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let h = harness(script(json!({"rules":[
         {"kind":"intent", "content":"{\"intent\":\"chat\",\"confidence\":0.95,\"reply_mode\":\"chat\",\"needs_tools\":false}"},
         {"kind":"agent", "content":"I read what I could."}
@@ -1512,9 +1526,20 @@ async fn slow_vision_costs_only_vision() {
     assert_eq!(r.status(), 202);
     let done = finished(&h, "share-slow-vision").await;
     assert_eq!(done["status"], "done", "{done}");
-    assert_eq!(done["attachments"][0]["state"], "read", "the read went on without vision: {done}");
-    let prompts = h.fake.requests().iter().map(|r| r.to_string()).collect::<String>();
-    assert!(prompts.contains("vision took too long"), "the model is told: {prompts}");
+    assert_eq!(
+        done["attachments"][0]["state"], "read",
+        "the read went on without vision: {done}"
+    );
+    let prompts = h
+        .fake
+        .requests()
+        .iter()
+        .map(|r| r.to_string())
+        .collect::<String>();
+    assert!(
+        prompts.contains("vision took too long"),
+        "the model is told: {prompts}"
+    );
 }
 
 /// 2026-11-05: earlyoom stopped lucina-media, a PDF shared meanwhile kept no media id and the iPhone could
@@ -1522,7 +1547,12 @@ async fn slow_vision_costs_only_vision() {
 #[tokio::test]
 async fn a_file_shared_while_the_library_is_down_gets_its_media_id_when_it_is_back() {
     // A port nothing listens on yet: the library is down.
-    let port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+    let port = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
     let h = harness(script(json!({"default":{"content":"Read it."}})), |c| {
         c.share.dir = c.data_dir.join("shares");
         c.share.key_file = Some(c.data_dir.join("share.key"));
@@ -1532,13 +1562,16 @@ async fn a_file_shared_while_the_library_is_down_gets_its_media_id_when_it_is_ba
     .await;
     let r = submit(
         &h,
-        Form::new().text("shareId", "pdf-outage-test-1").text("intent", "ask").part(
-            "file",
-            Part::bytes(b"%PDF-1.4 contract".to_vec())
-                .file_name("contract.pdf")
-                .mime_str("application/pdf")
-                .unwrap(),
-        ),
+        Form::new()
+            .text("shareId", "pdf-outage-test-1")
+            .text("intent", "ask")
+            .part(
+                "file",
+                Part::bytes(b"%PDF-1.4 contract".to_vec())
+                    .file_name("contract.pdf")
+                    .mime_str("application/pdf")
+                    .unwrap(),
+            ),
     )
     .await;
     assert_eq!(r.status(), 202);
@@ -1557,7 +1590,12 @@ async fn a_file_shared_while_the_library_is_down_gets_its_media_id_when_it_is_ba
     assert_eq!(lucina_server::share::store_again_now(&h.state).await, 0);
 
     // The library is back on the same port.
-    let media = services_on(tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap()).await;
+    let media = services_on(
+        tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .unwrap(),
+    )
+    .await;
     assert_eq!(lucina_server::share::store_again_now(&h.state).await, 1);
     let ingested = media.seen.media.lock().unwrap().clone();
     assert_eq!(ingested.len(), 1);
@@ -1567,7 +1605,10 @@ async fn a_file_shared_while_the_library_is_down_gets_its_media_id_when_it_is_ba
     assert_eq!(after["attachments"][0]["mediaId"], "itm_test");
     assert_eq!(after["attachments"][0]["name"], "contract.pdf");
     // Only the media id changed.
-    assert_eq!((&after["text"], &after["ts"], &after["role"]), (&before["text"], &before["ts"], &before["role"]));
+    assert_eq!(
+        (&after["text"], &after["ts"], &after["role"]),
+        (&before["text"], &before["ts"], &before["role"])
+    );
     let status: Value = h
         .http
         .get(format!("{}/v1/share/pdf-outage-test-1", h.base))
@@ -1611,7 +1652,10 @@ async fn shares_carry_who_asked_and_test_shares_stay_out_of_his_chat() {
         "share-who-asked-1",
         "fortuna-chat",
         &[],
-        &[("x-secretary-device", "dev_test1"), ("x-secretary-test", "0")],
+        &[
+            ("x-secretary-device", "dev_test1"),
+            ("x-secretary-test", "0"),
+        ],
     )
     .await
     .unwrap();
@@ -1622,7 +1666,10 @@ async fn shares_carry_who_asked_and_test_shares_stay_out_of_his_chat() {
     for item in &lines {
         assert_eq!(item["meta"]["source"], "fortuna-chat", "{item}");
         assert_eq!(item["meta"]["fromDevice"], "dev_test1", "{item}");
-        assert!(item["meta"]["device"].is_null(), "a share stays out of the device's conversation");
+        assert!(
+            item["meta"]["device"].is_null(),
+            "a share stays out of the device's conversation"
+        );
     }
     assert_eq!(lines[1]["role"], "lucina");
     assert_eq!(lines[1]["replyTo"], lines[0]["id"]);
@@ -1634,18 +1681,36 @@ async fn shares_carry_who_asked_and_test_shares_stay_out_of_his_chat() {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
     };
-    type Case<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)], &'a [(&'a str, &'a str)]);
+    type Case<'a> = (
+        &'a str,
+        &'a str,
+        &'a [(&'a str, &'a str)],
+        &'a [(&'a str, &'a str)],
+    );
     let cases: [Case; 3] = [
         ("share-probe-1", "probe", &[], &[]),
-        ("share-testdev-1", "fortuna-chat", &[], &[("x-secretary-test", "1")]),
-        ("share-conv-1", "juno-chat", &[("conversation", "selftest")], &[]),
+        (
+            "share-testdev-1",
+            "fortuna-chat",
+            &[],
+            &[("x-secretary-test", "1")],
+        ),
+        (
+            "share-conv-1",
+            "juno-chat",
+            &[("conversation", "selftest")],
+            &[],
+        ),
     ];
     for (i, (id, source, extra, headers)) in cases.iter().enumerate() {
         let r = post(id, source, extra, headers).await.unwrap();
         assert_eq!(r.status(), 202, "{id}");
         finished(&h, id).await;
         assert_eq!(h.timeline_lines().len(), 2, "{id} stayed out of his chat");
-        assert!(selftest_lines().len() > 2 * i, "{id} is in the self-test timeline");
+        assert!(
+            selftest_lines().len() > 2 * i,
+            "{id} is in the self-test timeline"
+        );
     }
 }
 
@@ -1653,19 +1718,38 @@ async fn shares_carry_who_asked_and_test_shares_stay_out_of_his_chat() {
 
 /// A 2 s m4a made by ffmpeg: a sine at `volume` of full scale ("sine" is 0.125 by itself), or digital silence (`None`).
 async fn quiet_voice_bytes(h: &H, volume: Option<f64>) -> Vec<u8> {
-    let path = h.dir.path().join(format!("quiet-{}.m4a", volume.map_or("none".into(), |v| v.to_string())));
+    let path = h.dir.path().join(format!(
+        "quiet-{}.m4a",
+        volume.map_or("none".into(), |v| v.to_string())
+    ));
     let mut cmd = tokio::process::Command::new("ffmpeg");
     cmd.args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"]);
     match volume {
-        Some(v) => cmd.args(["sine=frequency=440:duration=2", "-af", &format!("volume={v}")]),
+        Some(v) => cmd.args([
+            "sine=frequency=440:duration=2",
+            "-af",
+            &format!("volume={v}"),
+        ]),
         None => cmd.arg("anullsrc=r=16000:cl=mono").args(["-t", "2"]),
     };
-    assert!(cmd.args(["-c:a", "aac"]).arg(&path).status().await.unwrap().success());
+    assert!(cmd
+        .args(["-c:a", "aac"])
+        .arg(&path)
+        .status()
+        .await
+        .unwrap()
+        .success());
     std::fs::read(path).unwrap()
 }
 
 fn share_work_wav(h: &H, id: &str) -> std::path::PathBuf {
-    let dir = h.state.cfg.share.dir.join(chrono::Utc::now().format("%Y-%m").to_string()).join(id);
+    let dir = h
+        .state
+        .cfg
+        .share
+        .dir
+        .join(chrono::Utc::now().format("%Y-%m").to_string())
+        .join(id);
     std::fs::read_dir(dir)
         .unwrap()
         .filter_map(Result::ok)
@@ -1675,9 +1759,14 @@ fn share_work_wav(h: &H, id: &str) -> std::path::PathBuf {
 }
 
 fn wav_peak(path: &std::path::Path) -> i32 {
-    let (samples, rate) = lucina_server::voice_level::wav_samples(&std::fs::read(path).unwrap()).expect("a 16-bit mono wav");
+    let (samples, rate) = lucina_server::voice_level::wav_samples(&std::fs::read(path).unwrap())
+        .expect("a 16-bit mono wav");
     assert_eq!(rate, 16_000);
-    samples.iter().map(|s| i32::from(*s).abs()).max().unwrap_or(0)
+    samples
+        .iter()
+        .map(|s| i32::from(*s).abs())
+        .max()
+        .unwrap_or(0)
 }
 
 #[tokio::test]
@@ -1687,7 +1776,11 @@ async fn a_voice_note_shows_only_the_voice_note_never_its_file_name() {
         let h = voice_setup(&services, false, VOICE_TEXT).await;
         let bytes = voice_bytes(&h).await;
         let id = "voice-label-0001";
-        let ack = submit(&h, voice_form(id, bytes, on_device.then_some(VOICE_TEXT), "")).await;
+        let ack = submit(
+            &h,
+            voice_form(id, bytes, on_device.then_some(VOICE_TEXT), ""),
+        )
+        .await;
         assert_eq!(ack.status(), 202);
         let done = finished(&h, id).await;
         assert_eq!(done["status"], "done", "{done}");
@@ -1714,7 +1807,10 @@ async fn other_files_keep_their_label_and_a_voice_part_never_adds_its_name() {
     let h = setup(&services).await;
     let form = voice_form("voice-label-0002", b"audio".to_vec(), Some(VOICE_TEXT), "").part(
         "file",
-        Part::bytes(b"%PDF-1.4 not really".to_vec()).file_name("contract.pdf").mime_str("application/pdf").unwrap(),
+        Part::bytes(b"%PDF-1.4 not really".to_vec())
+            .file_name("contract.pdf")
+            .mime_str("application/pdf")
+            .unwrap(),
     );
     // The second file part has no `meta.files` entry (index 1): it is a plain file.
     assert_eq!(submit(&h, form).await.status(), 202);
@@ -1722,7 +1818,12 @@ async fn other_files_keep_their_label_and_a_voice_part_never_adds_its_name() {
     assert_eq!(done["status"], "done", "{done}");
     let lines = h.timeline_lines();
     assert_eq!(lines[0]["text"], "📎 contract.pdf", "{}", lines[0]);
-    let kinds: Vec<_> = lines[0]["attachments"].as_array().unwrap().iter().map(|a| a["kind"].as_str().unwrap().to_owned()).collect();
+    let kinds: Vec<_> = lines[0]["attachments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["kind"].as_str().unwrap().to_owned())
+        .collect();
     assert!(kinds.contains(&"voice".to_owned()), "{kinds:?}");
 }
 
@@ -1731,15 +1832,26 @@ async fn a_silent_voice_note_gets_the_silent_reply_not_i_couldnt_hear_you() {
     let services = services().await;
     let h = voice_setup(&services, false, VOICE_TEXT).await;
     let bytes = quiet_voice_bytes(&h, None).await;
-    assert_eq!(submit(&h, voice_form("voice-silent-001", bytes, None, "")).await.status(), 202);
+    assert_eq!(
+        submit(&h, voice_form("voice-silent-001", bytes, None, ""))
+            .await
+            .status(),
+        202
+    );
     let done = finished(&h, "voice-silent-001").await;
     assert_eq!(done["status"], "done", "{done}");
     assert_eq!(done["attachments"][0]["state"], "failed");
     let lines = h.timeline_lines();
     assert_eq!(lines.len(), 2);
-    assert_eq!(lines[1]["text"], "The recording was silent: check the microphone.");
+    assert_eq!(
+        lines[1]["text"],
+        "The recording was silent: check the microphone."
+    );
     assert_eq!(lines[1]["meta"]["voiceReply"], true);
-    assert_eq!(done["reply"], "The recording was silent: check the microphone.");
+    assert_eq!(
+        done["reply"],
+        "The recording was silent: check the microphone."
+    );
     // Whisper was not asked, and neither was the model.
     assert!(!h.dir.path().join("whisper-test.calls").exists());
     assert!(h.fake.requests().is_empty());
@@ -1751,10 +1863,18 @@ async fn the_silent_reply_follows_the_language_of_his_caption_danish() {
     let h = voice_setup(&services, false, VOICE_TEXT).await;
     let bytes = quiet_voice_bytes(&h, None).await;
     let caption = "Hvad er det, jeg har sagt i den her optagelse? Jeg kan ikke huske det, og det er ikke til at høre.";
-    assert_eq!(submit(&h, voice_form("voice-silent-da1", bytes, None, caption)).await.status(), 202);
+    assert_eq!(
+        submit(&h, voice_form("voice-silent-da1", bytes, None, caption))
+            .await
+            .status(),
+        202
+    );
     let done = finished(&h, "voice-silent-da1").await;
     assert_eq!(done["status"], "done", "{done}");
-    assert_eq!(h.timeline_lines()[1]["text"], "Optagelsen var tavs: tjek mikrofonen.");
+    assert_eq!(
+        h.timeline_lines()[1]["text"],
+        "Optagelsen var tavs: tjek mikrofonen."
+    );
 }
 
 #[tokio::test]
@@ -1778,7 +1898,12 @@ async fn a_quiet_voice_note_is_lifted_before_whisper_and_the_original_stays() {
         .success());
     let before = wav_peak(&reference);
     assert!(before < 1500, "{before}");
-    assert_eq!(submit(&h, voice_form("voice-quiet-001", bytes.clone(), None, "")).await.status(), 202);
+    assert_eq!(
+        submit(&h, voice_form("voice-quiet-001", bytes.clone(), None, ""))
+            .await
+            .status(),
+        202
+    );
     let done = finished(&h, "voice-quiet-001").await;
     assert_eq!(done["status"], "done", "{done}");
     assert_eq!(done["attachments"][0]["transcript"], VOICE_TEXT);
@@ -1787,7 +1912,13 @@ async fn a_quiet_voice_note_is_lifted_before_whisper_and_the_original_stays() {
     assert!(after > 3 * before, "{after} vs {before}");
     assert!(after <= 29_205, "{after}");
     // The stored note is the recording as it was recorded (the library got it untouched).
-    let stored = services.seen.stored.lock().unwrap().clone().expect("stored in the library");
+    let stored = services
+        .seen
+        .stored
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("stored in the library");
     assert_eq!(std::fs::read(stored).unwrap(), bytes);
 }
 
@@ -1796,7 +1927,12 @@ async fn loud_voice_notes_are_not_touched() {
     let services = services().await;
     let h = voice_setup(&services, false, VOICE_TEXT).await;
     let bytes = voice_bytes(&h).await; // the sine at 0.125: -18 dBFS peak, above the target
-    assert_eq!(submit(&h, voice_form("voice-loud-0001", bytes, None, "")).await.status(), 202);
+    assert_eq!(
+        submit(&h, voice_form("voice-loud-0001", bytes, None, ""))
+            .await
+            .status(),
+        202
+    );
     assert_eq!(finished(&h, "voice-loud-0001").await["status"], "done");
     let after = wav_peak(&share_work_wav(&h, "voice-loud-0001"));
     // 0.125 * 32768 = 4096, give or take the codec.
@@ -1811,13 +1947,24 @@ async fn a_voice_share_creates_no_memo() {
     let services = services().await;
     let h = voice_setup(&services, false, VOICE_TEXT).await;
     let bytes = voice_bytes(&h).await;
-    assert_eq!(submit(&h, voice_form("voice-share-0003", bytes, None, "")).await.status(), 202);
+    assert_eq!(
+        submit(&h, voice_form("voice-share-0003", bytes, None, ""))
+            .await
+            .status(),
+        202
+    );
     assert_eq!(finished(&h, "voice-share-0003").await["status"], "done");
     for v in services.seen.media.lock().unwrap().iter() {
         assert!(!v.to_string().contains("v1/memos"), "{v}");
     }
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    for file in ["share/mod.rs", "share/extract.rs", "share/memory.rs", "share/library.rs", "share/tools.rs"] {
+    for file in [
+        "share/mod.rs",
+        "share/extract.rs",
+        "share/memory.rs",
+        "share/library.rs",
+        "share/tools.rs",
+    ] {
         let text = std::fs::read_to_string(src.join(file)).unwrap();
         assert!(!text.contains("v1/memos"), "{file} names the memo API");
         assert!(!text.contains("MemosTool"), "{file} uses the memos tool");
@@ -1856,15 +2003,19 @@ fn captured_logs() -> &'static Arc<Mutex<Vec<u8>>> {
 async fn on_device_level_line(needles: &[&str]) -> String {
     for _ in 0..100 {
         let text = String::from_utf8_lossy(&captured_logs().lock().unwrap()).to_string();
-        if let Some(l) = text
-            .lines()
-            .find(|l| l.contains("share_level") && l.contains("on_device=true") && needles.iter().all(|n| l.contains(n)))
-        {
+        if let Some(l) = text.lines().find(|l| {
+            l.contains("share_level")
+                && l.contains("on_device=true")
+                && needles.iter().all(|n| l.contains(n))
+        }) {
             return l.to_owned();
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("no on-device share_level line with {needles:?}:\n{}", String::from_utf8_lossy(&captured_logs().lock().unwrap()));
+    panic!(
+        "no on-device share_level line with {needles:?}:\n{}",
+        String::from_utf8_lossy(&captured_logs().lock().unwrap())
+    );
 }
 
 #[tokio::test]
@@ -1874,33 +2025,214 @@ async fn an_on_device_transcript_still_replies_and_its_level_is_recorded_off_the
     let h = voice_setup(&services, false, "WHISPER_MUST_NOT_RUN").await;
     // Quiet speech (about -41 dBFS peak): with a transcript, nothing is lifted or turned down, and Whisper is not asked.
     let bytes = quiet_voice_bytes(&h, Some(0.07)).await;
-    assert_eq!(submit(&h, voice_form("voice-level-od1", bytes.clone(), Some(VOICE_TEXT), "")).await.status(), 202);
+    assert_eq!(
+        submit(
+            &h,
+            voice_form("voice-level-od1", bytes.clone(), Some(VOICE_TEXT), "")
+        )
+        .await
+        .status(),
+        202
+    );
     let done = finished(&h, "voice-level-od1").await;
     assert_eq!(done["status"], "done", "{done}");
     assert_eq!(done["attachments"][0]["transcript"], VOICE_TEXT);
-    assert_ne!(done["reply"], "The recording was silent: check the microphone.");
+    assert_ne!(
+        done["reply"],
+        "The recording was silent: check the microphone."
+    );
     assert!(!h.dir.path().join("whisper-test.calls").exists());
-    let stored = services.seen.stored.lock().unwrap().clone().expect("stored in the library");
+    let stored = services
+        .seen
+        .stored
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("stored in the library");
     assert_eq!(std::fs::read(stored).unwrap(), bytes);
     // The level was measured anyway, for the record.
     let line = on_device_level_line(&["silent=false", "gain_db=2", "in_peak_dbfs=-4"]).await;
-    assert!(line.contains("in_rms_dbfs=") && line.contains("speech_rms_dbfs="), "{line}");
+    assert!(
+        line.contains("in_rms_dbfs=") && line.contains("speech_rms_dbfs="),
+        "{line}"
+    );
     // The work copy for the measurement is gone.
-    let dir = h.state.cfg.share.dir.join(chrono::Utc::now().format("%Y-%m").to_string()).join("voice-level-od1");
-    assert!(std::fs::read_dir(dir).unwrap().filter_map(Result::ok).all(|e| !e.path().to_string_lossy().ends_with(".level.src")));
+    let dir = h
+        .state
+        .cfg
+        .share
+        .dir
+        .join(chrono::Utc::now().format("%Y-%m").to_string())
+        .join("voice-level-od1");
+    assert!(std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .all(|e| !e.path().to_string_lossy().ends_with(".level.src")));
 }
 
 #[tokio::test]
-async fn a_silent_recording_with_an_on_device_transcript_is_logged_silent_but_the_reply_is_unchanged() {
+async fn a_silent_recording_with_an_on_device_transcript_is_logged_silent_but_the_reply_is_unchanged(
+) {
     captured_logs();
     let services = services().await;
     let h = voice_setup(&services, false, "WHISPER_MUST_NOT_RUN").await;
     let bytes = quiet_voice_bytes(&h, None).await;
-    assert_eq!(submit(&h, voice_form("voice-level-od2", bytes, Some(VOICE_TEXT), "")).await.status(), 202);
+    assert_eq!(
+        submit(
+            &h,
+            voice_form("voice-level-od2", bytes, Some(VOICE_TEXT), "")
+        )
+        .await
+        .status(),
+        202
+    );
     let done = finished(&h, "voice-level-od2").await;
     assert_eq!(done["status"], "done", "{done}");
     // The transcript proves there was speech: no silent reply, the attachment is not failed.
-    assert_ne!(done["reply"], "The recording was silent: check the microphone.");
+    assert_ne!(
+        done["reply"],
+        "The recording was silent: check the microphone."
+    );
     assert_ne!(done["attachments"][0]["state"], "failed", "{done}");
     on_device_level_line(&["silent=true"]).await;
+}
+
+/// TC-C068 §2, end to end: a picture he wrote a question with, and nothing else in the share. The content is
+/// read and the verdict for his note wants no tool, so the turn answers with one call and never runs the
+/// loop — the requests it made are the proof, since the loop asks with tools and this path cannot.
+#[tokio::test]
+async fn a_picture_share_that_wants_no_tool_never_runs_the_loop() {
+    let services = services().await;
+    let h = setup(&services).await;
+    let png = h.dir.path().join("green.png");
+    assert!(tokio::process::Command::new("convert")
+        .args(["-size", "16x16", "xc:green"])
+        .arg(&png)
+        .status()
+        .await
+        .unwrap()
+        .success());
+    let before = h.fake.requests().len();
+    let r = submit(
+        &h,
+        Form::new()
+            .text("shareId", "share-one-call-1")
+            .text("channel", "ios")
+            .text("note", "what is this?")
+            .part(
+                "file",
+                Part::bytes(std::fs::read(&png).unwrap())
+                    .file_name("green.png")
+                    .mime_str("image/png")
+                    .unwrap(),
+            ),
+    )
+    .await;
+    assert_eq!(r.status(), 202);
+    assert_eq!(finished(&h, "share-one-call-1").await["status"], "done");
+    let kinds: Vec<&str> = h.fake.requests()[before..]
+        .iter()
+        .map(lucina_server::fake::kind_of)
+        .collect();
+    assert!(!kinds.contains(&"agent"), "the loop ran: {kinds:?}");
+    assert_eq!(
+        kinds.iter().filter(|k| **k == "reply").count(),
+        1,
+        "the turn did not answer with its one call: {kinds:?}"
+    );
+}
+
+/// TC-C068 round 2 §4: a picture shared with any note whose verdict needs a tool (including
+/// `reply_mode: "direct"`) runs the tool loop; only a plain-words question like "what is this?"
+/// takes the single tool-less call.
+#[tokio::test]
+async fn a_picture_share_with_a_tool_note_runs_the_loop_and_only_plain_questions_take_one_call() {
+    let services = services().await;
+    let h = harness(
+        script(json!({"rules":[
+            {"kind":"intent", "contains":"what reminders do I have about it", "content":"{\"intent\":\"list_reminders\",\"confidence\":0.95,\"reply_mode\":\"direct\",\"needs_tools\":true}"},
+            {"kind":"intent", "contains":"check the logs", "content":"{\"intent\":\"lucina_log_inspect\",\"confidence\":0.95,\"reply_mode\":\"direct\",\"needs_tools\":true}"},
+            {"kind":"intent", "contains":"read his mail", "content":"{\"intent\":\"email.read\",\"confidence\":0.95,\"reply_mode\":\"direct\",\"needs_tools\":true}"},
+            {"kind":"intent", "contains":"add this to my shopping list", "content":"{\"intent\":\"grocery.shopping_list.add\",\"confidence\":0.95,\"reply_mode\":\"direct\",\"needs_tools\":true}"},
+            {"kind":"intent", "contains":"remind me of this tomorrow", "content":"{\"intent\":\"schedule_reminder\",\"confidence\":0.95,\"reply_mode\":\"direct\",\"needs_tools\":true}"},
+            {"kind":"intent", "contains":"look this up", "content":"{\"intent\":\"web_crawl\",\"confidence\":0.95,\"reply_mode\":\"direct\",\"needs_tools\":true}"},
+            {"kind":"intent", "contains":"what is this?", "content":"{\"intent\":\"chat\",\"confidence\":0.95,\"reply_mode\":\"chat\",\"needs_tools\":false}"},
+            {"kind":"agent", "content":"Handled by the tool loop."},
+            {"kind":"reply", "content":"A green square."}
+        ]})),
+        |c| {
+            c.share.dir = c.data_dir.join("shares");
+            c.share.key_file = Some(c.data_dir.join("share.key"));
+            std::fs::write(c.share.key_file.as_ref().unwrap(), "  gateway-test-secret\n").unwrap();
+            c.share.media_url = services.base.clone();
+            c.share.vision_url = Some(services.base.clone());
+            c.share.test_allow_loopback = true;
+        },
+    )
+    .await;
+
+    let cases = [
+        ("what reminders do I have about it", true),
+        ("check the logs", true),
+        ("read his mail", true),
+        ("add this to my shopping list", true),
+        ("remind me of this tomorrow", true),
+        ("look this up", true),
+        ("what is this?", false),
+    ];
+
+    for (idx, (note, wants_loop)) in cases.iter().enumerate() {
+        let png = h.dir.path().join(format!("case-{idx}.png"));
+        let color = format!("rgb({},200,80)", 20 + idx * 30);
+        assert!(tokio::process::Command::new("convert")
+            .args(["-size", "16x16", &format!("xc:{color}")])
+            .arg(&png)
+            .status()
+            .await
+            .unwrap()
+            .success());
+        let share_id = format!("share-r2-p4-{idx}");
+        let before = h.fake.requests().len();
+        let r = submit(
+            &h,
+            Form::new()
+                .text("shareId", share_id.clone())
+                .text("channel", "ios")
+                .text("note", (*note).to_owned())
+                .part(
+                    "file",
+                    Part::bytes(std::fs::read(&png).unwrap())
+                        .file_name(format!("case-{idx}.png"))
+                        .mime_str("image/png")
+                        .unwrap(),
+                ),
+        )
+        .await;
+        assert_eq!(r.status(), 202, "{note}");
+        assert_eq!(finished(&h, &share_id).await["status"], "done", "{note}");
+        let kinds: Vec<&str> = h.fake.requests()[before..]
+            .iter()
+            .map(lucina_server::fake::kind_of)
+            .collect();
+        if *wants_loop {
+            assert!(
+                kinds.contains(&"agent"),
+                "{note:?} should have run the tool loop, got {kinds:?}"
+            );
+            assert!(
+                !kinds.contains(&"reply"),
+                "{note:?} took the one-call shortcut instead of the loop: {kinds:?}"
+            );
+        } else {
+            assert!(
+                !kinds.contains(&"agent"),
+                "{note:?} should have taken one call, not the loop: {kinds:?}"
+            );
+            assert_eq!(
+                kinds.iter().filter(|k| **k == "reply").count(),
+                1,
+                "{note:?} did not make exactly one tool-less reply call: {kinds:?}"
+            );
+        }
+    }
 }

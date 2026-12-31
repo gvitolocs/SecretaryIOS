@@ -8,6 +8,8 @@
 //! "💡 Posso anche" footer becomes buttons; a pending calendar confirmation
 //! gets Sì / No / Modifica. Formatting never fails a turn.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -346,8 +348,112 @@ pub struct Draft<'a> {
     pub over_budget: bool,
 }
 
-/// Turn a finished reply into a v1 message. `None`: send it as plain text (empty, or v1 would cut it).
-pub async fn compose(model: &Arc<dyn ChatModel>, d: Draft<'_>, c: Composer) -> Option<RichMessage> {
+/// Everything formatting a settled reply needs, decided before any model is asked: the draft with its
+/// capability hints and confirmation tails taken out, its language, and the buttons the app already
+/// shows. [`compose`] and [`deliver`] both start here, so the reply that waits for the composer and the
+/// one that does not cannot drift apart (TC-C068 §1).
+struct Prepared<'a> {
+    body: String,
+    lang: &'static str,
+    preset: Vec<Value>,
+    user_text: &'a str,
+    action: &'a str,
+    over_budget: bool,
+    use_model: bool,
+}
+
+impl Prepared<'_> {
+    /// Why the composer is not asked at all, or `None` when it may be.
+    fn skip(&self, c: &Composer) -> Option<&'static str> {
+        if self.over_budget {
+            Some("the turn is over its own budget")
+        } else if !self.use_model {
+            Some("the wording is fixed")
+        } else {
+            wall_below_floor(c)
+        }
+    }
+
+    /// Recorded at `info`: the service journal runs `RUST_LOG=info`, and a skip the journal cannot
+    /// print is indistinguishable from a draft that was never composed (review F8).
+    fn told_skipping(&self, why: &str) {
+        tracing::info!(
+            over_budget = self.over_budget,
+            use_model = self.use_model,
+            action = self.action,
+            why,
+            "rich compose skipped"
+        );
+    }
+
+    /// One attempt plus at most one retry, whatever the draft's length: an answer that came back
+    /// unusable is worth one correction, and the turn's remaining time still caps every attempt. Only a
+    /// timed-out attempt on a draft at or above `one_attempt_over` stops at one, decided inside the loop
+    /// where the reason for the last attempt is known (review F4, TC-C045 fix 10).
+    async fn asked(&self, model: &Arc<dyn ChatModel>, c: &Composer) -> Option<RichMessage> {
+        compose_with_model(
+            model,
+            &self.body,
+            self.user_text,
+            self.lang,
+            &self.preset,
+            c,
+            2,
+        )
+        .await
+    }
+
+    /// The same ask as a future nobody has started yet, holding its own copy of the draft: the reply
+    /// goes out first, and this is driven after it (TC-C068 §1). The resolved answer is dressed with
+    /// the same `prepare` language and preset actions (e.g. confirmation Yes/No and hint buttons) as
+    /// the in-time path.
+    fn owed(&self, model: &Arc<dyn ChatModel>, c: Composer) -> Late {
+        let model = model.clone();
+        let body = self.body.clone();
+        let user_text = self.user_text.to_owned();
+        let lang = self.lang.to_owned();
+        let preset = self.preset.clone();
+        Box::pin(async move {
+            compose_with_model(&model, &body, &user_text, &lang, &preset, &c, 2)
+                .await
+                .map(|m| dress(m, &lang, preset))
+        })
+    }
+
+    /// The reply as v1: the draft's language and the app's own buttons, on an answer the model made as
+    /// well as on the deterministic split.
+    fn dressed(&self, m: RichMessage) -> RichMessage {
+        dress(m, self.lang, self.preset.clone())
+    }
+
+    /// The reply as v1: the composed answer when there is one, the deterministic split otherwise, then
+    /// the draft's language and the app's own buttons. `None`: v1 would cut the draft's text.
+    fn finished(&self, composed: Option<RichMessage>) -> Option<RichMessage> {
+        match composed {
+            Some(m) => Some(self.dressed(m)),
+            None => {
+                let m = rich::from_plain_text(&self.body, self.lang, 3, Vec::new());
+                if rich::loses_draft(&self.body, &m) {
+                    return None;
+                }
+                Some(self.dressed(m))
+            }
+        }
+    }
+}
+
+/// Apply the prepared language and preset buttons (confirmations, capability hints) to a v1 message.
+fn dress(mut m: RichMessage, lang: &str, preset: Vec<Value>) -> RichMessage {
+    if m.lang.is_none() {
+        m.lang = Some(lang.to_owned());
+    }
+    m.actions = rich::merge_actions(preset, std::mem::take(&mut m.actions));
+    m
+}
+
+/// The draft as the composer may read it, or `None` when there is nothing to format: empty, code, or
+/// longer than the composer is ever shown.
+fn prepare<'a>(d: &Draft<'a>) -> Option<Prepared<'a>> {
     let source = d.text.trim();
     if source.is_empty() {
         return None;
@@ -389,47 +495,82 @@ pub async fn compose(model: &Arc<dyn ChatModel>, d: Draft<'_>, c: Composer) -> O
         .enumerate()
         .filter_map(|(i, a)| rich::normalize_action(a, i))
         .collect();
+    Some(Prepared {
+        body,
+        lang,
+        preset,
+        user_text: d.user_text,
+        action: d.action,
+        over_budget: d.over_budget,
+        use_model: d.use_model,
+    })
+}
 
+/// Turn a finished reply into a v1 message. `None`: send it as plain text (empty, or v1 would cut it).
+pub async fn compose(model: &Arc<dyn ChatModel>, d: Draft<'_>, c: Composer) -> Option<RichMessage> {
+    let p = prepare(&d)?;
     let mut message = None;
-    // Recorded at `info`: the service journal runs `RUST_LOG=info`, and a skip the journal
-    // cannot print is indistinguishable from a draft that was never composed (review F8).
-    let skip = if d.over_budget {
-        Some("the turn is over its own budget")
-    } else if !d.use_model {
-        Some("the wording is fixed")
-    } else {
-        wall_below_floor(&c)
-    };
-    if let Some(why) = skip {
-        tracing::info!(
-            over_budget = d.over_budget,
-            use_model = d.use_model,
-            action = d.action,
-            why,
-            "rich compose skipped"
-        );
-    } else if !rich::is_conversational(&body) {
-        // One attempt plus at most one retry, whatever the draft's length: an answer that came back
-        // unusable is worth one correction, and the turn's remaining time still caps every attempt.
-        // Only a timed-out attempt on a draft at or above `one_attempt_over` stops at one, decided
-        // inside the loop where the reason for the last attempt is known (review F4, TC-C045 fix 10).
-        message = compose_with_model(model, &body, d.user_text, lang, &preset, &c, 2).await;
+    if let Some(why) = p.skip(&c) {
+        p.told_skipping(why);
+    } else if !rich::is_conversational(&p.body) {
+        message = p.asked(model, &c).await;
     }
-    let mut message = match message {
-        Some(m) => m,
-        None => {
-            let m = rich::from_plain_text(&body, lang, 3, Vec::new());
-            if rich::loses_draft(&body, &m) {
-                return None;
-            }
-            m
-        }
+    p.finished(message)
+}
+
+/// The composer's answer, not started yet: what [`deliver`] hands back when the reply would not wait
+/// for it. The caller drives it once the reply is on the timeline, and there it is the *same* item the
+/// reply already took that is rewritten, never a second one.
+pub type Late = Pin<Box<dyn Future<Output = Option<RichMessage>> + Send + 'static>>;
+
+/// What [`deliver`] settled on for one reply.
+pub enum Delivery {
+    /// The composer answered inside the fast window: the rich reply goes out exactly as it did before.
+    Rich(RichMessage),
+    /// The plain bubbles the fallback already makes are what he is answered with now, and `late` still
+    /// owes the composed answer.
+    Late { plain: RichMessage, late: Late },
+    /// Nothing more is coming: no compose was started (skipped, fixed wording, over budget, a draft v1
+    /// cannot hold), or the composer ended on its own wall. `None`: send it as plain text.
+    Plain(Option<RichMessage>),
+}
+
+/// The reply as soon as its text exists, and as rich as the composer can make it within `fast`, which
+/// is what he waits for — while the composer's own wall still bounds the attempt it asked for
+/// (TC-C068 §1). An answer that comes in time is the whole reply, as today; one that does not leaves the
+/// plain bubbles delivered and the rich version owed.
+pub async fn deliver(
+    model: &Arc<dyn ChatModel>,
+    d: Draft<'_>,
+    c: Composer,
+    fast: Duration,
+) -> Delivery {
+    let Some(p) = prepare(&d) else {
+        return Delivery::Plain(None);
     };
-    if message.lang.is_none() {
-        message.lang = Some(lang.to_owned());
+    if let Some(why) = p.skip(&c) {
+        p.told_skipping(why);
+        return Delivery::Plain(p.finished(None));
     }
-    message.actions = rich::merge_actions(preset, std::mem::take(&mut message.actions));
-    Some(message)
+    if rich::is_conversational(&p.body) {
+        return Delivery::Plain(p.finished(None));
+    }
+    let mut late = p.owed(model, c);
+    // Borrowed, never consumed: an answer that is still coming when the window closes is taken back out
+    // of the timeout whole and driven on by whoever holds the reply it belongs to.
+    let within = tokio::time::timeout(fast, late.as_mut()).await;
+    match within {
+        // `owed` already dressed the answer with the same `prepare(&d)` lang and preset actions.
+        Ok(Some(m)) => Delivery::Rich(m),
+        // The composer's own wall, its floor or a failed call ended it: the fallback is the reply, and
+        // `compose_with_model` already wrote which of the three it was.
+        Ok(None) => Delivery::Plain(p.finished(None)),
+        // The window closed on an answer that is still coming.
+        Err(_elapsed) => match p.finished(None) {
+            Some(plain) => Delivery::Late { plain, late },
+            None => Delivery::Plain(None),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -1109,6 +1250,199 @@ mod tests {
                 .any(|m| m.contains("rich compose timed out")),
             "{:?}",
             capture.messages()
+        );
+    }
+
+    /// Asked and never answered: the composer of the 25 s the owner waited for in TC-C068's measurement.
+    struct Never;
+
+    #[async_trait::async_trait]
+    impl ChatModel for Never {
+        async fn complete(&self, _: ChatRequest) -> Result<lucina_llm::ChatResponse, LlmError> {
+            std::future::pending().await
+        }
+    }
+
+    /// Answers, but not before `after` — a composer that is slow rather than stuck.
+    struct Slowly {
+        after: Duration,
+        answer: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl ChatModel for Slowly {
+        async fn complete(&self, _: ChatRequest) -> Result<lucina_llm::ChatResponse, LlmError> {
+            tokio::time::sleep(self.after).await;
+            Ok(lucina_llm::ChatResponse {
+                message: Message::assistant(self.answer),
+                finish_reason: Some("stop".into()),
+                usage: None,
+                model: "slowly".into(),
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_composer_that_never_answers_holds_the_reply_for_the_window_only() {
+        // TC-C068 §1's whole point: 25 s of composer was 23 s of nobody answering. He is answered after
+        // the short window with the plain bubbles the fallback already makes, and the wait for the model
+        // goes on behind the reply instead of in front of it.
+        let m: Arc<dyn ChatModel> = Arc::new(Never);
+        let began = tokio::time::Instant::now();
+        let d = deliver(
+            &m,
+            draft_final(false, true),
+            composer(Duration::from_secs(30)),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(
+            began.elapsed(),
+            Duration::from_secs(2),
+            "the window is what he waits for, not the composer's 30 s wall"
+        );
+        let Delivery::Late { plain, late } = d else {
+            panic!(
+                "a composer that never answers leaves the plain bubbles and still owes its answer"
+            )
+        };
+        let left = compose(
+            &m,
+            draft_final(true, true),
+            composer(Duration::from_secs(5)),
+        )
+        .await
+        .expect("the same draft is a message when the composer is skipped");
+        assert_eq!(plain.bubbles, left.bubbles, "the fallback's bubbles");
+        assert_eq!(plain.actions, left.actions, "and its buttons");
+        assert_eq!(plain.lang, left.lang);
+        // Nothing is left running behind a reply nobody waits for: the owed future is dropped here, and
+        // `Never` never answers it, which is exactly the case the caller's edit ignores.
+        drop(late);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_composer_that_answers_in_time_gives_the_rich_reply_as_today() {
+        let s = ScriptedModel::new();
+        s.push_text(
+            r#"{"bubbles":["ricco"],"blocks":[{"type":"card","title":"T","body":"corto"}]}"#,
+        );
+        let m = model(s);
+        let d = deliver(
+            &m,
+            draft(WALL),
+            composer(Duration::from_secs(30)),
+            Duration::from_secs(2),
+        )
+        .await;
+        let Delivery::Rich(r) = d else {
+            panic!("an answer inside the window is the reply, not a promise")
+        };
+        assert_eq!(r.bubbles, ["ricco"]);
+        assert_eq!(r.blocks.len(), 1);
+        // The same draft through the door that always waits: nothing about the rich reply changed.
+        let s = ScriptedModel::new();
+        s.push_text(
+            r#"{"bubbles":["ricco"],"blocks":[{"type":"card","title":"T","body":"corto"}]}"#,
+        );
+        let same = compose(&model(s), draft(WALL), composer(Duration::from_secs(30)))
+            .await
+            .expect("composed");
+        assert_eq!(same.bubbles, r.bubbles);
+        assert_eq!(same.blocks, r.blocks);
+        assert_eq!(same.actions, r.actions);
+        assert_eq!(same.lang, r.lang);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_answer_is_still_owed_and_ends_on_its_own_wall() {
+        // The window closed on an attempt that was only slow, so the answer must still arrive: dropping it
+        // with the wait would leave the owner with the plain bubbles forever (TC-C068 §1).
+        let m: Arc<dyn ChatModel> = Arc::new(Slowly {
+            after: Duration::from_secs(3),
+            answer: r#"{"bubbles":["ricco"]}"#,
+        });
+        let began = tokio::time::Instant::now();
+        let d = deliver(
+            &m,
+            draft(WALL),
+            composer(Duration::from_secs(10)),
+            Duration::from_secs(2),
+        )
+        .await;
+        let Delivery::Late { plain, mut late } = d else {
+            panic!("a composer that answers after the window owes its answer")
+        };
+        assert_eq!(began.elapsed(), Duration::from_secs(2));
+        assert_ne!(plain.bubbles, ["ricco"], "what went out was the fallback");
+        let rich = late
+            .as_mut()
+            .await
+            .expect("the attempt was left unpolled, never cancelled");
+        assert_eq!(rich.bubbles, ["ricco"]);
+        assert_eq!(
+            began.elapsed(),
+            Duration::from_secs(3),
+            "driven on, it kept the wall it started under"
+        );
+        // The late answer must be dressed identically to the in-time answer (same preset actions and lang).
+        let fast: Arc<dyn ChatModel> = Arc::new(Slowly {
+            after: Duration::from_secs(0),
+            answer: r#"{"bubbles":["ricco"]}"#,
+        });
+        let in_time = compose(&fast, draft(WALL), composer(Duration::from_secs(10)))
+            .await
+            .expect("in-time compose");
+        assert_eq!(rich.actions, in_time.actions);
+        assert_eq!(rich.lang, in_time.lang);
+        assert!(
+            rich.actions
+                .iter()
+                .any(|a| a["id"].as_str() == Some("hint-reminder")),
+            "late rewrite lost preset hint action: {:?}",
+            rich.actions
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_answer_keeps_the_waiting_confirmation_actions() {
+        let m: Arc<dyn ChatModel> = Arc::new(Slowly {
+            after: Duration::from_secs(3),
+            answer: r#"{"bubbles":["Add dentist on Monday at 10:00?"]}"#,
+        });
+        let waiting = Draft {
+            text: "**Pending calendar event**\n- Title: Dentist appointment\n- When: Monday at 10:00–11:00\n- Location: Aarhus Dental Clinic\n\nReply yes or no.",
+            user_text: "add dentist Monday at 10",
+            action: "calendar_confirm",
+            action_result: "awaiting confirmation",
+            use_model: true,
+            over_budget: false,
+        };
+        let d = deliver(
+            &m,
+            waiting,
+            composer(Duration::from_secs(10)),
+            Duration::from_secs(2),
+        )
+        .await;
+        let Delivery::Late { plain, mut late } = d else {
+            panic!("expected late delivery for slow composer")
+        };
+        fn ids(actions: &[Value]) -> Vec<&str> {
+            actions.iter().filter_map(|a| a["id"].as_str()).collect()
+        }
+        assert_eq!(
+            ids(&plain.actions),
+            vec!["confirm-yes", "confirm-no", "confirm-edit"],
+            "plain delivery carries confirmation buttons"
+        );
+        let rich = late.as_mut().await.expect("late composed answer");
+        assert_eq!(rich.bubbles, ["Add dentist on Monday at 10:00?"]);
+        assert_eq!(
+            ids(&rich.actions),
+            vec!["confirm-yes", "confirm-no", "confirm-edit"],
+            "late rewrite must keep the Yes/No confirmation actions: {:?}",
+            rich.actions
         );
     }
 

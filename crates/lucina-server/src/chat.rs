@@ -1195,6 +1195,9 @@ struct Turn<'a> {
     /// What was written with the attachment, by whoever wrote it: the owner's request, or a chat sender's
     /// caption (empty: a bare file). Never the container's words, which is what it is asked about instead.
     share_note: String,
+    /// The share this turn answers was made of pictures and nothing else, every one of them read
+    /// ([`ShareTurn::picture_only`]; false for every turn that is not a share's).
+    picture_only: bool,
     /// `None`: the Secretary app.
     origin: Option<Arc<ChannelOrigin>>,
     /// When this turn began: one clock for the whole turn, and every place that asks "is this turn
@@ -1455,6 +1458,9 @@ pub(crate) struct ShareTurn {
     /// the turn (its rich reply, its memory write, its timeline item) falls inside the total of the
     /// summary line but gets no phase of its own.
     pub timing: crate::share::ShareTiming,
+    /// Every part of this share was a picture, and every one of them was read (TC-C068 §2). What the
+    /// share was made of, said by the record that read it — not guessed from its words.
+    pub picture_only: bool,
 }
 
 /// The words that count as his own for this turn — what the reply language is scored on. A share
@@ -1605,6 +1611,7 @@ async fn run_turn_scoped(
     let defer_user_item = voice_route.is_some();
 
     let normal_share = existing.as_ref().is_some_and(|s| !s.voice_only);
+    let picture_only = existing.as_ref().is_some_and(|s| s.picture_only);
     let secrets_text = existing.as_ref().map(|s| s.owner_text.clone());
     let voice_only = existing.as_ref().is_some_and(|s| s.voice_only);
     // The owner's own text of a share: the list of named sources does not count an address in it as a
@@ -1786,6 +1793,7 @@ async fn run_turn_scoped(
         reply_meta: reply_meta.clone(),
         share,
         share_note,
+        picture_only,
         origin,
         began: turn_began,
         // The share's longer wait is the owner's wait, and it is the deadline this turn's loops run
@@ -1959,10 +1967,9 @@ async fn run_turn_scoped(
     }
 
     // Finish: recent turns, Honcho, the Lucina item.
-    let (rich_msg, reply, remembered) = if t.origin.is_some() {
+    let composed = if t.origin.is_some() {
         // Channels send plain text (no app widgets).
-        let reply = finish.reply.trim().to_owned();
-        (None, reply.clone(), reply)
+        Composed::plain(finish.reply.trim())
     } else {
         // The composer's ceiling from the turn's one clock (reviews N2, N3): the loop that answered
         // reported it, and every other reply — the live planner path above all, which is what most
@@ -1990,6 +1997,14 @@ async fn run_turn_scoped(
         )
         .await
     };
+    // `late` is the composer's answer for the item recorded below: the reply is delivered with the plain
+    // bubbles it waits behind (TC-C068 §1).
+    let Composed {
+        rich: rich_msg,
+        text: reply,
+        remembered,
+        late,
+    } = composed;
     // A turn's own blocks and buttons (an AU map, "Search au.dk") need a rich message even when the
     // composer is off or gave none.
     let rich_msg = match rich_msg {
@@ -2029,6 +2044,30 @@ async fn run_turn_scoped(
         user_item = timeline.record_user(&heard, Vec::new());
     }
     let lucina_item = timeline.record_lucina(&reply, Vec::new(), meta);
+    // The composer that was still working when this reply went out replaces this same item, and only it
+    // (TC-C068 §1).
+    restyle_later(
+        &st,
+        timeline.store(),
+        lucina_item.as_ref(),
+        late,
+        &finish.blocks,
+        &finish.routes,
+        &finish.calendar_events,
+    );
+    // The reply is his, and the pretty version may still be coming: the share's own line carries how long
+    // he waited for this one (TC-C068 §5).
+    if let Some(timing) = &timing {
+        timing.since_start(
+            "delivered",
+            if lucina_item.is_some() {
+                Outcome::Ok
+            } else {
+                Outcome::Error
+            },
+            Sizes::chars(reply.chars().count()),
+        );
+    }
     // Node queues the job's result after the ack on the turn's timeline chain.
     if let (Some(job), Some(plan)) = (&finish.job, &finish.job_plan) {
         spawn_job(
@@ -2189,11 +2228,40 @@ struct How {
     turn_left: Option<Duration>,
 }
 
+/// What the composer settled on for a settled reply, and what it still owes (TC-C068 §1).
+struct Composed {
+    /// The reply as v1 now: the composed answer, or the plain bubbles the fallback makes. `None`: plain
+    /// text, as an MCP caller or an old client gets it.
+    rich: Option<lucina_store::rich::RichMessage>,
+    text: String,
+    remembered: String,
+    /// `Some`: the composer had not answered when this reply was ready to go out, and still owes its
+    /// answer for the item the reply takes. Only a turn that records one may hand it on — see
+    /// [`restyle_later`].
+    late: Option<crate::rich::Late>,
+}
+
+impl Composed {
+    /// The reply as he wrote it: no bubbles, and nothing owed.
+    fn plain(reply: &str) -> Self {
+        let reply = reply.to_owned();
+        Composed {
+            rich: None,
+            text: reply.clone(),
+            remembered: reply,
+            late: None,
+        }
+    }
+}
+
 /// `LUCINA_RICH_REPLIES=true`: the reply as Lucina message format v1, plus the
 /// plain fallback text (timeline, `reply`, MCP callers, old clients) and the
 /// text to remember (without the button hints). Calendar events the reply
 /// names get place blocks, and places get coordinates when the map server's
 /// geocoder is configured. Off: the reply unchanged.
+///
+/// He is not held up for the pretty version: after `LUCINA_RICH_FAST_REPLY_MS` of waiting the plain
+/// bubbles are what this answers with, and the composed answer arrives as `late` (TC-C068 §1).
 #[allow(clippy::too_many_arguments)]
 async fn rich_reply(
     st: &AppState,
@@ -2204,10 +2272,10 @@ async fn rich_reply(
     how: How,
     calendar_events: &[Value],
     agenda: Option<&crate::agenda::Agenda>,
-) -> (Option<lucina_store::rich::RichMessage>, String, String) {
+) -> Composed {
     // An MCP client is an agent reading text: no bubbles, no buttons, nothing cut.
     if !st.cfg.rich_replies || how.mcp {
-        return (None, reply.to_owned(), reply.to_owned());
+        return Composed::plain(reply);
     }
     // An agenda: one sentence and the event cards, no model rewrite, no wall of text.
     if let Some(a) = agenda.filter(|_| !calendar_events.is_empty()) {
@@ -2224,7 +2292,12 @@ async fn rich_reply(
             .collect();
         crate::agenda::with_navigation(&mut m);
         let text = crate::agenda::plain_text(a, calendar_events, &m.blocks, tz);
-        return (Some(m), text.clone(), text);
+        return Composed {
+            rich: Some(m),
+            text: text.clone(),
+            remembered: text,
+            late: None,
+        };
     }
     let draft = crate::rich::Draft {
         text: reply,
@@ -2239,18 +2312,207 @@ async fn rich_reply(
         turn_left: how.turn_left,
         one_attempt_over: st.cfg.rich_compose_one_attempt_over_chars,
     };
-    match crate::rich::compose(&st.model, draft, composer).await {
-        Some(mut m) => {
-            let final_text = m.plain_text(false);
-            crate::places::add_calendar_places(&mut m, calendar_events, &final_text);
-            if let Some(g) = &st.geocoder {
-                g.fill(&mut m.blocks).await;
-            }
-            let (text, remembered) = (m.plain_text(true), m.plain_text(false));
-            (Some(m), text, remembered)
-        }
-        None => (None, reply.to_owned(), reply.to_owned()),
+    let (mut m, late) =
+        match crate::rich::deliver(&st.model, draft, composer, st.cfg.rich_fast_reply).await {
+            crate::rich::Delivery::Rich(m) => (m, None),
+            // The plain bubbles are the reply now; the composed answer rewrites this same timeline item.
+            crate::rich::Delivery::Late { plain, late } => (plain, Some(late)),
+            crate::rich::Delivery::Plain(None) => return Composed::plain(reply),
+            crate::rich::Delivery::Plain(Some(m)) => (m, None),
+        };
+    let final_text = m.plain_text(false);
+    crate::places::add_calendar_places(&mut m, calendar_events, &final_text);
+    if let Some(g) = &st.geocoder {
+        g.fill(&mut m.blocks).await;
     }
+    let (text, remembered) = (m.plain_text(true), m.plain_text(false));
+    Composed {
+        rich: Some(m),
+        text,
+        remembered,
+        late,
+    }
+}
+
+/// Snapshot of the composer-owned fields as they were delivered on the timeline, so a late rewrite
+/// can tell what is still untouched from what something newer changed (a link added, an approval
+/// answered, text edited, or the item deleted).
+struct Delivered {
+    text: String,
+    bubbles: Option<Value>,
+    blocks: Option<Value>,
+    actions: Option<Value>,
+}
+
+impl Delivered {
+    fn from_item(item: &lucina_store::timeline::TimelineItem) -> Self {
+        let meta = item
+            .meta
+            .as_ref()
+            .and_then(|m| serde_json::to_value(m).ok());
+        let field = |k: &str| meta.as_ref().and_then(|m| m.get(k)).cloned();
+        Self {
+            text: item.text.clone(),
+            bubbles: field("bubbles"),
+            blocks: field("blocks"),
+            actions: field("actions"),
+        }
+    }
+}
+
+/// Replace only the composer-owned parts of an item, never overwriting anything newer written
+/// since delivery (a link added, an approval answered, text changed) and never touching a deleted
+/// item. Everything else the item carries (`shareId`, `jev`, `voice`, `attachments`, etc.) stays
+/// untouched.
+fn restyle_item(
+    item: &mut Value,
+    delivered: &Delivered,
+    m: &lucina_store::rich::RichMessage,
+) -> bool {
+    // A deleted item stays deleted.
+    if item.get("deleted").and_then(Value::as_bool) == Some(true)
+        || item.get("deletedAt").is_some_and(|v| !v.is_null())
+        || item
+            .get("meta")
+            .and_then(|m| m.get("deleted"))
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        return false;
+    }
+    let Ok(fresh) = serde_json::to_value(lucina_store::Meta::rich(m)) else {
+        return false;
+    };
+    let Some(fresh) = fresh.as_object() else {
+        return false;
+    };
+    let before = item.clone();
+    let text_unchanged = item.get("text").and_then(Value::as_str) == Some(delivered.text.as_str());
+    let Some(meta) = item.get_mut("meta").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let bubbles_unchanged = meta.get("bubbles") == delivered.bubbles.as_ref();
+    let actions_unchanged = meta.get("actions") == delivered.actions.as_ref();
+
+    for key in ["format", "lang"] {
+        match fresh.get(key) {
+            Some(v) => {
+                meta.insert(key.to_owned(), v.clone());
+            }
+            None => {
+                meta.remove(key);
+            }
+        }
+    }
+    if bubbles_unchanged {
+        match fresh.get("bubbles") {
+            Some(v) => {
+                meta.insert("bubbles".to_owned(), v.clone());
+            }
+            None => {
+                meta.remove("bubbles");
+            }
+        }
+    }
+    // Replace the delivered fallback blocks with the composed ones, while preserving any block
+    // added to the item after delivery (such as a link card).
+    let delivered_blocks = delivered
+        .blocks
+        .as_ref()
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let added_blocks: Vec<Value> = meta
+        .get("blocks")
+        .and_then(Value::as_array)
+        .map(|cur| {
+            cur.iter()
+                .filter(|b| !delivered_blocks.contains(b))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut new_blocks = m.blocks.clone();
+    for b in added_blocks {
+        if !new_blocks.contains(&b) {
+            new_blocks.push(b);
+        }
+    }
+    if new_blocks.is_empty() {
+        meta.remove("blocks");
+    } else {
+        meta.insert("blocks".to_owned(), Value::Array(new_blocks));
+    }
+    if actions_unchanged {
+        match fresh.get("actions") {
+            Some(v) => {
+                meta.insert("actions".to_owned(), v.clone());
+            }
+            None => {
+                meta.remove("actions");
+            }
+        }
+    }
+    let kept_actions = meta.get("actions").and_then(Value::as_array).cloned();
+    if text_unchanged {
+        let text = if actions_unchanged {
+            m.plain_text(true)
+        } else {
+            let mut for_text = m.clone();
+            for_text.actions = kept_actions.unwrap_or_default();
+            for_text.plain_text(true)
+        };
+        item["text"] = json!(text);
+    }
+    *item != before
+}
+
+/// Hand on the composer's answer for a reply that went out with the plain bubbles (TC-C068 §1): the
+/// timeline can rewrite an item in place (`TimelineStore::edit`), so the item he was already shown
+/// becomes the rich one under the same id. The live event stream delivers changed items once per
+/// change, and the notifier deduplicates every item on its id, so nothing is shown twice and no
+/// second push goes out. Nothing about the reply already sent changes, and a turn that recorded no
+/// item simply drops what the composer owes.
+fn restyle_later(
+    st: &AppState,
+    store: &Arc<lucina_store::TimelineStore>,
+    item: Option<&lucina_store::timeline::TimelineItem>,
+    late: Option<crate::rich::Late>,
+    blocks: &[Value],
+    routes: &[Value],
+    calendar_events: &[Value],
+) {
+    let (Some(mut late), Some(item)) = (late, item) else {
+        return;
+    };
+    let (id, delivered, store) = (item.id.clone(), Delivered::from_item(item), store.clone());
+    let geocoder = st.geocoder.clone();
+    let blocks = blocks.to_vec();
+    let routes = routes.to_vec();
+    let places = calendar_events.to_vec();
+    tokio::spawn(async move {
+        let Some(mut m) = late.as_mut().await else {
+            return;
+        };
+        // The same finishing the in-time answer gets, only after the reply was already his.
+        let final_text = m.plain_text(false);
+        crate::places::add_calendar_places(&mut m, &places, &final_text);
+        if let Some(g) = &geocoder {
+            g.fill(&mut m.blocks).await;
+        }
+        let Some(m) = with_blocks(with_routes(Some(m), &routes), &blocks) else {
+            return;
+        };
+        match store.edit(&id, |v| restyle_item(v, &delivered, &m)) {
+            Ok(true) => {
+                tracing::info!(item = %id, "rich reply replaced the plain bubbles it waited behind")
+            }
+            Ok(false) => tracing::info!(item = %id, "rich reply came after its timeline item left"),
+            Err(e) => {
+                tracing::warn!(item = %id, error = %e, "rich reply could not rewrite its timeline item")
+            }
+        }
+    });
 }
 
 fn with_rich_meta(
@@ -2683,6 +2945,13 @@ async fn json_turn(
                 }
             };
             return Finish::reply(reply, "reply");
+        }
+        // The pictures are read and his own note asks for nothing a tool does: one call answers it, and
+        // the loop is not run to find out that it had nothing to call (TC-C068 §2). A share that brought
+        // anything besides pictures keeps the loop. The verdict is the one this turn already took for the
+        // note, at `context::classify` above.
+        if let Some(f) = share_turn::one_call(t, memory, &prepared.classification).await {
+            return f;
         }
         return share_turn::run(t, memory).await;
     }
@@ -4130,7 +4399,7 @@ fn spawn_job(st: AppState, job: Job, plan: Value, message: String, memory: Strin
                 let (rich_msg, text) = if origin.is_some() {
                     (None, result.clone())
                 } else {
-                    let (rich_msg, text, _) = rich_reply(
+                    let composed = rich_reply(
                         &st,
                         &result,
                         &message,
@@ -4142,7 +4411,10 @@ fn spawn_job(st: AppState, job: Job, plan: Value, message: String, memory: Strin
                         None,
                     )
                     .await;
-                    (rich_msg, text)
+                    // Fixed wording means the composer was never asked, so nothing is owed after it;
+                    // the result's own item is what the job's `timelineItemId` points at.
+                    debug_assert!(composed.late.is_none());
+                    (composed.rich, composed.text)
                 };
                 let item = record(text, rich_msg.as_ref());
                 if action == crate::video::ACTION && !from_agent {
@@ -4992,7 +5264,12 @@ async fn tools_turn(
     // stop or an answer, and the turn's start measures it; a loop that only errored leaves the
     // turn's own budget minus what the turn has taken (reviews N2, N3, M2).
     let (over_budget, turn_left) = composer_clock(&finish, began, deadline);
-    let (rich_msg, reply, remembered) = rich_reply(
+    let Composed {
+        rich: rich_msg,
+        text: reply,
+        remembered,
+        late,
+    } = rich_reply(
         &st,
         &reply,
         &message,
@@ -5050,6 +5327,7 @@ async fn tools_turn(
         reply_meta: reply_meta.clone(),
         share: ShareKind::NotShare,
         share_note: String::new(),
+        picture_only: false,
         origin: None,
         began,
         deadline: TurnDeadline::new(deadline),
@@ -5061,6 +5339,16 @@ async fn tools_turn(
         with_rich_meta(finish.meta.clone(), rich_msg.as_ref())
             .map(|m| m.merge(reply_meta.clone().unwrap_or_default()))
             .or(reply_meta),
+    );
+    // The reply is his; a composer still working on it replaces this same item (TC-C068 §1).
+    restyle_later(
+        &st,
+        turn.store(),
+        lucina_item.as_ref(),
+        late,
+        &finish.blocks,
+        &finish.routes,
+        &finish.calendar_events,
     );
     let mut out = json!({
         "reply": reply,
@@ -6901,6 +7189,7 @@ mod tests {
             reply_meta: None,
             share: ShareKind::NotShare,
             share_note: String::new(),
+            picture_only: false,
             origin: None,
             began: Instant::now(),
             deadline: TurnDeadline::new(st.turn_deadline()),
@@ -7042,6 +7331,7 @@ mod tests {
             reply_meta: None,
             share: ShareKind::NotShare,
             share_note: String::new(),
+            picture_only: false,
             origin: origin.map(Arc::new),
             began: Instant::now(),
             deadline: TurnDeadline::new(st.turn_deadline()),
@@ -9292,6 +9582,72 @@ mod composer_clock_tests {
         }
     }
 
+    /// A model that answers with a sentence of words and counts the requests it was asked: the stand-in of
+    /// a turn that needs exactly one call (TC-C068 §2).
+    #[derive(Default)]
+    struct Words {
+        said: &'static str,
+        asked: AtomicUsize,
+    }
+
+    impl Words {
+        fn saying(said: &'static str) -> Arc<Self> {
+            Arc::new(Self {
+                said,
+                asked: AtomicUsize::new(0),
+            })
+        }
+        fn asks(&self) -> usize {
+            self.asked.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ChatModel for Words {
+        async fn complete(&self, _: ChatRequest) -> Result<ChatResponse, LlmError> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            Ok(answer(self.said))
+        }
+    }
+
+    /// The verdict `context::classify` takes for a note that wants words alone: `chat`, its mode `chat`, no
+    /// tool and a confidence the router trusts.
+    fn chat_words() -> lucina_intent::tier0::Classification {
+        lucina_intent::tier0::Classification {
+            intent: "chat".into(),
+            confidence: 0.9,
+            source: lucina_intent::tier0::Source::Tier1,
+            needs_memory: false,
+            needs_tools: false,
+            reply_mode: "chat".into(),
+            scope: "all".into(),
+        }
+    }
+
+    /// The same words on a verdict that wants a tool, on one the router is unsure of, and on one whose
+    /// intent changes something in the world: none of them is answered by a call that can act on nothing.
+    fn a_tool() -> lucina_intent::tier0::Classification {
+        lucina_intent::tier0::Classification {
+            needs_tools: true,
+            reply_mode: "after_tool".into(),
+            ..chat_words()
+        }
+    }
+
+    fn unsure() -> lucina_intent::tier0::Classification {
+        lucina_intent::tier0::Classification {
+            confidence: 0.4,
+            ..chat_words()
+        }
+    }
+
+    fn a_side_effect() -> lucina_intent::tier0::Classification {
+        lucina_intent::tier0::Classification {
+            intent: "schedule_reminder".into(),
+            ..chat_words()
+        }
+    }
+
     /// What a cut of this group is worth in real time: everything a loop has to finish *before* the step
     /// that is meant to be cut (its context, the stand-in model's first round, the real tool call that
     /// writes) runs inside the turn's own budget, so that budget is what a busy host has to fit in
@@ -10453,6 +10809,294 @@ mod composer_clock_tests {
         );
     }
 
+    /// TC-C068 §2, driven: the pictures are read and his note asks for nothing a tool does, so the answer
+    /// is one call with no tools. The loop's first round spent 26 s of the measured 232 s getting ready to
+    /// write exactly this sentence, and every round of it is a request the turn does not need.
+    #[tokio::test(start_paused = true)]
+    async fn a_share_that_wants_no_tool_is_answered_by_one_call() {
+        let m = Words::saying("It is a lecture slide about seabed depths.");
+        let (st, _d) = cut_state(m.clone());
+        let mut t = turn_saying(&st, "what is this?");
+        t.share_note = "what is this?".to_owned();
+        t.picture_only = true;
+        let f = share_turn::one_call(&t, "", &chat_words())
+            .await
+            .expect("words alone answer a note that asks for words alone");
+        assert_eq!(m.asks(), 1, "a call with no tools was asked more than once");
+        assert_eq!(f.action, "reply");
+        assert!(
+            f.reply.contains("seabed depths"),
+            "the one call did not answer: {:?}",
+            f.reply
+        );
+    }
+
+    /// The mirror, same arm: the verdict wants a tool, so nothing is answered here and the loop runs as it
+    /// always did — `a_cut_share_loop_says_the_note_it_kept` is that loop, driven, with its call in it.
+    #[tokio::test(start_paused = true)]
+    async fn a_share_that_wants_a_tool_is_left_to_the_loop() {
+        for verdict in [a_tool(), unsure(), a_side_effect()] {
+            let m = Words::saying("It is a lecture slide about seabed depths.");
+            let (st, _d) = cut_state(m.clone());
+            let mut t = turn_saying(&st, "keep these slides as a note");
+            t.share_note = "Keep the slides of this lecture as a note".to_owned();
+            t.picture_only = true;
+            assert!(
+                share_turn::one_call(&t, "", &verdict).await.is_none(),
+                "a turn the verdict wants worked was answered by one call instead"
+            );
+            assert_eq!(m.asks(), 0, "the call with no tools was asked anyway");
+        }
+    }
+
+    /// The other half of the rule, same verdict: the shape of the share decides it, from the record of what
+    /// was read. A share that brought anything besides pictures keeps its loop; a picture he wrote nothing
+    /// with is the turn that never needed one (TC-C068 §2).
+    #[tokio::test(start_paused = true)]
+    async fn only_a_share_that_is_pictures_is_answered_by_one_call() {
+        let m = Words::saying("It is a lecture slide about seabed depths.");
+        let (st, _d) = cut_state(m.clone());
+        for not_pictures in ["a page among them", "a recording", "only his note"] {
+            let mut t = turn_saying(&st, not_pictures);
+            t.share_note = "what is this?".to_owned();
+            t.picture_only = false;
+            assert!(
+                share_turn::one_call(&t, "", &chat_words()).await.is_none(),
+                "{not_pictures}: a share of more than pictures was answered without its loop"
+            );
+        }
+        assert_eq!(m.asks(), 0, "the call with no tools was asked anyway");
+        let bare = Words::saying("A lecture slide about seabed depths.");
+        let (st2, _d2) = cut_state(bare.clone());
+        let mut t2 = turn_saying(&st2, "");
+        t2.picture_only = true;
+        let f = share_turn::one_call(&t2, "", &chat_words())
+            .await
+            .expect("a read picture he wrote nothing with asks for nothing a tool does");
+        assert_eq!(
+            bare.asks(),
+            1,
+            "a call with no tools was asked more than once"
+        );
+        assert!(f.reply.contains("seabed depths"), "{:?}", f.reply);
+    }
+
+    /// TC-C068 round 2 §5: a picture turn answered by `one_call` whose model timed out, returned
+    /// nothing, or errored tags the finish `share_error`, just as the tool loop does.
+    #[tokio::test(start_paused = true)]
+    async fn a_one_call_picture_turn_that_gets_nothing_back_tags_share_error() {
+        struct Hang;
+        #[async_trait::async_trait]
+        impl lucina_llm::ChatModel for Hang {
+            async fn complete(
+                &self,
+                _: lucina_llm::ChatRequest,
+            ) -> Result<lucina_llm::ChatResponse, lucina_llm::LlmError> {
+                std::future::pending().await
+            }
+        }
+
+        let cases: Vec<(&str, Arc<dyn lucina_llm::ChatModel>)> = vec![
+            ("timeout", Arc::new(Hang)),
+            ("empty", Words::saying("   ")),
+            ("error", Arc::new(FailNow)),
+        ];
+        for (label, model) in cases {
+            let (st, _d) = cut_state(model);
+            let mut t = turn_saying(&st, "what is this?");
+            t.share_note = "what is this?".to_owned();
+            t.picture_only = true;
+            let f = share_turn::one_call(&t, "", &chat_words())
+                .await
+                .unwrap_or_else(|| panic!("{label}: expected one_call to handle picture turn"));
+            assert_eq!(
+                f.action, "share_error",
+                "{label}: nothing-came-back must keep the share_error tag: {:?}",
+                f.reply
+            );
+            assert!(
+                !f.reply.trim().is_empty(),
+                "{label}: error reply should still explain what happened"
+            );
+        }
+    }
+
+    /// TC-C068 round 2 §7: a deleted item (removed from the timeline file or marked deleted in
+    /// place) stays deleted when a late rewrite arrives.
+    #[test]
+    fn a_deleted_item_stays_deleted_when_a_late_rewrite_arrives() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("timeline.jsonl");
+        let store = lucina_store::TimelineStore::new(&path, 50 * 1024 * 1024, true);
+
+        let plain = lucina_store::rich::RichMessage {
+            format: "v1".into(),
+            bubbles: vec!["Plain fallback".into()],
+            lang: Some("en".into()),
+            blocks: vec![],
+            actions: vec![],
+        };
+        let composed = lucina_store::rich::RichMessage {
+            format: "v1".into(),
+            bubbles: vec!["Composed rich reply".into()],
+            lang: Some("en".into()),
+            blocks: vec![json!({"type": "card", "title": "Summary", "body": "Details"})],
+            actions: vec![],
+        };
+
+        // Case 1: item physically removed from timeline.jsonl.
+        let item = store
+            .append(lucina_store::NewItem {
+                channel: "ios".into(),
+                role: "lucina".into(),
+                text: plain.plain_text(true),
+                meta: Some(Meta::rich(&plain)),
+                ..Default::default()
+            })
+            .unwrap();
+        let delivered = Delivered::from_item(&item);
+        std::fs::write(&path, "").unwrap();
+        assert!(
+            !store
+                .edit(&item.id, |v| restyle_item(v, &delivered, &composed))
+                .unwrap(),
+            "a removed item must not be recreated or reported changed"
+        );
+        assert!(store.get(&item.id).unwrap().is_none());
+        assert!(store.read_all().unwrap().is_empty());
+
+        // Case 2: item marked deleted in place.
+        let item2 = store
+            .append(lucina_store::NewItem {
+                channel: "ios".into(),
+                role: "lucina".into(),
+                text: plain.plain_text(true),
+                meta: Some(Meta::rich(&plain)),
+                ..Default::default()
+            })
+            .unwrap();
+        let delivered2 = Delivered::from_item(&item2);
+        assert!(store
+            .edit(&item2.id, |v| {
+                v["deleted"] = json!(true);
+                true
+            })
+            .unwrap());
+        assert!(
+            !store
+                .edit(&item2.id, |v| restyle_item(v, &delivered2, &composed))
+                .unwrap(),
+            "a soft-deleted item must stay untouched by a late rewrite"
+        );
+        let stored: Value =
+            serde_json::from_str(&store.get(&item2.id).unwrap().unwrap().raw).unwrap();
+        assert_eq!(stored["deleted"], json!(true));
+        assert_eq!(stored["meta"]["bubbles"], json!(["Plain fallback"]));
+    }
+
+    /// TC-C068 round 2 §7: when an item gained newer fields after delivery (a link added, an
+    /// approval answered), a late rewrite replaces only what the composer owns and preserves every
+    /// newer change.
+    #[test]
+    fn a_late_rewrite_preserves_newer_links_and_answered_approvals() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("timeline.jsonl");
+        let store = lucina_store::TimelineStore::new(&path, 50 * 1024 * 1024, true);
+
+        let confirm = crate::rich::confirm_actions("en");
+        let plain = lucina_store::rich::RichMessage {
+            format: "v1".into(),
+            bubbles: vec!["Plain waiting confirmation".into()],
+            lang: Some("en".into()),
+            blocks: vec![json!({"type": "card", "title": "Plain card", "body": "Draft"})],
+            actions: confirm.clone(),
+        };
+        let composed = lucina_store::rich::RichMessage {
+            format: "v1".into(),
+            bubbles: vec!["Composed confirmation".into()],
+            lang: Some("en".into()),
+            blocks: vec![json!({
+                "type": "checklist",
+                "title": "Plan",
+                "items": [{"text": "Dentist at 10:00", "done": false}]
+            })],
+            actions: confirm,
+        };
+
+        let item = store
+            .append(lucina_store::NewItem {
+                channel: "ios".into(),
+                role: "lucina".into(),
+                text: plain.plain_text(true),
+                meta: Some(Meta::rich(&plain)),
+                ..Default::default()
+            })
+            .unwrap();
+        let delivered = Delivered::from_item(&item);
+
+        // Newer mutations land before the late composer finishes: a link is added (attachment,
+        // meta field, and link block) and the approval is answered (actions cleared, ok/answered set).
+        let added_link_block =
+            json!({"type": "link", "title": "Reference", "url": "https://example.test/doc"});
+        assert!(store
+            .edit(&item.id, |v| {
+                v["attachments"] = json!([{"kind": "link", "url": "https://example.test/doc"}]);
+                let meta = v["meta"].as_object_mut().unwrap();
+                meta.insert("links".into(), json!(["https://example.test/doc"]));
+                meta.insert("ok".into(), json!(true));
+                meta.insert("answered".into(), json!(true));
+                meta.remove("actions");
+                meta["blocks"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(added_link_block.clone());
+                true
+            })
+            .unwrap());
+
+        assert!(store
+            .edit(&item.id, |v| restyle_item(v, &delivered, &composed))
+            .unwrap());
+        let stored: Value =
+            serde_json::from_str(&store.get(&item.id).unwrap().unwrap().raw).unwrap();
+
+        // Composer-owned bubbles and fallback blocks were replaced.
+        assert_eq!(stored["meta"]["bubbles"], json!(["Composed confirmation"]));
+        let blocks = stored["meta"]["blocks"].as_array().unwrap();
+        assert!(
+            blocks.iter().any(|b| b["type"] == "checklist"),
+            "composed block missing: {blocks:?}"
+        );
+        assert!(
+            !blocks.iter().any(|b| b["title"] == "Plain card"),
+            "plain fallback block should have been replaced: {blocks:?}"
+        );
+        // Newer link additions survived intact.
+        assert!(
+            blocks.contains(&added_link_block),
+            "link block added after delivery was overwritten: {blocks:?}"
+        );
+        assert_eq!(
+            stored["attachments"],
+            json!([{"kind": "link", "url": "https://example.test/doc"}])
+        );
+        assert_eq!(stored["meta"]["links"], json!(["https://example.test/doc"]));
+        // Answered approval stayed answered: old Yes/No buttons were not resurrected.
+        assert!(
+            stored["meta"].get("actions").is_none(),
+            "answered approval actions were resurrected: {}",
+            stored["meta"]
+        );
+        assert_eq!(stored["meta"]["ok"], json!(true));
+        assert_eq!(stored["meta"]["answered"], json!(true));
+        let text = stored["text"].as_str().unwrap();
+        assert!(text.contains("Composed confirmation"), "{text}");
+        assert!(
+            !text.contains("↪︎ reply:"),
+            "plain text resurrected answered approval hints: {text}"
+        );
+    }
+
     /// Review 8, finding 1, driven: the reach loop writes to a Mistral thread that is not there, so the
     /// tool answers with `{"status": "failed"}` inside its `Ok`, and the clock then cuts the loop. The
     /// send did not go out, so the arm does not say it did: it falls through as it did before.
@@ -10644,6 +11288,7 @@ mod composer_clock_tests {
             reply_meta: None,
             share: ShareKind::NotShare,
             share_note: String::new(),
+            picture_only: false,
             origin: None,
         }
     }
