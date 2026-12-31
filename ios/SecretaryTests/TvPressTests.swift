@@ -136,4 +136,24 @@ final class TvPressTests: XCTestCase {
         XCTAssertFalse(ScreensStore.showsOnTv(mark, for: "f-2", now: at), "the mark is the film's, not the house's")
         XCTAssertFalse(ScreensStore.showsOnTv(nil, for: "f-1", now: at))
     }
+
+    func testTheMarkComesDownByItselfWhenItsTimeIsUp() async throws {
+        // The clock rule needs a redraw to be a rule; this is the part that runs without one (fix2).
+        let store = makeStore { _ in .init(body: "{}") }
+        let at = Date(timeIntervalSince1970: 1_800_000_000)
+        store.answered(.cast(state: .playing, item: "f-1"), screen: "Stue", at: at, ttl: 0.05)
+        XCTAssertEqual(store.onTvScreen(for: "f-1", now: at), "Stue", "the screen took it, so the mark is up")
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertNil(store.onTvScreen(for: "f-1", now: at), "and it came down with nothing redrawing the page")
+    }
+
+    func testANewerMarkIsNotTakenDownByTheOlderOnesHourglass() async throws {
+        let store = makeStore { _ in .init(body: "{}") }
+        let at = Date(timeIntervalSince1970: 1_800_000_000)
+        store.answered(.cast(state: .playing, item: "f-1"), screen: "Stue", at: at, ttl: 0.05)
+        store.answered(.cast(state: .playing, item: "f-2"), screen: "Stue", at: at, ttl: 600)
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertNil(store.onTvScreen(for: "f-1", now: at), "the first film's mark is the one that was timed")
+        XCTAssertEqual(store.onTvScreen(for: "f-2", now: at), "Stue", "the film answering now owns the corner")
+    }
 }

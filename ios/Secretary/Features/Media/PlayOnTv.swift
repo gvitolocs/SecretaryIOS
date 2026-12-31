@@ -45,6 +45,10 @@ final class ScreensStore {
     /// it as a default argument, and a default argument is read where the call is made, not on the main actor.
     nonisolated static let onTvTTL: TimeInterval = 600
 
+    /// The hourglass of the *On TV* mark, so it comes down when its time is up rather than at the next
+    /// thing that redraws the page (TC-C071 fix2).
+    @ObservationIgnored private var markTimer: Task<Void, Never>?
+
     init(api: @escaping () -> ScreensAPI) {
         self.api = api
     }
@@ -149,10 +153,25 @@ final class ScreensStore {
 
     /// What a screen answered to a press: it took the item, so the *On TV* mark goes up on it; any other
     /// answer is the next answer the mark waits for, and it comes down.
-    func answered(_ result: CastResult, screen name: String, at: Date = Date()) {
+    func answered(_ result: CastResult, screen name: String, at: Date = Date(), ttl: TimeInterval = Self.onTvTTL) {
         switch result {
-        case let .cast(_, item): onTv = CastOnScreen(item: item, screen: name, at: at)
-        case .refused: onTv = nil
+        case let .cast(_, item):
+            let mark = CastOnScreen(item: item, screen: name, at: at)
+            onTv = mark
+            // The mark comes down by itself when the time is up. Nothing on the page ticks for it:
+            // `onTvScreen` reads the clock when the view is built, so a cast that no further answer follows
+            // would otherwise keep its mark for the rest of the session (TC-C071 fix2).
+            markTimer?.cancel()
+            markTimer = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(max(ttl, 0) * 1_000_000_000))
+                guard let self, !Task.isCancelled else { return }
+                // Only this answer's mark: a newer one owns the corner now and carries its own hourglass.
+                if self.onTv == mark { self.onTv = nil }
+            }
+        case .refused:
+            markTimer?.cancel()
+            markTimer = nil
+            onTv = nil
         }
     }
 
