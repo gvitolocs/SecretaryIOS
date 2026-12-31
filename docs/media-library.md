@@ -31,9 +31,10 @@ indexed where they stand, and they stand on the bulk disk.
 ### What the list is
 
 The films of the Films app — the TV app calls the same list **Lucina Theater** — are the videos in the film
-albums, and the film albums are exactly the labels named by `LUCINA_MEDIA_FILM_FOLDERS` (default `Film` and
-`Dansk film`; `config.rs`). A film album is an ordinary entry of `LUCINA_MEDIA_FOLDERS` (`label=path`), indexed
-**in place**: nothing is copied into the object store, and the file that plays is the file in the folder.
+albums, and the film albums are exactly the labels named by `LUCINA_MEDIA_FILM_FOLDERS` (default `Film`,
+`Dansk film`, `TV Series` and `Anime`; `config.rs`). A film album is an ordinary entry of `LUCINA_MEDIA_FOLDERS`
+(`label=path`), indexed **in place**: nothing is copied into the object store, and the file that plays is the
+file in the folder.
 
 - The **label** alone decides that a folder holds films: `lucina-media index-folder "<album>" <path>` runs the
   media-only indexer for a film label and the Drive indexer for any other (`main.rs`), and `scope=films` selects
@@ -41,28 +42,47 @@ albums, and the film albums are exactly the labels named by `LUCINA_MEDIA_FILM_F
   Drive file, not a film.
 - Every configured folder is walked again every 30 minutes (`main.rs`), so a file put in an album appears on its
   own; the command is only for not waiting.
-- `TV Series` and `Anime` are library folders too — shelves of the TV app, not film albums, so what they hold is
-  the Drive. **An empty shelf shows nothing**: that is an empty folder, not a fault.
+- `TV Series` and `Anime` are film albums too — their episodes are indexed in place with their folder provenance
+  (`origin_root` and `origin_folder`), so the show and season survive rescans. **An empty shelf shows nothing**:
+  that is an empty folder, not a fault.
+- **Hidden folders and files** (`.rip-…`, `.DS_Store`) are skipped by `index_folder` together with their whole
+  subtree, so half-made rips are never indexed; anything indexed from a hidden folder before is not shown and is
+  trashed in the catalog on rescan without touching the file on disk.
 
-### Which series a film belongs to
+### Which series a film or episode belongs to
 
-The Theater app groups films into series — Harry Potter, Pokémon, Disney. The server answers that, from the
-**stored title alone**, in `crates/lucina-media/src/series.rs`: no column, no migration, no network and no
-background job, so a renamed file or a corrected table changes nothing but the reading of the name.
+The Theater app groups films into series — Harry Potter, Pokémon, Disney — and shows into ordered episode lists.
+The server answers that on the fly, with no column, no migration, no network and no background job, so a renamed
+file or a corrected table changes nothing but the reading of the name:
 
-Every item of a film album answers with a `film` object; nothing else about the answers changed:
+- **Episodes** (`crates/lucina-media/src/episodes.rs`): a video whose folder and name read as an episode of a
+  show carries a `series` object (`{show, season?, episode?, episode_title?, folder}`) on the item answer.
+- **Film series and episodes in `film`** (`crates/lucina-media/src/series.rs`): every item of a film album
+  answers with a `film` object:
 
 ```json
 "film": { "key": "harry-potter-2", "name": "Harry Potter and the Chamber of Secrets", "year": 2002,
   "edition": "Dansk dub + Dansk subs", "series": {"id": "harry-potter", "name": "Harry Potter", "order": 2} }
 ```
 
-- `key` is the same for every file of one film: `<series>-<order>` when its place is known, otherwise the plain
-  name with the year. Two Dub versions of `Pokemon6 Jirachi` are one film on one shelf.
-- `name` is the film's own title without the edition, the year or a `Disc 2`; `edition` is what the file name says
-  it is, so the app can offer the Danish dub beside the whisper track; `year` is a number or null.
-- `series` is null for a film in none, and `order` is null for a series with no places in it — Disney films are
-  sorted by year. At most one series per film.
+- For a **film**, `key` is the same for every file of one film: `<series>-<order>` when its place is known,
+  otherwise the plain name with the year. Two Dub versions of `Pokemon6 Jirachi` are one film on one shelf.
+  `name` is the film's own title without the edition, the year or a `Disc 2`; `edition` is what the file name says
+  it is, so the app can offer the Danish dub beside the whisper track; `year` is a number or null; `series` is
+  null for a film in none, and `order` is null for a series with no places in it — Disney films are sorted by
+  year. At most one series per film.
+- For a **video that reads as an episode** (so apps that only know films and series show a show as one row in
+  order):
+
+```json
+"film": { "key": "test-show-s01e02", "name": "Episode 2", "year": null,
+  "edition": null, "series": {"id": "test-show", "name": "Test Show", "order": 2} }
+```
+
+  Season 1 (and shows without season folders) uses `"Episode N"` and order `1, 2, 3, …`; from season 2 on the
+  name is `"Season S, episode N"` and the order is `S * 100 + N` (`203` for season 2, episode 3). Two files of
+  one episode share one key (`<show-slug>-s01e02`) and carry their editions as for a film. A film never becomes
+  an episode, and an episode never joins Harry Potter, Pokémon or Disney by its name.
 
 `GET /v1/media/series?scope=films` says what shelves there are, with the same reading the items answer with:
 
@@ -70,8 +90,9 @@ Every item of a film album answers with a `film` object; nothing else about the 
 {"series": [{"id": "pokemon", "name": "Pokémon", "films": 2, "items": 3}]}
 ```
 
-`films` counts different films, `items` counts files, only a series with at least one film is there, and the
-order is the order of the table. It needs the same authentication as the item list. A scope that is not films —
+`films` counts different films or episodes, `items` counts files, and only a series or show with at least one
+item is there. Film series come first in the order of the table (then any series from the owner's file), followed
+by shows sorted by name. It needs the same authentication as the item list. A scope that is not films —
 `gallery`, `drive` — answers with no series at all, and an unknown scope is a `400`, as elsewhere.
 
 **The table** holds the eight Harry Potter films with their places, the numbered Pokémon films (found by their
@@ -83,7 +104,7 @@ Only films we are certain of are in it: a wrong place is worse than a missing on
 series, `POKEMON dvd` joins Pokémon with no place of its own, and `G4 59373` keeps its name.
 
 **The owner corrects it without a new version** in the TOML file `LUCINA_MEDIA_SERIES_FILE` names — unset means
-the table alone:
+the table and episode rules alone:
 
 ```toml
 [[film]]
@@ -98,10 +119,10 @@ id = "monster"
 name = "Monster House"
 ```
 
-What the file says wins over the table; what it leaves out comes from the table, then from the name. It is read
-again when it changes (its mtime and length) and never on every answer. A file that cannot be read, or that is
-not TOML, is logged **once** for every change and decides nothing: the table alone answers then, exactly as before
-the file was named.
+What the file says wins over both the film table and episode parsing; what it leaves out comes from the table or
+episode, then from the name. It is read again when it changes (its mtime and length) and never on every answer. A
+file that cannot be read, or that is not TOML, is logged **once** for every change and decides nothing: the table
+and episode rules alone answer then, exactly as before the file was named.
 
 ### A film folder may be a link
 
@@ -213,7 +234,7 @@ kernel DK3).
   (`taken_at`, else `added_at`).
   - `scope` splits the library into the owner's three places (2026-10-26): `gallery` is what the devices backed
     up plus the pictures from chat and shares and Lucina's own (see "The Gallery" below); `films` is the film folders (`LUCINA_MEDIA_FILM_FOLDERS`, default
-    `Film;Dansk film`: the Theater plugin); `drive` is everything else (old Nextcloud files, computer photo backups,
+    `Film;Dansk film;TV Series;Anime`: the Theater plugin); `drive` is everything else (old Nextcloud files, computer photo backups,
     audio, other folders, shared documents, voice memos: the Drive). Without it, everything. `GET albums?scope=` lists
     only the albums with items there, counted there.
   - `q` searches title, caption, place, country (also in Danish/Italian), month words ("July 2025"), camera and album titles.
