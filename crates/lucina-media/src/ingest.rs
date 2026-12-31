@@ -561,6 +561,14 @@ pub struct ExternalReq {
     pub links: serde_json::Value,
     /// Album title to put the item in (created if missing).
     pub album: Option<String>,
+    /// The import root's label, when the caller knows it (a Drive folder name). Falls back to the
+    /// configured folder that holds `path`.
+    #[serde(default)]
+    pub origin_root: Option<String>,
+    /// The folder under that root, relative (`"Show/Season 1"`), when the caller knows it. Falls
+    /// back to the configured folder's layout.
+    #[serde(default)]
+    pub origin_folder: Option<String>,
 }
 
 pub fn register_external(
@@ -578,10 +586,21 @@ pub fn register_external(
     let mime = meta::mime_for(&path, req.mime.as_deref());
     let ext = meta::ext_for(&path, &mime);
     let bytes = std::fs::metadata(&path)?.len() as i64;
-    // An in-place file's provenance: its name, and its folder under the configured root.
-    let (root, folder) = match gallery::relative_to_roots(&lib.cfg.folders, &path) {
+    // An in-place file's provenance: its name, and its folder under the configured root. The caller
+    // (an index run that knows its own root) states it directly; otherwise fall back to whatever
+    // configured folder holds the path.
+    let (cfg_root, cfg_folder) = match gallery::relative_to_roots(&lib.cfg.folders, &path) {
         Some((label, dir)) => (Some(label), dir),
         None => (None, None),
+    };
+    let root = req
+        .origin_root
+        .as_deref()
+        .and_then(gallery::clean_name)
+        .or(cfg_root);
+    let folder = match &req.origin_folder {
+        Some(f) => gallery::clean_folder(f),
+        None => cfg_folder,
     };
     let client = ClientMeta {
         taken_at: req.created_at.clone(),
@@ -623,9 +642,23 @@ pub fn register_external(
             lib.db.with(|c| {
                 c.execute(
                     "UPDATE items SET hash = ?2, mime = ?3, bytes = ?4, title = COALESCE(?5, title), caption = COALESCE(?6, caption),
-                        duration_ms = COALESCE(?7, duration_ms), links = COALESCE(?8, links), trashed_at = NULL, updated_at = ?9
+                        duration_ms = COALESCE(?7, duration_ms), links = COALESCE(?8, links), trashed_at = NULL, updated_at = ?9,
+                        origin_name = COALESCE(?10, origin_name), origin_folder = COALESCE(?11, origin_folder), origin_root = COALESCE(?12, origin_root)
                      WHERE id = ?1",
-                    params![id, hash, mime, bytes, req.title, req.caption, x.duration_ms, links, now_str()],
+                    params![
+                        id,
+                        hash,
+                        mime,
+                        bytes,
+                        req.title,
+                        req.caption,
+                        x.duration_ms,
+                        links,
+                        now_str(),
+                        client.filename,
+                        client.origin_folder,
+                        client.origin_root,
+                    ],
                 )
             })?;
             (id, "item.updated")
@@ -829,14 +862,81 @@ pub fn sweep_uploads(lib: &Library) -> anyhow::Result<usize> {
     Ok(stale.len())
 }
 
+/// Whether a relative path under a folder root passes through (or names) a hidden entry.
+fn has_hidden_segment(rel: &str) -> bool {
+    rel.split('/').any(|s| s.starts_with('.'))
+}
+
+/// Trash any previously indexed folder item under `root` whose path or stored provenance sits
+/// inside a hidden folder (`.rip-…`, `.hidden`). Files on disk are never touched.
+fn trash_hidden_folder_items(lib: &Library, label: &str, root: &Path) -> anyhow::Result<usize> {
+    let rows: Vec<(String, String, Option<String>, Option<String>, bool)> = lib.db.with(|c| {
+        let mut st = c.prepare(
+            "SELECT e.ext_id, i.id, b.path, i.origin_folder,
+                    EXISTS (
+                        SELECT 1 FROM album_items ai JOIN albums a ON a.id = ai.album_id
+                        WHERE ai.item_id = i.id AND a.title = ?1 COLLATE NOCASE
+                    )
+             FROM externals e
+             JOIN items i ON i.id = e.item_id
+             JOIN blobs b ON b.hash = i.hash
+             WHERE e.source = 'folder' AND i.trashed_at IS NULL",
+        )?;
+        let rows = st.query_map([label], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?;
+        rows.collect()
+    })?;
+    let mut trashed = Vec::new();
+    for (ext_id, item_id, blob_path, origin_folder, in_album) in rows {
+        let by_path = blob_path.as_deref().is_some_and(|p| {
+            let expected = blake3::hash(p.as_bytes()).to_hex()[..32].to_string();
+            expected == ext_id
+                && crate::drive_kernel::rel_of(root, Path::new(p))
+                    .is_some_and(|rel| has_hidden_segment(&rel))
+        });
+        let by_origin = in_album && origin_folder.as_deref().is_some_and(has_hidden_segment);
+        if by_path || by_origin {
+            trashed.push((ext_id, item_id));
+        }
+    }
+    if trashed.is_empty() {
+        return Ok(0);
+    }
+    let now = now_str();
+    lib.db.with(|c| {
+        let tx = c.transaction()?;
+        for (ext_id, item_id) in &trashed {
+            tx.execute(
+                "UPDATE items SET trashed_at = ?2, updated_at = ?2 WHERE id = ?1 AND trashed_at IS NULL",
+                params![item_id, now],
+            )?;
+            tx.execute(
+                "DELETE FROM externals WHERE source = 'folder' AND ext_id = ?1",
+                [ext_id],
+            )?;
+        }
+        tx.commit()
+    })?;
+    for (_, item_id) in &trashed {
+        lib.emit("item.trashed", item_id);
+    }
+    Ok(trashed.len())
+}
+
 /// Index every media file under `root` in place (no copy), in the album `label`. Files already
-/// indexed with the same size are skipped, so rescans are cheap.
+/// indexed with the same size are skipped, so rescans are cheap. The item keeps its provenance —
+/// the folder's label as `origin_root` and its path under `root` as `origin_folder` — whether or
+/// not this root is one of the configured folders, so a series an item sits inside is never lost.
 pub fn index_folder(lib: &Library, label: &str, root: &Path) -> anyhow::Result<(usize, usize)> {
     let (mut added, mut kept) = (0, 0);
     // Symlinks are followed: the player's library folders are links to files elsewhere.
+    // Hidden directories and files (`.rip-*`, `.DS_Store`) are skipped, and a hidden directory's
+    // whole subtree with it.
     for entry in walkdir::WalkDir::new(root)
         .follow_links(true)
         .into_iter()
+        .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'))
         .filter_map(Result::ok)
     {
         if !entry.file_type().is_file() {
@@ -846,7 +946,7 @@ pub fn index_folder(lib: &Library, label: &str, root: &Path) -> anyhow::Result<(
         let name = entry.file_name().to_string_lossy().to_string();
         let lower = name.to_ascii_lowercase();
         // DVD rips: the .VOB pieces are not separate videos.
-        if name.starts_with('.') || [".vob", ".ifo", ".bup"].iter().any(|e| lower.ends_with(e)) {
+        if [".vob", ".ifo", ".bup"].iter().any(|e| lower.ends_with(e)) {
             continue;
         }
         let mime = meta::mime_for(path, None);
@@ -854,19 +954,38 @@ pub fn index_folder(lib: &Library, label: &str, root: &Path) -> anyhow::Result<(
         if kind == "file" {
             continue;
         }
+        // Where this file sits under the root we were pointed at, so the show/season survives even
+        // when `index-folder` runs without `LUCINA_MEDIA_FOLDERS` naming this root.
+        let rel = match crate::drive_kernel::rel_of(root, path) {
+            Some(rel) => rel,
+            None => continue,
+        };
+        let (dir, _) = crate::drive_kernel::split_rel(&rel);
         let ext_id = blake3::hash(path.to_string_lossy().as_bytes()).to_hex()[..32].to_string();
         let size = entry.metadata().map(|m| m.len() as i64).unwrap_or(-1);
-        let same: bool = lib.db.with(|c| {
+        let same: Option<String> = lib.db.with(|c| {
             c.query_row(
-                "SELECT 1 FROM externals e JOIN items i ON i.id = e.item_id JOIN blobs b ON b.hash = i.hash
+                "SELECT i.id FROM externals e JOIN items i ON i.id = e.item_id JOIN blobs b ON b.hash = i.hash
                  WHERE e.source = 'folder' AND e.ext_id = ?1 AND b.path = ?2 AND i.bytes = ?3 AND i.trashed_at IS NULL",
                 params![ext_id, path.to_string_lossy(), size],
-                |_| Ok(()),
+                |r| r.get(0),
             )
             .optional()
-            .map(|o| o.is_some())
         })?;
-        if same {
+        if let Some(id) = same {
+            // Already indexed and unchanged, but its provenance may predate folder tracking or the
+            // file may have moved: refresh every origin the scan knows, without blanking a value it
+            // does not have.
+            let folder = (!dir.is_empty()).then(|| dir.to_string());
+            let _ = lib.db.with(|c| {
+                c.execute(
+                    "UPDATE items SET origin_name = COALESCE(?2, origin_name),
+                        origin_folder = COALESCE(?3, origin_folder),
+                        origin_root = COALESCE(?4, origin_root)
+                     WHERE id = ?1",
+                    params![id, name, folder, label],
+                )
+            });
             kept += 1;
             continue;
         }
@@ -885,12 +1004,15 @@ pub fn index_folder(lib: &Library, label: &str, root: &Path) -> anyhow::Result<(
             path: path.to_string_lossy().to_string(),
             links: serde_json::Value::Null,
             album: Some(label.to_string()),
+            origin_root: Some(label.to_string()),
+            origin_folder: (!dir.is_empty()).then(|| dir.to_string()),
         };
         match register_external(lib, "folder", &ext_id, &req) {
             Ok(_) => added += 1,
             Err(e) => tracing::warn!(path = %path.display(), error = %e, "index failed"),
         }
     }
+    let _ = trash_hidden_folder_items(lib, label, root)?;
     Ok((added, kept))
 }
 
@@ -1063,5 +1185,128 @@ mod tests {
         );
         drop(held);
         assert!(lib.regen_lease("itm_a").is_some(), "the slot came back");
+    }
+
+    /// A fake in-place video file (a real extension, so it is classified as video; ffprobe is absent
+    /// in tests and simply yields no probe data).
+    fn write_video(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"a matroska stand-in, not probed").unwrap();
+    }
+
+    fn origin_of_item(
+        lib: &Library,
+        title_like: &str,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        lib.db
+            .with(|c| {
+                c.query_row(
+                    "SELECT origin_name, origin_folder, origin_root FROM items WHERE title LIKE ?1",
+                    [format!("%{title_like}%")],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+            })
+            .unwrap()
+    }
+
+    /// A series folder indexed straight from the CLI (no `LUCINA_MEDIA_FOLDERS`): the nested show /
+    /// season is kept as the item's origin, hidden directories are skipped, a rescan keeps it cheap.
+    #[test]
+    fn index_folder_records_nested_series_origin_and_skips_hidden() {
+        let (tmp, lib) = library();
+        let root = tmp.path().join("TV Series");
+        write_video(&root.join("Show/Season 1/Show - S01E01.mkv"));
+        write_video(&root.join(".rip-tmp/Sneak.mkv"));
+        std::fs::write(root.join(".DS_Store"), b"junk").unwrap();
+
+        let (added, kept) = index_folder(&lib, "TV Series", &root).unwrap();
+        assert_eq!((added, kept), (1, 0), "only the real episode file is indexed");
+
+        let (name, folder, root_label) = origin_of_item(&lib, "S01E01");
+        assert_eq!(folder.as_deref(), Some("Show/Season 1"));
+        assert_eq!(root_label.as_deref(), Some("TV Series"));
+        assert_eq!(name.as_deref(), Some("Show - S01E01.mkv"));
+
+        let (added2, kept2) = index_folder(&lib, "TV Series", &root).unwrap();
+        assert_eq!((added2, kept2), (0, 1), "the rescan re-adds nothing");
+    }
+
+    /// An item indexed before provenance was recorded is backfilled by a later `index_folder`.
+    #[test]
+    fn index_folder_backfills_a_missing_origin_folder() {
+        let (tmp, lib) = library();
+        let root = tmp.path().join("TV Series");
+        let ep = root.join("Show/Season 2/Show - S02E05.mkv");
+        write_video(&ep);
+        // Index once the "old" way: provenance under the root was never worked out.
+        let ext_id = blake3::hash(ep.to_string_lossy().as_bytes()).to_hex()[..32].to_string();
+        let req = ExternalReq {
+            kind: Some("video".into()),
+            title: Some("Show S02E05".into()),
+            caption: None,
+            created_at: None,
+            duration_ms: None,
+            mime: Some("video/x-matroska".into()),
+            path: ep.to_string_lossy().to_string(),
+            links: serde_json::Value::Null,
+            album: Some("TV Series".into()),
+            origin_root: None,
+            origin_folder: None,
+        };
+        register_external(&lib, "folder", &ext_id, &req).unwrap();
+        assert_eq!(origin_of_item(&lib, "S02E05").1, None);
+
+        let (added, kept) = index_folder(&lib, "TV Series", &root).unwrap();
+        assert_eq!((added, kept), (0, 1), "unchanged, so it is kept not re-added");
+        let (_n, folder, root_label) = origin_of_item(&lib, "S02E05");
+        assert_eq!(folder.as_deref(), Some("Show/Season 2"));
+        assert_eq!(root_label.as_deref(), Some("TV Series"));
+    }
+
+    /// A playable file inside `.rip-…` that was indexed before hidden directories were skipped is
+    /// trashed on rescan (leaving the file on disk untouched).
+    #[test]
+    fn index_folder_trashes_previously_indexed_hidden_folder_item() {
+        let (tmp, lib) = library();
+        let root = tmp.path().join("Film");
+        let real = root.join("Good Film (2020).mkv");
+        let rip = root.join(".rip-work/Half Made.mkv");
+        std::fs::create_dir_all(rip.parent().unwrap()).unwrap();
+        std::fs::write(&real, b"real film bytes").unwrap();
+        std::fs::write(&rip, b"half-made rip bytes").unwrap();
+        let ext_id = blake3::hash(rip.to_string_lossy().as_bytes()).to_hex()[..32].to_string();
+        let req = ExternalReq {
+            kind: Some("video".into()),
+            title: Some("Half Made".into()),
+            caption: None,
+            created_at: None,
+            duration_ms: None,
+            mime: Some("video/x-matroska".into()),
+            path: rip.to_string_lossy().to_string(),
+            links: serde_json::Value::Null,
+            album: Some("Film".into()),
+            origin_root: None,
+            origin_folder: None,
+        };
+        let old = register_external(&lib, "folder", &ext_id, &req).unwrap();
+
+        let (added, kept) = index_folder(&lib, "Film", &root).unwrap();
+        assert_eq!((added, kept), (1, 0), "only the real film is indexed");
+        assert!(rip.is_file(), "files on disk are never deleted");
+
+        let trashed: Option<String> = lib
+            .db
+            .with(|c| {
+                c.query_row(
+                    "SELECT trashed_at FROM items WHERE id = ?1",
+                    [&old.item_id],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert!(
+            trashed.is_some(),
+            "previously indexed hidden-folder item must be trashed"
+        );
     }
 }

@@ -346,6 +346,8 @@ fn index_one(
         path: path.to_string_lossy().to_string(),
         links: serde_json::Value::Null,
         album: Some(label.to_string()),
+        origin_root: None,
+        origin_folder: None,
     };
     let res = ingest::register_external(lib, "folder", &ext_id, &req)?;
     let text_state = if doc.has_text() || (doc == DocType::Other && size <= 1 << 20) {
