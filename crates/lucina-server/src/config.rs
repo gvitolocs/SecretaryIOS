@@ -740,12 +740,12 @@ impl Config {
                 Some("deepseek") => ModelProvider::DeepSeek,
                 Some("mistral") => ModelProvider::Mistral,
                 Some("raffy") => ModelProvider::Raffy,
-                Some("qoder") | None => ModelProvider::Qoder,
+                Some("auto" | "qoder") | None => ModelProvider::Qoder,
                 Some(other) => {
                     // A name nobody knows never becomes a paid call by accident.
                     tracing::warn!(
                         value = %other,
-                        "LUCINA_MODEL_PROVIDER is not one of qoder|deepseek|mistral|raffy: the free Qoder model answers"
+                        "LUCINA_MODEL_PROVIDER is not one of auto|qoder|deepseek|mistral|raffy: the free Qoder model answers"
                     );
                     ModelProvider::Qoder
                 }

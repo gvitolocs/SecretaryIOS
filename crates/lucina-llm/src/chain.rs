@@ -9,14 +9,50 @@
 //! another. The tier JEV gave the turn rides on the turn itself ([`with_turn_tier`](crate::
 //! with_turn_tier)), which is where the Qoder leg reads it when it decides between the plain lane and
 //! the hard one.
+//!
+//! **A model that is gone costs no turn any time.** A leg that fails sits out, twice as long at every
+//! failure in a row, and one that refuses the account sits out half an hour at least. When its time is
+//! over and another leg is ready, the turn goes to that one and the leg is asked one short question
+//! beside it: an answer puts it back in its place. Nothing is asked while nobody talks to her.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use serde::Serialize;
+use tokio::time::Instant;
 
 use crate::{
-    should_fallback, ChatModel, ChatRequest, ChatResponse, LlmError, QoderFree, UsageTotals,
+    should_fallback, ChatModel, ChatRequest, ChatResponse, LlmError, Message, QoderFree,
+    UsageTotals,
 };
+
+/// The shortest a leg sits out that refuses the account (no free model, a login that is gone).
+const REFUSED: Duration = Duration::from_secs(30 * 60);
+/// The longest a leg sits out by failing again and again.
+const LONGEST: Duration = Duration::from_secs(6 * 60 * 60);
+/// How long the question beside a turn may take.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A leg that failed: until when it sits out, and what that is counted from next time.
+#[derive(Clone, Debug)]
+struct Bench {
+    until: Instant,
+    length: Duration,
+    error: String,
+    /// It is being asked whether it is back.
+    checking: bool,
+}
+
+/// One leg for the health route: names and numbers, never a provider's words.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegState {
+    pub name: &'static str,
+    pub ready: bool,
+    pub benched_for_secs: Option<u64>,
+    pub last_error: Option<String>,
+}
 
 /// One leg of the chain: the name it logs under, free of whatever the turn asked for.
 struct Leg {
@@ -29,9 +65,8 @@ struct Leg {
 pub struct FreeChain {
     qoder: Option<Arc<QoderFree>>,
     backups: Vec<(&'static str, Arc<dyn ChatModel>)>,
-    /// When each leg last failed, by its name: a leg that is down is not asked again until its
-    /// cooldown has run out ([`FreeChain::leg_is_down`]).
-    down: Arc<Mutex<HashMap<&'static str, Instant>>>,
+    /// The legs that failed and have not answered since, by name.
+    down: Arc<Mutex<HashMap<&'static str, Bench>>>,
 }
 
 impl std::fmt::Debug for FreeChain {
@@ -110,49 +145,126 @@ impl FreeChain {
         should_fallback(err)
     }
 
+    fn benches(&self) -> std::sync::MutexGuard<'_, HashMap<&'static str, Bench>> {
+        self.down.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Is this leg still in the window after its last failure?
     pub fn leg_is_down(&self, name: &str) -> bool {
-        self.down
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.benches()
             .get(name)
-            .is_some_and(|until| Instant::now() < *until)
+            .is_some_and(|b| Instant::now() < b.until)
+    }
+
+    /// Every leg and whether it is ready, in the order a turn asks them.
+    pub fn states(&self) -> Vec<LegState> {
+        let benches = self.benches();
+        let now = Instant::now();
+        self.names()
+            .into_iter()
+            .map(|name| {
+                let bench = benches.get(name);
+                LegState {
+                    name,
+                    ready: bench.is_none(),
+                    benched_for_secs: bench
+                        .map(|b| b.until.saturating_duration_since(now).as_secs()),
+                    last_error: bench.map(|b| b.error.clone()),
+                }
+            })
+            .collect()
     }
 
     fn mark_down(&self, name: &'static str, err: &LlmError) {
-        let Some(cd) = Self::bench_for(err) else {
+        let Some(mut base) = Self::bench_for(err) else {
             return;
         };
-        self.down
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(name, Instant::now() + cd);
+        if matches!(
+            err,
+            LlmError::NoKey
+                | LlmError::Status {
+                    status: 401 | 403,
+                    ..
+                }
+        ) {
+            base = base.max(REFUSED);
+        }
+        let mut benches = self.benches();
+        let length = benches
+            .get(name)
+            .map_or(base, |b| (b.length * 2).min(LONGEST).max(base));
+        benches.insert(
+            name,
+            Bench {
+                until: Instant::now() + length,
+                length,
+                error: err.code(),
+                checking: false,
+            },
+        );
+    }
+
+    /// It answered: whatever it did before is forgotten.
+    fn mark_up(&self, name: &str) {
+        if self.benches().remove(name).is_some() {
+            tracing::info!(model = name, "free model answers again");
+        }
+    }
+
+    /// Asks a leg whose time is over whether it is back, beside the turn and once at a time.
+    fn check(&self, leg: Leg) {
+        match self.benches().get_mut(leg.name) {
+            Some(b) if !b.checking => b.checking = true,
+            _ => return,
+        }
+        let chain = self.clone();
+        tokio::spawn(async move {
+            let request = ChatRequest {
+                messages: vec![Message::user("Answer with the word ready.")],
+                purpose: "availability",
+                ..ChatRequest::default()
+            };
+            let failure =
+                match tokio::time::timeout(CHECK_TIMEOUT, leg.model.complete(request)).await {
+                    Ok(Ok(r)) if Self::answered(&r) => return chain.mark_up(leg.name),
+                    Ok(Err(e)) if Self::bench_for(&e).is_some() => e,
+                    _ => LlmError::Timeout,
+                };
+            chain.mark_down(leg.name, &failure);
+        });
     }
 
     /// Tests stand in for the window running out: forget that `name` failed.
     #[doc(hidden)]
     pub fn mark_leg_up(&self, name: &str) {
-        self.down
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(name);
+        self.benches().remove(name);
     }
 
-    /// What the turn may ask now, in order: the legs nobody failed on a moment ago. When every leg is
-    /// still benched the first is asked anyway, so a model that came back is noticed on the next turn
-    /// rather than after a whole walk of skips.
+    /// What the turn may ask now, in order: the legs that did not fail last time. A leg whose time is over
+    /// is asked by the turn itself only when no other is ready; else it is checked beside the turn. When
+    /// every leg is still benched the first is asked anyway, so a model that came back early is noticed.
     fn legs_ready(&self) -> Vec<Leg> {
-        let all = self.legs();
-        let ready: Vec<Leg> = all
-            .iter()
-            .filter(|l| !self.leg_is_down(l.name))
-            .map(|l| Leg {
-                name: l.name,
-                model: l.model.clone(),
-            })
-            .collect();
+        let now = Instant::now();
+        let (mut ready, mut due, mut first) = (Vec::new(), Vec::new(), None);
+        for leg in self.legs() {
+            let until = self.benches().get(leg.name).map(|b| b.until);
+            match until {
+                None => ready.push(leg),
+                Some(until) if until <= now => due.push(leg),
+                Some(_) => {
+                    first.get_or_insert(leg);
+                }
+            }
+        }
         if ready.is_empty() {
-            return all.into_iter().take(1).collect();
+            return if due.is_empty() {
+                first.into_iter().collect()
+            } else {
+                due
+            };
+        }
+        for leg in due {
+            self.check(leg);
         }
         ready
     }
@@ -205,7 +317,10 @@ impl ChatModel for FreeChain {
         for (i, leg) in legs.iter().enumerate() {
             let next = legs.get(i + 1).map(|l| l.name);
             match leg.model.complete(request.clone()).await {
-                Ok(r) if Self::answered(&r) => return Ok(r),
+                Ok(r) if Self::answered(&r) => {
+                    self.mark_up(leg.name);
+                    return Ok(r);
+                }
                 Ok(_) => {
                     let e = Self::empty_answer(leg.name);
                     Self::report(&e, leg.name, next);
@@ -245,7 +360,10 @@ impl ChatModel for FreeChain {
                     .await
             };
             match result {
-                Ok(r) if Self::answered(&r) => return Ok(r),
+                Ok(r) if Self::answered(&r) => {
+                    self.mark_up(leg.name);
+                    return Ok(r);
+                }
                 // Silence from this leg is not the end of the turn: the leg behind it is asked, and an
                 // empty answer benches nothing, so the same leg may answer on the next turn.
                 Ok(_) if !emitted => {

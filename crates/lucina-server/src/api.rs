@@ -391,6 +391,8 @@ async fn health(State(st): State<AppState>) -> Response {
             // The provider that answers her turns: `qoder` by default, and Mistral keeps naming the
             // endpoint it really is (a local one says "local"), as it did before.
             "modelProvider": match c.model_provider { crate::ModelProvider::Mistral => c.mistral.provider_label(), p => p.label() },
+            // The free models a turn may go to, and which of them sit out (`auto`: the first that is ready).
+            "freeModels": st.free.as_ref().map(|f| f.states()),
             "mistral": {"model": c.mistral.model, "hasKey": st.named_models.mistral.is_some()},
             "raffy": {"model": c.raffy.model, "hasKey": st.named_models.raffy.is_some()},
             "qoder": {
