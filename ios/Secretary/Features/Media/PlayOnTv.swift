@@ -45,6 +45,11 @@ final class ScreensStore {
     /// it as a default argument, and a default argument is read where the call is made, not on the main actor.
     nonisolated static let onTvTTL: TimeInterval = 600
 
+    /// The film a press is out for, or nil: the store's own word for it, because the round button and a row
+    /// of the same card's hold menu ask the same question of the same house (TC-C071 fix2). It is a property
+    /// and not a button's `@State` so both routes show it and neither can slip a second request in.
+    private(set) var pressing: String?
+
     /// The hourglass of the *On TV* mark, so it comes down when its time is up rather than at the next
     /// thing that redraws the page (TC-C071 fix2).
     @ObservationIgnored private var markTimer: Task<Void, Never>?
@@ -185,6 +190,20 @@ final class ScreensStore {
     static func showsOnTv(_ mark: CastOnScreen?, for item: String, now: Date, ttl: TimeInterval = ScreensStore.onTvTTL) -> Bool {
         guard let mark, mark.item == item else { return false }
         return now.timeIntervalSince(mark.at) < ttl
+    }
+
+    /// Asks one screen to take the item, and answers with the line the owner reads: the one press path of the
+    /// Theater, so the round button and a row of the same card's hold menu are the same press with the same
+    /// guard rather than two ways of POSTing (TC-C071 fix2). `nil` is "this film is already out there": the
+    /// press of the same film that is still unanswered does nothing.
+    func ask(_ req: CastRequest, on screen: CastScreen, onCast: ((CastState) -> Void)? = nil) async -> CastNotice? {
+        guard PlayOnTvButton.canPress(screen: screen, busy: pressing == req.item, item: req) else { return nil }
+        pressing = req.item
+        let result = await play(on: screen, req)
+        answered(result, screen: screen.name)
+        if case let .cast(state, _) = result { onCast?(state) }
+        if pressing == req.item { pressing = nil }
+        return CastNotice(result, name: screen.name)
     }
 
     /// Asks one screen to take the item. `not_a_screen` says the list this button was built from is a lie, so
@@ -433,12 +452,9 @@ struct PlayOnTvButton: View {
         busy = true
         notice = nil
         Task { @MainActor in
-            let result = await store.play(on: screen, req)
-            notice = CastNotice(result, name: screen.name)
-            // The screen took it, so the film reads *On TV* on its card and in the hero until the next
-            // answer or ten minutes (TC-C071).
-            store.answered(result, screen: screen.name)
-            if case let .cast(state, _) = result { onCast?(state) }
+            // The store's press, which is the press: the same guard a row of a card's hold menu passes
+            // through, the line the screen answered with, and the mark the film carries afterwards.
+            notice = await store.ask(req, on: screen, onCast: onCast)
             busy = false
         }
     }

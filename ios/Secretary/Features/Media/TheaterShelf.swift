@@ -155,7 +155,8 @@ struct FilmCard: View {
     }
 
     /// Press and hold's third fact: the screens of the house by name, or the words about a TV that is not
-    /// set up. The rows are the same list the button opens, and an asleep screen reads as one.
+    /// set up. The rows are the same list the button opens, an asleep screen reads as one, and a row that is
+    /// pressed is the button's press (below), so the menu cannot ask twice (TC-C071 fix2).
     @ViewBuilder private var holdTvRows: some View {
         let playable = screens.playableScreens(for: .video)
         if playable.isEmpty {
@@ -170,21 +171,23 @@ struct FilmCard: View {
                             Text(screen.name) + Text(verbatim: " · ") + Text("Offline")
                         }
                     }
-                    .disabled(!screen.online)
+                    .disabled(!screen.online || screens.pressing == film.id)
                     .accessibilityIdentifier("playOnTv-\(screen.id)")
                 }
             }
         }
     }
 
-    /// A row of the hold menu asking one screen for the film: the same request the button makes, read from
-    /// the card's own item and album.
+    /// A row of the hold menu asking one screen for the film: the button's own press, through the store, with
+    /// the store's word for a press already out (TC-C071 fix2). It was a second route to the same POST with no
+    /// guard at all, so two quick picks of two rows were two requests and the answer of the first landed twice.
     private func cast(_ screen: CastScreen) {
-        guard let asked = castItem, screen.online else { return }
+        guard let asked = castItem,
+              PlayOnTvButton.canPress(screen: screen, busy: screens.pressing == film.id, item: asked) else { return }
         Task { @MainActor in
-            let result = await screens.play(on: screen, asked)
-            castNotice = CastNotice(result, name: screen.name)
-            screens.answered(result, screen: screen.name)
+            // The line of the answer replaces the line of the press before it, not after.
+            castNotice = nil
+            castNotice = await screens.ask(asked, on: screen)
         }
     }
 

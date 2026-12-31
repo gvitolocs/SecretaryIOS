@@ -156,4 +156,42 @@ final class TvPressTests: XCTestCase {
         XCTAssertNil(store.onTvScreen(for: "f-1", now: at), "the first film's mark is the one that was timed")
         XCTAssertEqual(store.onTvScreen(for: "f-2", now: at), "Stue", "the film answering now owns the corner")
     }
+
+    // MARK: The one press path
+
+    func testTheStoreIsAskedForAFilmOnceWhileAPressIsOut() async throws {
+        // The round button and a row of the same card's hold menu both go through this one press, so the
+        // guard is the store's word for the film and not one view's state (TC-C071 fix2): two routes, one
+        // request. The answer is held under a gate so the press is demonstrably still in the air.
+        let store = makeStore { request in
+            request.httpMethod == "POST"
+                ? .init(body: #"{"ok":true,"state":"playing","item":"f-1"}"#, hold: "cast")
+                : .init(body: Self.listing)
+        }
+        let screens = await store.load()
+        let stue = try XCTUnwrap(screens.first { $0.id == "tv-stue" })
+        let first = CastRequest(kind: .video, item: "f-1", scope: .films)
+        let out = Task { @MainActor in await store.ask(first, on: stue) }
+        for _ in 0..<500 where store.pressing == nil { try? await Task.sleep(nanoseconds: 2_000_000) }
+        XCTAssertEqual(store.pressing, "f-1", "the film is the store's while the screen thinks about it")
+
+        let twice = await store.ask(first, on: stue)
+        XCTAssertNil(twice, "the second route finds the press out and asks nothing")
+        XCTAssertEqual(StubURLProtocol.requests(toPath: "/v1/screens/tv-stue/play", method: "POST").count, 1)
+
+        // Another film is not held up by this press: the guard is the film's, as the mark is. Asked in a task
+        // of its own because its answer waits under the same gate.
+        let other = CastRequest(kind: .video, item: "f-2", scope: .films)
+        let next = Task { @MainActor in await store.ask(other, on: stue) }
+        let play = "/v1/screens/tv-stue/play"
+        for _ in 0..<500 where StubURLProtocol.requests(toPath: play, method: "POST").count < 2 {
+            try? await Task.sleep(nanoseconds: 2_000_000)
+        }
+        XCTAssertEqual(StubURLProtocol.requests(toPath: play, method: "POST").count, 2, "a second film is asked all the same")
+
+        StubURLProtocol.releaseGate("cast")
+        _ = await out
+        _ = await next
+        XCTAssertNil(store.pressing, "and the word is given back when the answers land")
+    }
 }
