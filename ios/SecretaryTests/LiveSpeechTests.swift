@@ -140,3 +140,60 @@ final class LiveSpeechTurnTests: XCTestCase {
         XCTAssertNil(unscored.confidence)
     }
 }
+
+/// The last-second rule after `finish`: the turn closes — delivering once — when every engine has drained
+/// or the limit has passed (whichever is first); a cancel delivers nothing; nothing changes after a close.
+final class LiveTurnCloseTests: XCTestCase {
+    func testClosesWhenEveryEngineIsDone() {
+        var close = LiveTurnClose()
+        close.engineStarted(); close.engineStarted()
+        XCTAssertFalse(close.audioEnded(), "two engines may still report their last words")
+        XCTAssertFalse(close.engineFinished(), "one engine left")
+        XCTAssertTrue(close.engineFinished(), "the last engine drained: the turn closes now")
+        XCTAssertTrue(close.isClosed)
+        XCTAssertTrue(close.delivers, "a normal close carries the text")
+    }
+
+    func testClosesAtTheLimitWhenAnEngineIsSilent() {
+        var close = LiveTurnClose()
+        close.engineStarted(); close.engineStarted()
+        XCTAssertFalse(close.audioEnded())
+        XCTAssertFalse(close.engineFinished(), "one engine is still quiet")
+        XCTAssertTrue(close.deadlineReached(), "the limit passed with an engine silent: close anyway")
+        XCTAssertTrue(close.delivers)
+    }
+
+    func testDeliversOnceNeverTwice() {
+        var close = LiveTurnClose()
+        close.engineStarted()
+        _ = close.audioEnded()
+        XCTAssertTrue(close.engineFinished(), "the turn closed on the last engine")
+        XCTAssertFalse(close.engineFinished(), "a stray second report does not close again")
+        XCTAssertFalse(close.deadlineReached(), "the limit firing later does not deliver a second time")
+    }
+
+    func testNothingAfterACancel() {
+        var close = LiveTurnClose()
+        close.engineStarted()
+        _ = close.audioEnded()
+        XCTAssertTrue(close.cancel(), "a new turn or a discard closes here")
+        XCTAssertFalse(close.delivers, "a cancel delivers nothing")
+        XCTAssertFalse(close.engineFinished(), "the engine draining afterwards changes nothing")
+        XCTAssertFalse(close.deadlineReached(), "nor does the limit")
+        XCTAssertFalse(close.cancel(), "a second cancel is a no-op")
+    }
+
+    func testNoEnginesClosesImmediately() {
+        var close = LiveTurnClose()
+        XCTAssertTrue(close.audioEnded(), "nothing was running, so there is nothing to wait for")
+        XCTAssertTrue(close.delivers)
+    }
+
+    func testAnEngineStartedAfterTheAudioEndedIsIgnored() {
+        var close = LiveTurnClose()
+        _ = close.audioEnded()          // no engines: closed already
+        close.engineStarted()           // a late engine must not reopen a finished turn
+        XCTAssertTrue(close.isClosed)
+        XCTAssertFalse(close.engineFinished())
+    }
+}

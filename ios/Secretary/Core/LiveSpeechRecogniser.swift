@@ -182,6 +182,59 @@ struct LiveSpeechTurn: Equatable, Sendable {
     }
 }
 
+/// When a finished turn closes for good. `finish` means "no more audio", not "ignore what comes": every
+/// live engine is registered, the turn's audio then ends, and it closes — delivering once — when every
+/// registered engine has drained or the time limit has passed, whichever happens first. A cancel closes
+/// with nothing delivered. Pure (no timers, no concurrency) so the rule is unit-tested on its own; the
+/// recogniser drives it with `engineStarted`, `audioEnded`, `engineFinished`, `deadlineReached`, `cancel`.
+struct LiveTurnClose {
+    /// True once the turn may no longer change (delivered, or cancelled with nothing delivered).
+    private(set) var isClosed = false
+    /// Whether the close carries the final text; false after a cancel ("nothing after a cancel").
+    private(set) var delivers = true
+    /// Engines still expected to report. A count suffices: each registers once and drains once.
+    private var running = 0
+    /// Whether `audioEnded` has happened; a turn only closes after its own audio has ended.
+    private var ended = false
+
+    /// An engine began that may still deliver its last words. Ignored once the audio has ended or the turn
+    /// closed, so a late engine cannot extend a turn that is already over (the recogniser refuses it too).
+    mutating func engineStarted() {
+        guard !ended, !isClosed else { return }
+        running += 1
+    }
+
+    /// `finish`: no more audio and no more engines. True when nothing was running, so the turn closed now.
+    mutating func audioEnded() -> Bool {
+        ended = true
+        return running == 0 ? close() : false
+    }
+
+    /// A registered engine drained its stream. True when it was the last and the turn closed.
+    mutating func engineFinished() -> Bool {
+        guard !isClosed, running > 0 else { return false }
+        running -= 1
+        return ended && running == 0 ? close() : false
+    }
+
+    /// The time limit passed with engines still silent. True when that closed the turn.
+    mutating func deadlineReached() -> Bool {
+        guard ended, !isClosed else { return false }
+        return close()
+    }
+
+    /// A new turn or a discard: close and deliver nothing. True when it closed here; a second call is ignored.
+    @discardableResult
+    mutating func cancel() -> Bool {
+        guard !isClosed else { return false }
+        delivers = false
+        return close()
+    }
+
+    @discardableResult
+    private mutating func close() -> Bool { isClosed = true; return true }
+}
+
 /// One recogniser for live speech over several languages: it listens to the same microphone buffers in
 /// each candidate and hands the winning candidate's text to `onUpdate`, seeded with the language last
 /// delivered. It is built synchronously (so the caller can open the microphone immediately) and brings its
