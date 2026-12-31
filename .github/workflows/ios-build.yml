@@ -191,24 +191,37 @@ jobs:
           du -sh "$ARCHIVE"
 
       # What a later re-signing needs: the entitlements of every product, resolved by whoever built them.
+      # The property list is asked for by name (--xml): the newer codesign otherwise writes a human-readable
+      # listing, which plutil refuses. A bundle whose answer is still no property list has nothing embedded:
+      # that is reported, never fatal — the archive next to it is what the run is for.
       - name: Entitlements beside the archive
         run: |
           set -eu
           app="$ARCHIVE/Products/Applications/Secretary.app"
           out="$RUNNER_TEMP/archive/entitlements"
+          step_log="$RUNNER_TEMP/step-entitlements.log"
           mkdir -p "$out"
+          # The xcodebuild log has no word about this step, so a job ending here would leave nothing in the log
+          # artifact: what is printed is kept next to it, for the step that collects a failure to pick up.
+          say() {
+            printf '%s\n' "$*" | tee -a "$step_log"
+          }
           missing=0
           for bundle in "$app" "$app/PlugIns"/*.appex "$app/Extensions"/*.appex; do
             [ -d "$bundle" ] || continue
             name="$(basename "$bundle")"
             name="${name%.appex}"; name="${name%.app}"
-            if codesign -d --entitlements "$out/$name.plist" "$bundle" 2>/dev/null && [ -s "$out/$name.plist" ]; then
+            if codesign_msg="$(codesign -d --entitlements "$out/$name.plist" --xml "$bundle" 2>&1)" \
+              && [ -s "$out/$name.plist" ] && plutil -lint "$out/$name.plist" >/dev/null 2>&1; then
               plutil -convert xml1 "$out/$name.plist"
-              echo "$name: from the signed binary"
+              say "$name: from the signed binary"
             else
               rm -f "$out/$name.plist"
               missing=1
-              echo "$name: nothing embedded (unsigned build)"
+              say "$name: nothing embedded (unsigned build)"
+              if [ -n "$codesign_msg" ]; then
+                printf '%s\n' "$codesign_msg" | sed 's/^/    codesign: /' | tee -a "$step_log"
+              fi
             fi
           done
           if [ "$missing" = 1 ]; then
@@ -260,7 +273,9 @@ jobs:
             if [ -n "$warnings" ]; then printf '%s\n' "$warnings" | head -n 80 | sed 's/^/    /'; else echo "    none"; fi
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # A built archive is never kept back by a later step: it goes up whenever the archive itself succeeded.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.archive.outcome == 'success'
         with:
           name: secretary-iphoneos-${{ steps.short.outputs.commit }}
           path: ${{ runner.temp }}/archive/
@@ -276,6 +291,17 @@ jobs:
           else
             echo "no xcodebuild log: the job failed before or after the archive step" > "$RUNNER_TEMP/last-300.log"
           fi
+          # When the archive step is the one that failed, what it printed is the xcodebuild log above. A step
+          # that ran after it said something else, and it kept that in a file of its own right here.
+          for step in "$RUNNER_TEMP"/step-*.log; do
+            [ -e "$step" ] || continue
+            name="${step##*/}"; name="${name#step-}"; name="${name%.log}"
+            {
+              echo
+              echo "== what the $name step printed"
+              cat "$step"
+            } >> "$RUNNER_TEMP/last-300.log"
+          done
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
