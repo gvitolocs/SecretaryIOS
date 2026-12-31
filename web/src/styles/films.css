@@ -68,8 +68,11 @@
 .tv-pills__pill { flex: none; }
 
 /* A shelf: its name with a count, and the films beside it. The row bleeds to the edges and snaps; the band keeps the
-   arrows, which only a wide page is given. */
+   arrows, which only a wide page is given. `min-width: 0` is what makes the row scroll: a grid item asks for its
+   content's width first, and a row of films is wider than any screen, so without it the band runs past the page —
+   clipped by `.tv`, and the films at its end unreachable by touch, wheel, keys or arrows. */
 .tv-shelf { display: grid; gap: var(--lu-space-sm); min-width: 0; }
+.tv-shelf > * { min-width: 0; }
 .tv-shelf__head { display: flex; align-items: center; gap: var(--lu-space-sm); }
 .tv-shelf__title { min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--lu-type-title-3); font-weight: var(--lu-type-title-3-weight); line-height: var(--lu-type-title-3-line); }
 .tv-shelf__count { color: var(--lu-text-secondary); font-size: var(--lu-type-footnote); font-weight: var(--lu-type-footnote-weight); margin-left: var(--lu-space-xs); }
