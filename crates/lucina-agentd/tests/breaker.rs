@@ -9,7 +9,7 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -40,6 +40,11 @@ struct Fake {
     failure: Failure,
     /// Start a real process group: a shell and a `sleep` child.
     spawn: bool,
+    /// Turns that stay open until the test ends them (`release_turns`): an agent whose turn is
+    /// open is `running`, which is what holds a per-caller cap slot (VS-C119 point 5).
+    hold_open: Arc<AtomicBool>,
+    hold_count: Arc<AtomicUsize>,
+    open_turns: Arc<Mutex<Vec<(EventSink, String)>>>,
 }
 
 impl Fake {
@@ -50,12 +55,38 @@ impl Fake {
             starts: Arc::new(AtomicUsize::new(0)),
             failure: Arc::new(Mutex::new(None)),
             spawn: false,
+            hold_open: Arc::new(AtomicBool::new(false)),
+            hold_count: Arc::new(AtomicUsize::new(0)),
+            open_turns: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
     fn failing(self, error: &str, code: Option<&str>) -> Fake {
         *self.failure.lock().unwrap() = Some((error.into(), code.map(str::to_string)));
         self
+    }
+
+    /// Every turn of this provider stays open until `release_turns`.
+    fn holding(self) -> Fake {
+        self.hold_open.store(true, Ordering::SeqCst);
+        self
+    }
+
+    /// The next turn of this provider stays open until `release_turns`.
+    fn hold_next_turn(&self) {
+        self.hold_count.store(1, Ordering::SeqCst);
+    }
+
+    /// Ends the turns standing open, so their agents go `idle`.
+    fn release_turns(&self) {
+        let open: Vec<(EventSink, String)> = std::mem::take(&mut *self.open_turns.lock().unwrap());
+        for (events, turn) in open {
+            let _ = events.send(StreamEvent::TurnCompleted {
+                provider: self.id.to_string(),
+                turn_id: Some(turn),
+                usage: None,
+            });
+        }
     }
 
     fn starts(&self) -> usize {
@@ -145,6 +176,17 @@ impl Session for FakeSession {
             turn_id: Some(turn.clone()),
         });
         let failure = self.fake.failure.lock().unwrap().clone();
+        if failure.is_none()
+            && (self.fake.hold_open.load(Ordering::SeqCst)
+                || self.fake.hold_count.swap(0, Ordering::SeqCst) > 0)
+        {
+            self.fake
+                .open_turns
+                .lock()
+                .unwrap()
+                .push((self.events.clone(), turn.clone()));
+            return Ok(turn);
+        }
         let _ = self.events.send(match failure {
             Some((error, code)) => StreamEvent::TurnFailed {
                 provider: id,
@@ -433,7 +475,9 @@ async fn a_success_clears_a_tripped_provider() {
 #[tokio::test]
 async fn the_per_caller_cap_refuses_a_fifth_live_agent_and_closed_ones_do_not_count() {
     let dir = tempfile::tempdir().unwrap();
-    let a = Fake::new("fake-a", dir.path());
+    // VS-C119 point 5: a slot is held by an agent that is working, so the four agents below
+    // keep their turn open (`holding`) instead of finishing it the moment it starts.
+    let a = Fake::new("fake-a", dir.path()).holding();
     let caps = CapsConfig {
         per_caller: 4,
         per_minute: 1000,
@@ -442,12 +486,14 @@ async fn the_per_caller_cap_refuses_a_fifth_live_agent_and_closed_ones_do_not_co
     let m = manager(dir.path(), &[&a], caps);
     let mut ids = Vec::new();
     for _ in 0..4 {
-        ids.push(
-            m.create(request("fake-a", dir.path(), Some("local")))
-                .await
-                .unwrap()
-                .id,
-        );
+        let mut req = request("fake-a", dir.path(), Some("local"));
+        req.prompt = Some("go".into());
+        let id = m.create(req).await.unwrap().id;
+        until("the agent works", || {
+            status(&m, &id) == AgentStatus::Running
+        })
+        .await;
+        ids.push(id);
     }
     let refused = m
         .create(request("fake-a", dir.path(), Some("local")))
@@ -469,6 +515,18 @@ async fn the_per_caller_cap_refuses_a_fifth_live_agent_and_closed_ones_do_not_co
     m.create(request("fake-a", dir.path(), Some("local")))
         .await
         .expect("a slot is free again");
+    // And neither does an agent that only waits: end every open turn and the caller is under
+    // its cap again with the same agents alive (point 5: idle or errored agents hold no slot).
+    a.release_turns();
+    until("the agents idle", || {
+        m.snapshots(false)
+            .iter()
+            .all(|s| s.status != AgentStatus::Running)
+    })
+    .await;
+    m.create(request("fake-a", dir.path(), Some("local")))
+        .await
+        .expect("an idle agent holds no slot");
 }
 
 #[tokio::test]
@@ -996,8 +1054,18 @@ async fn a_fork_counts_like_a_create_and_is_refused_over_a_cap() {
         status(&m, &source.id) == AgentStatus::Idle
     })
     .await;
+    // The forked agent has to be working to hold the slot (VS-C119 point 5), so its first
+    // turn stays open until the test ends it.
+    a.hold_next_turn();
     let forked = m
-        .fork(&owner(), &source.id, ForkRequest::default())
+        .fork(
+            &owner(),
+            &source.id,
+            ForkRequest {
+                prompt: Some("carry on".into()),
+                ..ForkRequest::default()
+            },
+        )
         .await
         .expect("the first fork");
     assert_eq!(
@@ -1008,6 +1076,10 @@ async fn a_fork_counts_like_a_create_and_is_refused_over_a_cap() {
             .map(String::as_str),
         Some("local")
     );
+    until("the fork works", || {
+        status(&m, &forked.agent.id) == AgentStatus::Running
+    })
+    .await;
     let refused = m
         .fork(&owner(), &source.id, ForkRequest::default())
         .await
@@ -1017,6 +1089,15 @@ async fn a_fork_counts_like_a_create_and_is_refused_over_a_cap() {
         "{refused}"
     );
     assert_eq!(a.starts(), 2, "the refused fork started nothing");
+    // The fork that ended its turn holds no slot, so the next one fits.
+    a.release_turns();
+    until("the fork idles", || {
+        status(&m, &forked.agent.id) == AgentStatus::Idle
+    })
+    .await;
+    m.fork(&owner(), &source.id, ForkRequest::default())
+        .await
+        .expect("a fork that stopped working frees the slot");
 }
 
 #[tokio::test]
@@ -1059,7 +1140,16 @@ async fn a_schedule_fire_counts_for_its_owner_and_is_skipped_over_a_cap() {
         "{runs:?}"
     );
     assert_eq!(m.capped_agents(), 1, "the fired agent counts");
-    // Its owner is now at the per-caller cap: another create by the owner is refused.
+    // Its owner is now at the per-caller cap: the owner's own agent works, and only an agent
+    // that works holds a slot (VS-C119 point 5), so this create's turn is held open.
+    a.hold_next_turn();
+    let mut hold = request("fake-a", dir.path(), Some("local"));
+    hold.prompt = Some("work".into());
+    let holder = m.create(hold).await.unwrap();
+    until("the owner's agent works", || {
+        status(&m, &holder.id) == AgentStatus::Running
+    })
+    .await;
     let refused = m
         .create(request("fake-a", dir.path(), Some("local")))
         .await
@@ -1078,5 +1168,14 @@ async fn a_schedule_fire_counts_for_its_owner_and_is_skipped_over_a_cap() {
         why.contains("Agent create refused") && why.contains("cap 1"),
         "{why}"
     );
-    assert_eq!(a.starts(), 1, "the skipped fire started nothing");
+    assert_eq!(a.starts(), 2, "the skipped fire started nothing");
+    // The owner's agent finishing its turn frees the slot again.
+    a.release_turns();
+    until("the owner's agent idles", || {
+        status(&m, &holder.id) == AgentStatus::Idle
+    })
+    .await;
+    m.create(request("fake-a", dir.path(), Some("local")))
+        .await
+        .expect("an agent that stopped working holds no slot");
 }
