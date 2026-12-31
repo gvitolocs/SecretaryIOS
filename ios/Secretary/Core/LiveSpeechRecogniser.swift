@@ -355,7 +355,17 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
         lock.lock()
         guard !finished else { lock.unlock(); return }
         finished = true
+        // If no buffer ever arrived, the engines were never brought up and none will be: there is nothing to
+        // flush, so close the turn now rather than wait on an `activate` that will never run.
+        let nothingToFlush = !setupStarted
         lock.unlock()
+        if nothingToFlush {
+            lock.lock()
+            let closing = turnClose.audioEnded()
+            lock.unlock()
+            if closing { closeTurn() }
+            return
+        }
         maybeStopEngines()   // runs here or from `activate`, once the engines are actually up
     }
 
@@ -555,12 +565,13 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
         }
     }
 
-    /// Registers an analyser pump with the recogniser as a live engine, unless the turn has already ended
-    /// its audio (N3: no engine starts after the close — the pump is shut down instead of added).
+    /// Registers an analyser pump with the recogniser as a live engine, unless the turn has already closed
+    /// (N3: no engine starts after the close — the pump is shut down instead of added). Still coming up after
+    /// a `finish` is allowed: that is how a short turn flushes the audio held before the engines were ready.
     /// Synchronous: it takes the lock.
     private func addPump(_ pump: AnyObject) {
         lock.lock()
-        if finished || closed {
+        if closed {
             lock.unlock()
             if #available(iOS 26.0, *) { (pump as? AnalyzerPump)?.cancelNow() }
             return
@@ -598,7 +609,7 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
     private func startFallbacks(_ languages: [String]) {
         for language in languages {
             lock.lock()
-            let skip = servedFallback.contains(language) || finished || closed
+            let skip = servedFallback.contains(language) || closed
             lock.unlock()
             guard !skip, let wanted = VoiceLanguages.locale(for: language),
                   let recognizer = SFSpeechRecognizer(locale: wanted), recognizer.isAvailable else {
@@ -621,10 +632,10 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
                 self.report(language: language, turn: turn)
                 if result.isFinal { done.fire { self.engineFinishedSafe() } }   // its last words are in; this engine is done
             }
-            // N3: re-check under the lock — if the turn ended while the task was being made, cancel what we
+            // N3: re-check under the lock — if the turn closed while the task was being made, cancel what we
             // just made rather than register an engine no one will ever stop.
             lock.lock()
-            if finished || closed {
+            if closed {
                 lock.unlock()
                 task.cancel()
                 return
@@ -714,6 +725,9 @@ private final class AnalyzerPump: @unchecked Sendable {
     private let stream: AsyncStream<AnalyzerInput>
     private let continuation: AsyncStream<AnalyzerInput>.Continuation
     private var converter: FormatConverter?          // set when live; nil when the analyser takes the mic format
+    private var sourceFormat: AVAudioFormat?         // the microphone format the current converter was built for
+    private var targetFormat: AVAudioFormat?         // the analyser's format, fixed at prepare; the converter's output
+    private var dropLogged = false                    // an unconvertible buffer is reported once per turn
     private var live = false
     private var closed = false
     private var failed = false
@@ -763,7 +777,7 @@ private final class AnalyzerPump: @unchecked Sendable {
 
         // Go live and take the buffers held meanwhile (a synchronous, locked step; Swift 6 forbids calling
         // `lock()` directly from this async function), then hand them over in order.
-        for buffer in goLive(converter) { push(buffer) }
+        for buffer in goLive(converter, source: sourceFormat, target: target) { push(buffer) }
 
         let analyzer = self.analyzer
         let stream = self.stream
@@ -774,12 +788,15 @@ private final class AnalyzerPump: @unchecked Sendable {
         return true
     }
 
-    /// Marks the analyser live with its converter and returns the buffers queued before live, so the caller
-    /// can push them in order. Synchronous: it takes the lock, which an `async` function may not do directly.
-    private func goLive(_ converter: FormatConverter?) -> [AVAudioPCMBuffer] {
+    /// Marks the analyser live with its converter and formats, and returns the buffers queued before live, so
+    /// the caller can push them in order. Synchronous: it takes the lock, which an `async` function may not
+    /// do directly.
+    private func goLive(_ converter: FormatConverter?, source: AVAudioFormat, target: AVAudioFormat) -> [AVAudioPCMBuffer] {
         lock.lock()
         live = true
         self.converter = converter
+        sourceFormat = source
+        targetFormat = target
         let queued = pending
         pending.removeAll()
         pendingSeconds = 0
@@ -789,12 +806,36 @@ private final class AnalyzerPump: @unchecked Sendable {
 
     /// Hands one microphone buffer to the analyser (converted and copied, since a tap may reuse it), or
     /// holds it until the analyser is live. Conversion runs under the lock so the single `AVAudioConverter`
-    /// is never used by two threads at once.
+    /// is never used by two threads at once. When the microphone changes format mid-turn the converter is
+    /// rebuilt under the lock (one log line); a buffer that cannot be converted is dropped, never passed on
+    /// in the wrong format (one log line for the turn).
     func push(_ buffer: AVAudioPCMBuffer) {
         lock.lock()
         guard !closed, !failed else { lock.unlock(); return }
         if live {
-            let copy = converter?.convert(buffer) ?? buffer.analyzerCopy()
+            // B3: a route change can switch the tap's format. Rebuild the converter when a buffer arrives in
+            // a format other than the one it was built for; recompute the analyser format from it if it now
+            // matches, or build a fresh converter if it does not.
+            if let target = targetFormat, let source = sourceFormat, !AnalyzerPump.sameFormat(buffer.format, source) {
+                rebuildConverterLocked(from: buffer.format, to: target)
+            }
+            // Only a format that still differs from the analyser's needs a converter; a buffer that must be
+            // converted is dropped if there is no working converter, never handed over unconverted.
+            let mustConvert: Bool
+            if let target = targetFormat, let source = sourceFormat {
+                mustConvert = !AnalyzerPump.sameFormat(source, target)
+            } else {
+                mustConvert = false
+            }
+            let copy: AVAudioPCMBuffer?
+            var dropped = false
+            if mustConvert {
+                copy = converter?.convert(buffer)
+                dropped = copy == nil
+            } else {
+                copy = buffer.analyzerCopy()
+            }
+            if dropped { logDropLocked() }
             lock.unlock()
             if let copy { continuation.yield(AnalyzerInput(buffer: copy)) }
         } else {
@@ -803,6 +844,28 @@ private final class AnalyzerPump: @unchecked Sendable {
             pending.append(copy)
             lock.unlock()
         }
+    }
+
+    /// Rebuilds the converter because the microphone changed to `from` (B3). Runs under the lock: it is the
+    /// one place the converter is swapped, so two threads never use an old and a new one at once. One log
+    /// line per change. When the new format is already the analyser's, no converter is needed.
+    private func rebuildConverterLocked(from: AVAudioFormat, to: AVAudioFormat) {
+        let oldHz = Int(sourceFormat?.sampleRate ?? 0)
+        let newHz = Int(from.sampleRate)
+        if AnalyzerPump.sameFormat(from, to) {
+            converter = nil
+        } else {
+            converter = FormatConverter(from: from, to: to)   // nil when it cannot be built; buffers drop until it can
+        }
+        sourceFormat = from
+        log.notice("live speech: engine=SpeechAnalyzer — microphone format changed \(oldHz) to \(newHz) Hz, converter rebuilt")
+    }
+
+    /// Reports an unconvertible buffer once per turn (never per buffer, which would flood the log).
+    private func logDropLocked() {
+        guard !dropLogged else { return }
+        dropLogged = true
+        log.notice("live speech: engine=SpeechAnalyzer — dropped a buffer it could not convert (once this turn)")
     }
 
     /// No more audio: end the input stream and let the analyser flush its last words.

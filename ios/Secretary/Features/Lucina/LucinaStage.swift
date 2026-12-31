@@ -153,6 +153,8 @@ final class VoiceInput {
     /// True once the turn is ending: reports still land, but no new silence timer is armed and only the
     /// single closing `isFinal` delivers.
     private var finishing = false
+    /// Re-installs the microphone tap when the audio route or format changes mid-turn (B3).
+    private var configObserver: NSObjectProtocol?
     private(set) var transcript = ""
     /// The language the recogniser last chose; kept so the next turn can seed the tie-break with it.
     private(set) var lastLanguage: String?
@@ -172,6 +174,7 @@ final class VoiceInput {
         stop(deliver: false)
         transcript = ""
         lastLanguage = current
+        finishing = false   // the teardown call above set this; a new turn is live again
         finished = onFinish
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .duckOthers, .allowBluetoothHFP])
@@ -200,7 +203,44 @@ final class VoiceInput {
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in recogniser.append(buffer) }
         engine.prepare()
         try engine.start()
+        // B3: a route change (headphones, Bluetooth) stops the engine and may change the input format mid
+        // turn; re-install the tap on the new format, as `VoiceCapture` does. The recogniser rebuilds its
+        // converter for the new format on the next buffer.
+        observeConfigurationChange()
         armSilenceTimer(initial: true)
+    }
+
+    /// Watches for a microphone format or route change while a turn is live and re-installs the tap.
+    private func observeConfigurationChange() {
+        removeConfigObserver()
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.rebuildTap() }
+        }
+    }
+
+    private func removeConfigObserver() {
+        if let configObserver {
+            NotificationCenter.default.removeObserver(configObserver)
+            self.configObserver = nil
+        }
+    }
+
+    /// Puts the tap back on the input node's current format after a configuration change and restarts the
+    /// engine. A live recogniser keeps its held audio and rebuilds its converter; a turn that is already
+    /// ending is left to finish on the format it has.
+    private func rebuildTap() {
+        guard let recogniser, !finishing else { return }
+        let input = engine.inputNode
+        input.removeTap(onBus: 0)
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0 else { return }
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in recogniser.append(buffer) }
+        if !engine.isRunning {
+            engine.prepare()
+            try? engine.start()
+        }
     }
 
     private func armSilenceTimer(initial: Bool = false) {
@@ -219,6 +259,7 @@ final class VoiceInput {
     func stop(deliver: Bool) {
         silence?.cancel()
         silence = nil
+        removeConfigObserver()
         if engine.isRunning {
             engine.stop()
             engine.inputNode.removeTap(onBus: 0)
@@ -247,6 +288,7 @@ final class VoiceInput {
     private func deliverFinal() {
         silence?.cancel()
         silence = nil
+        removeConfigObserver()
         if engine.isRunning {
             engine.stop()
             engine.inputNode.removeTap(onBus: 0)
