@@ -709,6 +709,73 @@ async fn a_service_with_no_destination_keeps_the_notice_owed_and_says_so() {
     );
 }
 
+// ---- a notice that outlived its stretch (TC-C070) -------------------------------------------------------
+
+/// A stretch that ends with its notice still owed, because the gateway was away the whole time: he is
+/// not asked to confirm an account that has been checked, and the end of a stretch he was never told
+/// about is not news either. Both go unsaid, and the queue is empty afterwards (TC-C070).
+#[tokio::test]
+async fn a_notice_of_a_stretch_that_ended_without_a_delivery_is_not_sent_late() {
+    let e = env_with(Opts {
+        health_interval: Duration::ZERO,
+        ..Default::default()
+    })
+    .await;
+    let svc = &e.st.service;
+    let ago = chrono::Utc::now().timestamp() - 700;
+    refuse_n(
+        &e.server,
+        json!({"state": "needs_account_check", "since": ago}),
+        1,
+    )
+    .await;
+    // Every notice this service tries is refused, so nothing is ever delivered.
+    Mock::given(method("POST"))
+        .and(path("/v1/notify"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&e.server)
+        .await;
+    assert_eq!(stories(&e, "natgeo").await.status, StatusCode::BAD_GATEWAY);
+    svc.watch_tick().await;
+    assert_eq!(svc.watch.notices().len(), 1, "queued, and owed");
+    svc.watch_tick().await;
+    assert_eq!(
+        asked(&e, "/v1/notify").await,
+        2,
+        "tried twice, refused both"
+    );
+    // The stretch ends: the backend answers a page well again.
+    mount_json(&e.server, "/api/v1/users/back/stories", page(vec![], None)).await;
+    assert_eq!(stories(&e, "back").await.status, StatusCode::OK);
+    svc.watch_tick().await;
+    assert!(
+        svc.watch.notices().is_empty(),
+        "the notice of a stretch that is over is not kept to send later"
+    );
+    assert_eq!(
+        asked(&e, "/v1/notify").await,
+        2,
+        "it was never delivered, and neither was the recovery beside it: a third ask would be one of \
+         them, and every notice this service has queued was refused twice already"
+    );
+    // A further pass finds nothing to bring back, and a new stretch is still owed its own notice.
+    svc.watch_tick().await;
+    assert!(svc.watch.notices().is_empty(), "and it does not come back");
+    refuse(&e.server, json!({"state": "session_expired", "since": ago})).await;
+    assert_eq!(stories(&e, "natgeo").await.status, StatusCode::BAD_GATEWAY);
+    svc.watch_tick().await;
+    let owed = svc.watch.notices();
+    assert_eq!(owed.len(), 1, "the new stretch owes its own notice");
+    assert_eq!(owed[0].text, "The Instagram sign-in expired");
+    assert!(
+        owed[0]
+            .key
+            .starts_with("instagram:backend:session_expired:"),
+        "{}",
+        owed[0].key
+    );
+}
+
 // ---- the fixes from the review -------------------------------------------------------------------
 
 /// A restart in the middle of an outage must not send "Instagram is refreshing again" when nothing
