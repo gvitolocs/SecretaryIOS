@@ -193,13 +193,13 @@ fn clean_show(s: &str) -> String {
 /// The episode title: the text after the marker, cleaned of brackets, codecs and separators. A
 /// leftover that is only a number (another release tag) is not a title.
 fn clean_episode_title(rest: &str) -> Option<String> {
-    let mut s = rest.trim_start_matches([' ', '-', '.', ':', '_']).to_string();
+    let mut s = rest
+        .trim_start_matches([' ', '-', '.', ':', '_'])
+        .to_string();
     static TAGS: OnceLock<Regex> = OnceLock::new();
     let tags = TAGS.get_or_init(|| {
-        Regex::new(
-            r"[\[(][^\])]*[\])]|(?i)\b(\d{3,4}p|x26[45]|hevc|h\.?264|10\s?bit|multi|dual)\b",
-        )
-        .unwrap()
+        Regex::new(r"[\[(][^\])]*[\])]|(?i)\b(\d{3,4}p|x26[45]|hevc|h\.?264|10\s?bit|multi|dual)\b")
+            .unwrap()
     });
     s = tags.replace_all(&s, " ").to_string();
     s = s.trim_matches([' ', '-', '.', ':', '_']).to_string();

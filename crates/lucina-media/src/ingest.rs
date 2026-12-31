@@ -1220,7 +1220,11 @@ mod tests {
         std::fs::write(root.join(".DS_Store"), b"junk").unwrap();
 
         let (added, kept) = index_folder(&lib, "TV Series", &root).unwrap();
-        assert_eq!((added, kept), (1, 0), "only the real episode file is indexed");
+        assert_eq!(
+            (added, kept),
+            (1, 0),
+            "only the real episode file is indexed"
+        );
 
         let (name, folder, root_label) = origin_of_item(&lib, "S01E01");
         assert_eq!(folder.as_deref(), Some("Show/Season 1"));
@@ -1257,7 +1261,11 @@ mod tests {
         assert_eq!(origin_of_item(&lib, "S02E05").1, None);
 
         let (added, kept) = index_folder(&lib, "TV Series", &root).unwrap();
-        assert_eq!((added, kept), (0, 1), "unchanged, so it is kept not re-added");
+        assert_eq!(
+            (added, kept),
+            (0, 1),
+            "unchanged, so it is kept not re-added"
+        );
         let (_n, folder, root_label) = origin_of_item(&lib, "S02E05");
         assert_eq!(folder.as_deref(), Some("Show/Season 2"));
         assert_eq!(root_label.as_deref(), Some("TV Series"));

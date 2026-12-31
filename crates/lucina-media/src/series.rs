@@ -722,19 +722,17 @@ fn resolve_episode(
         (format!("Episode {ep_num}"), ep_num)
     };
 
-    let (sid, order, series_changed) = match (
-        o.and_then(|o| o.series.as_deref()),
-        o.and_then(|o| o.order),
-    ) {
-        (Some(s), Some(order)) => (s.to_string(), Some(order), true),
-        (Some(s), None) => {
-            let same = s == default_id;
-            let order = if same { Some(default_order) } else { None };
-            (s.to_string(), order, !same)
-        }
-        (None, Some(order)) => (default_id.clone(), Some(order), true),
-        (None, None) => (default_id.clone(), Some(default_order), false),
-    };
+    let (sid, order, series_changed) =
+        match (o.and_then(|o| o.series.as_deref()), o.and_then(|o| o.order)) {
+            (Some(s), Some(order)) => (s.to_string(), Some(order), true),
+            (Some(s), None) => {
+                let same = s == default_id;
+                let order = if same { Some(default_order) } else { None };
+                (s.to_string(), order, !same)
+            }
+            (None, Some(order)) => (default_id.clone(), Some(order), true),
+            (None, None) => (default_id.clone(), Some(default_order), false),
+        };
 
     let name = o.and_then(|o| o.name.clone()).unwrap_or(default_name);
     let year = o.and_then(|o| o.year);
@@ -1564,12 +1562,7 @@ mod tests {
     #[test]
     fn episodes_answer_their_film_object_and_never_join_film_series() {
         let parse = |album: &str, folder: Option<&str>, title: &str, filename: &str| {
-            let ep = crate::episodes::parse_series_info(
-                Some(album),
-                folder,
-                title,
-                Some(filename),
-            );
+            let ep = crate::episodes::parse_series_info(Some(album), folder, title, Some(filename));
             serde_json::to_value(resolve_item(title, ep.as_ref(), None)).unwrap()
         };
 

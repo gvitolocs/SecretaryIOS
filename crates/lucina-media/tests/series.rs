@@ -475,7 +475,11 @@ async fn episodes_and_shows_join_films_and_series_in_order() {
 
     // Show without season folders in Anime.
     write_episode(&anime_dir, "Flat Show/Flat Show - Ep 01.mkv", b"flat-1");
-    write_episode(&anime_dir, "Flat Show/Flat Show - 02 (1080p).mkv", b"flat-2");
+    write_episode(
+        &anime_dir,
+        "Flat Show/Flat Show - 02 (1080p).mkv",
+        b"flat-2",
+    );
 
     // A show whose name collides with a built-in film series must never join it.
     write_episode(
@@ -484,7 +488,10 @@ async fn episodes_and_shows_join_films_and_series_in_order() {
         b"pok-ep-2",
     );
 
-    assert_eq!(ingest::index_folder(&lib, "Film", &film_dir).unwrap(), (2, 0));
+    assert_eq!(
+        ingest::index_folder(&lib, "Film", &film_dir).unwrap(),
+        (2, 0)
+    );
     assert_eq!(
         ingest::index_folder(&lib, "TV Series", &tv_dir).unwrap(),
         (3, 0)
