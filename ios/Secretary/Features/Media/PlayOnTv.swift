@@ -299,8 +299,15 @@ struct PlayOnTvButton: View {
     /// The Theater's cards and hero and the player keep this button whatever the house holds (TC-C071);
     /// the Gallery still shows nothing where nothing could play.
     var always = false
-    /// The button sits over a picture, so it carries its own glass rather than the row's colour.
-    var glass = false
+    /// What the button wears where it sits over a picture (TC-C071 fix2). The hero is the page's one control
+    /// and wears the glass; a card's round button is one of sixty in a folder and wears the plain material,
+    /// because one glass layer per card is sixty of them in one scroll. `flat` is the row's words beside a
+    /// poster, or a toolbar's bare icon: no surface at all.
+    enum TvSurface: Equatable {
+        case flat, material, glass
+    }
+
+    var surface = TvSurface.flat
 
     @State private var busy = false
     /// The list of screens, when a press opens it by itself — a press made before the house had answered
@@ -374,23 +381,34 @@ struct PlayOnTvButton: View {
         }
     }
 
-    /// How the control looks where it sits: its own glass over a picture, the row's words beside a
-    /// poster or in a page, or a bare icon in a toolbar.
+    /// How the control looks where it sits: its own glass over the hero's picture, the plain material on a
+    /// card, the row's words beside a poster, or a bare icon in a toolbar.
     @ViewBuilder private func styled<V: View>(_ control: V) -> some View {
-        if glass {
+        switch surface {
+        case .glass:
             control
                 .buttonStyle(.plain)
                 .foregroundStyle(.white)
                 .theaterGlass(cornerRadius: LucinaTokens.Space.tap / 2)
-        } else if showsTitle {
+        case .material:
             control
                 .buttonStyle(.plain)
-                .font(LucinaTokens.Fonts.footnote.weight(.medium))
-                .foregroundStyle(Theme.textSecondary)
-        } else {
-            control
+                .foregroundStyle(.white)
+                .theaterMaterial(cornerRadius: LucinaTokens.Space.tap / 2)
+        case .flat:
+            if showsTitle {
+                control
+                    .buttonStyle(.plain)
+                    .font(LucinaTokens.Fonts.footnote.weight(.medium))
+                    .foregroundStyle(Theme.textSecondary)
+            } else {
+                control
+            }
         }
     }
+
+    /// Whether the button wears a surface at all: the pill of it is what this padding and this height make.
+    private var overPicture: Bool { surface != .flat }
 
     @ViewBuilder private var face: some View {
         if showsTitle {
@@ -400,12 +418,13 @@ struct PlayOnTvButton: View {
                 Image(systemName: "tv").accessibilityLabel("Play on TV")
             }
             .font(LucinaTokens.Fonts.subheadline.weight(.semibold))
-            .padding(.horizontal, glass ? LucinaTokens.Space.md : 0)
-            .frame(height: glass ? LucinaTokens.Space.tap : nil)
+            .padding(.horizontal, overPicture ? LucinaTokens.Space.md : 0)
+            .frame(height: overPicture ? LucinaTokens.Space.tap : nil)
         } else {
             Image(systemName: "tv")
                 .accessibilityLabel("Play on TV")
-                .frame(width: glass ? LucinaTokens.Space.tap : nil, height: glass ? LucinaTokens.Space.tap : nil)
+                .frame(width: overPicture ? LucinaTokens.Space.tap : nil,
+                       height: overPicture ? LucinaTokens.Space.tap : nil)
         }
     }
 

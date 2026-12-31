@@ -102,8 +102,10 @@ struct FilmCard: View {
         VStack(alignment: .leading, spacing: LucinaTokens.Space.xs) {
             ZStack(alignment: .topTrailing) {
                 card
-                // The television button, a sibling of the play area and not inside it.
-                PlayOnTvButton(item: { castItem }, notice: $castNotice, title: film.film.title, always: true, glass: true)
+                // The television button, a sibling of the play area and not inside it. The plain material,
+                // not the hero's glass: a folder is one of these per card (TC-C071 fix2).
+                PlayOnTvButton(item: { castItem }, notice: $castNotice, title: film.film.title,
+                               always: true, surface: .material)
                     .padding(LucinaTokens.Space.sm)
             }
             if let castNotice {

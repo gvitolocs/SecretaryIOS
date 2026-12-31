@@ -104,7 +104,7 @@ struct TheaterHero: View {
     @ViewBuilder private func row(tvWords: Bool) -> some View {
         playButton
         PlayOnTvButton(item: { castItem }, notice: $castNotice, title: film.film.title,
-                       showsTitle: tvWords, always: true, glass: true)
+                       showsTitle: tvWords, always: true, surface: .glass)
         // Only when there is a saved minute: without one, *Play* already starts at the beginning.
         if media.progress(of: film.film) != nil { fromStartButton }
     }
@@ -158,14 +158,27 @@ struct TheaterHero: View {
 
 /// The hero's picture, blurred and dark, behind the page's top: the pills and the title bar sit on it and
 /// the page reads as one picture rather than a banner over a list.
+///
+/// It is the *thumbnail*, drawn small and scaled up to the space it fills. What sits there is a wash of the
+/// film's colours and not a second look at the poster, so it is not made of the full picture decoded again
+/// and blurred at the page's width (TC-C071 fix2).
 struct TheaterHeroBackdrop: View {
+    /// The small picture's own side, in points. The blur happens here and the scaling after it, so the work
+    /// is this size whatever the page is: 8 of these points is the 34 of a full-width page.
+    private static let edge: CGFloat = 96
+
     let film: TheaterFilm
+    /// The space behind the page's top, as the page measures it.
+    let size: CGSize
 
     var body: some View {
-        Poster(path: film.film.posterUrl, kind: film.film.kind)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        Poster(path: film.film.thumbUrl ?? film.film.posterUrl, kind: film.film.kind)
+            .frame(width: Self.edge, height: Self.edge)
             .clipped()
-            .blur(radius: 34)
+            .blur(radius: 8)
+            .scaleEffect(max(size.width, size.height) / Self.edge)
+            .frame(width: size.width, height: size.height, alignment: .top)
+            .clipped()
             .overlay(Color.black.opacity(0.42))
             .accessibilityHidden(true)
     }

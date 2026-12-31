@@ -92,8 +92,8 @@ struct FilmsView: View {
                 // under the page's colour, which `lucinaScreen` puts in behind this.
                 .background(alignment: .top) {
                     if let hero {
-                        TheaterHeroBackdrop(film: hero)
-                            .frame(height: heroHeight(page) + LucinaTokens.Space.xxxl)
+                        TheaterHeroBackdrop(film: hero, size: CGSize(width: page.size.width,
+                                                                     height: heroHeight(page) + LucinaTokens.Space.xxxl))
                             .frame(maxHeight: .infinity, alignment: .top)
                     }
                 }

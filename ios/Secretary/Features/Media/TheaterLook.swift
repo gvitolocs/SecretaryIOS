@@ -9,21 +9,34 @@ extension View {
     /// The Lucina glass of a control: iOS 26 draws its own glass, an older system gets `ultraThinMaterial`
     /// in the same shape, and an owner who asked for no transparency gets a solid token card instead.
     func theaterGlass(cornerRadius: CGFloat = LucinaTokens.Radius.field) -> some View {
-        modifier(TheaterGlassModifier(cornerRadius: cornerRadius))
+        modifier(TheaterSurfaceModifier(cornerRadius: cornerRadius, glass: true))
+    }
+
+    /// The same shape in the plain material, for a control a list repeats (TC-C071 fix2). A folder of sixty
+    /// films is sixty `glassEffect` layers in one scroll if every card carries its own; the hero and the
+    /// pills are one control each and keep the glass.
+    func theaterMaterial(cornerRadius: CGFloat) -> some View {
+        modifier(TheaterSurfaceModifier(cornerRadius: cornerRadius, glass: false))
     }
 }
 
-private struct TheaterGlassModifier: ViewModifier {
+private struct TheaterSurfaceModifier: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var noTransparency
     let cornerRadius: CGFloat
+    let glass: Bool
 
+    /// The shape is the same either way, and so is the solid token card an owner who asked for no
+    /// transparency gets: what changes is only how much of the page shows through.
     func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         if noTransparency {
-            content.background(Theme.cardRaised, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        } else if #available(iOS 26.0, *) {
+            content.background(Theme.cardRaised, in: shape)
+        } else if glass, #available(iOS 26.0, *) {
             content.glassEffect(in: .rect(cornerRadius: cornerRadius))
+        } else if glass {
+            content.background(.ultraThinMaterial, in: shape)
         } else {
-            content.background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            content.background(.regularMaterial, in: shape)
         }
     }
 }
