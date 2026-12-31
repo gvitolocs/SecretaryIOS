@@ -376,14 +376,15 @@ private struct TheaterPills: View {
     }
 
     /// The chosen pill carries the accent, the only one on the strip; the rest is glass over the page's
-    /// picture. Both are a control's shape, so both are the same height.
+    /// picture. Both are a control's shape, so both are the same height, and both are 44 across: a folder
+    /// named *A* is still a finger's target and not a 20-point dot (TC-C071 fix2).
     @ViewBuilder private func label(_ pick: TheaterChoice) -> some View {
         let pill = caption(pick)
             .font(LucinaTokens.Fonts.footnote.weight(.medium))
             .foregroundStyle(pick == chosen ? Theme.onAccent : Theme.text)
             .lineLimit(1)
             .padding(.horizontal, LucinaTokens.Space.md)
-            .frame(height: LucinaTokens.Space.xxl)
+            .frame(minWidth: LucinaTokens.Space.tap, height: LucinaTokens.Space.xxl)
         if pick == chosen {
             pill.background(Theme.accentFill, in: Capsule())
         } else {

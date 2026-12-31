@@ -74,6 +74,9 @@ struct SeeAllButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        // The shelf's title is the heading; this sits in the same container and is a control, not a heading
+        // for VoiceOver (TC-C071 fix2).
+        .accessibilityRemoveTraits(.isHeader)
         .accessibilityIdentifier("seeAll")
     }
 }

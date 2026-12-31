@@ -23,7 +23,6 @@ struct TheaterHero: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             picture
-            scrim
             VStack(alignment: .leading, spacing: LucinaTokens.Space.xs) {
                 if screens.onTvScreen(for: film.id) != nil {
                     TheaterOnTvMark()
@@ -50,6 +49,14 @@ struct TheaterHero: View {
             .padding(.horizontal, LucinaTokens.Space.gutter)
             .padding(.bottom, LucinaTokens.Space.lg)
             .frame(maxWidth: .infinity, alignment: .leading)
+            // The darkening the words sit on, and it belongs to the block rather than to the picture: a
+            // three-line title at an accessibility size makes the block taller than the picture's bottom
+            // share, and then the first line sat on the bare photo (TC-C071 fix2). The band above fades the
+            // floor into the picture so there is no line where the words begin, and the negative padding
+            // keeps the block the height it lays out as.
+            .padding(.top, Self.floorFade)
+            .background(alignment: .bottom) { floor }
+            .padding(.top, -Self.floorFade)
         }
         .frame(minHeight: height, alignment: .bottom)
         // A card, not one big button: the card's play area and its television button are siblings, so a
@@ -59,6 +66,9 @@ struct TheaterHero: View {
         .readsScreens(while: { castItem }, clearing: $castNotice)
     }
 
+    /// How far the darkening reaches above the words.
+    private static let floorFade: CGFloat = LucinaTokens.Space.xxxl
+
     /// The picture edge to edge, filling whatever height the block of words asked for.
     private var picture: some View {
         Poster(path: film.film.posterUrl, kind: film.film.kind)
@@ -67,13 +77,16 @@ struct TheaterHero: View {
             .accessibilityHidden(true)
     }
 
-    /// The darkening at the bottom: white on it keeps 4.5:1 whatever the frame underneath is.
-    private var scrim: some View {
-        LinearGradient(stops: [.init(color: .clear, location: 0.3),
-                              .init(color: .black.opacity(0.52), location: 0.66),
-                              .init(color: .black.opacity(0.86), location: 1)],
-                       startPoint: .top, endPoint: .bottom)
-            .accessibilityHidden(true)
+    /// The darkening under the words: 0.86 of black wherever a line sits, which is 4.5:1 against white
+    /// whatever the frame underneath is. It is a floor the block stands on, so it grows with the block
+    /// instead of being a share of the picture (TC-C071 fix2).
+    private var floor: some View {
+        VStack(spacing: 0) {
+            LinearGradient(colors: [.clear, .black.opacity(0.86)], startPoint: .top, endPoint: .bottom)
+                .frame(height: Self.floorFade)
+            Color.black.opacity(0.86)
+        }
+        .accessibilityHidden(true)
     }
 
     /// The row of controls, in the three shapes it takes: every word while they fit across the page, the
