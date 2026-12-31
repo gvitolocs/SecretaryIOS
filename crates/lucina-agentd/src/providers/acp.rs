@@ -1562,18 +1562,51 @@ pub fn acp_detail(update: &Value, previous: Option<&ToolCallDetail>) -> ToolCall
     }
 }
 
-/// Cursor and Copilot end a turn normally when the account is out of quota, with
-/// the notice as the whole reply ("Upgrade your plan to continue", "Error: You have
-/// exceeded your monthly quota ..."). Such a turn did no work: it's a quota failure.
+/// Cursor, Copilot and Antigravity can end a turn normally when the account is out of
+/// quota: either with the notice as the whole reply ("Upgrade your plan to continue",
+/// "Error: You have exceeded your monthly quota ..."), or (Antigravity, real sample from
+/// VS-R544) as the last line of an otherwise normal turn:
+/// `Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 95h6m4s.`
+/// Returns the matching quota notice line when the reply ended on quota.
+pub fn quota_reply_error(reply: &str) -> Option<String> {
+    let trimmed = reply.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let whole_lower = trimmed.to_lowercase();
+    let whole = whole_lower
+        .strip_prefix("error:")
+        .map(str::trim)
+        .unwrap_or(&whole_lower);
+    if whole.len() < 400
+        && (whole.starts_with("upgrade your plan to continue")
+            || whole.starts_with("you have exceeded your monthly quota")
+            || whole.starts_with("you've hit your usage limit")
+            || whole.starts_with("you have hit your usage limit")
+            || whole.starts_with("usage limit reached")
+            || whole.starts_with("individual quota reached"))
+    {
+        return Some(trimmed.to_string());
+    }
+    let last_line = trimmed
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    let last_lower = last_line.to_lowercase();
+    let last = last_lower
+        .strip_prefix("error:")
+        .map(str::trim)
+        .unwrap_or(&last_lower);
+    if last.len() < 400 && last.starts_with("individual quota reached") {
+        return Some(last_line.to_string());
+    }
+    None
+}
+
+/// Whether a turn's assistant reply ended with a provider quota notice rather than completing.
 pub fn is_quota_reply(reply: &str) -> bool {
-    let r = reply.trim().to_lowercase();
-    let r = r.strip_prefix("error:").map(str::trim).unwrap_or(&r);
-    r.len() < 400
-        && (r.starts_with("upgrade your plan to continue")
-            || r.starts_with("you have exceeded your monthly quota")
-            || r.starts_with("you've hit your usage limit")
-            || r.starts_with("you have hit your usage limit")
-            || r.starts_with("usage limit reached"))
+    quota_reply_error(reply).is_some()
 }
 
 pub(super) fn tool_status(v: &Value) -> Option<ToolCallStatus> {
@@ -1948,10 +1981,11 @@ impl Session for AcpSession {
             if !ours {
                 return;
             }
+            let quota_err = quota_reply_error(&reply);
             let ended = match &result {
                 Ok(v) if v["stopReason"] == "cancelled" => Ended::Canceled,
                 Ok(v) if v["stopReason"] == "refusal" => Ended::Failed,
-                Ok(_) if is_quota_reply(&reply) => Ended::Failed,
+                Ok(_) if quota_err.is_some() => Ended::Failed,
                 Ok(_) => Ended::Completed,
                 Err(_) => Ended::Failed,
             };
@@ -1964,10 +1998,10 @@ impl Session for AcpSession {
                 let _ = events.send(e);
             }
             let ev = match result {
-                Ok(_) if is_quota_reply(&reply) => StreamEvent::TurnFailed {
+                Ok(_) if quota_err.is_some() => StreamEvent::TurnFailed {
                     provider: provider.clone(),
                     turn_id: Some(turn_id),
-                    error: reply.trim().to_string(),
+                    error: quota_err.unwrap_or_else(|| reply.trim().to_string()),
                     code: Some("quota".into()),
                     diagnostic: None,
                 },

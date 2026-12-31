@@ -2389,18 +2389,55 @@ impl Manager {
                             .merged(&usage),
                     );
                 }
-                let r = self
-                    .transition(agent, Event::TurnCompleted, None)
-                    .map(|_| ());
-                agent.active_turn = None;
-                if r.is_ok() {
-                    agent.antigravity_rate_retries = 0;
-                    self.breaker_observe_success(&agent.record.provider);
+                // Defense-in-depth for Antigravity turns that ended normally (`idle`) with a
+                // quota notice as their last line (e.g. `Individual quota reached. Please
+                // upgrade your subscription to increase your limits. Resets in 95h6m4s.`).
+                // Only inspect assistant output produced during this turn (after the latest user
+                // message or failover notification).
+                let turn_rows = match agent.rows.iter().rposition(|r| {
+                    matches!(
+                        r.item,
+                        TimelineItem::UserMessage { .. } | TimelineItem::Notification { .. }
+                    )
+                }) {
+                    Some(idx) => &agent.rows[idx + 1..],
+                    None => &agent.rows[..],
+                };
+                let idle_quota = (agent.record.provider == crate::providers::antigravity::ID)
+                    .then(|| last_assistant_text(turn_rows))
+                    .flatten()
+                    .and_then(|txt| crate::providers::acp::quota_reply_error(&txt));
+                if let Some(quota_line) = idle_quota {
+                    let message = format_turn_failed(&quota_line, Some("quota"), None);
+                    let r = self
+                        .transition(agent, Event::TurnFailed, Some(&message))
+                        .map(|_| ());
+                    agent.record.last_error = Some(quota_line);
+                    agent.active_turn = None;
+                    Self::gate_turn_ended(agent);
+                    if r.is_ok() {
+                        if let Some(recovery) = self.antigravity_recovery_check(agent) {
+                            self.spawn_antigravity_recovery(agent_id.to_string(), recovery);
+                        }
+                        self.breaker_observe_failure(agent);
+                        self.release_if_errored(agent);
+                        self.wake_queue();
+                    }
+                    r
+                } else {
+                    let r = self
+                        .transition(agent, Event::TurnCompleted, None)
+                        .map(|_| ());
+                    agent.active_turn = None;
+                    if r.is_ok() {
+                        agent.antigravity_rate_retries = 0;
+                        self.breaker_observe_success(&agent.record.provider);
+                    }
+                    if r.is_ok() && agent.turn_base.is_some() && !agent.record.internal {
+                        self.gate_turn_completed(agent);
+                    }
+                    r
                 }
-                if r.is_ok() && agent.turn_base.is_some() && !agent.record.internal {
-                    self.gate_turn_completed(agent);
-                }
-                r
             }
             StreamEvent::TurnFailed {
                 error,

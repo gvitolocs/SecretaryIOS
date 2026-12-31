@@ -235,6 +235,51 @@ pub const META_ACCOUNT_ID: &str = "accountId";
 pub const META_ACCOUNT_LABEL: &str = "accountLabel";
 pub const META_APP_DATA_DIR: &str = "appDataDir";
 
+/// Environment override that keeps `agy` from authenticating via the host desktop keyring
+/// (`ChainedAuth: authenticated via keyring`) when running an isolated account profile.
+/// `agy` has no CLI flag of its own to disable keyring lookup; pointing the session bus at a
+/// nonexistent socket makes it fall back to the profile's own OAuth token file.
+pub const KEYRING_BLOCK_ENV: (&str, &str) = ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent");
+
+/// Whether `(account_id, app_data_dir)` refers to the host's own default profile (which keeps
+/// access to the desktop keyring).
+pub fn is_host_profile(account_id: &str, app_data_dir: &str) -> bool {
+    account_id == DEFAULT_ACCOUNT_ID || app_data_dir == DEFAULT_APP_DATA_DIR
+}
+
+/// Extra environment variables needed to isolate `agy` from the host desktop keyring for a given
+/// account profile. Empty for the host's own profile; blocks the session bus for every other
+/// profile so `agy` reads that profile's own file instead of the host keyring.
+pub fn keyring_env_for(account_id: &str, app_data_dir: &str) -> Vec<(String, String)> {
+    if is_host_profile(account_id, app_data_dir) {
+        Vec::new()
+    } else {
+        vec![(
+            KEYRING_BLOCK_ENV.0.to_string(),
+            KEYRING_BLOCK_ENV.1.to_string(),
+        )]
+    }
+}
+
+/// Compares the email address observed in a profile's `cli.log` after session startup against the
+/// chosen account's expected email. If both are known and differ, returns an error reason so the
+/// session is ended immediately and never counted against the wrong account.
+pub fn verify_session_email(expected: Option<&str>, observed: Option<&str>) -> Result<(), String> {
+    let Some(exp) = expected.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let Some(obs) = observed.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    if exp.eq_ignore_ascii_case(obs) {
+        return Ok(());
+    }
+    Err(format!(
+        "Antigravity session authenticated as `{obs}` instead of chosen account `{exp}`; \
+         ending session to prevent using the wrong account's quota"
+    ))
+}
+
 /// Default maximum concurrent running sessions per Antigravity account.
 pub const DEFAULT_MAX_PER_ACCOUNT: usize = 2;
 
@@ -819,6 +864,41 @@ fn discover_email(home: &Path, app_data_dir: &str) -> Option<String> {
     extract_email_from_log(&log_tail(&log)?)
 }
 
+/// Current byte length of the profile's `cli.log` (0 when missing), used to read only what a
+/// newly started session wrote.
+fn log_len(home: &Path, app_data_dir: &str) -> u64 {
+    let log = home.join(GEMINI_DIR).join(app_data_dir).join(LOG_FILE);
+    std::fs::metadata(log).map(|m| m.len()).unwrap_or(0)
+}
+
+/// Reads the last `applyAuthResult: email=` written to the profile's `cli.log` at or after
+/// `offset` (falling back to the tail from 0 if the file was recreated/truncated or `offset == 0`).
+fn read_email_since(home: &Path, app_data_dir: &str, offset: u64) -> Option<String> {
+    let log = home.join(GEMINI_DIR).join(app_data_dir).join(LOG_FILE);
+    let meta = std::fs::metadata(&log).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    let start = if meta.len() < offset {
+        0
+    } else if offset == 0 {
+        meta.len().saturating_sub(LOG_TAIL)
+    } else {
+        offset.max(meta.len().saturating_sub(LOG_TAIL))
+    };
+    if start >= meta.len() {
+        return None;
+    }
+    let mut file = std::fs::File::open(&log).ok()?;
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(LOG_TAIL)
+        .read_to_end(&mut buf)
+        .ok()?;
+    extract_email_from_log(&String::from_utf8_lossy(&buf))
+}
+
 /// The last [`LOG_TAIL`] bytes of a file: the account is stated near the end, and the log only ever
 /// grows.
 fn log_tail(path: &Path) -> Option<String> {
@@ -1077,22 +1157,22 @@ pub async fn start_account_login(
             )));
         }
     }
-    let mut child = tokio::process::Command::new(&bin)
-        .args(["acp", "--app-data-dir", &app_data_dir, "--login"])
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args(["acp", "--app-data-dir", &app_data_dir, "--login"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env_clear()
         .envs(crate::env::scrubbed_env(&[]))
+        .envs(keyring_env_for(&account_id, &app_data_dir))
         .env("BROWSER", "/bin/false")
         .env("DISPLAY", "")
-        .process_group(0)
-        .spawn()
-        .map_err(|e| {
-            AccountError::Unavailable(format!(
-                "cannot start `agy acp --app-data-dir {app_data_dir} --login`: {e}"
-            ))
-        })?;
+        .process_group(0);
+    let mut child = cmd.spawn().map_err(|e| {
+        AccountError::Unavailable(format!(
+            "cannot start `agy acp --app-data-dir {app_data_dir} --login`: {e}"
+        ))
+    })?;
     let pid = child.id().unwrap_or_default();
     let ticks = start_ticks(pid);
     let Some(stdin) = child.stdin.take() else {
@@ -1283,7 +1363,7 @@ pub async fn complete_account_login(
     if email.is_none() {
         // The CLI states the account in its own log when a session runs, so one short run is what
         // fills the address in. Nothing of that run's output is kept or returned.
-        warm_auth_log(&home, &bin, &app_data_dir).await;
+        warm_auth_log(&home, &bin, &account_id, &app_data_dir).await;
         email = discover_email(&home, &app_data_dir);
     }
     let entry = {
@@ -1344,7 +1424,7 @@ pub async fn complete_account_login(
 /// Runs `agy acp --stdio` for a moment so the CLI writes the account it signed in as to the profile's
 /// log, which is where [`discover_email`] reads it from. The run ends as soon as the address is there
 /// or [`PROBE`] has passed; nothing of its output is kept.
-async fn warm_auth_log(home: &Path, bin: &Path, app_data_dir: &str) {
+async fn warm_auth_log(home: &Path, bin: &Path, account_id: &str, app_data_dir: &str) {
     let Ok(mut child) = tokio::process::Command::new(bin)
         .args(["acp", "--stdio", "--app-data-dir", app_data_dir])
         .stdin(Stdio::piped())
@@ -1352,6 +1432,7 @@ async fn warm_auth_log(home: &Path, bin: &Path, app_data_dir: &str) {
         .stderr(Stdio::piped())
         .env_clear()
         .envs(crate::env::scrubbed_env(&[]))
+        .envs(keyring_env_for(account_id, app_data_dir))
         .process_group(0)
         .kill_on_drop(true)
         .spawn()
@@ -1739,7 +1820,9 @@ pub fn parse_retry_after(text: &str) -> Option<Duration> {
 /// Wordings grounded in existing code/tests:
 /// - Auth: `breaker.rs` (`failed to authenticate`, `not logged in`, `oauth session expired`,
 ///   `please sign in`, `session token is invalid`, `401 unauthorized`), `qoder.rs` (`401`).
-/// - Quota: `acp.rs` (`upgrade your plan to continue`, `you have exceeded your monthly quota`,
+/// - Quota: real `agy` sample from VS-R544 (`Individual quota reached. Please upgrade your
+///   subscription to increase your limits. Resets in 95h6m4s.`), `acp.rs`
+///   (`upgrade your plan to continue`, `you have exceeded your monthly quota`,
 ///   `you've hit your usage limit`, `you have hit your usage limit`, `usage limit reached`),
 ///   `turn_watch.rs` (`free usage limit reached`, `usage limit`, `insufficient balance`,
 ///   `insufficient_quota`, `quota exceeded`, `exceeded your current quota`, `payment required`),
@@ -1775,6 +1858,8 @@ pub fn classify_error(text: &str, now: DateTime<Utc>) -> AccountErrorKind {
     }
 
     const QUOTA: &[&str] = &[
+        "individual quota reached",
+        "upgrade your subscription to increase your limits",
         "code: quota",
         "quota_exhausted",
         "quota exceeded",
@@ -1984,6 +2069,7 @@ pub fn choose_account<'a>(
 pub struct BoundAccount {
     pub id: String,
     pub label: String,
+    pub email: Option<String>,
     pub app_data_dir: String,
 }
 
@@ -2280,6 +2366,7 @@ impl AccountPool {
         let bound = BoundAccount {
             id: chosen.entry.id.clone(),
             label: chosen.entry.label.clone(),
+            email: chosen.entry.email.clone(),
             app_data_dir: chosen.entry.app_data_dir.clone(),
         };
         *st.running.entry(bound.id.clone()).or_default() += 1;
@@ -2338,9 +2425,11 @@ impl AccountPool {
                 .map(|m| m.entry.label.clone())
                 .or_else(|| saved_label.map(str::to_string))
                 .unwrap_or_else(|| id.clone());
+            let email = matched.and_then(|m| m.entry.email.clone());
             return Ok(BoundAccount {
                 id,
                 label,
+                email,
                 app_data_dir: dir.to_string(),
             });
         }
@@ -2354,9 +2443,11 @@ impl AccountPool {
         let label = matched
             .map(|m| m.entry.label.clone())
             .unwrap_or_else(|| DEFAULT_LABEL.into());
+        let email = matched.and_then(|m| m.entry.email.clone());
         Ok(BoundAccount {
             id,
             label,
+            email,
             app_data_dir: dir,
         })
     }
@@ -2375,6 +2466,7 @@ impl AccountPool {
         Ok(BoundAccount {
             id: acc.entry.id.clone(),
             label: acc.entry.label.clone(),
+            email: acc.entry.email.clone(),
             app_data_dir: acc.entry.app_data_dir.clone(),
         })
     }
@@ -2595,14 +2687,26 @@ impl AntigravityProvider {
         )
     }
 
-    /// Ensures the spawned `agy` sees the provider's custom home directory in isolated tests.
-    fn prepare_config(&self, mut config: SessionConfig) -> SessionConfig {
+    /// Prepares the session environment: isolates non-host profiles from the desktop keyring via
+    /// [`KEYRING_BLOCK_ENV`] (while keeping the keyring reachable for the host's own profile) and
+    /// sets `HOME` for isolated test pools.
+    fn prepare_config(&self, mut config: SessionConfig, account: &BoundAccount) -> SessionConfig {
         if self.pool.custom_home && !config.env.iter().any(|(k, _)| k == "HOME") {
             config
                 .env
                 .push(("HOME".into(), self.pool.home.display().to_string()));
         }
+        for (k, v) in keyring_env_for(&account.id, &account.app_data_dir) {
+            config.env.retain(|(ek, _)| ek != &k);
+            config.env.push((k, v));
+        }
         config
+    }
+
+    /// Verifies that the started session's profile log matches the chosen account's email.
+    fn verify_started_email(&self, account: &BoundAccount, log_offset: u64) -> Result<(), String> {
+        let observed = read_email_since(&self.pool.home, &account.app_data_dir, log_offset);
+        verify_session_email(account.email.as_deref(), observed.as_deref())
     }
 }
 
@@ -2664,9 +2768,10 @@ impl Provider for AntigravityProvider {
             turn_active.clone(),
         );
         let has_prompt = config.has_initial_prompt;
+        let log_offset = log_len(&self.pool.home, &account.app_data_dir);
         let agent = self.agent_for(&account.app_data_dir);
         let inner = match agent
-            .create_session(self.prepare_config(config), wrapped_events)
+            .create_session(self.prepare_config(config, &account), wrapped_events)
             .await
         {
             Ok(s) => s,
@@ -2677,6 +2782,13 @@ impl Provider for AntigravityProvider {
                 return Err(e);
             }
         };
+        if let Err(reason) = self.verify_started_email(&account, log_offset) {
+            inner.close().await;
+            if turn_active.swap(false, Ordering::SeqCst) {
+                self.pool.release_running(&account.id);
+            }
+            return Err(ProviderError::new(reason));
+        }
         self.pool.record_last_used(&account.id, self.pool.now());
         if !has_prompt && turn_active.swap(false, Ordering::SeqCst) {
             self.pool.release_running(&account.id);
@@ -2705,9 +2817,14 @@ impl Provider for AntigravityProvider {
             turn_active.clone(),
         );
         let has_prompt = config.has_initial_prompt;
+        let log_offset = log_len(&self.pool.home, &account.app_data_dir);
         let agent = self.agent_for(&account.app_data_dir);
         let inner = match agent
-            .resume_session(handle, self.prepare_config(config), wrapped_events)
+            .resume_session(
+                handle,
+                self.prepare_config(config, &account),
+                wrapped_events,
+            )
             .await
         {
             Ok(s) => s,
@@ -2718,6 +2835,13 @@ impl Provider for AntigravityProvider {
                 return Err(e);
             }
         };
+        if let Err(reason) = self.verify_started_email(&account, log_offset) {
+            inner.close().await;
+            if turn_active.swap(false, Ordering::SeqCst) {
+                self.pool.release_running(&account.id);
+            }
+            return Err(ProviderError::new(reason));
+        }
         if !has_prompt && turn_active.swap(false, Ordering::SeqCst) {
             self.pool.release_running(&account.id);
         }
