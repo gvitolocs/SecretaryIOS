@@ -197,7 +197,7 @@ impl Prompts {
                 if self.deepseek_only {
                     "Lucina reasons only through the DeepSeek API (LUCINA_DEEPSEEK_ONLY=true); local Ollama models do not answer her chat."
                 } else {
-                    "Lucina reasons through the planner chain (hosted providers first, local Ollama fallbacks, DeepSeek last)."
+                    "Lucina reasons through the first free model that is available (Qoder, Mistral, a local one)."
                 },
                 "Lucina Agents (project work) and Honcho run on nezopt.",
                 "The old nespc and pi-home Lucina runtimes are disabled; Oracle peer1 runs Poko only.",
