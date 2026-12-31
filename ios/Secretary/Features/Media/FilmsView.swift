@@ -3,245 +3,322 @@ import SwiftUI
 /// Theater (owner, 2026-10-26): the film folders on the server (`scope=films`, the "Film" and "Dansk
 /// film" folders), apart from the Gallery (phone backups) and the Drive (the archive). Continue
 /// watching comes first; a tap plays from the saved minute.
+///
+/// The look of 2026-12 (TC-C071): the film to go on with opens the page as a hero, a row of pills under
+/// the title bar filters it, and what follows is shelves — *Continue watching*, *Recently added*, one per
+/// folder — or a grid when a pill names a folder. The folders are read at the same time and each shows
+/// when it arrives, in the order of size. The television button is on every card, on the hero and in the
+/// player, so *Play on TV* is never missing. The rules of the page are `TheaterRules`, the card is
+/// `FilmCard`, the opener is `TheaterHero`; what is left here is the page and its reading.
 struct FilmsView: View {
     @Environment(MediaPlayer.self) private var media
     @Environment(GalleryStore.self) private var gallery
     @Environment(AppModel.self) private var app
-    @State private var folders: [Folder] = []
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// The folders that have arrived, in the fixed order: biggest first.
+    @State private var folders: [TheaterFolder] = []
+    /// The order the server counted them in, so a folder that arrives late takes its place in it instead
+    /// of pushing the ones already on the page down.
+    @State private var order: [String] = []
     @State private var query = ""
     @State private var loading = false
     @State private var loadError: String?
 
-    struct Folder: Identifiable {
-        let id: String
-        let title: String
-        let films: [MediaItem]
-    }
+    /// Where the page begins: a chosen pill brings the owner back to the top of it.
+    private static let topID = "theater-top"
+    /// The most films read out of one folder, as before.
+    private static let pageLimit = 2000
+    /// The hero's height as a share of the page.
+    private static let heroShare: CGFloat = 0.46
 
     var body: some View {
         @Bindable var media = media
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: LucinaTokens.Space.lg) {
-                if let loadError {
-                    Text(loadError).font(LucinaTokens.Fonts.footnote).foregroundStyle(Theme.textSecondary)
-                        .padding(.horizontal, LucinaTokens.Space.gutter)
-                }
-                let resume = query.isEmpty ? media.continueItems(in: allFilms) : []
-                if !resume.isEmpty {
-                    SectionHeader("Continue watching").padding(.horizontal, LucinaTokens.Space.gutter)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(spacing: LucinaTokens.Space.gridGap) {
-                            ForEach(resume) { film in
-                                FilmCard(film: film, album: album(of: film), showsRemaining: true) { play(film) }
-                                    .frame(width: 260)
+        let films = allFilms
+        let shown = TheaterRules.films(for: choice, in: folders, all: films, query: query)
+        let hero = heroFilm(in: shown)
+        let pages = choice == .all ? shelves(all: films, hero: hero) : []
+
+        GeometryReader { page in
+            ScrollViewReader { edge in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: LucinaTokens.Space.lg) {
+                        if let loadError {
+                            Text(loadError).font(LucinaTokens.Fonts.footnote).foregroundStyle(Theme.textSecondary)
+                                .padding(.horizontal, LucinaTokens.Space.gutter)
+                        }
+                        if let hero {
+                            TheaterHero(film: hero, album: albumByID[hero.id], height: heroHeight(page)) { fromStart in
+                                play(hero, fromStart: fromStart)
                             }
                         }
-                        .padding(.horizontal, LucinaTokens.Space.gutter)
-                    }
-                }
-                ForEach(shownFolders) { folder in
-                    SectionHeader(LocalizedStringKey(folder.title)) {
-                        Text("\(folder.films.count)").font(LucinaTokens.Fonts.footnote).foregroundStyle(Theme.textSecondary)
-                    }
-                    .padding(.horizontal, LucinaTokens.Space.gutter)
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: LucinaTokens.Space.gridGap)],
-                              alignment: .leading, spacing: LucinaTokens.Space.lg) {
-                        ForEach(folder.films) { film in
-                            FilmCard(film: film, album: folder.id) { play(film) }
+                        ForEach(pages) { shelf in
+                            TheaterShelfRow(shelf: shelf, albumOf: { albumByID[$0.id] },
+                                            play: { film, fromStart in play(film, fromStart: fromStart) }) { id in
+                                select(.folder(id), edge: edge)
+                            }
+                        }
+                        if case let .folder(id) = choice {
+                            TheaterGrid(films: shown, album: id) { film, fromStart in
+                                play(film, fromStart: fromStart)
+                            }
+                            .padding(.horizontal, LucinaTokens.Space.gutter)
+                        }
+                        // Where the films will be while the folders read, so nothing jumps when they land.
+                        if loading && folders.isEmpty {
+                            TheaterPlaceholders().padding(.horizontal, LucinaTokens.Space.gutter)
+                        }
+                        if folders.isEmpty, !loading, loadError == nil {
+                            ContentUnavailableView("Nothing in the Theater yet", systemImage: "film",
+                                                   description: Text("The Theater shows the films in the Film and Dansk film folders on the server."))
                         }
                     }
-                    .padding(.horizontal, LucinaTokens.Space.gutter)
+                    .padding(.bottom, LucinaTokens.Space.xxl)
+                    .id(Self.topID)
                 }
-                if folders.isEmpty, !loading, loadError == nil {
-                    ContentUnavailableView("Nothing in the Theater yet", systemImage: "film",
-                                           description: Text("The Theater shows the films in the Film and Dansk film folders on the server."))
+                // The hero's own picture, blurred and dark, behind the page's top — under the pills, and
+                // under the page's colour, which `lucinaScreen` puts in behind this.
+                .background(alignment: .top) {
+                    if let hero {
+                        TheaterHeroBackdrop(film: hero)
+                            .frame(height: heroHeight(page) + LucinaTokens.Space.xxxl)
+                            .frame(maxHeight: .infinity, alignment: .top)
+                    }
                 }
+                .lucinaScreen("Theater")
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    if !folders.isEmpty {
+                        TheaterPills(folders: folders, chosen: choice) { select($0, edge: edge) }
+                    }
+                }
+                .overlay { if loading && folders.isEmpty { ProgressView() } }
+                .searchable(text: $query, prompt: Text("Search films"))
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if media.current != nil, !media.presented { MiniPlayer() }
+                }
+                .task {
+                    await load()
+                    playRequested()
+                    #if DEBUG || SCREENSHOTS
+                    // Not cancelled when the player cover hides this screen.
+                    Task { @MainActor in
+                        await MediaSelfTest.runIfRequested(media: media, items: allFilms.map(\.film))
+                        await MediaSelfTest.timeToFirstFrame(media: media, items: allFilms.map(\.film))
+                    }
+                    #endif
+                }
+                .task { await media.syncProgress() }
+                .onChange(of: app.openFilmID) { _, _ in playRequested() }
+                .refreshable {
+                    await load()
+                    await media.syncProgress()
+                }
+                .fullScreenCover(isPresented: $media.presented) { MediaPlayerScreen() }
             }
-            .padding(.bottom, LucinaTokens.Space.xxl)
         }
-        .lucinaScreen("Theater")
-        .overlay { if loading && folders.isEmpty { ProgressView() } }
-        .searchable(text: $query, prompt: Text("Search films"))
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if media.current != nil, !media.presented { MiniPlayer() }
-        }
-        .task {
-            await load()
-            playRequested()
-            #if DEBUG || SCREENSHOTS
-            // Not cancelled when the player cover hides this screen.
-            Task { @MainActor in
-                await MediaSelfTest.runIfRequested(media: media, items: allFilms)
-                await MediaSelfTest.timeToFirstFrame(media: media, items: allFilms)
-            }
-            #endif
-        }
-        .task { await media.syncProgress() }
-        .onChange(of: app.openFilmID) { _, _ in playRequested() }
-        .refreshable {
-            await load()
-            await media.syncProgress()
-        }
-        .fullScreenCover(isPresented: $media.presented) { MediaPlayerScreen() }
     }
 
-    private var allFilms: [MediaItem] {
+    // MARK: What the page shows
+
+    private var allFilms: [TheaterFilm] {
         var seen = Set<String>()
         return folders.flatMap(\.films).filter { seen.insert($0.id).inserted }
     }
 
-    private var shownFolders: [Folder] {
-        let q = query.trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty else { return folders }
-        return folders.map { Folder(id: $0.id, title: $0.title, films: $0.films.filter { $0.title.localizedCaseInsensitiveContains(q) }) }
-            .filter { !$0.films.isEmpty }
+    /// The folder a film sits in: a screen asked to play it keeps to that album for next and previous, and
+    /// a card in a shelf of more than one folder needs it without searching the shelves again.
+    private var albumByID: [String: String] {
+        var map: [String: String] = [:]
+        for folder in folders {
+            for film in folder.films where map[film.id] == nil { map[film.id] = folder.id }
+        }
+        return map
     }
+
+    /// The chosen pill: kept while the app is open. A folder still reading is the choice too — a page that
+    /// is not read yet shows its placeholders rather than the whole library.
+    private var choice: TheaterChoice {
+        guard let id = app.theaterFolderID else { return .all }
+        if loading || folders.contains(where: { $0.id == id }) { return .folder(id) }
+        return .all
+    }
+
+    /// The shelves of the *All* page, with the search on them.
+    private func shelves(all films: [TheaterFilm], hero: TheaterFilm?) -> [TheaterShelf] {
+        let started = TheaterRules.resumed(all: films, recentIDs: media.continueItems(in: films.map(\.film)).map(\.id))
+        return TheaterRules.filtered(TheaterRules.shelves(all: films, resumed: started, folders: folders, hero: hero),
+                                     query: query)
+    }
+
+    /// The film the page opens with, out of what the page shows. A search is the owner looking for
+    /// something, so the results carry it and the hero stands aside (as *Continue watching* did).
+    private func heroFilm(in films: [TheaterFilm]) -> TheaterFilm? {
+        guard query.trimmingCharacters(in: .whitespaces).isEmpty, !films.isEmpty else { return nil }
+        let started = TheaterRules.resumed(all: films, recentIDs: media.continueItems(in: films.map(\.film)).map(\.id))
+        return TheaterRules.hero(all: films, resumed: started)
+    }
+
+    private func heroHeight(_ page: GeometryProxy) -> CGFloat {
+        let screen = page.size.height + page.safeAreaInsets.top + page.safeAreaInsets.bottom
+        return max(200, screen * Self.heroShare)
+    }
+
+    private func select(_ pick: TheaterChoice, edge: ScrollViewProxy) {
+        guard pick != choice else { return }
+        switch pick {
+        case .all: app.theaterFolderID = nil
+        case let .folder(id): app.theaterFolderID = id
+        }
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: LucinaTokens.Motion.slow)) {
+            edge.scrollTo(Self.topID, anchor: .top)
+        }
+    }
+
+    // MARK: Playing
 
     /// The film a `/films/play/<id>` link asked for, once the folders are loaded.
     private func playRequested() {
         guard let id = app.openFilmID, !loading else { return }
         app.openFilmID = nil
-        if let film = allFilms.first(where: { $0.id == id }) { play(film) }
+        if let film = allFilms.first(where: { $0.id == id }) { play(film, fromStart: false) }
     }
 
     /// One film at a time: the next file in a folder is another film, not a next episode.
-    private func play(_ film: MediaItem, fromStart: Bool = false) {
-        media.play([film], startAt: 0, fromStart: fromStart, cast: CastSource(scope: .films, album: album(of: film)))
+    private func play(_ film: TheaterFilm, fromStart: Bool) {
+        media.play([film.film], startAt: 0, fromStart: fromStart,
+                   cast: CastSource(scope: .films, album: albumByID[film.id]))
         media.presented = true
     }
 
-    /// The folder a film sits in: a screen asked to play it keeps to that album for next and previous.
-    private func album(of film: MediaItem) -> String? {
-        folders.first { folder in folder.films.contains { $0.id == film.id } }?.id
+    // MARK: Reading
+
+    /// One folder's read, from a task of its own: the films as the server gave them, and the line the
+    /// owner hears when it could not be made.
+    private struct FolderRead: Sendable {
+        let id: String
+        let title: String
+        let items: [GalleryItem]
+        let problem: String?
     }
 
-    /// The film folders (user albums in `scope=films`, biggest first), then their videos.
+    /// The folders at the same time, each shown when it arrives. Every album reads its own pages, so the
+    /// biggest one no longer waits for the slowest, and each answer lands in the fixed order rather than in
+    /// the order it came. A folder already on the page keeps its place while its new read runs.
     private func load() async {
         loading = true
         defer { loading = false }
         do {
             let api = gallery.api()
-            let albums = try await api.albums(scope: "films").filter { $0.systemKey == nil && $0.count > 0 }
-            var loaded: [Folder] = []
-            for album in albums.sorted(by: { $0.count > $1.count }) {
-                var films: [MediaItem] = []
-                var cursor: String?
-                repeat {
-                    let page = try await api.items(GalleryAPI.Filter(scope: "films", kind: "video", album: album.id), cursor: cursor)
-                    films += page.items.map(\.mediaItem)
-                    cursor = page.nextCursor
-                } while cursor != nil && films.count < 2000
-                films.sort { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
-                if !films.isEmpty { loaded.append(Folder(id: album.id, title: album.title, films: films)) }
+            let albums = TheaterRules.ordered(try await api.albums(scope: "films"))
+            order = albums.map(\.id)
+            var arrived = folders
+            var problem: String?
+            await withTaskGroup(of: FolderRead.self) { group in
+                for album in albums {
+                    group.addTask {
+                        var items: [GalleryItem] = []
+                        var cursor: String?
+                        repeat {
+                            do {
+                                let page = try await api.items(GalleryAPI.Filter(scope: "films", kind: "video", album: album.id),
+                                                               cursor: cursor)
+                                items += page.items
+                                cursor = page.nextCursor
+                            } catch is CancellationError {
+                                return FolderRead(id: album.id, title: album.title, items: items, problem: nil)
+                            } catch {
+                                return FolderRead(id: album.id, title: album.title, items: items,
+                                                   problem: error.localizedDescription)
+                            }
+                        } while cursor != nil && items.count < Self.pageLimit && !Task.isCancelled
+                        return FolderRead(id: album.id, title: album.title, items: items, problem: nil)
+                    }
+                }
+                for await read in group {
+                    if let problemText = read.problem { problem = problemText }
+                    let landing = TheaterFolder(id: read.id, title: read.title, films: arranged(read.items))
+                    if let at = arrived.firstIndex(where: { $0.id == read.id }) { arrived[at] = landing } else { arrived.append(landing) }
+                    folders = TheaterRules.arranged(arrived, in: order)
+                }
             }
-            folders = loaded
-            loadError = nil
+            loadError = problem
+            guard !Task.isCancelled else { return }
+            let left = Set(order)
+            folders = TheaterRules.arranged(arrived.filter { left.contains($0.id) }, in: order)
         } catch is CancellationError {
         } catch {
             loadError = error.localizedDescription
         }
     }
+
+    /// The folder's films as the page keeps them: the library's date beside each, and the title order the
+    /// shelves and the grid show.
+    private func arranged(_ items: [GalleryItem]) -> [TheaterFilm] {
+        var seen = Set<String>()
+        var films = items.compactMap { item -> TheaterFilm? in
+            guard seen.insert(item.id).inserted else { return nil }
+            return TheaterFilm(film: item.mediaItem, addedAt: item.createdAt.flatMap(GalleryFormat.parse))
+        }
+        films.sort { $0.film.title.localizedStandardCompare($1.film.title) == .orderedAscending }
+        return films
+    }
 }
 
-/// A film: its poster frame (16:9) with the saved progress along the bottom, the title, and the
-/// edition after " - " ("Dansk dub + Dansk subs") as a second line.
-private struct FilmCard: View {
-    @Environment(MediaPlayer.self) private var media
-    let film: MediaItem
-    /// The folder this card sits in: a screen asked for this film stays inside that album.
-    var album: String?
-    var showsRemaining = false
-    let play: () -> Void
-    /// The line the screen answers with, beside the button and outside its guard.
-    @State private var castNotice: CastNotice?
+/// The filter under the title bar (TC-C071): `All`, then one pill per film folder as the server names it,
+/// biggest first. A pill filters the page; the choice is kept while the app is open, so the page comes
+/// back the way the owner left it. Glass because it is a control, accent because it is what is chosen.
+private struct TheaterPills: View {
+    let folders: [TheaterFolder]
+    let chosen: TheaterChoice
+    let select: (TheaterChoice) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: LucinaTokens.Space.xs) {
-            card
-            // The web's card has its cast tools beside the poster, not inside it: a button in a button
-            // never gets the press, and the Theater's whole card is one.
-            PlayOnTvButton(item: { castItem }, notice: $castNotice, title: film.title, showsTitle: true)
-            if let castNotice {
-                castNotice.line
-                    .font(LucinaTokens.Fonts.caption2)
-                    .foregroundStyle(Theme.textSecondary)
-                    .accessibilityIdentifier("castNotice")
-            }
-        }
-        // The card's own body reads the house's screens, never the button: the grid's thirty cards ask once
-        // between them, and a card with no screen for its film shows no button and no gap.
-        .readsScreens(while: { castItem }, clearing: $castNotice)
-    }
-
-    /// What a press on this card would send: this film, in the folder the card sits in.
-    private var castItem: CastRequest? { CastRequest(kind: .video, item: film.id, scope: .films, album: album) }
-
-    private var card: some View {
-        Button(action: play) {
-            VStack(alignment: .leading, spacing: LucinaTokens.Space.xs) {
-                Poster(path: film.posterUrl, kind: film.kind)
-                    .aspectRatio(16 / 9, contentMode: .fit)
-                    .clipShape(RoundedRectangle(cornerRadius: LucinaTokens.Radius.tile))
-                    .overlay(alignment: .bottom) { progressBar }
-                    .overlay(alignment: .topTrailing) { badge }
-                Text(name.title).font(LucinaTokens.Fonts.subheadline.weight(.semibold)).foregroundStyle(Theme.text).lineLimit(2)
-                Text(detail).font(LucinaTokens.Fonts.caption2).foregroundStyle(Theme.textSecondary).lineLimit(1)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .contextMenu {
-            Button { play() } label: { Label(media.progress(of: film) == nil ? "Play" : "Resume", systemImage: "play.fill") }
-            if media.progress(of: film) != nil || media.isFinished(film) {
-                Button {
-                    media.play([film], startAt: 0, fromStart: true, cast: CastSource(scope: .films, album: album))
-                    media.presented = true
-                } label: { Label("Play from the beginning", systemImage: "backward.end.fill") }
-            }
-        }
-        .accessibilityIdentifier("film-\(film.id)")
-    }
-
-    private var name: (title: String, edition: String?) {
-        guard let range = film.title.range(of: " - ") else { return (film.title, nil) }
-        return (String(film.title[..<range.lowerBound]), String(film.title[range.upperBound...]))
-    }
-
-    private var detail: String {
-        var parts: [String] = []
-        if showsRemaining, let p = media.progress(of: film), let d = film.duration {
-            parts.append(String(localized: "\(MediaFormat.time(d * (1 - p))) left"))
-        } else if let d = film.duration {
-            parts.append(MediaFormat.time(d))
-        }
-        if let edition = name.edition { parts.append(edition) }
-        return parts.joined(separator: " · ")
-    }
-
-    @ViewBuilder private var progressBar: some View {
-        if let p = media.progress(of: film) {
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Rectangle().fill(.black.opacity(0.45))
-                    Rectangle().fill(Theme.accent).frame(width: geo.size.width * p)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: LucinaTokens.Space.xs) {
+                ForEach(TheaterRules.choices(folders), id: \.self) { pick in
+                    Button { select(pick) } label: {
+                        label(pick)
+                            // The pill stays 28 and the finger still gets its 44.
+                            .padding(.vertical, (LucinaTokens.Space.tap - LucinaTokens.Space.xxl) / 2)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(pick == chosen ? .isSelected : [])
+                    .accessibilityIdentifier(identifier(pick))
                 }
             }
-            .frame(height: 4)
-            .clipShape(UnevenRoundedRectangle(bottomLeadingRadius: LucinaTokens.Radius.tile, bottomTrailingRadius: LucinaTokens.Radius.tile))
-            .accessibilityLabel(Text("\(Int(p * 100)) percent watched"))
+            .padding(.horizontal, LucinaTokens.Space.gutter)
+            .padding(.vertical, LucinaTokens.Space.xs)
+        }
+        .accessibilityIdentifier("theaterPills")
+    }
+
+    /// The chosen pill carries the accent, the only one on the strip; the rest is glass over the page's
+    /// picture. Both are a control's shape, so both are the same height.
+    @ViewBuilder private func label(_ pick: TheaterChoice) -> some View {
+        let pill = caption(pick)
+            .font(LucinaTokens.Fonts.footnote.weight(.medium))
+            .foregroundStyle(pick == chosen ? Theme.onAccent : Theme.text)
+            .lineLimit(1)
+            .padding(.horizontal, LucinaTokens.Space.md)
+            .frame(height: LucinaTokens.Space.xxl)
+        if pick == chosen {
+            pill.background(Theme.accentFill, in: Capsule())
+        } else {
+            pill.theaterGlass(cornerRadius: LucinaTokens.Space.xxl / 2)
         }
     }
 
-    @ViewBuilder private var badge: some View {
-        if media.current?.id == film.id {
-            Image(systemName: media.isPlaying ? "speaker.wave.2.fill" : "pause.fill")
-                .font(LucinaTokens.Fonts.caption).foregroundStyle(.white)
-                .padding(6).background(.black.opacity(0.55), in: Circle()).padding(6)
-        } else if media.isFinished(film) {
-            Image(systemName: "checkmark.circle.fill")
-                .font(LucinaTokens.Fonts.callout).foregroundStyle(.white, Theme.accentFill)
-                .padding(6)
-                .accessibilityLabel("Watched")
+    private func caption(_ pick: TheaterChoice) -> Text {
+        switch pick {
+        case .all: return Text("All")
+        case let .folder(id): return Text(LocalizedStringKey(folders.first { $0.id == id }?.title ?? ""))
+        }
+    }
+
+    private func identifier(_ pick: TheaterChoice) -> String {
+        switch pick {
+        case .all: return "pill-all"
+        case let .folder(id): return "pill-\(id)"
         }
     }
 }

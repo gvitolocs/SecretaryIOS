@@ -1,0 +1,145 @@
+import SwiftUI
+
+// The Theater's opener (TC-C071): the film to go on with, edge to edge, about 46 % of the page high,
+// and the same picture blurred and dark behind the page's top. Words sit on the picture in one block —
+// title, one quiet line, and a row of controls — so the film is the fact and the controls are the only
+// glass. The row grows with the text sizes: the title wraps and the block makes the hero taller.
+
+/// The film the page opens with: the most recently watched unfinished one, else the newest. The controls
+/// are three and no more: *Play* or *Resume* in accent, *Play on TV*, and — only when a minute is saved —
+/// the round button that starts the film from the beginning.
+struct TheaterHero: View {
+    @Environment(MediaPlayer.self) private var media
+    @Environment(ScreensStore.self) private var screens
+    let film: TheaterFilm
+    /// The folder the hero sits in: a screen asked for it keeps to that album for next and previous.
+    let album: String?
+    /// The height of the picture: 46 % of the page, and the block of words can ask for more.
+    let height: CGFloat
+    let play: (_ fromStart: Bool) -> Void
+    /// The line the screen answers with, beside the button and outside its guard.
+    @State private var castNotice: CastNotice?
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            picture
+            scrim
+            VStack(alignment: .leading, spacing: LucinaTokens.Space.xs) {
+                if screens.onTvScreen(for: film.id) != nil {
+                    TheaterOnTvMark()
+                        .padding(.bottom, LucinaTokens.Space.xs)
+                }
+                Text(name.name)
+                    .font(LucinaTokens.Fonts.title)
+                    .foregroundStyle(.white)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: line)
+                    .font(LucinaTokens.Fonts.footnote)
+                    .foregroundStyle(.white.opacity(0.86))
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                bar
+                if let castNotice {
+                    castNotice.line
+                        .font(LucinaTokens.Fonts.caption2)
+                        .foregroundStyle(.white.opacity(0.86))
+                        .accessibilityIdentifier("castNotice")
+                }
+            }
+            .padding(.horizontal, LucinaTokens.Space.gutter)
+            .padding(.bottom, LucinaTokens.Space.lg)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(minHeight: height, alignment: .bottom)
+        // A card, not one big button: the card's play area and its television button are siblings, so a
+        // press of the picture and a press of the television are two presses.
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("theaterHero")
+        .readsScreens(while: { castItem }, clearing: $castNotice)
+    }
+
+    /// The picture edge to edge, filling whatever height the block of words asked for.
+    private var picture: some View {
+        Poster(path: film.film.posterUrl, kind: film.film.kind)
+            .frame(maxWidth: .infinity, minHeight: height, maxHeight: .infinity)
+            .clipped()
+            .accessibilityHidden(true)
+    }
+
+    /// The darkening at the bottom: white on it keeps 4.5:1 whatever the frame underneath is.
+    private var scrim: some View {
+        LinearGradient(stops: [.init(color: .clear, location: 0.3),
+                              .init(color: .black.opacity(0.52), location: 0.66),
+                              .init(color: .black.opacity(0.86), location: 1)],
+                       startPoint: .top, endPoint: .bottom)
+            .accessibilityHidden(true)
+    }
+
+    /// The row of controls. Each carries its own glass rather than sharing one pane: three controls the
+    /// finger aims at, on 44 and on the 4-point grid.
+    private var bar: some View {
+        HStack(spacing: LucinaTokens.Space.sm) {
+            Button { play(false) } label: {
+                Label(media.progress(of: film.film) == nil ? "Play" : "Resume", systemImage: "play.fill")
+                    .font(LucinaTokens.Fonts.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.onAccent)
+                    .padding(.horizontal, LucinaTokens.Space.lg)
+                    .frame(height: LucinaTokens.Space.tap)
+                    .background(Theme.accentFill, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("heroPlay")
+
+            PlayOnTvButton(item: { castItem }, notice: $castNotice, title: film.film.title,
+                           showsTitle: true, always: true, glass: true)
+
+            // Only when there is a saved minute: without one, *Play* already starts at the beginning.
+            if media.progress(of: film.film) != nil {
+                Button { play(true) } label: {
+                    Image(systemName: "backward.end.fill")
+                        .font(LucinaTokens.Fonts.subheadline)
+                        .foregroundStyle(.white)
+                        .frame(width: LucinaTokens.Space.tap, height: LucinaTokens.Space.tap)
+                        .accessibilityLabel("Play from the beginning")
+                }
+                .buttonStyle(.plain)
+                .theaterGlass(cornerRadius: LucinaTokens.Space.tap / 2)
+                .accessibilityIdentifier("heroFromStart")
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.top, LucinaTokens.Space.xs)
+    }
+
+    /// What a press here would send: this film, in the folder it sits in.
+    private var castItem: CastRequest? { CastRequest(kind: .video, item: film.id, scope: .films, album: album) }
+
+    private var name: (name: String, edition: String?) { TheaterRules.split(film.film.title) }
+
+    /// The one quiet line: what is left of the film or its length, then the edition.
+    private var line: String {
+        var remaining: String?
+        if let p = media.progress(of: film.film), let d = film.film.duration, p < 1 {
+            remaining = String(localized: "\(MediaFormat.time(d * (1 - p))) left")
+        }
+        return TheaterRules.detail(remaining: remaining,
+                                   length: film.film.duration.map { MediaFormat.time($0) },
+                                   edition: name.edition)
+    }
+}
+
+/// The hero's picture, blurred and dark, behind the page's top: the pills and the title bar sit on it and
+/// the page reads as one picture rather than a banner over a list.
+struct TheaterHeroBackdrop: View {
+    let film: TheaterFilm
+
+    var body: some View {
+        Poster(path: film.film.posterUrl, kind: film.film.kind)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
+            .blur(radius: 34)
+            .overlay(Color.black.opacity(0.42))
+            .accessibilityHidden(true)
+    }
+}

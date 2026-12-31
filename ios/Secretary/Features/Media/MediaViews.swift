@@ -99,11 +99,13 @@ struct MediaPlayerScreen: View {
                 .accessibilityIdentifier("closePlayer")
                 Spacer()
                 // The film from the second it is at; once a screen has answered, this player goes quiet.
+                // Always there (TC-C071): with no screen in the house a press says what a TV needs.
                 PlayOnTvButton(item: { castItem },
                                notice: $castNotice,
                                positionMs: { media.castPositionMs },
                                onCast: { _ in if media.isPlaying { media.togglePlay() } },
-                               title: media.current?.title)
+                               title: media.current?.title,
+                               always: true)
                 SubtitleMenu()
             }
             .foregroundStyle(.white)
