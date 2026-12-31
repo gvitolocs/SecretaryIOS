@@ -4412,6 +4412,22 @@
         }
       }
     },
+    "Check again" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tjek igen"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Controlla di nuovo"
+          }
+        }
+      }
+    },
     "Checked %@" : {
       "localizations" : {
         "it" : {
@@ -11021,6 +11037,22 @@
       }
     },
     "Loading audio…" : {},
+    "Loading films" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Indlæser film"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Caricamento dei film"
+          }
+        }
+      }
+    },
     "Loading older messages" : {
       "localizations" : {
         "da" : {
@@ -13538,6 +13570,22 @@
       }
     },
     "Night" : {},
+    "No TV is set up for films yet" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der er ikke sat et TV op til film endnu"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nessuna TV è ancora configurata per i film"
+          }
+        }
+      }
+    },
     "No account with that name." : {
       "localizations" : {
         "da" : {
@@ -14589,13 +14637,13 @@
         "da" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Intet i Teater endnu"
+            "value" : "Intet i Theater endnu"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Ancora niente nel Teatro"
+            "value" : "Ancora niente nel Theater"
           }
         }
       }
@@ -14621,13 +14669,13 @@
         "da" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Intet i gang. Start en film i Teater."
+            "value" : "Intet i gang. Start en film i Theater."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Niente in corso. Inizia un film in Teatro."
+            "value" : "Niente in corso. Inizia un film in Theater."
           }
         }
       }
@@ -15099,6 +15147,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Sì"
+          }
+        }
+      }
+    },
+    "On TV" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "På TV"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sulla TV"
           }
         }
       }
@@ -17793,6 +17857,22 @@
         }
       }
     },
+    "Recently added" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nyligt tilføjet"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aggiunti di recente"
+          }
+        }
+      }
+    },
     "Reconnect" : {
       "localizations" : {
         "da" : {
@@ -19799,6 +19879,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Avvisi di sicurezza, come l'accesso di un nuovo dispositivo."
+          }
+        }
+      }
+    },
+    "See all" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se alle"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vedi tutti"
           }
         }
       }
@@ -22402,18 +22498,34 @@
         }
       }
     },
-    "The Theater shows the films in the Film and Dansk film folders on the server." : {
+    "The TV needs the Vesta plugin with film playback." : {
       "localizations" : {
         "da" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Teateret viser de film, der ligger i mapperne Film og Dansk film på serveren."
+            "value" : "TV'et kræver Vesta-pluginet med filmafspilning."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Il Teatro mostra i film nelle cartelle Film e Dansk film sul server."
+            "value" : "La TV richiede il plugin Vesta con la riproduzione di film."
+          }
+        }
+      }
+    },
+    "The Theater shows the films in the Film and Dansk film folders on the server." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Theater viser de film, der ligger i mapperne Film og Dansk film på serveren."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il Theater mostra i film nelle cartelle Film e Dansk film sul server."
           }
         }
       }
@@ -23090,13 +23202,13 @@
         "da" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Teater"
+            "value" : "Theater"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Teatro"
+            "value" : "Theater"
           }
         }
       }
