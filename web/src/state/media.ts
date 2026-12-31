@@ -427,6 +427,15 @@ export function isFinished(item: MediaItem): boolean {
   return !!core && !!(core.request({ cmd: "resume", id: item.id }).entry as ProgressEntry | null)?.finished;
 }
 
+/** When a file was last watched, as the millisecond the server stamps it; 0 for one never started. TC-C087 asks this
+ *  of a film's editions to tell which of them the card plays: the owner goes on with the one they last opened. */
+export function watchedAt(item: MediaItem): number {
+  revision();
+  if (!core) return 0;
+  const entry = core.request({ cmd: "resume", id: item.id }).entry as ProgressEntry | null;
+  return entry?.updated_at ?? 0;
+}
+
 /** Started, unfinished items (newest first) among `items`. */
 export function continueItems(items: MediaItem[]): MediaItem[] {
   revision();
