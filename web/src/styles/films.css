@@ -51,7 +51,10 @@
 .tv-hero__over { position: absolute; inset: auto 0 0; display: grid; gap: var(--lu-space-sm); padding: var(--lu-space-lg) var(--lu-space-gutter) var(--lu-space-xl); }
 .tv-hero__title { margin: 0; color: var(--lu-on-accent); font-size: var(--lu-type-title); font-weight: var(--lu-type-title-weight); line-height: var(--lu-type-title-line); overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .tv-hero__line { margin: 0; color: var(--lu-on-accent); opacity: .8; font-size: var(--lu-type-callout); line-height: var(--lu-type-callout-line); }
-.tv-hero__bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--lu-space-md); padding: var(--lu-space-sm); }
+/* The bar is as wide as the buttons it carries and no wider: it sits in the hero's grid, where a block would be
+   stretched to the page, and a glass band with a third of it empty reads as a mistake. On a phone the buttons do not
+   fit in one line, so the bar wraps and stays inside the picture. */
+.tv-hero__bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--lu-space-md); padding: var(--lu-space-sm); width: fit-content; max-width: 100%; }
 .glass.tv-hero__bar { border-radius: var(--lu-radius-card); }
 .tv-hero .media-muted { color: var(--lu-on-accent); opacity: .8; }
 
