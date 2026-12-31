@@ -94,6 +94,16 @@ final class TheaterTests: XCTestCase {
         XCTAssertEqual(TheaterRules.newestFirst([old, none1, new, none2, mid]).map(\.id), ["new", "mid", "old", "n1", "n2"])
     }
 
+    func testRecentlyAddedShowsTheOrderThePageKeepsAndNotOneWorkedOutAgain() throws {
+        let dated = (1...13).map { film("f\($0)", "Film \($0)", added: "2026-01-\(String(format: "%02d", $0))T10:00:00Z") }
+        // The page keeps the newest order from its last change and hands it in. This one is oldest first, so
+        // what shows is the twelve first of it: proof the shelf took the given order rather than sorting.
+        let shelves = TheaterRules.shelves(all: dated, resumed: [], folders: [folder("f-1", "Film", dated)],
+                                           hero: nil, newest: dated)
+        let recent = try XCTUnwrap(shelves.first { $0.id == TheaterShelf.recentID })
+        XCTAssertEqual(recent.films.map(\.id), (1...12).map { "f\($0)" })
+    }
+
     func testEveryFolderGetsItsShelfInOrderAndOnlyItsShelfOffersSeeAll() {
         let a = film("a", "A")
         let b = film("b", "B")

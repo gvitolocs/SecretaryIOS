@@ -27,6 +27,15 @@ struct FilmsView: View {
     /// that read: a pull-to-refresh mid-read started a second read of its own, and a folder could then show
     /// the films of whichever of the two finished last (TC-C071 fix2).
     @State private var reading: Task<Void, Never>?
+    /// What the page works out from the films it has, kept from the change that made it rather than worked
+    /// out again in every pass of the body: every film once (the library), the folder each sits in, the
+    /// films newest first, and the films the player says are started. A pass happens for a keystroke in the
+    /// search and for a tick of the mini player, and a card used to ask its own folder by rebuilding the
+    /// whole map (TC-C071 fix2).
+    @State private var library: [TheaterFilm] = []
+    @State private var albums: [String: String] = [:]
+    @State private var newest: [TheaterFilm] = []
+    @State private var started: [TheaterFilm] = []
 
     /// Where the page begins: a chosen pill brings the owner back to the top of it.
     private static let topID = "theater-top"
@@ -38,10 +47,9 @@ struct FilmsView: View {
 
     var body: some View {
         @Bindable var media = media
-        let films = allFilms
-        let shown = TheaterRules.films(for: choice, in: folders, all: films, query: query)
+        let shown = TheaterRules.films(for: choice, in: folders, all: library, query: query)
         let hero = heroFilm(in: shown)
-        let pages = choice == .all ? shelves(all: films, hero: hero) : []
+        let pages = choice == .all ? shelves(hero: hero) : []
 
         GeometryReader { page in
             ScrollViewReader { edge in
@@ -52,12 +60,12 @@ struct FilmsView: View {
                                 .padding(.horizontal, LucinaTokens.Space.gutter)
                         }
                         if let hero {
-                            TheaterHero(film: hero, album: albumByID[hero.id], height: heroHeight(page)) { fromStart in
+                            TheaterHero(film: hero, album: albums[hero.id], height: heroHeight(page)) { fromStart in
                                 play(hero, fromStart: fromStart)
                             }
                         }
                         ForEach(pages) { shelf in
-                            TheaterShelfRow(shelf: shelf, albumOf: { albumByID[$0.id] },
+                            TheaterShelfRow(shelf: shelf, albums: albums,
                                             play: { film, fromStart in play(film, fromStart: fromStart) }) { id in
                                 select(.folder(id), edge: edge)
                             }
@@ -105,12 +113,13 @@ struct FilmsView: View {
                     #if DEBUG || SCREENSHOTS
                     // Not cancelled when the player cover hides this screen.
                     Task { @MainActor in
-                        await MediaSelfTest.runIfRequested(media: media, items: allFilms.map(\.film))
-                        await MediaSelfTest.timeToFirstFrame(media: media, items: allFilms.map(\.film))
+                        await MediaSelfTest.runIfRequested(media: media, items: library.map(\.film))
+                        await MediaSelfTest.timeToFirstFrame(media: media, items: library.map(\.film))
                     }
                     #endif
                 }
                 .task { await media.syncProgress() }
+                .onChange(of: media.progressRevision) { _, _ in remapStarted() }
                 .onChange(of: app.openFilmID) { _, _ in playRequested() }
                 .refreshable {
                     await load()
@@ -128,19 +137,33 @@ struct FilmsView: View {
 
     // MARK: What the page shows
 
-    private var allFilms: [TheaterFilm] {
+    /// The films of the folders, once each, in the order the page shows them.
+    private static func films(of folders: [TheaterFolder]) -> [TheaterFilm] {
         var seen = Set<String>()
         return folders.flatMap(\.films).filter { seen.insert($0.id).inserted }
     }
 
-    /// The folder a film sits in: a screen asked to play it keeps to that album for next and previous, and
-    /// a card in a shelf of more than one folder needs it without searching the shelves again.
-    private var albumByID: [String: String] {
+    /// The library, the folder of each film, and the newest order — kept as the folders change, not worked
+    /// out per card or per pass. A card in a shelf of more than one folder needs its folder for a screen
+    /// asked to keep to that album, and a row of thirty cards that each rebuilt the map made the page cost
+    /// the whole library thirty times over (TC-C071 fix2).
+    private func remap(_ arrived: [TheaterFolder]) {
+        let films = Self.films(of: arrived)
         var map: [String: String] = [:]
-        for folder in folders {
+        map.reserveCapacity(films.count)
+        for folder in arrived {
             for film in folder.films where map[film.id] == nil { map[film.id] = folder.id }
         }
-        return map
+        library = films
+        albums = map
+        newest = TheaterRules.newestFirst(films)
+        remapStarted()
+    }
+
+    /// The films the player says are started and unfinished, in its order. Their own step because they are
+    /// the part the player changes: a saved minute lands without the library moving.
+    private func remapStarted() {
+        started = TheaterRules.resumed(all: library, recentIDs: media.continueItems(in: library.map(\.film)).map(\.id))
     }
 
     /// The chosen pill: kept while the app is open. A folder still reading is the choice too — a page that
@@ -152,18 +175,25 @@ struct FilmsView: View {
     }
 
     /// The shelves of the *All* page, with the search on them.
-    private func shelves(all films: [TheaterFilm], hero: TheaterFilm?) -> [TheaterShelf] {
-        let started = TheaterRules.resumed(all: films, recentIDs: media.continueItems(in: films.map(\.film)).map(\.id))
-        return TheaterRules.filtered(TheaterRules.shelves(all: films, resumed: started, folders: folders, hero: hero),
-                                     query: query)
+    private func shelves(hero: TheaterFilm?) -> [TheaterShelf] {
+        TheaterRules.filtered(TheaterRules.shelves(all: library, resumed: started, folders: folders, hero: hero,
+                                                   newest: newest),
+                              query: query)
     }
 
     /// The film the page opens with, out of what the page shows. A search is the owner looking for
     /// something, so the results carry it and the hero stands aside (as *Continue watching* did).
     private func heroFilm(in films: [TheaterFilm]) -> TheaterFilm? {
         guard query.trimmingCharacters(in: .whitespaces).isEmpty, !films.isEmpty else { return nil }
-        let started = TheaterRules.resumed(all: films, recentIDs: media.continueItems(in: films.map(\.film)).map(\.id))
-        return TheaterRules.hero(all: films, resumed: started)
+        // The films to go on with are the whole library's, in the player's order; a folder's page takes the
+        // first of them that it shows. What the page shows is a part of the library, so the same count means
+        // the same films and nothing is filtered.
+        var resumed = started
+        if films.count != library.count {
+            let here = Set(films.map(\.id))
+            resumed = started.filter { here.contains($0.id) }
+        }
+        return TheaterRules.hero(all: films, resumed: resumed)
     }
 
     private func heroHeight(_ page: GeometryProxy) -> CGFloat {
@@ -188,13 +218,13 @@ struct FilmsView: View {
     private func playRequested() {
         guard let id = app.openFilmID, !loading else { return }
         app.openFilmID = nil
-        if let film = allFilms.first(where: { $0.id == id }) { play(film, fromStart: false) }
+        if let film = library.first(where: { $0.id == id }) { play(film, fromStart: false) }
     }
 
     /// One film at a time: the next file in a folder is another film, not a next episode.
     private func play(_ film: TheaterFilm, fromStart: Bool) {
         media.play([film.film], startAt: 0, fromStart: fromStart,
-                   cast: CastSource(scope: .films, album: albumByID[film.id]))
+                   cast: CastSource(scope: .films, album: albums[film.id]))
         media.presented = true
     }
 
@@ -277,12 +307,15 @@ struct FilmsView: View {
                                                   TheaterRead(id: read.id, title: read.title, films: films,
                                                               complete: read.problem == nil && !read.cancelled))
                     folders = arrived
+                    remap(arrived)
                 }
             }
             loadError = problem
             guard !Task.isCancelled else { return }
             let left = Set(order)
-            folders = TheaterRules.arranged(arrived.filter { left.contains($0.id) }, in: order)
+            let kept = TheaterRules.arranged(arrived.filter { left.contains($0.id) }, in: order)
+            folders = kept
+            remap(kept)
         } catch is CancellationError {
         } catch {
             loadError = error.localizedDescription

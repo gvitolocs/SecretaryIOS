@@ -9,8 +9,9 @@ import SwiftUI
 /// shelf's grid is the same page with the filter on it.
 struct TheaterShelfRow: View {
     let shelf: TheaterShelf
-    /// The folder a film sits in: a screen asked for that film keeps to that album for next and previous.
-    let albumOf: (TheaterFilm) -> String?
+    /// The folder each film sits in: a screen asked for that film keeps to that album for next and previous.
+    /// The page's own map, read per card, not a lookup that works it out again for each one.
+    let albums: [String: String]
     let play: (TheaterFilm, Bool) -> Void
     let seeAll: (String) -> Void
 
@@ -28,7 +29,7 @@ struct TheaterShelfRow: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: LucinaTokens.Space.gridGap) {
                     ForEach(shelf.films) { film in
-                        FilmCard(film: film, album: albumOf(film), showsRemaining: shelf.id == TheaterShelf.continueID) { fromStart in
+                        FilmCard(film: film, album: albums[film.id], showsRemaining: shelf.id == TheaterShelf.continueID) { fromStart in
                             play(film, fromStart)
                         }
                         .frame(width: 220)

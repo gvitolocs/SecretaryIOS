@@ -126,8 +126,11 @@ enum TheaterRules {
     }
 
     /// The shelves of the *All* page, in order: *Continue watching* when there is one besides the hero,
-    /// *Recently added* when the library holds more than twelve, then one shelf per folder.
-    static func shelves(all: [TheaterFilm], resumed: [TheaterFilm], folders: [TheaterFolder], hero: TheaterFilm?) -> [TheaterShelf] {
+    /// *Recently added* when the library holds more than twelve, then one shelf per folder. `newest` is the
+    /// library newest first, which the page keeps from its last change; nil is a caller that has not worked
+    /// it out — a test — and it is worked out here.
+    static func shelves(all: [TheaterFilm], resumed: [TheaterFilm], folders: [TheaterFolder], hero: TheaterFilm?,
+                        newest: [TheaterFilm]? = nil) -> [TheaterShelf] {
         var shelves: [TheaterShelf] = []
         let left = resumed.filter { $0.id != hero?.id }
         if !left.isEmpty {
@@ -135,7 +138,7 @@ enum TheaterRules {
         }
         if all.count > recentLimit {
             shelves.append(TheaterShelf(id: TheaterShelf.recentID, title: "Recently added",
-                                        films: Array(newestFirst(all).prefix(recentLimit)), showsAll: false))
+                                        films: Array((newest ?? newestFirst(all)).prefix(recentLimit)), showsAll: false))
         }
         for folder in folders where !folder.films.isEmpty {
             shelves.append(TheaterShelf(id: folder.id, title: folder.title, films: folder.films, showsAll: true))
