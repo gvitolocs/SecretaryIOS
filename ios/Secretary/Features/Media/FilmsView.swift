@@ -90,7 +90,6 @@ struct FilmsView: View {
                         TheaterPills(folders: folders, chosen: choice) { select($0, edge: edge) }
                     }
                 }
-                .overlay { if loading && folders.isEmpty { ProgressView() } }
                 .searchable(text: $query, prompt: Text("Search films"))
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     if media.current != nil, !media.presented { MiniPlayer() }

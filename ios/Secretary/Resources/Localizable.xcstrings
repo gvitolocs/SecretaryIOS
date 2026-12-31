@@ -11005,6 +11005,22 @@
       }
     },
     "Loading audio…" : {},
+    "Loading films" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Indlæser film"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Caricamento dei film"
+          }
+        }
+      }
+    },
     "Loading older messages" : {
       "localizations" : {
         "da" : {

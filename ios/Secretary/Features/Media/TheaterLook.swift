@@ -44,7 +44,8 @@ struct TheaterOnTvMark: View {
 }
 
 /// Card-shaped placeholders where the films will be, so the page keeps its shape while the folders read
-/// and nothing jumps when they arrive. The `ProgressView` the screen still shows carries the word.
+/// and nothing jumps when they arrive. They are the page's only word for reading: VoiceOver hears the line,
+/// and no spinner stands over them as well.
 struct TheaterPlaceholders: View {
     var body: some View {
         VStack(alignment: .leading, spacing: LucinaTokens.Space.md) {
@@ -53,7 +54,9 @@ struct TheaterPlaceholders: View {
             TheaterPlaceholderLine(width: 120)
             TheaterPlaceholderRow()
         }
-        .accessibilityHidden(true)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Loading films")
+        .accessibilityIdentifier("theaterLoading")
     }
 }
 
