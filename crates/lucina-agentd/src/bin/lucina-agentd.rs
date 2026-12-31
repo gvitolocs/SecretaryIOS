@@ -118,6 +118,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         caps: lucina_agentd::manager::CapsConfig::from_env(),
         queue: lucina_agentd::manager::QueueConfig::from_env(),
         breaker_file: Some(state_dir.join("provider-breaker.json")),
+        full_access_providers: lucina_agentd::config::ServiceConfig::load().full_access_providers,
     };
     let manager = Manager::open_with(Store::open(&state_dir)?, providers, lanes, options)?;
     manager.spawn_sweeper();

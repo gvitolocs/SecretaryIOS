@@ -94,7 +94,7 @@ export function NewRun() {
             <span>{t("agents.mode")}</span>
             <select value={mode()} onChange={(e) => setMode(e.currentTarget.value)}>
               <option value="">{t("agents.defaultOption")}</option>
-              <For each={current()?.modes ?? []}>{(m) => <option value={m.id}>{m.label}</option>}</For>
+              <For each={current()?.modes ?? []}>{(m) => <option value={m.id}>{m.colorTier === "dangerous" || ["full", "bypass_permissions", "bypassPermissions", "full-access"].includes(m.id) ? `⚠ ${m.label}` : m.label}</option>}</For>
             </select>
           </label>
         </Show>

@@ -70,8 +70,11 @@ const ACCOUNT_DIR_PREFIX: &str = "antigravity-cli-acct-";
 const MANIFEST_REL: &str = ".config/lucina-agentd/antigravity-accounts.json";
 /// The model a run gets when it names none, and what the picker offers first.
 const DEFAULT_MODEL: &str = "gemini-4-neon-high";
-/// The mode a run gets when it names none.
-const DEFAULT_MODE_ID: &str = "default";
+/// The safe mode a run gets when it names none and full-access is off or caller is not the owner.
+pub const DEFAULT_MODE_ID: &str = "default";
+/// Full-access mode: passes `--dangerously-skip-permissions` to `agy acp` and auto-approves any
+/// permission request with its broadest allow option without waiting.
+pub const FULL_MODE_ID: &str = "full";
 /// The stall time of a session: an Antigravity turn that sends nothing for this long, with no tool
 /// call and no permission request open, counts as stalled.
 const STALL: Duration = Duration::from_secs(600);
@@ -3442,18 +3445,28 @@ impl AntigravityProvider {
             .collect()
     }
 
+    /// Builds the `agy` CLI arguments for a session under `app_data_dir` and `mode_id`.
+    /// Mode `full` adds `--dangerously-skip-permissions`.
+    pub fn launch_args_for(app_data_dir: &str, mode_id: Option<&str>) -> Vec<String> {
+        let mut args = vec![
+            "acp".into(),
+            "--stdio".into(),
+            "--app-data-dir".into(),
+            app_data_dir.to_string(),
+        ];
+        if mode_id == Some(FULL_MODE_ID) {
+            args.push("--dangerously-skip-permissions".into());
+        }
+        args
+    }
+
     /// The agent a session runs: [`AcpProvider`] itself, launched under `app_data_dir`.
-    fn agent_for(&self, app_data_dir: &str) -> AcpProvider {
+    fn agent_for(&self, app_data_dir: &str, mode_id: Option<&str>) -> AcpProvider {
         AcpProvider::for_command(
             ID,
             LABEL,
             self.bin.clone(),
-            vec![
-                "acp".into(),
-                "--stdio".into(),
-                "--app-data-dir".into(),
-                app_data_dir.to_string(),
-            ],
+            Self::launch_args_for(app_data_dir, mode_id),
             Some(DEFAULT_MODEL.into()),
             self.registry.clone(),
             Some(STALL),
@@ -3550,7 +3563,7 @@ impl Provider for AntigravityProvider {
         );
         let has_prompt = config.has_initial_prompt;
         let log_offset = log_len(&self.pool.home, &account.app_data_dir);
-        let agent = self.agent_for(&account.app_data_dir);
+        let agent = self.agent_for(&account.app_data_dir, config.mode_id.as_deref());
         let inner = match agent
             .create_session(self.prepare_config(config, &account), wrapped_events)
             .await
@@ -3600,7 +3613,7 @@ impl Provider for AntigravityProvider {
         );
         let has_prompt = config.has_initial_prompt;
         let log_offset = log_len(&self.pool.home, &account.app_data_dir);
-        let agent = self.agent_for(&account.app_data_dir);
+        let agent = self.agent_for(&account.app_data_dir, config.mode_id.as_deref());
         let inner = match agent
             .resume_session(
                 handle,
@@ -3637,20 +3650,28 @@ impl Provider for AntigravityProvider {
 }
 
 /// The modes a run may ask for. An ACP agent reports its own at `session/new`; these are what the
-/// picker offers before a session exists, under the names `agy` answers to.
-fn modes() -> Vec<AgentMode> {
-    let mode = |id: &str, label: &str| AgentMode {
+/// picker offers before a session exists, under the names `agy` answers to, plus `full` ("Full
+/// access", backed by `--dangerously-skip-permissions` and marked `dangerous` so non-owner callers
+/// cannot choose or inherit it).
+pub fn modes() -> Vec<AgentMode> {
+    let mode = |id: &str, label: &str, tier: Option<&str>, desc: Option<&str>| AgentMode {
         id: id.into(),
         label: label.into(),
-        description: None,
+        description: desc.map(str::to_string),
         icon: None,
-        color_tier: None,
+        color_tier: tier.map(str::to_string),
     };
     vec![
-        mode(DEFAULT_MODE_ID, "Default"),
-        mode("accept-edits", "Accept edits"),
-        mode("auto", "Auto"),
-        mode("plan", "Plan"),
+        mode(DEFAULT_MODE_ID, "Default", Some("safe"), None),
+        mode("accept-edits", "Accept edits", Some("moderate"), None),
+        mode("auto", "Auto", Some("moderate"), None),
+        mode("plan", "Plan", Some("safe"), None),
+        mode(
+            FULL_MODE_ID,
+            "Full access",
+            Some("dangerous"),
+            Some("Auto-approve all tool calls without asking (--dangerously-skip-permissions)"),
+        ),
     ]
 }
 

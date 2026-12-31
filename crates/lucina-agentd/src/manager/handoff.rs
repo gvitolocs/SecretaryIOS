@@ -61,6 +61,8 @@ const TASK_CLOSE: &str = "</original-task>";
 /// continuation keeps the owner's choice: a run started in one gets one too when its
 /// new provider offers one, else the provider's default.
 const NO_ASK_MODES: &[&str] = &[
+    "full",
+    "bypass_permissions",
     "bypassPermissions",
     "full-access",
     "auto-approve",

@@ -187,7 +187,7 @@ export interface ProviderInfo {
   id: string;
   label: string;
   defaultModeId?: string | null;
-  modes: { id: string; label: string; description?: string }[];
+  modes: { id: string; label: string; description?: string; colorTier?: string }[];
   models: ModelInfo[];
 }
 

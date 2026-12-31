@@ -372,7 +372,15 @@ impl Manager {
         caller: &Caller,
         req: &mut CreateRequest,
     ) -> Result<bool, ManagerError> {
-        if caller.is_owner() || *caller == Caller::Unknown {
+        if caller.is_owner() {
+            return Ok(false);
+        }
+        if *caller == Caller::Unknown {
+            // An unauthenticated loopback/unknown caller cannot choose a dangerous/no-ask mode.
+            if let Some(asked) = req.mode_id.clone() {
+                let mut m = Some(asked);
+                self.supervise(&req.provider, &mut m)?;
+            }
             return Ok(false);
         }
         req.verify = None;

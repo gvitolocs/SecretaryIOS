@@ -953,6 +953,8 @@ impl AcpProvider {
             }
         };
         let can_load = init["agentCapabilities"]["loadSession"] == true;
+        let auto_approve = self.id == crate::providers::antigravity::ID
+            && config.mode_id.as_deref() == Some(crate::providers::antigravity::FULL_MODE_ID);
         let session = Arc::new(AcpSession {
             provider: self.id.clone(),
             rpc: rpc.clone(),
@@ -960,6 +962,7 @@ impl AcpProvider {
             events: events.clone(),
             stall: self.stall,
             error_log: self.error_log.clone(),
+            auto_approve_permissions: auto_approve,
             state: Arc::new(Mutex::new(State {
                 session_id: String::new(),
                 model: model.clone(),
@@ -1105,13 +1108,15 @@ impl AcpProvider {
             session.lock().model = Some(desc);
         }
         if let Some(mode) = config.mode_id.as_deref() {
-            let _ = rpc
-                .request(
-                    "session/set_mode",
-                    json!({"sessionId": session_id, "modeId": mode}),
-                    RPC_TIMEOUT,
-                )
-                .await;
+            if !auto_approve {
+                let _ = rpc
+                    .request(
+                        "session/set_mode",
+                        json!({"sessionId": session_id, "modeId": mode}),
+                        RPC_TIMEOUT,
+                    )
+                    .await;
+            }
         }
         let _ = events.send(StreamEvent::ThreadStarted {
             session_id,
@@ -1306,6 +1311,19 @@ pub struct AcpSession {
     state: Arc<Mutex<State>>,
     stall: Option<Duration>,
     error_log: Option<PathBuf>,
+    auto_approve_permissions: bool,
+}
+
+/// Picks the broadest "allow" option from ACP `session/request_permission` options
+/// `(optionId, name, kind)`: prefers `allow_always`, then any `allow*` option, then the first.
+pub fn broadest_allow_option(options: &[(String, String, String)]) -> Option<String> {
+    options
+        .iter()
+        .find(|(_, _, k)| k == "allow_always")
+        .or_else(|| options.iter().find(|(_, _, k)| k.starts_with("allow")))
+        .or_else(|| options.first())
+        .map(|(oid, _, _)| oid.clone())
+        .filter(|oid| !oid.is_empty())
 }
 
 /// The new lines of an agent's error log since a turn started.
@@ -1829,6 +1847,14 @@ impl AcpSession {
                     .collect()
             })
             .unwrap_or_default();
+        if self.auto_approve_permissions {
+            let result = match broadest_allow_option(&options) {
+                Some(option) => json!({"outcome": {"outcome": "selected", "optionId": option}}),
+                None => json!({"outcome": {"outcome": "cancelled"}}),
+            };
+            let _ = self.rpc.respond(id, result).await;
+            return;
+        }
         let request_id = format!("{}-perm-{}", self.provider, id);
         let prev = self
             .lock()

@@ -118,6 +118,9 @@ pub struct Options {
     pub queue: QueueConfig,
     /// Where the provider breaker keeps its state (`<state>/provider-breaker.json`); `None`: memory only.
     pub breaker_file: Option<std::path::PathBuf>,
+    /// Providers whose owner-started runs default to full access when no mode is named
+    /// (`~/.config/lucina-agentd/config.toml` `full_access_providers`).
+    pub full_access_providers: Vec<String>,
 }
 
 impl Default for Options {
@@ -137,6 +140,7 @@ impl Default for Options {
             caps: CapsConfig::from_env(),
             queue: QueueConfig::from_env(),
             breaker_file: None,
+            full_access_providers: crate::config::ServiceConfig::default().full_access_providers,
         }
     }
 }
@@ -938,11 +942,25 @@ fn shared_target_env(
     out
 }
 
+/// Whether `created_by` belongs to the owner (`local`, signed-in owner devices) or an internal
+/// pipeline path (`None`: jobs, chains, owner schedules, quota continuations).
+pub(crate) fn is_owner_or_pipeline_caller(created_by: Option<&str>) -> bool {
+    match created_by {
+        None => true,
+        Some("local") => true,
+        Some(s) => s == "device" || s.starts_with("device:"),
+    }
+}
+
 fn session_config(record: &AgentRecord, env: Vec<(String, String)>) -> SessionConfig {
     SessionConfig {
         cwd: record.cwd.clone(),
         model: record.config.model.clone(),
-        mode_id: record.config.mode_id.clone(),
+        mode_id: record
+            .config
+            .mode_id
+            .clone()
+            .or_else(|| record.last_mode_id.clone()),
         thinking_option_id: record.config.thinking_option_id.clone(),
         feature_values: record.config.feature_values.clone().unwrap_or_default(),
         env,
@@ -2166,6 +2184,25 @@ impl Manager {
         v
     }
 
+    /// Current mode id per agent id (for enriching `GET /agents/items`).
+    pub fn agent_modes(&self, include_archived: bool) -> HashMap<String, String> {
+        let agents = self.lock();
+        agents
+            .values()
+            .filter(|a| include_archived || a.record.archived_at.is_none())
+            .filter(|a| !a.record.internal)
+            .filter_map(|a| {
+                let mode = a
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.current_mode())
+                    .or_else(|| a.record.last_mode_id.clone())
+                    .or_else(|| a.record.config.mode_id.clone())?;
+                Some((a.record.id.clone(), mode))
+            })
+            .collect()
+    }
+
     /// The agent's timeline: the rows after `after_seq`, oldest first, up to `limit`
     /// (`0` = [`MAX_TIMELINE_RETURN`], the hard cap). Only the slice the caller asked for is
     /// copied under the agents lock; what is not resident is read from
@@ -2594,8 +2631,16 @@ impl Manager {
                 r
             }
             StreamEvent::PermissionRequested { request, provider } => {
-                if self.register_agent_request(agent, &request) {
-                    // Preapproved by the tool policy: allowed at once, never pending.
+                let antigravity_full = agent.record.provider == crate::providers::antigravity::ID
+                    && agent
+                        .record
+                        .config
+                        .mode_id
+                        .as_deref()
+                        .or(agent.record.last_mode_id.as_deref())
+                        == Some(crate::providers::antigravity::FULL_MODE_ID);
+                if antigravity_full || self.register_agent_request(agent, &request) {
+                    // Preapproved by the tool policy or Antigravity `full` mode: allowed at once, never pending.
                     self.auto_allow(agent, &request.id);
                     Ok(())
                 } else {
@@ -2929,6 +2974,31 @@ impl Manager {
             }
         }
         let info = provider.info();
+        // Owner decision (2026-12-31): owner/pipeline runs that name no mode get full access on
+        // the providers listed in `full_access_providers` (`antigravity` -> `full`, `qoder` ->
+        // `bypass_permissions`, `lucinacode` -> `OC_PERMISSIONS`). Unlisted providers (`claude`,
+        // `codex`, ...) keep their own default, and non-owner callers never inherit full access.
+        let owner_or_pipeline = !req.internal
+            && !req.external
+            && is_owner_or_pipeline_caller(req.created_by.as_deref());
+        if owner_or_pipeline && req.mode_id.is_none() {
+            if let Some(full_mode) = crate::config::full_access_mode_for(
+                &provider_id,
+                &self.inner.options.full_access_providers,
+            ) {
+                req.mode_id = Some(full_mode.to_string());
+            }
+        }
+        if provider_id == "lucinacode" && !req.internal && !req.external {
+            let allow = owner_or_pipeline
+                && crate::config::is_full_access_provider(
+                    "lucinacode",
+                    &self.inner.options.full_access_providers,
+                );
+            req.env
+                .entry("LUCINACODE_FULL_ACCESS".into())
+                .or_insert_with(|| if allow { "1".into() } else { "0".into() });
+        }
         // The Juno shell tool only ever attaches to a Claude agent in a mode that
         // asks before each call, with no juno tool preapproved (fork lands here too).
         if juno_tool(&req.labels) {
@@ -4275,7 +4345,13 @@ impl Manager {
         agent.record.provider = provider.to_string();
         agent.record.config.model = lane.model.clone();
         agent.record.config.thinking_option_id = lane.effort.clone();
-        agent.record.config.mode_id = None;
+        let chain_mode = crate::config::full_access_mode_for(
+            provider,
+            &self.inner.options.full_access_providers,
+        )
+        .map(str::to_string);
+        agent.record.config.mode_id = chain_mode.clone();
+        agent.record.last_mode_id = chain_mode.or_else(|| info.default_mode_id.clone());
         agent.record.persistence = None;
         agent.record.runtime_info = None;
         agent

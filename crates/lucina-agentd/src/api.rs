@@ -302,7 +302,20 @@ async fn list(State(m): State<Manager>, Query(q): Query<ListQuery>) -> ApiResult
 }
 
 async fn items(State(m): State<Manager>, Query(q): Query<ListQuery>) -> ApiResult {
-    to_json(json!({"agents": m.list(q.archived)}))
+    let modes = m.agent_modes(q.archived);
+    let agents: Vec<Value> = m
+        .list(q.archived)
+        .into_iter()
+        .map(|item| {
+            let mode = modes.get(&item.id).cloned();
+            let mut v = serde_json::to_value(item).unwrap_or_else(|_| json!({}));
+            if let (Some(mode_id), Some(obj)) = (mode, v.as_object_mut()) {
+                obj.insert("modeId".into(), json!(mode_id));
+            }
+            v
+        })
+        .collect();
+    to_json(json!({"agents": agents}))
 }
 
 /// What runs now, counted once: `lane` runs and agent sessions together.
