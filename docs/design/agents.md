@@ -80,6 +80,7 @@ call, tool result, permission request, usage, turn end, error). Adapters:
 | opencode | `opencode serve` (HTTP + SSE) |
 | cursor | `cursor-agent --output-format stream-json` |
 | acp | any Agent Client Protocol agent over stdio: Copilot, Kimi, Kiro, Trae, generic |
+| antigravity | `agy acp --stdio --app-data-dir <profile>` (one Google account per profile directory under `~/.gemini/`); multiple accounts run concurrently |
 | pi, zcode | their headless CLIs (`zcode.cjs --json`, Pi's RPC mode) |
 | control | the Lucina control plane over HTTP (`lucina-control`) |
 | mock, mock-slow | test providers matching Paseo's: the same models (`e2e-fast-stream`, `ten-second-stream`, …) and prompt triggers ("emit synthetic turn failure", "emit synthetic plan approval", …), for the differential tests |
@@ -125,6 +126,53 @@ the lane its provider stands for, or a `code: quota` reply), continues as a new,
   `stall_secs`) as a quota stop too. An open tool call or a permission waiting for the owner is never a stall.
   `LUCINA_AGENTD_ACP_STALL_SECS` overrides every stall time (0 = off). Test: `tests/acp_watch.rs` with the fake
   agent `tests/support/fake_acp.rs`, which hangs like opencode.
+
+**Several Antigravity accounts at once (VS-C119).** `crates/lucina-agentd/src/providers/antigravity.rs` runs
+multiple Google accounts side by side instead of sharing a single active account:
+
+- **How to add one:** run `lagent accounts add [--label <name>]` (or `POST /providers/antigravity/accounts/login`
+  followed by `POST /providers/antigravity/accounts/login/{loginId}/complete`, owner-only). `lagent accounts add`
+  prints the Google sign-in link and reads the authorization code or callback URL from standard input (never from a
+  command-line argument). Each added account gets its own relative profile directory under
+  `~/.gemini/antigravity-cli-acct-<hex>` recorded in `~/.config/lucina-agentd/antigravity-accounts.json`. Sign-in is
+  checked solely by token file existence; credentials are never read, copied, or logged. Because `agy` checks the
+  desktop keyring first (`ChainedAuth: authenticated via keyring`) and has no flag to disable keyring auth, every
+  non-host account session, sign-in, `agy models`, and `agy usage --json` call runs with
+  `DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent` (the host's own default profile keeps keyring access). After a
+  session starts, agentd verifies the last `applyAuthResult: email=` in the profile's `cli.log` against the chosen
+  account; on mismatch the session is ended immediately and never counted toward that account's usage.
+- **How runs are spread:** each session binds to its profile directory for its entire lifetime (persisted in session
+  metadata so resumes and daemon restarts stay on the same account). Pass `--account <id or label>`, `account` in
+  the create body, or `antigravity@<label>` (`antigravity@<label>/<model>`) to pin an account; unknown or signed-out
+  accounts are refused by name. Without an explicit account, agentd chooses among signed-in, non-held accounts with
+  `running < max_per_account` (default 2, `LUCINA_AGENTD_ANTIGRAVITY_MAX_PER_ACCOUNT`): accounts with `< 3%` left on
+  `gemini-weekly` or `gemini-5h` (or disabled) are taken last; the host's own profile is taken last when others are
+  free (`keepHostProfileForOwner`, on by default); then fewest running sessions; then soonest `gemini-weekly` renewal
+  first (so unused weekly quota is spent before renewal); then the preferred account set by `lagent accounts switch`;
+  then longest ago used (`lastUsed`). The third-party (`3p-*`) bucket group is displayed but never used: `antigravity`
+  refuses non-Gemini models unless `allowNonGemini` (`LUCINA_AGENTD_ANTIGRAVITY_ALLOW_NON_GEMINI`) is enabled. When
+  all accounts are full, `queue: true` waits in the daemon FIFO queue and non-queued creates return `429`. When a turn
+  hits quota (including `Individual quota reached. Please upgrade your subscription to increase your limits. Resets in
+  95h6m4s.` as the last line of an otherwise normal turn), the account is held until its reset time (default 5 h),
+  persisted atomically in `antigravity-accounts.json`, and the run automatically continues in the same directory on
+  another free account (at most once per account; temporary rate limits retry the same account up to twice). Idle and
+  errored agents hold no per-caller cap slot (`LUCINA_AGENTD_MAX_AGENTS_PER_CALLER`).
+- **Full access (`full_access_providers`):** `~/.config/lucina-agentd/config.toml` sets
+  `full_access_providers = ["antigravity", "qoder", "lucinacode"]` (owner decision, 2026-12-31). Owner-started runs
+  (`local`, signed-in owner devices, pipeline jobs, chains, quota continuations) that name no mode default to `full`
+  on `antigravity` (`--dangerously-skip-permissions` plus instant broadest-allow for any permission request) and
+  `bypass_permissions` on `qoder`. `claude` and `codex` are excluded and keep their defaults; non-owner callers (MCP,
+  subagents, services, outside callers) can never choose or inherit full-access modes.
+- **How to see it:** `GET /providers/antigravity/accounts` (owner-only) returns every account's identity, `preferred`,
+  `isHostProfile`, `addedAt`, `lastUsed`, `running` (`count` and agent `id`/`title` list), `runsThisWeek`, `held`
+  (`until`, `reason`), `models`, and `usage` (`checkedAt`, `stale` when older than 1 hour, `groups[]`/`buckets[]` with
+  RFC 3339 `resetTime`), beside `summary` (`total`, `signedIn`, `freeNow`, `earliestRenewal`). Usage is polled one
+  account at a time (25 s cap, skipped during an open sign-in) via `agy usage --json` with a symlinked shim `HOME` at
+  daemon startup, every 15 minutes while active, every 6 hours while idle, after a run ends, and on demand via
+  `POST /providers/antigravity/accounts/refresh` (`lagent accounts refresh`). `lagent accounts` prints a local-time
+  table with relative countdowns (`in 3 d 22 h`); `lagent accounts --json` prints the full JSON; `lagent accounts dirs`
+  prints `<id> <appDataDir>` for signed-in non-held accounts (for `lane`); `lagent providers` shows `"X of Y accounts
+  free"`; and `lagent ls` shows `antigravity@<label>` and the run's mode.
 
 ### Agent lifecycle
 
