@@ -58,7 +58,13 @@ export async function handleGalleryMl(req, res, { rest, method, url, send, fail,
 
   if (rest === "albums" && method === "GET") {
     const gallery = p.get("scope") === "gallery";
-    const list = albums.map((a) => albumOut(items, a)).filter((a) => !gallery || a.count > 0);
+    // TC-C087: the film folders are `scope=films` and belong to no other listing, as the Gallery's albums are no
+    // shelves of the Theater. An empty folder names no shelf, in either scope.
+    const films = p.get("scope") === "films";
+    const list = albums
+      .filter((a) => films === !!a.film_scope)
+      .map((a) => albumOut(items, a))
+      .filter((a) => !gallery && !films || a.count > 0);
     list.sort((a, b) => (a.system_key === null) === (b.system_key === null) ? (a.updated_at < b.updated_at ? 1 : -1) : a.system_key === null ? -1 : 1);
     return send(res, 200, { albums: list }), true;
   }
