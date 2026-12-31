@@ -176,8 +176,8 @@ struct TheaterHero: View {
 /// film's colours and not a second look at the poster, so it is not made of the full picture decoded again
 /// and blurred at the page's width (TC-C071 fix2).
 struct TheaterHeroBackdrop: View {
-    /// The small picture's own side, in points. The blur happens here and the scaling after it, so the work
-    /// is this size whatever the page is: 8 of these points is the 34 of a full-width page.
+    /// The small picture's own side, in points. The blur happens on this and the scaling comes after it, so
+    /// the work is this size whatever the page is; 8 points of it is the 34 the full-width blur was.
     private static let edge: CGFloat = 96
 
     let film: TheaterFilm
@@ -189,8 +189,10 @@ struct TheaterHeroBackdrop: View {
             .frame(width: Self.edge, height: Self.edge)
             .clipped()
             .blur(radius: 8)
+            // The scale covers the longer side, and the small picture is centred in the space it fills: a
+            // blur has no edge to keep honest, and centring is what leaves no bare strip at either end.
             .scaleEffect(max(size.width, size.height) / Self.edge)
-            .frame(width: size.width, height: size.height, alignment: .top)
+            .frame(width: size.width, height: size.height)
             .clipped()
             .overlay(Color.black.opacity(0.42))
             .accessibilityHidden(true)

@@ -365,7 +365,7 @@ struct PlayOnTvButton: View {
     /// so this returns at once and the sheet with *Check again* is what the owner gets — a house that cannot
     /// be reached is said as one, and it is said after the attempt rather than before it.
     private func askHouse(for req: CastRequest) {
-        guard item != nil, !busy else { return }
+        guard item() != nil, !busy else { return }
         busy = true
         notice = nil
         Task { @MainActor in

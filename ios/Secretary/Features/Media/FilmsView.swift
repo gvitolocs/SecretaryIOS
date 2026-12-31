@@ -104,9 +104,9 @@ struct FilmsView: View {
                 }
                 .lucinaScreen("Theater")
                 .safeAreaInset(edge: .top, spacing: 0) {
-                    // Mounted from the first frame, empty while the folders are on their way: the strip's
-                    // place is part of the page, so the top inset does not grow by its 60 points the moment
-                    // the first folder lands and push the page down (TC-C071 fix2).
+                    // Mounted from the first frame, showing only the *All* pill while the folders are on their
+                    // way: the strip's place is part of the page, so the top inset does not grow by its 60
+                    // points the moment the first folder lands and push the page down (TC-C071 fix2).
                     if loading || !folders.isEmpty {
                         TheaterPills(folders: folders, chosen: choice) { select($0, edge: edge) }
                     }
@@ -204,7 +204,7 @@ struct FilmsView: View {
         return TheaterRules.hero(all: films, resumed: resumed)
     }
 
-    /// The hero's height: a share of the page, clamped to a film's own minimum and to one screen's worth.
+    /// The hero's height: the page's share of itself, between 200 points and one screen's worth.
     /// `page.size.height` alone, with no safe-area terms: the large title collapsing, the mini player
     /// appearing and the search keyboard are all changes to the safe area, and a height read from them
     /// resized the hero and moved the page under it mid-read (TC-C071 fix2).
