@@ -55,7 +55,9 @@ final class StreamedCommand {
     func start() async -> Bool {
         guard socket.begin(.command(sessionId: sessionId, speak: speak), handler: { [weak self] in self?.handle($0) }) else { return false }
         let pipe = socket.pipe
-        let partials = await LivePartials.make(current: seedLanguage) { [weak self] text in
+        // Build the recogniser synchronously and open the microphone next: it comes up in the background and
+        // holds the buffers that arrive meanwhile, so his first words are not lost waiting on it.
+        let partials = LivePartials(current: seedLanguage) { [weak self] text in
             Task { @MainActor in self?.partial(text) }
         }
         self.partials = partials

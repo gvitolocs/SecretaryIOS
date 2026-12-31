@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import os
 import Speech
 
 // One on-device recogniser for live speech, used by the Lucina tab's on-screen words (`LivePartials`)
@@ -9,7 +10,7 @@ import Speech
 //
 // On iOS 26 and later a candidate is heard by Apple's `SpeechAnalyzer` / `SpeechTranscriber`, the
 // engine `MemoOnDeviceTranscriber` already uses, with volatile results for the live text; below iOS
-// 26, or when that engine has no model for a language, the candidate falls back to `SFSpeechRecognizer`.
+// 26, or when that engine cannot take a language, the candidate falls back to `SFSpeechRecognizer`.
 // A model the device lacks is installed through `AssetInventory` in the background, never while the
 // owner waits for a turn, so that turn runs with what is already there.
 
@@ -22,7 +23,8 @@ enum VoiceLanguages {
     /// A speech tag (`"it-IT"`, `"en_US"`, `"da"`) to a bare ISO 639-1 code.
     static func normalize(_ language: String) -> String {
         let separators = CharacterSet(charactersIn: "-_ ")
-        return String(language.lowercased().split(omittingEmptySubsequences: true, whereSeparator: separators.contains(_:)).first ?? "").prefix(2)
+        let head = language.lowercased().split(omittingEmptySubsequences: true, whereSeparator: separators.contains(_:)).first ?? Substring()
+        return String(head.prefix(2))
     }
 
     /// The recogniser locale for a language, or nil when this app has no on-device locale for it.
@@ -113,16 +115,90 @@ enum LiveSpeechChoice {
     }
 }
 
+/// The words of one turn in one language, as an engine delivers them phrase by phrase: the phrases it has
+/// finalised, plus the volatile tail it is still revising. The text of the turn is finals then tail. Both
+/// live engines feed it: the iOS 26 engine accumulates a result per range into it, `SFSpeechRecognizer`
+/// hands it a whole-turn snapshot. A pure value type so the accumulation can be unit-tested on its own.
+struct LiveSpeechTurn: Equatable, Sendable {
+    /// A confidence weighted by the length of the words it covers; nil when no word carried a score.
+    struct Confidence: Equatable, Sendable {
+        private var weight = 0.0
+        private var total = 0.0
+        var value: Double? { weight > 0 ? total / weight : nil }
+        init() {}
+        /// Adds a stretch of `length` characters the engine scored `score`.
+        mutating func add(_ score: Double, length: Double) {
+            guard length > 0 else { return }
+            weight += length
+            total += score * length
+        }
+        /// Merges another stretch's scored length into this one.
+        mutating func add(_ other: Confidence) {
+            weight += other.weight
+            total += other.total
+        }
+    }
+
+    private(set) var finals: [String] = []
+    private(set) var tail = ""
+    private var finalsConfidence = Confidence()
+    private var tailConfidence = Confidence()
+
+    /// The whole turn: the finalised phrases followed by the tail still being revised.
+    var text: String {
+        [finals.joined(separator: " "), tail].filter { !$0.isEmpty }.joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The length-weighted mean over every scored stretch, nil when none was scored.
+    var confidence: Double? {
+        var total = finalsConfidence
+        total.add(tailConfidence)
+        return total.value
+    }
+
+    /// Folds one engine result in. A final result moves the words into the finals; a volatile one replaces
+    /// only the tail the engine has not yet finalised.
+    mutating func apply(text piece: String, confidence: Confidence, isFinal: Bool) {
+        let trimmed = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isFinal {
+            if !trimmed.isEmpty { finals.append(trimmed) }
+            finalsConfidence.add(confidence)
+            tail = ""
+            tailConfidence = Confidence()
+        } else {
+            tail = trimmed
+            tailConfidence = confidence
+        }
+    }
+
+    /// A whole-turn snapshot from an engine that reports the full text every time (`SFSpeechRecognizer`).
+    static func whole(_ text: String, meanConfidence: Double?, length: Double) -> LiveSpeechTurn {
+        var turn = LiveSpeechTurn()
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { turn.finals = [trimmed] }
+        if let meanConfidence { turn.finalsConfidence.add(meanConfidence, length: max(length, 1)) }
+        return turn
+    }
+}
+
 /// One recogniser for live speech over several languages: it listens to the same microphone buffers in
 /// each candidate and hands the winning candidate's text to `onUpdate`, seeded with the language last
-/// delivered. Lives off the main thread (the audio tap appends to it) but holds no actor state.
+/// delivered. It is built synchronously (so the caller can open the microphone immediately) and brings its
+/// engines up in the background, holding up to three seconds of the buffers that arrive meanwhile, in order.
 final class LiveSpeechRecogniser: @unchecked Sendable {
-    /// A spoken update: the winning candidate's text, its language, and whether an engine just finalised.
+    /// A spoken update: the winning candidate's text, its language, and whether a turn has just ended.
+    /// A `SpeechTranscriber` finalising a phrase is not a turn ending; only `SFSpeechRecognizer`'s final
+    /// result and the caller's own silence timer end a turn.
     typealias Update = @Sendable (_ text: String, _ language: String?, _ isFinal: Bool) -> Void
+
+    /// How much audio to hold while the engines come up: three seconds, in order.
+    static let maxPendingSeconds = 3.0
 
     private let lock = NSLock()
     private let candidateOrder: [String]
     private let onUpdate: Update
+    private let log = Logger(subsystem: "tech.getsecretary.voice", category: "live")
 
     private var heard: [String: LiveHeard] = [:]
     private var current: String?
@@ -130,11 +206,18 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
     private var chosenLanguage: String?
     private var finished = false
 
-    // The `SFSpeechRecognizer` candidates (below iOS 26, no iOS 26 model, or model still downloading).
+    // The engines. Brought up by `setUp` (async) after the first buffer; a microphone buffer appended
+    // before that is ring-buffered and flushed to them in order once `ready` flips.
+    private var setupStarted = false
+    private var ready = false
+    private var pendingFormat: AVAudioFormat?     // the microphone's hardware format, set once on the first buffer
+    private var ring: [AVAudioPCMBuffer] = []
+    private var ringSeconds = 0.0
     private var sfRequests: [SFSpeechAudioBufferRecognitionRequest] = []
     private var sfTasks: [SFSpeechRecognitionTask] = []
-    // The iOS 26 `SpeechAnalyzer` candidates, behind a version gate so the rest of the file compiles below 26.
-    private var analyzerBox: AnyObject?
+    private var servedFallback: Set<String> = []
+    // The iOS 26 `SpeechAnalyzer` pumps, behind a version gate so the rest of the file compiles below 26.
+    private var pumps: [AnyObject] = []
 
     /// The language last chosen: the caller may seed the next turn with it so ties keep holding.
     var chosen: (text: String, language: String?) {
@@ -143,70 +226,47 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
         return (chosenText, chosenLanguage)
     }
 
-    /// Starts listening in every candidate language. Nil when speech recognition is not already
-    /// allowed (it never prompts, matching the old `LivePartials`) or no candidate can run, so the
-    /// caller keeps its own behaviour. `current` seeds the incumbent with the language last delivered.
-    static func make(current: String? = nil, onUpdate: @escaping Update) async -> LiveSpeechRecogniser? {
+    /// Prepares to listen in every candidate language. Nil only when speech recognition is not already
+    /// allowed (it never prompts, matching the old `LivePartials`). `current` seeds the incumbent with the
+    /// language last delivered. Building the engines themselves is deferred to the first `append` so this
+    /// returns at once and the caller can start the microphone without waiting.
+    init?(current: String?, onUpdate: @escaping Update) {
         guard SFSpeechRecognizer.authorizationStatus() == .authorized else { return nil }
-        let recogniser = LiveSpeechRecogniser(order: VoiceLanguages.candidates(), current: current, onUpdate: onUpdate)
-
-        // Split the candidates: the iOS 26 engine where it has a model, `SFSpeechRecognizer` otherwise.
-        var analyzerModules: [String: Locale] = [:]
-        var fallbackLanguages: [String] = []
-        if #available(iOS 26.0, *) {
-            for language in recogniser.candidateOrder {
-                guard let wanted = VoiceLanguages.locale(for: language),
-                      let locale = await SpeechTranscriber.supportedLocale(equivalentTo: wanted) else {
-                    fallbackLanguages.append(language); continue
-                }
-                analyzerModules[language] = locale
-            }
-        } else {
-            fallbackLanguages = recogniser.candidateOrder
-        }
-
-        // Build the iOS 26 engine over the languages it can hear (candidate order, Italian first). A
-        // missing model is installed in the background for the next turn; this turn falls back instead.
-        if #available(iOS 26.0, *) {
-            let ordered = recogniser.candidateOrder.compactMap { language -> (String, Locale)? in
-                analyzerModules[language].map { (language, $0) }
-            }
-            if !ordered.isEmpty {
-                let modules = ordered.map { (_, locale) in
-                    SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [.volatileResults],
-                                      attributeScoringOptions: [.confidence], attributeOptions: [])
-                }
-                let needsInstall = (try? await AssetInventory.assetInstallationRequest(supporting: modules)) != nil
-                if needsInstall {
-                    Task { await installModels(modules) }   // off the critical path; the owner is not waiting
-                    fallbackLanguages.append(contentsOf: ordered.map(\.0))
-                } else if let box = recogniser.startAnalyzer(modules: modules, languages: ordered.map(\.0)) {
-                    recogniser.analyzerBox = box
-                }
-            }
-        }
-
-        // The `SFSpeechRecognizer` candidates, each listening to the same audio.
-        recogniser.startFallbacks(fallbackLanguages)
-        guard !recogniser.sfRequests.isEmpty || recogniser.analyzerBox != nil else { return nil }
-        return recogniser
-    }
-
-    private init(order: [String], current: String?, onUpdate: @escaping Update) {
-        self.candidateOrder = order
+        self.candidateOrder = VoiceLanguages.candidates()
         self.current = current
         self.onUpdate = onUpdate
     }
 
-    /// Feeds the same microphone buffer to every engine. Safe on the audio thread.
+    /// Feeds the same microphone buffer to every engine. Safe on the audio thread. The first buffer starts
+    /// the engines coming up in the background; buffers that arrive before they are ready are kept (in
+    /// order, bounded to three seconds) and delivered to them the moment they are.
     func append(_ buffer: AVAudioPCMBuffer) {
         lock.lock()
         guard !finished else { lock.unlock(); return }
+        if !ready {
+            let copy = buffer.analyzerCopy()
+            let started = setupStarted
+            setupStarted = true
+            if !started {
+                let duration = Double(buffer.frameLength) / max(buffer.format.sampleRate, 1)
+                pendingFormat = buffer.format   // read by setUp on the background task; set once, here
+                if let copy { ring.append(copy); ringSeconds += duration }
+                lock.unlock()
+                Task { await self.setUp() }
+                return
+            }
+            if ringSeconds < Self.maxPendingSeconds, let copy {
+                ring.append(copy)
+                ringSeconds += Double(buffer.frameLength) / max(buffer.format.sampleRate, 1)
+            }
+            lock.unlock()
+            return
+        }
         let requests = sfRequests
-        let box = analyzerBox
+        let currentPumps = pumps
         lock.unlock()
         for request in requests { request.append(buffer) }
-        if #available(iOS 26.0, *), let box = box as? AnalyzerPump { Task { await box.append(buffer) } }
+        if #available(iOS 26.0, *) { for pump in currentPumps as? [AnalyzerPump] ?? [] { pump.push(buffer) } }
     }
 
     /// No more audio: end every engine's stream so it can deliver its last words.
@@ -216,28 +276,149 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
         finished = true
         let requests = sfRequests
         let tasks = sfTasks
-        let box = analyzerBox
+        let currentPumps = pumps
         lock.unlock()
+        endEngines(requests: requests, tasks: tasks, pumps: currentPumps)
+    }
+
+    private func endEngines(requests: [SFSpeechAudioBufferRecognitionRequest], tasks: [SFSpeechRecognitionTask], pumps: [AnyObject]) {
         for request in requests { request.endAudio() }
         for task in tasks { task.cancel() }
-        if #available(iOS 26.0, *), let box = box as? AnalyzerPump { Task { await box.end() } }
+        if #available(iOS 26.0, *) { for pump in pumps as? [AnalyzerPump] ?? [] { pump.finish() } }
+    }
+
+    /// Brings the engines up on the microphone's hardware format (held from the first buffer), then
+    /// delivers the audio that arrived while we were doing so and lets the caller stream live. Runs once,
+    /// off the audio thread, after the first buffer; never holds the lock across an `await`.
+    private func setUp() async {
+        // Set on the audio thread before this task was scheduled, and never written again: safe to read.
+        let sourceFormat = pendingFormat ?? AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 1, interleaved: false)!
+        var fallbackLanguages: [String] = []
+        var analyzerEntries: [(language: String, locale: Locale)] = []
+
+        // Split the candidates: the iOS 26 engine where it can hear the language, `SFSpeechRecognizer` otherwise.
+        if #available(iOS 26.0, *) {
+            for language in candidateOrder {
+                if let wanted = VoiceLanguages.locale(for: language),
+                   let locale = await SpeechTranscriber.supportedLocale(equivalentTo: wanted) {
+                    analyzerEntries.append((language, locale))
+                } else {
+                    fallbackLanguages.append(language)
+                }
+            }
+        } else {
+            fallbackLanguages = candidateOrder
+        }
+
+        if #available(iOS 26.0, *) {
+            // The iOS 26 engine takes what it can; whatever it cannot is sent to `SFSpeechRecognizer` inside.
+            await startAnalyzers(entries: analyzerEntries, sourceFormat: sourceFormat, report: pumpReport, onFailed: pumpFailed)
+        }
+
+        // A language the iOS 26 engine could not hear at all (or below iOS 26) is heard by `SFSpeechRecognizer`.
+        startFallbacks(fallbackLanguages)
+
+        lock.lock()
+        if finished { let reqs = sfRequests, tasks = sfTasks, ps = pumps; ready = true; lock.unlock(); endEngines(requests: reqs, tasks: tasks, pumps: ps); return }
+        let ring = drainRingLocked()
+        let requests = sfRequests
+        let currentPumps = pumps
+        // Flip to live and deliver what was captured meanwhile while still holding the lock, so the held
+        // buffers are handed to every engine strictly before any live buffer that arrives after this point.
+        ready = true
+        for buffer in ring {
+            for request in requests { request.append(buffer) }
+            if #available(iOS 26.0, *) { for pump in currentPumps as? [AnalyzerPump] ?? [] { pump.push(buffer) } }
+        }
+        lock.unlock()
+
+        let servedAnalyzer: Set<String> = {
+            if #available(iOS 26.0, *) { return Set((currentPumps as? [AnalyzerPump] ?? []).flatMap(\.covered)) }
+            return []
+        }()
+        let uncovered = candidateOrder.filter { !servedAnalyzer.contains($0) && !servedFallbackSafe($0) }
+        if !uncovered.isEmpty {
+            log.notice("live speech: no on-device engine started for \(uncovered.joined(separator: ","), privacy: .public)")
+        }
+    }
+
+    /// Builds the iOS 26 engine: one analyser carrying every candidate language, else one analyser per
+    /// language if two in one is refused, and any language still refused falls back to `SFSpeechRecognizer`.
+    /// Every refusal is logged with the engine and language (never the text).
+    @available(iOS 26.0, *)
+    private func startAnalyzers(entries: [(language: String, locale: Locale)], sourceFormat: AVAudioFormat,
+                               report: @escaping @Sendable (String, LiveSpeechTurn) -> Void,
+                               onFailed: @escaping @Sendable ([String]) -> Void) async {
+        guard !entries.isEmpty else { return }
+        let languages = entries.map(\.language)
+
+        // A model the device lacks is installed in the background, never while the owner waits for a turn;
+        // until it lands, this turn hears those languages through `SFSpeechRecognizer`.
+        let transcribers = entries.map { SpeechTranscriber(locale: $0.locale, transcriptionOptions: [],
+                                                           reportingOptions: [.volatileResults], attributeOptions: [.transcriptionConfidence]) }
+        guard await installIfNeeded(transcribers, languages: languages) else { startFallbacks(languages); return }
+
+        let combined = AnalyzerPump(modules: transcribers, languages: languages, report: report, onStartFailed: onFailed)
+        if await combined.prepare(sourceFormat: sourceFormat) {
+            lock.lock(); pumps.append(combined); lock.unlock()
+            return
+        }
+
+        // The analyser refused more than one language: try one per language, on their own transcriber modules.
+        for entry in entries {
+            let module = SpeechTranscriber(locale: entry.locale, transcriptionOptions: [],
+                                           reportingOptions: [.volatileResults], attributeOptions: [.transcriptionConfidence])
+            let single = AnalyzerPump(modules: [module], languages: [entry.language], report: report, onStartFailed: onFailed)
+            if await single.prepare(sourceFormat: sourceFormat) {
+                lock.lock(); pumps.append(single); lock.unlock()
+            } else {
+                startFallbacks([entry.language])
+            }
+        }
+    }
+
+    /// A last-resort fallback used when an analyser came up but then refused to start mid-turn: those
+    /// languages move to `SFSpeechRecognizer` for the rest of the turn, so no failure is silent.
+    private func fallbackAfterFailure(_ languages: [String]) {
+        startFallbacks(languages)
+    }
+
+    /// Asks for the iOS 26 speech models and, if any is missing, installs it in the background without
+    /// holding up this turn; returns whether the analyser can be used now.
+    @available(iOS 26.0, *)
+    private func installIfNeeded(_ modules: [any SpeechModule], languages: [String]) async -> Bool {
+        guard let install = try? await AssetInventory.assetInstallationRequest(supporting: modules) else { return true }
+        Task { await installModels(modules) }   // off the critical path; the owner is not waiting
+        for language in languages {
+            log.notice("live speech: engine=SpeechAnalyzer language=\(language, privacy: .public) — model installing, fallback this turn")
+        }
+        return false
     }
 
     private func startFallbacks(_ languages: [String]) {
         for language in languages {
-            guard let wanted = VoiceLanguages.locale(for: language),
-                  let recognizer = SFSpeechRecognizer(locale: wanted), recognizer.isAvailable else { continue }
+            lock.lock()
+            let skip = servedFallback.contains(language)
+            lock.unlock()
+            guard !skip, let wanted = VoiceLanguages.locale(for: language),
+                  let recognizer = SFSpeechRecognizer(locale: wanted), recognizer.isAvailable else {
+                log.notice("live speech: engine=SFSpeechRecognizer language=\(language, privacy: .public) — no on-device engine")
+                continue
+            }
             let request = SFSpeechAudioBufferRecognitionRequest()
             request.shouldReportPartialResults = true
             // Keep the audio on the phone whenever the language can be recognised there.
             request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
             lock.lock()
             sfRequests.append(request)
+            servedFallback.insert(language)
             lock.unlock()
             let task = recognizer.recognitionTask(with: request) { [weak self] result, _ in
                 guard let self, let result else { return }
-                self.report(language: language, text: result.bestTranscription.formattedString,
-                            confidence: Self.confidence(of: result.bestTranscription.segments), isFinal: result.isFinal)
+                let segments = result.bestTranscription.segments
+                let text = result.bestTranscription.formattedString
+                let turn = LiveSpeechTurn.whole(text, meanConfidence: Self.confidence(of: segments), length: Double(text.count))
+                self.report(language: language, turn: turn, turnEnded: result.isFinal)
             }
             lock.lock()
             sfTasks.append(task)
@@ -245,18 +426,15 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
         }
     }
 
-    @available(iOS 26.0, *)
-    private func startAnalyzer(modules: [SpeechTranscriber], languages: [String]) -> AnyObject? {
-        guard !modules.isEmpty else { return nil }
-        let pump = AnalyzerPump(modules: modules, languages: languages, report: { [weak self] language, text, confidence, isFinal in
-            self?.report(language: language, text: text, confidence: confidence, isFinal: isFinal)
-        })
-        Task { await pump.start() }
-        return pump
+    private func servedFallbackSafe(_ language: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return servedFallback.contains(language)
     }
 
     /// Takes one engine's report, re-runs the choice over the candidates and delivers the winner.
-    private func report(language: String, text: String, confidence: Double?, isFinal: Bool) {
+    private func report(language: String, turn: LiveSpeechTurn, turnEnded: Bool) {
+        let text = turn.text
+        let confidence = turn.confidence
         lock.lock()
         guard !finished else { lock.unlock(); return }
         heard[language] = LiveHeard(language: language, text: text, confidence: confidence)
@@ -271,7 +449,22 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
         current = winner   // the shown language becomes the incumbent (no flicker)
         let callback = onUpdate
         lock.unlock()
-        callback(winnerHeard.text, winner, isFinal)
+        callback(winnerHeard.text, winner, turnEnded)
+    }
+
+    private var pumpReport: @Sendable (String, LiveSpeechTurn) -> Void {
+        { [weak self] language, turn in self?.report(language: language, turn: turn, turnEnded: false) }
+    }
+
+    private var pumpFailed: @Sendable ([String]) -> Void {
+        { [weak self] languages in self?.fallbackAfterFailure(languages) }
+    }
+
+    private func drainRingLocked() -> [AVAudioPCMBuffer] {
+        let buffers = ring
+        ring.removeAll()
+        ringSeconds = 0
+        return buffers
     }
 
     /// The `SFSpeechRecognizer` engine's own confidence: its per-segment scores, weighted by how long
@@ -299,52 +492,235 @@ private func installModels(_ modules: [any SpeechModule]) async {
 }
 
 /// Owns one iOS 26 `SpeechAnalyzer` and its transcriber modules, feeding every module the same audio.
-///
-/// VERIFIED ONLY ON A MAC: the live streaming surface used here — `startTransaction`, `append`,
-/// `endAndCommitTransaction`, `reportingOptions: [.volatileResults]`, `attributeScoringOptions: [.confidence]`
-/// and `SpeechTranscriber.Transcription.confidence` — follows how `MemoOnDeviceTranscriber` drives the same
-/// engine for files; the microphone variants are not built on this host and must be checked against the SDK.
+/// A class, not an actor: the microphone buffer is pushed straight from the tap in order, and only a
+/// `Sendable` `AnalyzerInput` (which the analyser's own actor consumes) crosses into the analyser.
 @available(iOS 26.0, *)
-private actor AnalyzerPump {
+private final class AnalyzerPump: @unchecked Sendable {
+    private let lock = NSLock()
     private let analyzer: SpeechAnalyzer
     private let modules: [SpeechTranscriber]
     private let languages: [String]
-    private let report: @Sendable (String, String, Double?, Bool) -> Void
-    private var started = false
-    private var drained: [Task<Void, Never>] = []
+    private let report: @Sendable (String, LiveSpeechTurn) -> Void
+    private let onStartFailed: @Sendable ([String]) -> Void
+    private let log = Logger(subsystem: "tech.getsecretary.voice", category: "live")
 
-    init(modules: [SpeechTranscriber], languages: [String], report: @escaping @Sendable (String, String, Double?, Bool) -> Void) {
-        self.analyzer = SpeechAnalyzer(modules: modules)
+    private let stream: AsyncStream<AnalyzerInput>
+    private let continuation: AsyncStream<AnalyzerInput>.Continuation
+    private var converter: FormatConverter?          // set when live; nil when the analyser takes the mic format
+    private var live = false
+    private var closed = false
+    private var failed = false
+    private var pending: [AVAudioPCMBuffer] = []      // microphone buffers held until live, in order
+    private var pendingSeconds = 0.0
+    private var resultsTasks: [Task<Void, Never>] = []
+
+    /// The languages this pump covers, for the caller to see which are already heard by an analyser.
+    var covered: [String] { languages }
+
+    init(modules: [SpeechTranscriber], languages: [String],
+         report: @escaping @Sendable (String, LiveSpeechTurn) -> Void,
+         onStartFailed: @escaping @Sendable ([String]) -> Void) {
+        let made = AsyncStream.makeStream(of: AnalyzerInput.self)
+        self.stream = made.stream
+        self.continuation = made.continuation
         self.modules = modules
         self.languages = languages
+        self.analyzer = SpeechAnalyzer(modules: modules)
         self.report = report
+        self.onStartFailed = onStartFailed
     }
 
-    func start() {
-        guard !started else { return }
-        started = true
+    /// Brings the analyser up on the microphone's `sourceFormat` and starts it consuming the stream, so
+    /// audio can flow. False when it refuses (a missing converter, or two languages in one analyser); the
+    /// caller then tries one language at a time and finally `SFSpeechRecognizer`. Never holds the lock
+    /// across an `await`.
+    func prepare(sourceFormat: AVAudioFormat) async -> Bool {
+        let target = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: modules) ?? sourceFormat
+        let identical = AnalyzerPump.sameFormat(sourceFormat, target)
+        let converter = identical ? nil : FormatConverter(from: sourceFormat, to: target)
+        if !identical, converter == nil {
+            logFailure("no converter from \(Int(sourceFormat.sampleRate)) to \(Int(target.sampleRate)) Hz")
+            return false
+        }
+        do { try await analyzer.prepareToAnalyze(in: target) }
+        catch { logFailure("prepareToAnalyze threw \(error.localizedDescription)"); return false }
+
+        // The results sequences must be read before and while the analyser runs.
+        readResults()
+
+        lock.lock()
+        live = true
+        self.converter = converter
+        let queued = pending
+        pending.removeAll()
+        pendingSeconds = 0
+        lock.unlock()
+        for buffer in queued { push(buffer) }
+
         let analyzer = self.analyzer
+        let stream = self.stream
+        Task { [weak self] in
+            do { try await analyzer.start(inputSequence: stream) }
+            catch { self?.handleStartFailed(error) }
+        }
+        return true
+    }
+
+    /// Hands one microphone buffer to the analyser (converted and copied, since a tap may reuse it), or
+    /// holds it until the analyser is live. Conversion runs under the lock so the single `AVAudioConverter`
+    /// is never used by two threads at once.
+    func push(_ buffer: AVAudioPCMBuffer) {
+        lock.lock()
+        guard !closed, !failed else { lock.unlock(); return }
+        if live {
+            let copy = converter?.convert(buffer) ?? buffer.analyzerCopy()
+            lock.unlock()
+            if let copy { continuation.yield(AnalyzerInput(buffer: copy)) }
+        } else {
+            guard pendingSeconds < LiveSpeechRecogniser.maxPendingSeconds, let copy = buffer.analyzerCopy() else { lock.unlock(); return }
+            pendingSeconds += Double(buffer.frameLength) / max(buffer.format.sampleRate, 1)
+            pending.append(copy)
+            lock.unlock()
+        }
+    }
+
+    /// No more audio: end the input stream and let the analyser flush its last words.
+    func finish() {
+        lock.lock()
+        guard !closed else { lock.unlock(); return }
+        closed = true
+        live = false
+        pending.removeAll()
+        pendingSeconds = 0
+        lock.unlock()
+        continuation.finish()
+        let analyzer = self.analyzer
+        Task { try? await analyzer.finalizeAndFinishThroughEndOfInput() }
+    }
+
+    private func readResults() {
         let report = self.report
         for (module, language) in zip(modules, languages) {
-            drained.append(Task {
+            resultsTasks.append(Task { [weak self] in
+                var turn = LiveSpeechTurn()
                 do {
-                    for try await partial in module.results {
-                        let text = String(partial.transcript.characters).trimmingCharacters(in: .whitespacesAndNewlines)
-                        report(language, text, partial.confidence, partial.isFinal)
+                    for try await result in module.results {
+                        let (text, confidence) = AnalyzerPump.stats(result.text)
+                        turn.apply(text: text, confidence: confidence, isFinal: result.isFinal)
+                        report(language, turn)
                     }
-                } catch { await analyzer.cancelAndFinishNow() }
+                } catch {
+                    self?.handleSegmentFailed(error)
+                }
             })
         }
-        analyzer.startTransaction(queue: .main)
     }
 
-    func append(_ buffer: AVAudioPCMBuffer) {
-        guard started else { return }
-        try? await analyzer.append(buffer)
+    private func handleStartFailed(_ error: Error) {
+        lock.lock()
+        guard !failed, !closed else { lock.unlock(); return }
+        failed = true
+        live = false
+        pending.removeAll()
+        let langs = languages
+        lock.unlock()
+        logFailure("start threw \(error.localizedDescription)")
+        continuation.finish()
+        onStartFailed(langs)   // move these languages to SFSpeechRecognizer for the rest of the turn
     }
 
-    func end() {
-        guard started else { return }
-        analyzer.endAndCommitTransaction()
+    private func handleSegmentFailed(_ error: Error) {
+        lock.lock()
+        guard !failed, !closed else { lock.unlock(); return }
+        failed = true
+        live = false
+        pending.removeAll()
+        let langs = languages
+        lock.unlock()
+        logFailure("results threw \(error.localizedDescription)")
+        onStartFailed(langs)
+    }
+
+    private func logFailure(_ reason: String) {
+        for language in languages {
+            log.notice("live speech: engine=SpeechAnalyzer language=\(language, privacy: .public) — \(reason, privacy: .public)")
+        }
+    }
+
+    /// A result covers a range of the turn: its text and the mean of the runs' scores, weighted by how
+    /// many characters each scored run covers (nil when no run carries one).
+    private static func stats(_ text: AttributedString) -> (String, LiveSpeechTurn.Confidence) {
+        var confidence = LiveSpeechTurn.Confidence()
+        for run in text.runs {
+            guard let score = run.transcriptionConfidence else { continue }
+            confidence.add(Double(score), length: Double(run.characters.count))
+        }
+        return (String(text.characters).trimmingCharacters(in: .whitespacesAndNewlines), confidence)
+    }
+
+    private static func sameFormat(_ a: AVAudioFormat, _ b: AVAudioFormat) -> Bool {
+        a.sampleRate == b.sampleRate && a.channelCount == b.channelCount
+            && a.commonFormat == b.commonFormat && a.isInterleaved == b.isInterleaved
+    }
+}
+
+/// One `AVAudioConverter` kept for a stream, converting a microphone buffer to the analyser's format.
+/// A fresh output buffer each call, so it is also the copy the analyser needs.
+private final class FormatConverter: @unchecked Sendable {
+    private let converter: AVAudioConverter
+    private let output: AVAudioFormat
+    private let inRate: Double
+    private let outRate: Double
+
+    init?(from: AVAudioFormat, to: AVAudioFormat) {
+        guard from.sampleRate > 0, to.sampleRate > 0, let converter = AVAudioConverter(from: from, to: to) else { return nil }
+        self.converter = converter
+        output = to
+        inRate = from.sampleRate
+        outRate = to.sampleRate
+    }
+
+    func convert(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard buffer.frameLength > 0 else { return nil }
+        let capacity = AVAudioFrameCount(PCM16.outputCapacity(inFrames: Int(buffer.frameLength), inRate: inRate, outRate: outRate))
+        guard capacity > 0, let out = AVAudioPCMBuffer(pcmFormat: output, frameCapacity: capacity) else { return nil }
+        var supplied = false
+        var failure: NSError?
+        let status = converter.convert(to: out, error: &failure) { _, outStatus in
+            if supplied {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            supplied = true
+            outStatus.pointee = .haveData
+            return buffer
+        }
+        guard status != .error, failure == nil, out.frameLength > 0 else { return nil }
+        return out
+    }
+}
+
+private extension AVAudioPCMBuffer {
+    /// A copy of this buffer's audio that outlives the call. A microphone tap may reuse its buffer as soon
+    /// as `append` returns, and the analyser reads the stream later on another thread.
+    func analyzerCopy() -> AVAudioPCMBuffer? {
+        guard let copy = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCapacity) else { return nil }
+        copy.frameLength = frameLength
+        // Read from the buffer's own AudioBufferList (a value copy of `audioBufferList` carries only the
+        // first AudioBuffer inline, so a stereo/non-interleaved tap buffer would be read past its end).
+        guard frameLength > 0, let source = mutableAudioBufferList, let target = copy.mutableAudioBufferList else { return copy }
+        let count = Int(source.pointee.mNumberBuffers)
+        guard count > 0, count == Int(target.pointee.mNumberBuffers),
+              let offset = MemoryLayout<AudioBufferList>.offset(of: \.mBuffers) else { return copy }
+        let sourceBuffers = UnsafeRawPointer(source).advanced(by: offset).assumingMemoryBound(to: AudioBuffer.self)
+        let targetBuffers = UnsafeMutableRawPointer(target).advanced(by: offset).assumingMemoryBound(to: AudioBuffer.self)
+        for index in 0..<count {
+            let size = Int(sourceBuffers[index].mDataByteSize)
+            guard size > 0, let from = sourceBuffers[index].mData, let to = targetBuffers[index].mData else { continue }
+            memcpy(to, from, size)
+            targetBuffers[index].mDataByteSize = sourceBuffers[index].mDataByteSize
+            targetBuffers[index].mNumberChannels = sourceBuffers[index].mNumberChannels
+        }
+        return copy
     }
 }

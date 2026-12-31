@@ -173,17 +173,21 @@ final class VoiceInput {
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .duckOthers, .allowBluetoothHFP])
         try session.setActive(true, options: .notifyOthersOnDeactivation)
-        let recogniser = await LiveSpeechRecogniser.make(current: current) { [weak self] text, language, isFinal in
+        // Construction is synchronous and cheap; the engines come up in the background on the first buffer
+        // and hold the audio that arrives meanwhile, so opening the microphone never waits on the recogniser.
+        let recogniser = LiveSpeechRecogniser(current: current) { [weak self] text, language, isFinal in
             Task { @MainActor in
                 guard let self else { return }
                 self.transcript = text
                 if let language { self.lastLanguage = language }
                 self.onPartial?(text)
+                // `isFinal` means a turn has ended: true only for `SFSpeechRecognizer`'s final result, never
+                // for a `SpeechTranscriber` phrase — there the silence timer below ends the turn instead.
                 if isFinal { self.stop(deliver: true); return }
                 self.armSilenceTimer()
             }
         }
-        guard let recogniser else { throw VoiceError.unavailable }
+        guard let recogniser else { finished = nil; throw VoiceError.unavailable }
         self.recogniser = recogniser
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)

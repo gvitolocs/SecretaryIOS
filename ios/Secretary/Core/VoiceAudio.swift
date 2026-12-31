@@ -522,15 +522,14 @@ final class LivePartials: @unchecked Sendable {
     /// The language last chosen, so the next turn can seed the tie-break with it.
     var language: String? { recogniser.chosen.language }
 
-    /// Nil unless speech recognition is already allowed (no prompt) and an engine could start.
-    /// `current` seeds the shown language with the one last delivered.
-    static func make(current: String?, onPartial: @escaping @Sendable (String) -> Void) async -> LivePartials? {
-        guard let recogniser = await LiveSpeechRecogniser.make(current: current,
-                                                               onUpdate: { text, _, _ in onPartial(text) }) else { return nil }
-        return LivePartials(recogniser: recogniser)
+    /// Nil unless speech recognition is already allowed (no prompt). `current` seeds the shown language
+    /// with the one last delivered. Building is synchronous: the caller starts the microphone right after,
+    /// and the recogniser brings its engines up in the background, holding the first buffers meanwhile.
+    init?(current: String?, onPartial: @escaping @Sendable (String) -> Void) {
+        guard let recogniser = LiveSpeechRecogniser(current: current,
+                                                    onUpdate: { text, _, _ in onPartial(text) }) else { return nil }
+        self.recogniser = recogniser
     }
-
-    private init(recogniser: LiveSpeechRecogniser) { self.recogniser = recogniser }
 
     func append(_ buffer: AVAudioPCMBuffer) { recogniser.append(buffer) }
 
