@@ -367,10 +367,11 @@ final class TheaterTests: XCTestCase {
                     one: place.map { MediaSeries(id: "hp", name: "Harry Potter", order: $0) })
         }
         // The list comes in backwards, and the two films the server says nothing about come in the wrong name
-        // order too: what shows is the place, then the year, then the name.
-        let shown = TheaterRules.inOrder([inIt("last", "Tales"), inIt("newer", "Quidditch", year: 1990),
-                                          inIt("two", "Chamber", place: 2), inIt("older", "Beedle", year: 1980),
-                                          inIt("one", "Philosopher", place: 1), inIt("amulet", "Amulet")])
+        // order too: what shows is the place, then the year, then the name. The rule orders films, so the files
+        // are grouped into films first, as the page does.
+        let shown = TheaterRules.inOrder(TheaterRules.movies(from: [inIt("last", "Tales"), inIt("newer", "Quidditch", year: 1990),
+                                                                   inIt("two", "Chamber", place: 2), inIt("older", "Beedle", year: 1980),
+                                                                   inIt("one", "Philosopher", place: 1), inIt("amulet", "Amulet")]))
         XCTAssertEqual(shown.map(\.id), ["one", "two", "older", "newer", "amulet", "last"],
                        "the place the server gave, then the year, then the name")
     }
