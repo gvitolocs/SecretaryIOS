@@ -202,6 +202,9 @@ pub struct ItemOut {
     /// Text around the search words, when a search matched the file's content.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snippet: Option<String>,
+    /// For a video that is one episode of a show: the parsed series/season/episode (`episodes.rs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub series: Option<crate::episodes::SeriesInfo>,
     /// The film's own title, its edition and its series — only for an item of a film album, which is
     /// what `scope=films` lists (`series.rs`). Absent for every other item.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -289,11 +292,22 @@ pub fn item_out_full(
             .then(|| format!("/v1/media/items/{id}/archive"))
     );
     let origin = gallery::origin_of(&it.origin_cols, &it.title, &it.source, drive.as_ref());
+    // A video that reads as one episode of a show gets a shared, canonical series/season/episode.
+    let series = (it.kind == "video")
+        .then(|| {
+            crate::episodes::parse_series_info(
+                album.as_deref(),
+                origin.folder.as_deref(),
+                &it.title,
+                origin.filename.as_deref(),
+            )
+        })
+        .flatten();
     let trash_expires_at = it
         .trashed_at
         .as_deref()
         .and_then(|t| trash::trash_expiry(t, lib.cfg.trash_days));
-    let film = film_in_album(lib, album.as_deref(), &it.title);
+    let film = film_in_album(lib, album.as_deref(), &it.title, series.as_ref());
     ItemOut {
         item: it,
         urls,
@@ -305,17 +319,20 @@ pub fn item_out_full(
         trash_expires_at,
         edited: edit_stamp.is_some(),
         snippet,
+        series,
         film,
     }
 }
 
 /// The `film` object of an item answered under the album label `album` (`series.rs`): only a film
 /// album — one of `LUCINA_MEDIA_FILM_FOLDERS`, which is what `scope=films` lists — gives one, and it
-/// is worked out from the title as the answer is made, so a rename needs nothing stored.
+/// is worked out from the title (and parsed episode info, when it is an episode) as the answer is
+/// made, so a rename needs nothing stored.
 pub(crate) fn film_in_album(
     lib: &Library,
     album: Option<&str>,
     title: &str,
+    episode: Option<&crate::episodes::SeriesInfo>,
 ) -> Option<crate::series::FilmOut> {
     let is_film = |a: &str| {
         lib.cfg
@@ -325,15 +342,22 @@ pub(crate) fn film_in_album(
     };
     album
         .is_some_and(is_film)
-        .then(|| crate::series::film_of(&lib.cfg, title))
+        .then(|| crate::series::film_for(&lib.cfg, title, episode))
 }
 
 /// An item answered on its own, with its `film` object when the album it stands in is a film album.
 /// The label is read for that decision alone: an answer that never named an album still names none.
 pub(crate) fn film_answer(lib: &Library, it: crate::db::Item, album: Option<&str>) -> ItemOut {
-    let title = it.title.clone();
     let mut out = item_out(lib, it, None);
-    out.film = film_in_album(lib, album, &title);
+    if out.series.is_none() && out.item.kind == "video" {
+        out.series = crate::episodes::parse_series_info(
+            album,
+            out.origin.folder.as_deref(),
+            &out.item.title,
+            out.origin.filename.as_deref(),
+        );
+    }
+    out.film = film_in_album(lib, album, &out.item.title, out.series.as_ref());
     out
 }
 
