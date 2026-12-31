@@ -76,40 +76,67 @@ struct TheaterHero: View {
             .accessibilityHidden(true)
     }
 
-    /// The row of controls. Each carries its own glass rather than sharing one pane: three controls the
-    /// finger aims at, on 44 and on the 4-point grid.
+    /// The row of controls, in the three shapes it takes: every word while they fit across the page, the
+    /// television without its words when a Danish or an Italian label no longer does at 375 points, and the
+    /// three stacked when the text sizes leave nothing across. `ViewThatFits` takes the first shape that
+    /// fits, and the television keeps its VoiceOver label in every one of them: the icon alone is not the
+    /// fact. Nothing in a shape is flexible, so what it needs is what it asks for and the choice means
+    /// something; the row is left-aligned by the block it sits in, not by a spacer.
     private var bar: some View {
-        HStack(spacing: LucinaTokens.Space.sm) {
-            Button { play(false) } label: {
-                Label(media.progress(of: film.film) == nil ? "Play" : "Resume", systemImage: "play.fill")
-                    .font(LucinaTokens.Fonts.subheadline.weight(.semibold))
-                    .foregroundStyle(Theme.onAccent)
-                    .padding(.horizontal, LucinaTokens.Space.lg)
-                    .frame(height: LucinaTokens.Space.tap)
-                    .background(Theme.accentFill, in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("heroPlay")
-
-            PlayOnTvButton(item: { castItem }, notice: $castNotice, title: film.film.title,
-                           showsTitle: true, always: true, glass: true)
-
-            // Only when there is a saved minute: without one, *Play* already starts at the beginning.
-            if media.progress(of: film.film) != nil {
-                Button { play(true) } label: {
-                    Image(systemName: "backward.end.fill")
-                        .font(LucinaTokens.Fonts.subheadline)
-                        .foregroundStyle(.white)
-                        .frame(width: LucinaTokens.Space.tap, height: LucinaTokens.Space.tap)
-                        .accessibilityLabel("Play from the beginning")
-                }
-                .buttonStyle(.plain)
-                .theaterGlass(cornerRadius: LucinaTokens.Space.tap / 2)
-                .accessibilityIdentifier("heroFromStart")
-            }
-            Spacer(minLength: 0)
+        ViewThatFits(in: .horizontal) {
+            controls(tvWords: true, stacked: false)
+            controls(tvWords: false, stacked: false)
+            controls(tvWords: true, stacked: true)
         }
         .padding(.top, LucinaTokens.Space.xs)
+    }
+
+    /// One shape of the row. Each control carries its own glass rather than sharing one pane, and each is 44
+    /// for the finger, on the 4-point grid.
+    @ViewBuilder private func controls(tvWords: Bool, stacked: Bool) -> some View {
+        if stacked {
+            VStack(alignment: .leading, spacing: LucinaTokens.Space.sm) { row(tvWords: tvWords) }
+        } else {
+            HStack(spacing: LucinaTokens.Space.sm) { row(tvWords: tvWords) }
+        }
+    }
+
+    @ViewBuilder private func row(tvWords: Bool) -> some View {
+        playButton
+        PlayOnTvButton(item: { castItem }, notice: $castNotice, title: film.film.title,
+                       showsTitle: tvWords, always: true, glass: true)
+        // Only when there is a saved minute: without one, *Play* already starts at the beginning.
+        if media.progress(of: film.film) != nil { fromStartButton }
+    }
+
+    /// *Play* or *Resume*: the one accent on the page's opener. The word stays on one line, so a long
+    /// translation costs the row its width rather than a second line — which is what the shapes are for.
+    private var playButton: some View {
+        Button { play(false) } label: {
+            Label(media.progress(of: film.film) == nil ? "Play" : "Resume", systemImage: "play.fill")
+                .font(LucinaTokens.Fonts.subheadline.weight(.semibold))
+                .foregroundStyle(Theme.onAccent)
+                .lineLimit(1)
+                .padding(.horizontal, LucinaTokens.Space.lg)
+                .frame(height: LucinaTokens.Space.tap)
+                .background(Theme.accentFill, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("heroPlay")
+    }
+
+    /// *From the beginning*: round, icon only, and only where a minute is saved.
+    private var fromStartButton: some View {
+        Button { play(true) } label: {
+            Image(systemName: "backward.end.fill")
+                .font(LucinaTokens.Fonts.subheadline)
+                .foregroundStyle(.white)
+                .frame(width: LucinaTokens.Space.tap, height: LucinaTokens.Space.tap)
+                .accessibilityLabel("Play from the beginning")
+        }
+        .buttonStyle(.plain)
+        .theaterGlass(cornerRadius: LucinaTokens.Space.tap / 2)
+        .accessibilityIdentifier("heroFromStart")
     }
 
     /// What a press here would send: this film, in the folder it sits in.
