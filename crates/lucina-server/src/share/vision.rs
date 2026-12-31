@@ -1332,10 +1332,36 @@ fn picture_failure(st: &AppState, class: &'static str) {
     tracing::info!(class, strikes, "qoder could not read the picture");
 }
 
+/// The half of [`choose_reader`] that no word of a picture can change: each of these answers is the local
+/// reader, and none of them looks at the file, its name, the owner's note or the text found in it. It is
+/// that choice's own chain in its own order, so an answer here is the answer the whole choice gives; `None`
+/// says the picture still decides, which is the case where nothing may be started for a picture the free
+/// reader may read.
+fn chosen_before_it_is_read(st: &AppState, from_owner_share: bool) -> Option<&'static str> {
+    if !st.cfg.share.vision_qoder {
+        return Some("the setting is off");
+    }
+    if st.share.qoder_pictures_cost.load(Ordering::Relaxed) {
+        return Some("a Qoder picture call cost credits");
+    }
+    if pictures_are_down(st) {
+        return Some("Qoder cannot read pictures here");
+    }
+    if !from_owner_share {
+        return Some("it was not handed over in this turn");
+    }
+    if !st.cfg.qoder.is_available() {
+        return Some("qodercli is not here");
+    }
+    None
+}
+
 /// Who reads this picture, decided before any reader starts, and logged in one line: the reader alone,
 /// never the reason (the reason would let a reader of the log pick out the private pictures).
 /// `from_owner_share` is the origin fact: a picture only leaves this machine when the owner himself
-/// handed it over in the turn being answered; every other read stays local whatever its content.
+/// handed it over in the turn being answered; every other read stays local whatever its content. The
+/// answers that need nothing of the picture come from [`chosen_before_it_is_read`], which is the same chain
+/// and can therefore be read early without changing any of them.
 pub(crate) fn choose_reader(
     st: &AppState,
     source: &Path,
@@ -1349,16 +1375,8 @@ pub(crate) fn choose_reader(
         reader: Reader::Local,
         reason,
     };
-    let choice = if !st.cfg.share.vision_qoder {
-        local("the setting is off")
-    } else if st.share.qoder_pictures_cost.load(Ordering::Relaxed) {
-        local("a Qoder picture call cost credits")
-    } else if pictures_are_down(st) {
-        local("Qoder cannot read pictures here")
-    } else if !from_owner_share {
-        local("it was not handed over in this turn")
-    } else if !st.cfg.qoder.is_available() {
-        local("qodercli is not here")
+    let choice = if let Some(reason) = chosen_before_it_is_read(st, from_owner_share) {
+        local(reason)
     } else if let Some(rule) = privacy_or_fault(st, source, note, name, ocr, ocr_ok) {
         local(rule)
     } else {
@@ -1370,6 +1388,60 @@ pub(crate) fn choose_reader(
     // The reader alone, not the reason: a reader of the log must not be able to list the private ones.
     tracing::info!(reader = choice.reader.label(), "picture reader");
     choice
+}
+
+/// A start of the local picture model asked for while its picture is still being prepared (TC-C068 §4).
+/// `server_url` is the one that starts a server, so this is the very start the read asks for: the same lock,
+/// the same slot, and the read that follows finds the model coming up instead of beginning the wait for the
+/// card and the cold load of the model at the last moment. Of the 232 s of a live picture, 154 s were those
+/// two waits, and the picture's own preparation ran in front of them.
+///
+/// Only a picture that cannot leave this machine, decided before a word of it was read, gets one; the
+/// privacy rules and the choice itself are untouched, and a read pointed at the owner's own address starts
+/// nothing because it needs no local model. The handle dies with the read that asked for it: a cancelled
+/// read, or one that never reached the model, stops the child it started the way a cancelled `describe`
+/// stops its own.
+pub(crate) struct Warming(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for Warming {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Warming {
+    /// Whether this read's picture is this machine's whoever it turns out to be.
+    fn wanted(st: &AppState, route: Route, from_owner_share: bool) -> bool {
+        route.endpoint(st).is_none()
+            && (route == Route::ThisMachine
+                || chosen_before_it_is_read(st, from_owner_share).is_some())
+    }
+
+    /// Ask for the start, when [`Warming::wanted`] says the reader is already chosen. The work is detached
+    /// from the read's own awaits: nothing waits for it but the read that needs the model, and that wait is
+    /// the one the second picture of a share already pays.
+    pub(crate) fn ask(
+        st: &AppState,
+        route: Route,
+        from_owner_share: bool,
+        timing: &ShareTiming,
+    ) -> Warming {
+        if !Self::wanted(st, route, from_owner_share) {
+            return Warming(None);
+        }
+        let st = st.clone();
+        let timing = timing.clone();
+        tracing::debug!("this machine's picture model is starting while the picture is prepared");
+        Warming(Some(tokio::spawn(async move {
+            // No CPU fallback here: a start that cannot have the card is left to the read that knows
+            // whether minutes on the CPU are worth having.
+            if let Err(e) = server_url(&st, false, &timing).await {
+                tracing::debug!(error = %e, "the picture model was warmed and did not come up");
+            }
+        })))
+    }
 }
 
 /// [`privacy`] run where a fault in one of its rules cannot reach the share worker: the worker reads
@@ -3348,6 +3420,110 @@ mod tests {
         );
         // A start that swept is a state that reads normally afterwards.
         assert!(!st.share.qoder_pictures_cost.load(Ordering::Relaxed));
+    }
+
+    /// TC-C068 §4: the half of the choice that is read before the picture answers with the reader the whole
+    /// choice gives, for every reason that needs nothing of the picture, and stays silent exactly where the
+    /// picture still decides. The rules, their order and their reasons are `choose_reader`'s own: nothing
+    /// here is a second copy of them.
+    #[test]
+    fn the_early_half_of_the_choice_agrees_with_the_whole_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        // The switch off: this machine reads every picture, whatever one of them turns out to say.
+        let st = app(&dir, "http://127.0.0.1:1/v1", None, None);
+        for handed in [true, false] {
+            let early = chosen_before_it_is_read(&st, handed);
+            assert_eq!(early, Some("the setting is off"));
+            let choice = choose_reader(
+                &st,
+                &dir.path().join("x.png"),
+                "",
+                "x.png",
+                "",
+                handed,
+                true,
+            );
+            assert_eq!(choice.reason, early.unwrap(), "handed: {handed}");
+            assert_eq!(choice.reader, Reader::Local);
+        }
+        // The free reader is reachable and the picture was handed over in this turn: only the picture itself
+        // still decides who reads it, so the early half answers nothing.
+        let reachable = reachable_qoder(&dir);
+        assert_eq!(chosen_before_it_is_read(&reachable, true), None);
+        // The same machine, on a picture nobody handed over: the answer is known before the file is read.
+        assert_eq!(
+            chosen_before_it_is_read(&reachable, false),
+            Some("it was not handed over in this turn")
+        );
+        // A Qoder picture call that cost credits is remembered for every picture after it, and no picture
+        // can bring it back.
+        reachable
+            .share
+            .qoder_pictures_cost
+            .store(true, Ordering::Relaxed);
+        assert_eq!(
+            chosen_before_it_is_read(&reachable, true),
+            Some("a Qoder picture call cost credits")
+        );
+    }
+
+    /// TC-C068 §4: a model is started for a picture only where the reader is already this machine's and the
+    /// read will ask this machine. Nothing is warmed for a picture the picture itself may still send to the
+    /// free reader, and nothing for a read pointed at the address the owner runs himself.
+    #[test]
+    fn only_a_picture_that_is_already_this_machines_starts_a_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = app(&dir, "http://127.0.0.1:1/v1", None, None);
+        assert!(
+            Warming::wanted(&st, Route::Share, true),
+            "with the switch off, the picture is this machine's to read"
+        );
+        let named = app(
+            &dir,
+            "http://127.0.0.1:1/v1",
+            Some("http://127.0.0.1:18830"),
+            None,
+        );
+        assert!(
+            !Warming::wanted(&named, Route::Share, true),
+            "the owner's own address needs no model started here"
+        );
+        let reachable = reachable_qoder(&dir);
+        assert!(
+            !Warming::wanted(&reachable, Route::Share, true),
+            "a picture that may still go to the free reader starts no local model"
+        );
+        assert!(
+            Warming::wanted(&reachable, Route::Share, false),
+            "a picture nobody handed over is this machine's whoever it is"
+        );
+        assert!(
+            Warming::wanted(&reachable, Route::ThisMachine, true),
+            "a notebook's page is this machine's model and no other"
+        );
+    }
+
+    /// A state with the free picture reader reachable, the switch on, and no picture address of the owner's
+    /// own named: the configuration where the picture still decides.
+    fn reachable_qoder(dir: &tempfile::TempDir) -> AppState {
+        let (cli, _log) = test_support::fake_cli(dir.path(), "reachable", "");
+        let mut cfg = crate::Config::for_data_dir(dir.path());
+        cfg.model_provider = crate::ModelProvider::DeepSeek;
+        for provider in [&mut cfg.deepseek, &mut cfg.mistral, &mut cfg.raffy] {
+            provider.base_url = "http://127.0.0.1:1/v1".into();
+        }
+        cfg.share.vision_qoder = true;
+        cfg.share.vision_url = None;
+        cfg.qoder.enabled = true;
+        cfg.qoder.bin = cli;
+        cfg.qoder.model = None;
+        cfg.qoder.model_file = None;
+        cfg.qoder.cwd = dir.path().join("qoder-cwd");
+        AppState::build(
+            cfg,
+            Some(std::sync::Arc::new(lucina_llm::ScriptedModel::new())),
+        )
+        .unwrap()
     }
 }
 
