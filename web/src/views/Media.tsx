@@ -2,8 +2,8 @@ import { A } from "@solidjs/router";
 import { createEffect, createMemo, createResource, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { formatTime, mediaApi, type MediaItem, type MediaKind, type SubtitleTrack } from "../api/player";
 import { usePlayOnTv, type PlayScope } from "../api/screens";
-import { ContextMenu, menuMode } from "../components/ContextMenu";
-import { BackIcon, CloseIcon, ExitFullscreenIcon, FilmIcon, FullscreenIcon, MicIcon, SearchIcon, TvIcon } from "../components/Icons";
+import { BackIcon, CloseIcon, ExitFullscreenIcon, FilmIcon, FullscreenIcon, MicIcon, SearchIcon } from "../components/Icons";
+import { TvButton } from "../components/theater/TvButton";
 import { onFocusModeChange, setFocusMode } from "../lib/focusMode";
 import {
   Card,
@@ -202,6 +202,11 @@ export function Player(props: { album?: string; scope?: PlayScope }) {
       const ms = Math.round(media.position() * 1000);
       return ms > 0 ? ms : undefined;
     },
+    // TC-C072: for a film of a named library the button is always findable — no screen set up answers the press with
+    // what is missing. Another library (the Gallery's own player) keeps the older rule of one button per known screen,
+    // and a page that never names where the item is has none at all. Read as a getter: this one player is mounted by
+    // several pages, and the queue it is shown can change under it.
+    { always: () => props.scope === "films" },
   );
 
   // Full screen is "full tab" (owner, 2026-10-31): the video fills the page edge to edge, the player's header and
@@ -338,18 +343,9 @@ export function Player(props: { album?: string; scope?: PlayScope }) {
           <span class="media-player__title">{item()?.title}</span>
           {subtitleSelect()}
           {speedSelect()}
-          <Show when={cast.available()}>
-            <button
-              type="button"
-              class="media-text-btn"
-              disabled={cast.disabled() || cast.busy()}
-              aria-haspopup={cast.screens().length > 1 ? "menu" : undefined}
-              aria-expanded={cast.screens().length > 1 ? cast.picking() : undefined}
-              onClick={(e) => cast.press(e.currentTarget, menuMode(), item()?.title)}
-            >
-              <TvIcon /> {t("screens.cast")}
-            </button>
-            <ContextMenu request={cast.menu()} actions={cast.rows(t("screens.offline"), TvIcon)} label={t("screens.choose")} onClose={cast.close} />
+          {/* TC-C072: the same button the Theater's cards and hero use, so one rule answers a press from all of them. */}
+          <Show when={cast.shown()}>
+            <TvButton cast={cast} title={item()?.title} class="media-text-btn" />
           </Show>
           {/* Outside the guard above: a `not_a_screen` press re-reads the list, and the line must outlive the button it answers. */}
           <Show when={cast.notice()}>{(notice) => <span class="media-muted">{t(notice().key, notice().params)}</span>}</Show>

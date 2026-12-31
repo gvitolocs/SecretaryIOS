@@ -154,6 +154,8 @@ render(
       <Route path="/gallery/duplicates" component={GalleryDuplicatesView} />
       <Route path="/films" component={FilmsView} />
       <Route path="/films/play/:id" component={FilmsView} />
+      {/* A series is this page with one shelf open, at an address of its own (TC-C087). */}
+      <Route path="/films/series/:series" component={FilmsView} />
       <Route path="/pixiv/:id?" component={PixivView} />
       <Route path="/drive/sheet/:id" component={SheetView} />
       <Route path="/drive/*rest" component={DriveView} />

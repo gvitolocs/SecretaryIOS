@@ -35,7 +35,7 @@ describe("Plugins: NClient card", () => {
     renderPlugins();
     expect(screen.queryByRole("button", { name: /NClient/ })).toBeNull();
     // The other cards stay.
-    expect(screen.getByRole("button", { name: /Films/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Theater/ })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("checkbox", { name: /Show adult plugins/ }));
     expect(screen.getByRole("button", { name: /NClient/ })).toBeInTheDocument();
   });
