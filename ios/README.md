@@ -60,6 +60,30 @@ xcodebuild -project Secretary.xcodeproj -scheme Secretary -destination "id=$SIM"
 `SecretaryUnit` runs only the unit tests. UI tests sign in to the mock as
 `owner@example.test` / `dev-password-123` (or with the access key `dev`).
 
+## CI: Xcode 27 on GitHub's hosted Mac
+
+`../.github/workflows/ios-build.yml` compiles and tests on GitHub's standard runner labelled `xcode-27`
+(macOS 27, arm64): our own Mac is an Intel one and Xcode 27 is Apple-silicon only. It runs on `push` to
+`main`, on a `pull_request` and on `workflow_dispatch`, and only when `ios/`, the crates behind
+`SecretaryCore.xcframework`, `scripts/build-ios-core.sh` or the workflow itself changed.
+
+- `build`: Xcode 27.2 (`DEVELOPER_DIR`), the Rust core, a pinned xcodegen whose SHA-256 is checked,
+  `xcodegen generate`, then `xcodebuild archive` (scheme `Secretary`, Release, `generic/platform=iOS`)
+  **ad hoc signed** — `CODE_SIGN_IDENTITY=-`, `CODE_SIGN_STYLE=Manual`, `AD_HOC_CODE_SIGNING_ALLOWED=YES`,
+  no team, no profile — so the entitlements of every target sit inside the archive. The artifact is
+  `secretary-iphoneos-<commit>` (the archive without dSYMs, kept a day), with `entitlements/` beside it.
+- `test`: the `SecretaryUnit` scheme on the newest iPhone simulator the image has, unsigned. Reported,
+  never a gate on the upload. An unsigned simulator run is what makes `Core/Keychain.swift` answer
+  `errSecMissingEntitlement` (-34018); a local run that wants the Keychain tests to pass needs the
+  ad-hoc flags of the section above.
+
+Signing and release stay on our own Mac: the workflow uses no key, certificate, profile, account or
+secret, adds none, and prints none. Its logs and artifact are public, so keep host names, addresses and
+people out of anything it echoes. Two things this build cannot carry: `$(AppIdentifierPrefix)` resolves to
+nothing without a profile (the source entitlements saved beside the archive keep the `$(…)` spellings for
+the re-signing run to expand), and a crash from it cannot be symbolicated from the artifact alone, because
+no dSYMs are uploaded.
+
 ## Secretary Dev
 
 A phone test run installs **Secretary Dev** next to the owner's app instead of replacing it:

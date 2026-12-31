@@ -609,6 +609,20 @@ fn changes_cursor_paging_tombstones_and_expiry() {
     assert!(s.changes(pruned_rev, 10).is_ok());
     let all = s.changes(0, 10).unwrap();
     assert!(all.removed.is_empty() && all.notes.len() == 2);
+    // Reading from the start in pages: the first page ends below the pruned revision and still has a next one.
+    let first = s.changes(0, 1).unwrap();
+    assert!(first.has_more);
+    let after = first
+        .cursor
+        .strip_prefix(FROM_START)
+        .expect("a cursor from the start");
+    let second = s.changes_from_start(after.parse().unwrap(), 1).unwrap();
+    assert_eq!((second.notes.len(), second.has_more), (1, false));
+    assert_ne!(second.notes[0].id, first.notes[0].id);
+    assert!(
+        s.changes(second.cursor.parse().unwrap(), 1).is_ok(),
+        "then as everyone else"
+    );
     // The state file is private.
     assert_eq!(
         std::fs::metadata(&state_path).unwrap().permissions().mode() & 0o777,

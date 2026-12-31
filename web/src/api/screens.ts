@@ -9,6 +9,10 @@
 // The list is read once and kept for the session: a page with thirty films asks once. Coming back to the app
 // refreshes it, so a TV that woke up or went away shows as it is before the owner presses anything, and so does a
 // press the gateway answers `not_a_screen` — that answer says the list it was read from is out of date.
+//
+// TC-C072 makes the button findable where the owner looks for it — the Theater and the film player: there the button
+// is always there, and `tvPressOf` says what a press does with the list as it stands. A page that does not ask for it
+// keeps the older rule, where no screen listed means no button (the Gallery).
 
 import { createEffect, createSignal, type JSX } from "solid-js";
 import type { MessageKey, Params } from "../i18n";
@@ -104,6 +108,39 @@ export function screensFor(kind: ScreenKind): Screen[] {
   return [...matching.filter((s) => s.online), ...matching.filter((s) => !s.online)];
 }
 
+/** What one press of the television button does. */
+export type TvPress = "play" | "pick" | "setup";
+
+/**
+ * The rule behind the press (TC-C072), from the screens the app knows for this item and nothing else:
+ * nothing to name is a TV that was never set up, one awake screen needs no asking, and anything else —
+ * several, or a list of names that are all asleep — is answered by opening that list.
+ */
+export function tvPressOf(screens: Screen[]): TvPress {
+  if (screens.length === 0) return "setup";
+  if (screens.length === 1 && screens[0]?.online) return "play";
+  return "pick";
+}
+
+const [onTv, setOnTv] = createSignal<{ item: string; name: string } | null>(null);
+let onTvTimer: ReturnType<typeof setTimeout> | undefined;
+
+/** How long the "On TV" mark lives when no screen answers again: ten minutes (TC-C072). */
+const ON_TV_MS = 600_000;
+
+function markOnTv(item: string, name: string): void {
+  clearTimeout(onTvTimer);
+  setOnTv({ item, name });
+  onTvTimer = setTimeout(() => setOnTv(null), ON_TV_MS);
+}
+
+/** A screen answered for this item again — with a refusal this time — so the mark goes with it. */
+function clearOnTv(item: string): void {
+  if (onTv()?.item !== item) return;
+  clearTimeout(onTvTimer);
+  setOnTv(null);
+}
+
 function onWake(): void {
   if (document.visibilityState === "visible") void listScreens(true);
 }
@@ -138,6 +175,13 @@ export function listScreens(refresh = false): Promise<Screen[]> {
     inflight = null;
   });
   return inflight;
+}
+
+/** Whether the house has been read at least once: `false` only while the first answer is on its way (or it could not be
+ *  made, which `listScreens` answers out of its own short memory). A page that shows the button whatever the list says
+ *  needs this: until the answer is in, a press cannot honestly say there is no television. */
+export function screensRead(): boolean {
+  return cached !== null;
 }
 
 /** Ask a screen to play an item. A refusal comes back as a result, never as a thrown error to show. */
@@ -222,6 +266,13 @@ export interface PlayOnTv {
   screens: () => Screen[];
   /** Whether to show the button at all. */
   available: () => boolean;
+  /**
+   * Whether the button shows under the page's own rule (TC-C072): the Theater and the film player ask for it
+   * always there, so the function is findable with no screen listed; every other page keeps `available()`.
+   */
+  shown: () => boolean;
+  /** What a press does: `tvPressOf` over the screens for this item. */
+  action: () => TvPress;
   /** Nothing to press: no screen of this kind is awake. */
   disabled: () => boolean;
   busy: () => boolean;
@@ -229,6 +280,10 @@ export interface PlayOnTv {
   notice: () => Notice | null;
   /** The list of names, while it is open. */
   menu: () => ScreenMenu | null;
+  /** The "no TV is set up yet" sheet, while it is open. */
+  setup: () => ScreenMenu | null;
+  /** Whether a screen is showing this item right now: the small "On TV" mark. */
+  onAir: () => boolean;
   /** Its rows: an offline screen keeps its name with the word for it, and cannot be picked. `offline` is that word,
    *  `icon` a factory called once per row so each row carries its own node — a DOM node lives in one place, so one
    *  element handed to every row would show only on the last. The names and the picking are here so every screen's
@@ -237,6 +292,8 @@ export interface PlayOnTv {
   /** The press itself: one screen plays at once, several open the list. `from` is the button. */
   press: (from: HTMLElement | null | undefined, mode: "popover" | "sheet", title?: string) => void;
   playOn: (screen: Screen) => Promise<void>;
+  /** The sheet's *Check again*: the list read anew. */
+  recheck: () => void;
   close: () => void;
 }
 
@@ -245,14 +302,20 @@ export interface PlayOnTv {
  * read only stable state, so an open list of screens is not torn down on every tick; `onCast` runs once the screen
  * has taken it (the player uses it to pause itself); `positionMs` is read only when a request is built, at press
  * time — the player hands its fast-changing minute here so it never reaches the reactive getter.
+ * `always` is the Theater's and the player's rule (TC-C072): the button is there whatever the list says. It may be
+ * given as a getter, which is what the player does — one `Player` serves several pages, and the library it names can
+ * change under it.
  */
 export function usePlayOnTv(
   item: () => PlayRequest | null,
   onCast?: (state: "playing" | "opening") => void,
   positionMs?: () => number | undefined,
+  options: { always?: boolean | (() => boolean) } = {},
 ): PlayOnTv {
+  const always = () => (typeof options.always === "function" ? options.always() : options.always === true);
   const [notice, setNotice] = createSignal<Notice | null>(null);
   const [menu, setMenu] = createSignal<ScreenMenu | null>(null);
+  const [setupSheet, setSetupSheet] = createSignal<ScreenMenu | null>(null);
   const [busy, setBusy] = createSignal(false);
   createEffect(() => void listScreens());
   // Another item is another question: its answer is not the last one's. The getter may read more than the id (the
@@ -281,27 +344,69 @@ export function usePlayOnTv(
       // The gateway says that id is not a screen: our list is a lie, so it is dropped and read again — the row of a
       // screen the owner uninstalled goes away by itself instead of waiting for the app to come back to the front.
       if (!result.ok && result.error === NOT_A_SCREEN) void listScreens(true);
+      if (result.ok) markOnTv(req.item, screen.name);
+      else clearOnTv(req.item);
       if (result.ok) onCast?.(result.state);
     } finally {
       setBusy(false);
     }
   };
 
+  /** Where the button is: a sheet on a phone, the list beside the button on a wide page. */
+  const at = (from: HTMLElement | null | undefined, mode: "popover" | "sheet", title?: string): ScreenMenu => {
+    const box = from?.getBoundingClientRect();
+    return { x: box?.left ?? 0, y: (box?.bottom ?? 0) + 4, mode, title };
+  };
+
+  /** One press, answered by the list of screens it was made with. */
+  const pressNow = (list: Screen[], from: HTMLElement | null | undefined, mode: "popover" | "sheet", title?: string): void => {
+    if (always()) {
+      switch (tvPressOf(list)) {
+        case "play":
+          return void playOn(list[0]!);
+        case "pick":
+          setMenu(menu() ? null : at(from, mode, title));
+          return;
+        case "setup":
+          setSetupSheet(setupSheet() ? null : at(from, mode));
+          return;
+      }
+    }
+    // The rule the pages had before TC-C072: nothing to press when no screen of this kind is awake.
+    if (!list.some((s) => s.online)) return;
+    if (list.length === 1) return void playOn(list[0]!);
+    if (menu()) {
+      setMenu(null);
+      return;
+    }
+    setMenu(at(from, mode, title));
+  };
+
   return {
     screens: mine,
     available: () => !!item() && mine().length > 0,
-    disabled: () => !mine().some((s) => s.online),
+    shown: () => !!item() && (always() || mine().length > 0),
+    action: () => tvPressOf(mine()),
+    disabled: () => !always() && !mine().some((s) => s.online),
     busy,
     picking: () => !!menu(),
     notice,
     menu,
+    setup: () => setupSheet(),
+    // An item nothing has been sent to a screen, and an item there is nothing to send, are different questions: a card
+    // that names no film must not read as one that is on the television.
+    onAir: () => {
+      const id = item()?.item;
+      return id !== undefined && onTv()?.item === id;
+    },
     press: (from, mode, title) => {
-      const list = mine();
-      if (!list.some((s) => s.online)) return;
-      if (list.length === 1) return void playOn(list[0]!);
-      if (menu()) return setMenu(null);
-      const box = from?.getBoundingClientRect();
-      setMenu({ x: box?.left ?? 0, y: (box?.bottom ?? 0) + 4, mode, title });
+      if (always() && !screensRead()) {
+        // A page that always shows the button can be pressed before the house has answered. That press waits for the
+        // read already on its way instead of telling the owner there is no television, or opening an empty list.
+        void listScreens().then(() => pressNow(mine(), from, mode, title));
+        return;
+      }
+      pressNow(mine(), from, mode, title);
     },
     playOn,
     rows: (offline, icon) =>
@@ -312,14 +417,23 @@ export function usePlayOnTv(
         icon: icon?.(),
         run: () => playOn(s),
       })),
-    close: () => setMenu(null),
+    recheck: () => {
+      setSetupSheet(null);
+      void listScreens(true);
+    },
+    close: () => {
+      setMenu(null);
+      setSetupSheet(null);
+    },
   };
 }
 
-/** Tests: forget the cached list, so each one starts where the app does. */
+/** Tests: forget the cached list and the mark, so each one starts where the app does. */
 export function resetScreens(): void {
   cached = null;
   inflight = null;
   failedAt = 0;
+  clearTimeout(onTvTimer);
+  setOnTv(null);
   setScreenList([]);
 }

@@ -900,6 +900,22 @@
         }
       }
     },
+    "%lld films" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld film"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld film"
+          }
+        }
+      }
+    },
     "%lld from your list" : {
       "localizations" : {
         "da" : {
@@ -912,6 +928,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%lld dalla tua lista"
+          }
+        }
+      }
+    },
+    "%lld in the series" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld i serien"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld nella serie"
           }
         }
       }
@@ -4408,6 +4440,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Controlla"
+          }
+        }
+      }
+    },
+    "Check again" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tjek igen"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Controlla di nuovo"
           }
         }
       }
@@ -10224,6 +10272,38 @@
         }
       }
     },
+    "Instagram answers too slowly, so nothing is being refreshed." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Instagram svarer for langsomt, så intet bliver opdateret."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Instagram risponde troppo lentamente, quindi niente viene aggiornato."
+          }
+        }
+      }
+    },
+    "Instagram asks you to confirm the account in the Instagram app." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Instagram beder dig om at bekræfte kontoen i Instagram-appen."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Instagram chiede di confermare l'account nell'app di Instagram."
+          }
+        }
+      }
+    },
     "Instagram is busy, try again in %lld s" : {
       "localizations" : {
         "da" : {
@@ -10989,6 +11069,22 @@
       }
     },
     "Loading audio…" : {},
+    "Loading films" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Indlæser film"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Caricamento dei film"
+          }
+        }
+      }
+    },
     "Loading older messages" : {
       "localizations" : {
         "da" : {
@@ -13506,6 +13602,22 @@
       }
     },
     "Night" : {},
+    "No TV is set up for films yet" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der er ikke sat et TV op til film endnu"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nessuna TV è ancora configurata per i film"
+          }
+        }
+      }
+    },
     "No account with that name." : {
       "localizations" : {
         "da" : {
@@ -14557,13 +14669,13 @@
         "da" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Intet i Teater endnu"
+            "value" : "Intet i Theater endnu"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Ancora niente nel Teatro"
+            "value" : "Ancora niente nel Theater"
           }
         }
       }
@@ -14589,13 +14701,13 @@
         "da" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Intet i gang. Start en film i Teater."
+            "value" : "Intet i gang. Start en film i Theater."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Niente in corso. Inizia un film in Teatro."
+            "value" : "Niente in corso. Inizia un film in Theater."
           }
         }
       }
@@ -15067,6 +15179,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Sì"
+          }
+        }
+      }
+    },
+    "On TV" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "På TV"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sulla TV"
           }
         }
       }
@@ -15723,6 +15851,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Apri la foto del profilo"
+          }
+        }
+      }
+    },
+    "Open the Instagram app and confirm the account." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Åbn Instagram-appen og bekræft kontoen."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apri l'app di Instagram e conferma l'account."
           }
         }
       }
@@ -17745,6 +17889,22 @@
         }
       }
     },
+    "Recently added" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nyligt tilføjet"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aggiunti di recente"
+          }
+        }
+      }
+    },
     "Reconnect" : {
       "localizations" : {
         "da" : {
@@ -19755,6 +19915,22 @@
         }
       }
     },
+    "See all" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se alle"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vedi tutti"
+          }
+        }
+      }
+    },
     "Segment" : {},
     "Select" : {
       "localizations" : {
@@ -20764,6 +20940,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Da %@ (%@)."
+          }
+        }
+      }
+    },
+    "Since %@." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Siden %@."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dal %@."
           }
         }
       }
@@ -22258,6 +22450,54 @@
         }
       }
     },
+    "The Instagram service has no sign-in to refresh with." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Instagram-tjenesten har ikke noget login, den kan opdatere med."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il servizio Instagram non ha un accesso da usare per aggiornare."
+          }
+        }
+      }
+    },
+    "The Instagram service isn't answering, so nothing is being refreshed." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Instagram-tjenesten svarer ikke, så intet bliver opdateret."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il servizio Instagram non risponde, quindi niente viene aggiornato."
+          }
+        }
+      }
+    },
+    "The Instagram sign-in expired." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Login til Instagram er udløbet."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L'accesso a Instagram è scaduto."
+          }
+        }
+      }
+    },
     "The MCP server's status isn't available right now." : {
       "localizations" : {
         "da" : {
@@ -22290,18 +22530,34 @@
         }
       }
     },
-    "The Theater shows the films in the Film and Dansk film folders on the server." : {
+    "The TV needs the Vesta plugin with film playback." : {
       "localizations" : {
         "da" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Teateret viser de film, der ligger i mapperne Film og Dansk film på serveren."
+            "value" : "TV'et kræver Vesta-pluginet med filmafspilning."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Il Teatro mostra i film nelle cartelle Film e Dansk film sul server."
+            "value" : "La TV richiede il plugin Vesta con la riproduzione di film."
+          }
+        }
+      }
+    },
+    "The Theater shows the films in the Film and Dansk film folders on the server." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Theater viser de film, der ligger i mapperne Film og Dansk film på serveren."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il Theater mostra i film nelle cartelle Film e Dansk film sul server."
           }
         }
       }
@@ -22978,13 +23234,13 @@
         "da" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Teater"
+            "value" : "Theater"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Teatro"
+            "value" : "Theater"
           }
         }
       }
@@ -25870,6 +26126,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Cosa vuoi chiedere a Lucina?"
+          }
+        }
+      }
+    },
+    "What is shown here is what was saved earlier." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Det, du ser her, er det, der blev gemt tidligere."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quello che vedi qui è ciò che è stato salvato prima."
           }
         }
       }

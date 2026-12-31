@@ -147,8 +147,12 @@ targets:
     postBuildScripts:
       # docs/debug-events.md: every debug event carries the commit it was built from. SECRETARY_BUILD_COMMIT
       # overrides git (e.g. from ios-install); "-dirty" marks uncommitted changes. Runs before code signing.
+      # TC-C088: the Info.plist is named as an input so this phase cannot run beside the step that writes it.
+      # It still runs on every build: basedOnDependencyAnalysis stays false, the input only orders it.
       - name: Stamp build commit
         basedOnDependencyAnalysis: false
+        inputFiles:
+          - $(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)
         script: |
           commit="${SECRETARY_BUILD_COMMIT:-}"
           if [ -z "$commit" ]; then
@@ -156,8 +160,16 @@ targets:
             if [ "$commit" != unknown ] && ! git -C "$SRCROOT" diff --quiet HEAD -- 2>/dev/null; then commit="$commit-dirty"; fi
           fi
           plist="$TARGET_BUILD_DIR/$INFOPLIST_PATH"
-          /usr/libexec/PlistBuddy -c "Set :SecretaryBuildCommit $commit" "$plist" 2>/dev/null \
-            || /usr/libexec/PlistBuddy -c "Add :SecretaryBuildCommit string $commit" "$plist"
+          if [ ! -f "$plist" ]; then
+            echo "error: $plist is missing; the build commit cannot be stamped into it" >&2
+            exit 1
+          fi
+          # Ask for the key first: a failing Set must not be retried as an Add, which would hide it.
+          if /usr/libexec/PlistBuddy -c "Print :SecretaryBuildCommit" "$plist" >/dev/null 2>&1; then
+            /usr/libexec/PlistBuddy -c "Set :SecretaryBuildCommit $commit" "$plist" || exit 1
+          else
+            /usr/libexec/PlistBuddy -c "Add :SecretaryBuildCommit string $commit" "$plist" || exit 1
+          fi
   SecretaryShare:
     type: app-extension
     platform: iOS

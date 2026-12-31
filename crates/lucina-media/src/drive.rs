@@ -298,7 +298,12 @@ fn prune(lib: &Library, row: i64, item_id: &str) -> anyhow::Result<()> {
 
 /// Index one Drive file now, without the thermal pause: the sheet editor just replaced it and
 /// the owner is waiting for the new view (`sheet.rs`).
-pub(crate) fn reindex_file(lib: &Library, label: &str, rel: &str, path: &Path) -> anyhow::Result<()> {
+pub(crate) fn reindex_file(
+    lib: &Library,
+    label: &str,
+    rel: &str,
+    path: &Path,
+) -> anyhow::Result<()> {
     let md = std::fs::metadata(path)?;
     index_one(lib, label, rel, path, &md, false).map(|_| ())
 }
@@ -346,6 +351,8 @@ fn index_one(
         path: path.to_string_lossy().to_string(),
         links: serde_json::Value::Null,
         album: Some(label.to_string()),
+        origin_root: None,
+        origin_folder: None,
     };
     let res = ingest::register_external(lib, "folder", &ext_id, &req)?;
     let text_state = if doc.has_text() || (doc == DocType::Other && size <= 1 << 20) {

@@ -1021,8 +1021,24 @@ impl NoteStore {
     /// What changed after revision `since`, oldest first, at most `limit`
     /// entries (notes and removals together).
     pub fn changes(&self, since: u64, limit: usize) -> Result<Changes, ApiError> {
+        self.changes_page(since, since == 0, limit)
+    }
+
+    /// The next page for a caller that reads every note from the start and is
+    /// at revision `after`. It holds nothing yet, so removals that were
+    /// forgotten (`floor`) cannot be missing from what it has.
+    pub fn changes_from_start(&self, after: u64, limit: usize) -> Result<Changes, ApiError> {
+        self.changes_page(after, true, limit)
+    }
+
+    fn changes_page(
+        &self,
+        since: u64,
+        from_start: bool,
+        limit: usize,
+    ) -> Result<Changes, ApiError> {
         self.with(|_, idx| {
-            if since > 0 && (since < idx.state.floor || since > idx.state.rev) {
+            if !from_start && (since < idx.state.floor || since > idx.state.rev) {
                 return Err(ApiError::new(
                     StatusCode::GONE,
                     "cursor_expired",
@@ -1050,11 +1066,21 @@ impl NoteStore {
             evs.sort_by_key(|e| e.0);
             let has_more = evs.len() > limit;
             evs.truncate(limit);
-            let cursor = evs.last().map_or(idx.state.rev, |e| e.0);
+            // With nothing left to read the caller is at the newest revision, also when that was a removal
+            // forgotten since: the last entry could lie below the floor.
+            let cursor = match evs.last() {
+                Some(e) if has_more => e.0,
+                _ => idx.state.rev,
+            };
             let mut out = Changes {
                 notes: Vec::new(),
                 removed: Vec::new(),
-                cursor: cursor.to_string(),
+                // Below the floor a plain cursor would be refused: this one says where the reading began.
+                cursor: if from_start && has_more && cursor < idx.state.floor {
+                    format!("{FROM_START}{cursor}")
+                } else {
+                    cursor.to_string()
+                },
                 has_more,
             };
             for (_, e) in evs {

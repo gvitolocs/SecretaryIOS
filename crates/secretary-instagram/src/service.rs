@@ -29,7 +29,7 @@ use crate::store::{Feed, FeedKind, ProfileDoc, Store};
 use crate::upstream::{BackendState, Upstream, UpstreamError};
 use crate::watch::{
     apply_not_found, apply_observation, note_failed_check, well_since, Account, Change, Fault,
-    Observation, WatchStore,
+    Observation, WatchStore, BACKEND_NOTICE_PREFIX,
 };
 
 /// The intervals the app offers, in hours.
@@ -366,6 +366,20 @@ enum Sent {
 }
 
 impl Notifier {
+    /// Whether there is anywhere to send to at all: an address, a token file, and a token in it. The
+    /// owner's notice about the backend is owed until it is delivered, so a service that cannot deliver
+    /// anything says so once at start and in its health answer rather than dropping notices (TC-C070).
+    /// Nothing of the address or the token is ever returned or logged.
+    fn configured(&self) -> bool {
+        let (Some(url), Some(file)) = (&self.url, &self.token_file) else {
+            return false;
+        };
+        !url.trim().is_empty()
+            && std::fs::read_to_string(file)
+                .ok()
+                .is_some_and(|t| t.trim().starts_with("svc_"))
+    }
+
     async fn send(&self, n: &crate::watch::Notice) -> Sent {
         let (Some(url), Some(file)) = (&self.url, &self.token_file) else {
             return Sent::NotConfigured;
@@ -736,6 +750,12 @@ impl Service {
         Some(v)
     }
 
+    /// Whether the owner can be told about anything at all: what `noticesConfigured` answers, and what
+    /// the start of the service logs a `WARN` about when it is false (TC-C070, PLUG-13).
+    pub fn notices_configured(&self) -> bool {
+        self.notifier.configured()
+    }
+
     /// What the backend last said about itself, for `GET /backend` (TC-C052). Always a state: the
     /// apps ask this one to learn that it is `ok` again. When it is not `ok`, this is also where the
     /// web's minute poll re-asks the backend's health (capped like any other ask), so a recovery is
@@ -744,6 +764,10 @@ impl Service {
     /// It carries one watch field too: `catch_up`, how many watched accounts are overdue and waiting
     /// to be caught up after the backend comes back (TC-C052, fix 5, point 5). A client that does not
     /// read it ignores it, so no answer a client already parses changes shape.
+    ///
+    /// And it says whether notices can go out at all (`noticesConfigured`): with no destination the
+    /// owner is owed his notice about the backend and never gets it, which is otherwise invisible from
+    /// the outside (TC-C070). Neither the address nor the token appears here.
     pub async fn backend_state_json(&self) -> Value {
         let (mut state, mut since) = self.up.backend_status();
         if state != BackendState::Ok {
@@ -753,7 +777,12 @@ impl Service {
             since = w;
         }
         let catch_up = self.watch.overdue_count(chrono::Utc::now().timestamp());
-        json!({"state": state.as_str(), "since": since, "catch_up": catch_up})
+        json!({
+            "state": state.as_str(),
+            "since": since,
+            "catch_up": catch_up,
+            "noticesConfigured": self.notices_configured(),
+        })
     }
 
     /// `backend: {state, since}` on an answer the store is holding up while the backend waits for
@@ -3006,6 +3035,13 @@ impl Service {
             match self.notifier.send(&n).await {
                 Sent::Yes => self.watch.settle_notice(&n.key, now),
                 Sent::NotConfigured => {
+                    if n.key.starts_with(BACKEND_NOTICE_PREFIX) {
+                        // The owner's notice about the backend stays owed until it is delivered
+                        // (TC-C070): it is tried again with the next pass, and `noticesConfigured`
+                        // and the WARN at start say why nothing goes out. A notice about an account's
+                        // change is still logged and dropped, as before.
+                        continue;
+                    }
                     tracing::warn!(
                         "instagram watch: a change was found but notifications are not configured"
                     );

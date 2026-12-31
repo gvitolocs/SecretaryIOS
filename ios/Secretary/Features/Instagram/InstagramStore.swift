@@ -88,6 +88,37 @@ enum InstagramText {
         if error.status == 404 { return String(localized: "No account with that name.") }
         return error.userMessage
     }
+    /// One sentence per state the backend can report about itself — the web banner's words (TC-C052).
+    static func backendSentence(_ state: String) -> String {
+        switch state {
+        case "needs_account_check": return String(localized: "Instagram asks you to confirm the account in the Instagram app.")
+        case "session_expired": return String(localized: "The Instagram sign-in expired.")
+        case "throttled": return String(localized: "Instagram answers too slowly, so nothing is being refreshed.")
+        case "no_session": return String(localized: "The Instagram service has no sign-in to refresh with.")
+        default: return String(localized: "The Instagram service isn't answering, so nothing is being refreshed.")
+        }
+    }
+    /// The quiet line at the head of the Instagram screens while the backend's state is not `ok` (TC-C070):
+    /// what is wrong, since when, and that the pages are the saved ones. A state that waits on the owner
+    /// also says what to do. Nil when there is nothing to say. `now`/`locale` are the minute and the
+    /// language a test fixes.
+    static func backendLine(_ backend: IgBackend?, now: Date = Date(), locale: Locale = .autoupdatingCurrent) -> String? {
+        guard let backend, !backend.state.isEmpty, backend.state != "ok" else { return nil }
+        let when = relative(Date(timeIntervalSince1970: backend.since), now: now, locale: locale)
+        var sentences = [backendSentence(backend.state), String(localized: "Since \(when)."),
+                         String(localized: "What is shown here is what was saved earlier.")]
+        if backend.state == "needs_account_check" {
+            sentences.append(String(localized: "Open the Instagram app and confirm the account."))
+        }
+        return sentences.joined(separator: " ")
+    }
+    /// "5 minutes ago", "for en time siden" — the same long form the web's banner puts after "Since".
+    static func relative(_ date: Date, now: Date, locale: Locale = .autoupdatingCurrent) -> String {
+        let f = RelativeDateTimeFormatter()
+        f.locale = locale
+        f.unitsStyle = .full
+        return f.localizedString(for: date, relativeTo: now)
+    }
 }
 
 @Observable @MainActor
@@ -102,6 +133,10 @@ final class InstagramStore {
     private(set) var errors: [String: String] = [:]
     private(set) var changingWatch = false
     private(set) var saving = false
+    /// What the backend last said about itself while that is not `ok` (TC-C052, TC-C070): why the pages
+    /// on screen are the saved ones. The line at the head of the Instagram screens; nil when there is
+    /// nothing to say.
+    private(set) var backend: IgBackend?
     /// The server is still filling this profile in: what it finds lands as it arrives (`settle`).
     private(set) var refreshingProfile = false
     var notice: String?
@@ -113,6 +148,10 @@ final class InstagramStore {
     /// is still the current one, so a read that started before an authoritative write cannot land after it.
     @ObservationIgnored private var badgeSeq = 0
     @ObservationIgnored private var watchSeq = 0
+    /// The same for `backend`: an answer of a superseded request must not write an older state back, and
+    /// `refreshBackend` is what makes the line go away on its own.
+    @ObservationIgnored private var backendSeq = 0
+    @ObservationIgnored private var watchingBackend = false
     /// The load working a key now. A new load takes the key over instead of being dropped: a task that is cancelled
     /// (or never answers) used to strand its tab empty (IGI-03).
     @ObservationIgnored private var loadTokens: [String: UUID] = [:]
@@ -196,6 +235,34 @@ final class InstagramStore {
         catch { failed(error, key: "badges") }
         do { settings = try await api.watchSettings(); errors["settings"] = nil } catch { failed(error, key: "settings") }
     }
+    /// Read the state off an answer — a page, a profile bundle, the highlights tray. Only an explicit one
+    /// is news, and `ok` clears the line: the pages shown are fresh again (TC-C070).
+    func noteBackend(_ next: IgBackend?) {
+        guard let next, !next.state.isEmpty else { return }
+        backendSeq += 1
+        backend = next.state == "ok" ? nil : next
+    }
+    /// Ask the service itself. A call that does not answer says nothing new: signed out, offline or not
+    /// the owner, the line keeps what the last answer said.
+    func refreshBackend() async {
+        guard let api = api() else { return }
+        backendSeq += 1
+        let mine = backendSeq
+        guard let next = try? await api.backend() else { return }
+        guard mine == backendSeq, !Task.isCancelled else { return }
+        backend = next.state == "ok" ? nil : next
+    }
+    /// Ask on entry and once a minute while the Instagram screens are up, as the web's banner does; the
+    /// task that runs it ends with the screen. `interval` is the minute a test shortens.
+    func watchBackend(interval: Duration = .seconds(60)) async {
+        guard api() != nil, !watchingBackend else { return }
+        watchingBackend = true
+        defer { watchingBackend = false }
+        while !Task.isCancelled {
+            await refreshBackend()
+            try? await Task.sleep(for: interval)
+        }
+    }
     func open(_ username: String) async {
         guard let api = api() else { return }
         generation += 1
@@ -215,6 +282,7 @@ final class InstagramStore {
             // Page 1 over what the tab holds: reopening a profile while its pages are paged in must not throw the
             // scrolled-to ones away with a first page and an older cursor (IGI-05).
             bundle = result
+            noteBackend(result.backend ?? result.posts.backend)
             pages[IgTab.posts.rawValue] = IgPage.mergeFirstPage(fresh: result.posts, existing: pages[IgTab.posts.rawValue])
             errors["profile"] = nil
             let profile = result.profile
@@ -266,6 +334,7 @@ final class InstagramStore {
                 pages[IgTab.posts.rawValue] = IgPage.mergeFirstPage(fresh: fresh.posts, existing: pages[IgTab.posts.rawValue])
             }
             bundle = fresh
+            noteBackend(fresh.backend ?? fresh.posts.backend)
             guard fresh.refreshing else { break }
         }
         for key in Array(pages.keys) where key != IgTab.posts.rawValue {
@@ -326,7 +395,9 @@ final class InstagramStore {
             do {
                 let tray = try await api.highlights(username)
                 guard mine == generation, ownsLoad(key, token), !Task.isCancelled else { return }
-                bundle?.highlights = tray; errors[key] = nil
+                bundle?.highlights = tray.items
+                noteBackend(tray.backend)
+                errors[key] = nil
             } catch { if mine == generation, ownsLoad(key, token) { failed(error, key: key) } }
             return
         }
@@ -349,6 +420,7 @@ final class InstagramStore {
             }
             if result.exhausted { result.nextCursor = nil }
             pages[key] = result; errors[key] = nil
+            noteBackend(result.backend)
         } catch { if mine == generation, ownsLoad(key, token) { failed(error, key: key) } }
     }
     func resolve(_ url: String) async -> [IgItem]? {
@@ -358,6 +430,7 @@ final class InstagramStore {
             let page = try await api.resolve(url)
             guard ownsLoad("resolve", token), !Task.isCancelled else { return nil }
             errors["resolve"] = nil
+            noteBackend(page.backend)
             return page.items
         } catch { if ownsLoad("resolve", token) { failed(error, key: "resolve") }; return nil }
     }

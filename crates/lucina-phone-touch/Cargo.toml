@@ -1,0 +1,18 @@
+[package]
+name = "lucina-phone-touch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "What is pressed on the Android screen of Lucina's phone reaches Android as a finger, not as a mouse"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "lucina-phone-touch"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+libc = "0.2"
+x11rb = "0.13"

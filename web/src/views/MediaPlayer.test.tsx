@@ -155,13 +155,14 @@ describe("the player's Play on TV", () => {
     vi.mocked(toggle).mockClear();
   });
 
-  it("is not in the controls while no screen can play a film", async () => {
+  it("is in the controls and names the missing TV while no screen can play a film", async () => {
     const calls = stubFetch((call) => (call.url === "/v1/screens" ? { body: { screens: [] } } : { status: 404, body: {} }));
     await playingFilm();
     // The empty answer came from the gateway: the app asked it and got nothing to show, rather than settling for a
-    // read a page before it had failed.
+    // read a page before it had failed. TC-C072: the player keeps the button anyway, and a press says what is missing.
     await waitFor(() => expect(calls.some((c) => c.url === "/v1/screens")).toBe(true));
-    expect(screen.queryByRole("button", { name: /Play on TV/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Play on TV/ }));
+    expect(await screen.findByText("No TV is set up for films yet")).toBeInTheDocument();
     expect(screen.getByRole("dialog", { name: FILM.title })).toBeInTheDocument();
   });
 
@@ -225,9 +226,9 @@ describe("the player's Play on TV", () => {
     const calls = servePlayer({ status: 404, body: { ok: false, error: "not_a_screen", message: "no such plugin" } }, [LIVING], []);
     await playingFilm();
     fireEvent.click(await screen.findByRole("button", { name: /Play on TV/ }));
-    // The list came back without the plugin: the bar has nothing left to press.
-    await waitFor(() => expect(screen.queryByRole("button", { name: /Play on TV/ })).toBeNull());
-    expect(calls.filter((c) => c.url === "/v1/screens")).toHaveLength(2);
+    // The list came back without the plugin: the button stays in the bar, with nothing to name (TC-C072).
+    await waitFor(() => expect(screen.getByRole("button", { name: /Play on TV/ })).toBeInTheDocument());
+    await waitFor(() => expect(calls.filter((c) => c.url === "/v1/screens")).toHaveLength(2));
     expect(screen.getByText("The screen did not answer.")).toBeInTheDocument();
   });
 

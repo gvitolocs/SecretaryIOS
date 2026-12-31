@@ -17,6 +17,7 @@
 //! | `PIXIV_LIST_TTL_SECS` / `PIXIV_ILLUST_TTL_SECS` | `300` / `1800` | JSON cache lifetime |
 //! | `PIXIV_BROKER_SOCKET` | `/run/infisical-broker/broker.sock` | Infisical broker socket |
 //! | `PIXIV_BROKER_TOKEN_FILE` | none | caller token file; unset disables connection |
+//! | `PIXIV_TOKEN_FILE` | none | keep the refresh token in this private file instead of the broker |
 //! | `PIXIV_TOKEN_REF` | `secret://lucina/prod#PIXIV_REFRESH_TOKEN` | exact broker secret reference |
 
 use std::path::PathBuf;
@@ -135,6 +136,7 @@ async fn main() -> anyhow::Result<()> {
         connection_cfg.broker.socket = path.into();
     }
     connection_cfg.broker.token_file = env("PIXIV_BROKER_TOKEN_FILE").map(PathBuf::from);
+    connection_cfg.broker.local = env("PIXIV_TOKEN_FILE").map(PathBuf::from);
     if let Some(reference) = env("PIXIV_TOKEN_REF") {
         connection_cfg.broker.token_ref = reference;
     }

@@ -55,6 +55,7 @@ members = [
     "crates/nclient-core",
     "crates/secretary-nclient",
     "crates/lucina-diagnostics",
+    "crates/lucina-phone-touch",
     "crates/secretary-tasks",
     "crates/secretary-player",
     "crates/secretary-player-wasm",

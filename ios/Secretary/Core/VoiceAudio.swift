@@ -1,7 +1,6 @@
 import AVFoundation
 import Foundation
 import Observation
-import Speech
 
 // The audio side of the streaming voice socket: one engine tap at the hardware format, converted to 16 kHz mono
 // s16le, cut into 60 ms frames for the socket and written to a WAV file as well (the pending bubble and the
@@ -515,25 +514,26 @@ final class PCMStreamPlayer {
 }
 
 /// On-screen live text for the Lucina tab from the same tap (never the transcript the server keeps).
+/// Listens in Italian and English (and the app's language) over `LiveSpeechRecogniser` and shows the
+/// candidate the engine is most sure of.
 final class LivePartials: @unchecked Sendable {
-    private let request = SFSpeechAudioBufferRecognitionRequest()
-    private var task: SFSpeechRecognitionTask?
+    private let recogniser: LiveSpeechRecogniser
 
-    /// Nil unless speech recognition is already allowed (no prompt) and available.
-    init?(onPartial: @escaping @Sendable (String) -> Void) {
-        guard SFSpeechRecognizer.authorizationStatus() == .authorized,
-              let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "it-IT")), recognizer.isAvailable else { return nil }
-        request.shouldReportPartialResults = true
-        task = recognizer.recognitionTask(with: request) { result, _ in
-            if let result { onPartial(result.bestTranscription.formattedString) }
-        }
+    /// The language last chosen, so the next turn can seed the tie-break with it.
+    var language: String? { recogniser.chosen.language }
+
+    /// Nil unless speech recognition is already allowed (no prompt). `current` seeds the shown language
+    /// with the one last delivered. Building is synchronous: the caller starts the microphone right after,
+    /// and the recogniser brings its engines up in the background, holding the first buffers meanwhile.
+    init?(current: String?, onPartial: @escaping @Sendable (String) -> Void) {
+        // This view only mirrors partials on screen; the transcript the caller acts on comes from the
+        // server. So a finish is not a flush: close at once and stop, nothing waits on the last words.
+        guard let recogniser = LiveSpeechRecogniser(current: current, flushOnFinish: false,
+                                                    onUpdate: { text, _, _ in onPartial(text) }) else { return nil }
+        self.recogniser = recogniser
     }
 
-    func append(_ buffer: AVAudioPCMBuffer) { request.append(buffer) }
+    func append(_ buffer: AVAudioPCMBuffer) { recogniser.append(buffer) }
 
-    func finish() {
-        request.endAudio()
-        task?.cancel()
-        task = nil
-    }
+    func finish() { recogniser.finish() }
 }

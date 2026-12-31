@@ -18,6 +18,61 @@ const STOP: &[&str] = &[
     "ikke", "kan", "skal", "vil", "hvad", "hvordan", "møde",
 ];
 
+/// Everyday calendar words. They are real words of a text, so a search may use
+/// them, but two texts that share nothing else are not about the same thing.
+const EVERYDAY: &[&str] = &[
+    // en
+    "year",
+    "years",
+    "day",
+    "days",
+    "week",
+    "weeks",
+    "month",
+    "months",
+    "new",
+    "eve",
+    "time",
+    "morning",
+    "afternoon",
+    "evening",
+    "night",
+    "birthday",
+    "holiday",
+    "holidays",
+    // it
+    "anno",
+    "anni",
+    "giorno",
+    "giorni",
+    "settimana",
+    "settimane",
+    "mese",
+    "mesi",
+    "nuovo",
+    "nuova",
+    "mattina",
+    "sera",
+    "compleanno",
+    "festa",
+    "vacanza",
+    "vacanze",
+    // da
+    "år",
+    "dag",
+    "dage",
+    "uge",
+    "uger",
+    "måned",
+    "måneder",
+    "nyt",
+    "morgen",
+    "aften",
+    "fødselsdag",
+    "ferie",
+    "helligdag",
+];
+
 /// Lowercase words of 3+ characters that are not stopwords (deduplicated).
 pub fn keywords(text: &str) -> BTreeSet<String> {
     text.to_lowercase()
@@ -47,20 +102,28 @@ pub fn compact(text: &str) -> String {
         .collect()
 }
 
-/// Do two texts talk about the same thing? A shared keyword, or a
-/// keyword of 5+ characters of one inside the compacted other
-/// (`craftit-meeting` ~ `CRAFT-IT4SD meeting`).
+/// Do two texts talk about the same thing? A shared keyword, or a keyword of
+/// 5+ characters of one at the start of a word of the other, written together
+/// (`craftit-meeting` ~ `CRAFT-IT4SD meeting`: a hyphen joins, a space does
+/// not, so "years" is not in "New Year's Day"). Everyday words do not count.
 pub fn related(a: &str, b: &str) -> bool {
-    let (ka, kb) = (keywords(a), keywords(b));
+    let topic = |text: &str| -> BTreeSet<String> {
+        keywords(text)
+            .into_iter()
+            .filter(|w| !EVERYDAY.contains(&w.as_str()))
+            .collect()
+    };
+    let (ka, kb) = (topic(a), topic(b));
     if overlap(&ka, &kb) > 0 {
         return true;
     }
-    let (ca, cb) = (compact(a), compact(b));
-    let inside = |ks: &BTreeSet<String>, other: &str| {
+    let starts_a_word = |ks: &BTreeSet<String>, other: &str| {
+        let words: Vec<String> = other.split_whitespace().map(compact).collect();
         ks.iter()
-            .any(|k| k.chars().count() >= 5 && other.contains(k.as_str()))
+            .filter(|k| k.chars().count() >= 5)
+            .any(|k| words.iter().any(|w| w.starts_with(k.as_str())))
     };
-    inside(&ka, &cb) || inside(&kb, &ca)
+    starts_a_word(&ka, b) || starts_a_word(&kb, a)
 }
 
 /// At most `max` characters, with an ellipsis when cut.
@@ -106,5 +169,22 @@ mod tests {
         assert_eq!(clip(" ab ", 4), "ab");
         assert_eq!(digest(&["a", "b"]).len(), 16);
         assert_ne!(digest(&["ab", ""]), digest(&["a", "b"]));
+    }
+
+    #[test]
+    fn everyday_words_and_words_run_together_are_no_shared_topic() {
+        let note = "When, after years of being coddled, your family expects you to grow up. \
+                    when after years of being coddled";
+        for day in ["New Year's Day", "New Year's Eve", "Birthday"] {
+            assert!(!related(day, note), "{day}");
+            assert!(!related(note, day), "{day}");
+        }
+        assert!(!related(
+            "Nytårsdag",
+            "Tanker om et nyt år og de næste dage"
+        ));
+        assert!(!related("Compleanno Mattia", "idee per un compleanno"));
+        assert!(related("Compleanno Mattia", "regalo per Mattia"));
+        assert!(related("CRAFT-IT4SD", "craftit meeting craftit-meeting"));
     }
 }

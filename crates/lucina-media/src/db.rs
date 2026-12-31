@@ -457,6 +457,11 @@ pub fn video_ids(c: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
     rows.collect()
 }
 
+/// Excludes items indexed in place from a hidden folder (`.rip-…`, `Show/.hidden`) or hidden file
+/// before the folder indexer started skipping them. Drive files follow their own `drive_hidden`
+/// setting.
+pub const NOT_HIDDEN_FOLDER_SQL: &str = "NOT (i.source = 'folder' AND ((i.origin_folder IS NOT NULL AND (i.origin_folder LIKE '.%' OR i.origin_folder LIKE '%/.%')) OR (i.origin_name IS NOT NULL AND i.origin_name LIKE '.%')) AND NOT EXISTS (SELECT 1 FROM drive_files df WHERE df.item_id = i.id))";
+
 /// The videos in the film folders (`scope=films`), newest added first: `(id, added_at)`.
 /// The background preparation only prepares these; phone videos are left alone.
 pub fn film_video_ids(c: &Connection, films: &[String]) -> rusqlite::Result<Vec<(String, String)>> {
@@ -464,7 +469,7 @@ pub fn film_video_ids(c: &Connection, films: &[String]) -> rusqlite::Result<Vec<
     let cond =
         scope_condition(Some("films"), films, &mut args).expect("films always has a condition");
     let mut st = c.prepare(&format!(
-        "SELECT i.id, i.added_at FROM items i WHERE i.kind = 'video' AND i.hidden = 0 AND i.trashed_at IS NULL AND {cond} ORDER BY i.added_at DESC, i.id DESC"
+        "SELECT i.id, i.added_at FROM items i WHERE i.kind = 'video' AND i.hidden = 0 AND i.trashed_at IS NULL AND {NOT_HIDDEN_FOLDER_SQL} AND {cond} ORDER BY i.added_at DESC, i.id DESC"
     ))?;
     let rows = st.query_map(rusqlite::params_from_iter(args), |r| {
         Ok((r.get(0)?, r.get(1)?))
@@ -737,6 +742,7 @@ pub(crate) fn list_filters(q: &ListQuery) -> (Vec<String>, Vec<rusqlite::types::
     } else {
         wh.push("i.trashed_at IS NULL".into());
         wh.push("i.hidden = 0".into());
+        wh.push(NOT_HIDDEN_FOLDER_SQL.into());
         wh.push(
             if q.archived == Some(true) {
                 "i.archived = 1"
@@ -1108,7 +1114,7 @@ pub fn list_albums_in(
     let mut st = c.prepare(&format!(
         "SELECT a.id, a.title, a.system_key, a.cover_item, \
            (SELECT COUNT(*) FROM album_items ai JOIN items i ON i.id = ai.item_id \
-             WHERE ai.album_id = a.id AND i.trashed_at IS NULL AND i.hidden = 0{extra}), a.created_at, a.updated_at \
+             WHERE ai.album_id = a.id AND i.trashed_at IS NULL AND i.hidden = 0 AND {NOT_HIDDEN_FOLDER_SQL}{extra}), a.created_at, a.updated_at \
          FROM albums a WHERE {} ORDER BY a.system_key IS NULL, a.updated_at DESC",
         not_share_album("a")
     ))?;
