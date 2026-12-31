@@ -2334,20 +2334,67 @@ async fn rich_reply(
     }
 }
 
-/// The v1 keys of an item, written whole: a part the plain bubbles had and the composed answer has not
-/// must not survive the replacement, or the two versions mix on screen. Everything else the item carries
-/// (`shareId`, `jev`, `voice`) stays exactly as it was delivered.
-fn restyle_item(item: &mut Value, m: &lucina_store::rich::RichMessage, text: &str) -> bool {
+/// Snapshot of the composer-owned fields as they were delivered on the timeline, so a late rewrite
+/// can tell what is still untouched from what something newer changed (a link added, an approval
+/// answered, text edited, or the item deleted).
+struct Delivered {
+    text: String,
+    bubbles: Option<Value>,
+    blocks: Option<Value>,
+    actions: Option<Value>,
+}
+
+impl Delivered {
+    fn from_item(item: &lucina_store::timeline::TimelineItem) -> Self {
+        let meta = item
+            .meta
+            .as_ref()
+            .and_then(|m| serde_json::to_value(m).ok());
+        let field = |k: &str| meta.as_ref().and_then(|m| m.get(k)).cloned();
+        Self {
+            text: item.text.clone(),
+            bubbles: field("bubbles"),
+            blocks: field("blocks"),
+            actions: field("actions"),
+        }
+    }
+}
+
+/// Replace only the composer-owned parts of an item, never overwriting anything newer written
+/// since delivery (a link added, an approval answered, text changed) and never touching a deleted
+/// item. Everything else the item carries (`shareId`, `jev`, `voice`, `attachments`, etc.) stays
+/// untouched.
+fn restyle_item(
+    item: &mut Value,
+    delivered: &Delivered,
+    m: &lucina_store::rich::RichMessage,
+) -> bool {
+    // A deleted item stays deleted.
+    if item.get("deleted").and_then(Value::as_bool) == Some(true)
+        || item.get("deletedAt").is_some_and(|v| !v.is_null())
+        || item
+            .get("meta")
+            .and_then(|m| m.get("deleted"))
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        return false;
+    }
     let Ok(fresh) = serde_json::to_value(lucina_store::Meta::rich(m)) else {
         return false;
     };
     let Some(fresh) = fresh.as_object() else {
         return false;
     };
+    let before = item.clone();
+    let text_unchanged = item.get("text").and_then(Value::as_str) == Some(delivered.text.as_str());
     let Some(meta) = item.get_mut("meta").and_then(Value::as_object_mut) else {
         return false;
     };
-    for key in ["format", "bubbles", "lang", "blocks", "actions"] {
+    let bubbles_unchanged = meta.get("bubbles") == delivered.bubbles.as_ref();
+    let actions_unchanged = meta.get("actions") == delivered.actions.as_ref();
+
+    for key in ["format", "lang"] {
         match fresh.get(key) {
             Some(v) => {
                 meta.insert(key.to_owned(), v.clone());
@@ -2357,15 +2404,74 @@ fn restyle_item(item: &mut Value, m: &lucina_store::rich::RichMessage, text: &st
             }
         }
     }
-    item["text"] = json!(text);
-    true
+    if bubbles_unchanged {
+        match fresh.get("bubbles") {
+            Some(v) => {
+                meta.insert("bubbles".to_owned(), v.clone());
+            }
+            None => {
+                meta.remove("bubbles");
+            }
+        }
+    }
+    // Replace the delivered fallback blocks with the composed ones, while preserving any block
+    // added to the item after delivery (such as a link card).
+    let delivered_blocks = delivered
+        .blocks
+        .as_ref()
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let added_blocks: Vec<Value> = meta
+        .get("blocks")
+        .and_then(Value::as_array)
+        .map(|cur| {
+            cur.iter()
+                .filter(|b| !delivered_blocks.contains(b))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut new_blocks = m.blocks.clone();
+    for b in added_blocks {
+        if !new_blocks.contains(&b) {
+            new_blocks.push(b);
+        }
+    }
+    if new_blocks.is_empty() {
+        meta.remove("blocks");
+    } else {
+        meta.insert("blocks".to_owned(), Value::Array(new_blocks));
+    }
+    if actions_unchanged {
+        match fresh.get("actions") {
+            Some(v) => {
+                meta.insert("actions".to_owned(), v.clone());
+            }
+            None => {
+                meta.remove("actions");
+            }
+        }
+    }
+    let kept_actions = meta.get("actions").and_then(Value::as_array).cloned();
+    if text_unchanged {
+        let text = if actions_unchanged {
+            m.plain_text(true)
+        } else {
+            let mut for_text = m.clone();
+            for_text.actions = kept_actions.unwrap_or_default();
+            for_text.plain_text(true)
+        };
+        item["text"] = json!(text);
+    }
+    *item != before
 }
 
 /// Hand on the composer's answer for a reply that went out with the plain bubbles (TC-C068 §1): the
 /// timeline can rewrite an item in place (`TimelineStore::edit`), so the item he was already shown
-/// becomes the rich one under the same id. That is what keeps it *one* reply: the event stream skips an
-/// id it has already carried, and the notifier deduplicates every item on it, so nothing is shown twice
-/// and no second push goes out. Nothing about the reply already sent changes, and a turn that recorded no
+/// becomes the rich one under the same id. The live event stream delivers changed items once per
+/// change, and the notifier deduplicates every item on its id, so nothing is shown twice and no
+/// second push goes out. Nothing about the reply already sent changes, and a turn that recorded no
 /// item simply drops what the composer owes.
 fn restyle_later(
     st: &AppState,
@@ -2379,7 +2485,7 @@ fn restyle_later(
     let (Some(mut late), Some(item)) = (late, item) else {
         return;
     };
-    let (id, store) = (item.id.clone(), store.clone());
+    let (id, delivered, store) = (item.id.clone(), Delivered::from_item(item), store.clone());
     let geocoder = st.geocoder.clone();
     let blocks = blocks.to_vec();
     let routes = routes.to_vec();
@@ -2397,8 +2503,7 @@ fn restyle_later(
         let Some(m) = with_blocks(with_routes(Some(m), &routes), &blocks) else {
             return;
         };
-        let text = m.plain_text(true);
-        match store.edit(&id, |v| restyle_item(v, &m, &text)) {
+        match store.edit(&id, |v| restyle_item(v, &delivered, &m)) {
             Ok(true) => {
                 tracing::info!(item = %id, "rich reply replaced the plain bubbles it waited behind")
             }
@@ -10814,6 +10919,182 @@ mod composer_clock_tests {
                 "{label}: error reply should still explain what happened"
             );
         }
+    }
+
+    /// TC-C068 round 2 §7: a deleted item (removed from the timeline file or marked deleted in
+    /// place) stays deleted when a late rewrite arrives.
+    #[test]
+    fn a_deleted_item_stays_deleted_when_a_late_rewrite_arrives() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("timeline.jsonl");
+        let store = lucina_store::TimelineStore::new(&path, 50 * 1024 * 1024, true);
+
+        let plain = lucina_store::rich::RichMessage {
+            format: "v1".into(),
+            bubbles: vec!["Plain fallback".into()],
+            lang: Some("en".into()),
+            blocks: vec![],
+            actions: vec![],
+        };
+        let composed = lucina_store::rich::RichMessage {
+            format: "v1".into(),
+            bubbles: vec!["Composed rich reply".into()],
+            lang: Some("en".into()),
+            blocks: vec![json!({"type": "card", "title": "Summary", "body": "Details"})],
+            actions: vec![],
+        };
+
+        // Case 1: item physically removed from timeline.jsonl.
+        let item = store
+            .append(lucina_store::NewItem {
+                channel: "ios".into(),
+                role: "lucina".into(),
+                text: plain.plain_text(true),
+                meta: Some(Meta::rich(&plain)),
+                ..Default::default()
+            })
+            .unwrap();
+        let delivered = Delivered::from_item(&item);
+        std::fs::write(&path, "").unwrap();
+        assert!(
+            !store
+                .edit(&item.id, |v| restyle_item(v, &delivered, &composed))
+                .unwrap(),
+            "a removed item must not be recreated or reported changed"
+        );
+        assert!(store.get(&item.id).unwrap().is_none());
+        assert!(store.read_all().unwrap().is_empty());
+
+        // Case 2: item marked deleted in place.
+        let item2 = store
+            .append(lucina_store::NewItem {
+                channel: "ios".into(),
+                role: "lucina".into(),
+                text: plain.plain_text(true),
+                meta: Some(Meta::rich(&plain)),
+                ..Default::default()
+            })
+            .unwrap();
+        let delivered2 = Delivered::from_item(&item2);
+        assert!(store
+            .edit(&item2.id, |v| {
+                v["deleted"] = json!(true);
+                true
+            })
+            .unwrap());
+        assert!(
+            !store
+                .edit(&item2.id, |v| restyle_item(v, &delivered2, &composed))
+                .unwrap(),
+            "a soft-deleted item must stay untouched by a late rewrite"
+        );
+        let stored: Value =
+            serde_json::from_str(&store.get(&item2.id).unwrap().unwrap().raw).unwrap();
+        assert_eq!(stored["deleted"], json!(true));
+        assert_eq!(stored["meta"]["bubbles"], json!(["Plain fallback"]));
+    }
+
+    /// TC-C068 round 2 §7: when an item gained newer fields after delivery (a link added, an
+    /// approval answered), a late rewrite replaces only what the composer owns and preserves every
+    /// newer change.
+    #[test]
+    fn a_late_rewrite_preserves_newer_links_and_answered_approvals() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("timeline.jsonl");
+        let store = lucina_store::TimelineStore::new(&path, 50 * 1024 * 1024, true);
+
+        let confirm = crate::rich::confirm_actions("en");
+        let plain = lucina_store::rich::RichMessage {
+            format: "v1".into(),
+            bubbles: vec!["Plain waiting confirmation".into()],
+            lang: Some("en".into()),
+            blocks: vec![json!({"type": "card", "title": "Plain card", "body": "Draft"})],
+            actions: confirm.clone(),
+        };
+        let composed = lucina_store::rich::RichMessage {
+            format: "v1".into(),
+            bubbles: vec!["Composed confirmation".into()],
+            lang: Some("en".into()),
+            blocks: vec![json!({
+                "type": "checklist",
+                "title": "Plan",
+                "items": [{"text": "Dentist at 10:00", "done": false}]
+            })],
+            actions: confirm,
+        };
+
+        let item = store
+            .append(lucina_store::NewItem {
+                channel: "ios".into(),
+                role: "lucina".into(),
+                text: plain.plain_text(true),
+                meta: Some(Meta::rich(&plain)),
+                ..Default::default()
+            })
+            .unwrap();
+        let delivered = Delivered::from_item(&item);
+
+        // Newer mutations land before the late composer finishes: a link is added (attachment,
+        // meta field, and link block) and the approval is answered (actions cleared, ok/answered set).
+        let added_link_block =
+            json!({"type": "link", "title": "Reference", "url": "https://example.test/doc"});
+        assert!(store
+            .edit(&item.id, |v| {
+                v["attachments"] = json!([{"kind": "link", "url": "https://example.test/doc"}]);
+                let meta = v["meta"].as_object_mut().unwrap();
+                meta.insert("links".into(), json!(["https://example.test/doc"]));
+                meta.insert("ok".into(), json!(true));
+                meta.insert("answered".into(), json!(true));
+                meta.remove("actions");
+                meta["blocks"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(added_link_block.clone());
+                true
+            })
+            .unwrap());
+
+        assert!(store
+            .edit(&item.id, |v| restyle_item(v, &delivered, &composed))
+            .unwrap());
+        let stored: Value =
+            serde_json::from_str(&store.get(&item.id).unwrap().unwrap().raw).unwrap();
+
+        // Composer-owned bubbles and fallback blocks were replaced.
+        assert_eq!(stored["meta"]["bubbles"], json!(["Composed confirmation"]));
+        let blocks = stored["meta"]["blocks"].as_array().unwrap();
+        assert!(
+            blocks.iter().any(|b| b["type"] == "checklist"),
+            "composed block missing: {blocks:?}"
+        );
+        assert!(
+            !blocks.iter().any(|b| b["title"] == "Plain card"),
+            "plain fallback block should have been replaced: {blocks:?}"
+        );
+        // Newer link additions survived intact.
+        assert!(
+            blocks.contains(&added_link_block),
+            "link block added after delivery was overwritten: {blocks:?}"
+        );
+        assert_eq!(
+            stored["attachments"],
+            json!([{"kind": "link", "url": "https://example.test/doc"}])
+        );
+        assert_eq!(stored["meta"]["links"], json!(["https://example.test/doc"]));
+        // Answered approval stayed answered: old Yes/No buttons were not resurrected.
+        assert!(
+            stored["meta"].get("actions").is_none(),
+            "answered approval actions were resurrected: {}",
+            stored["meta"]
+        );
+        assert_eq!(stored["meta"]["ok"], json!(true));
+        assert_eq!(stored["meta"]["answered"], json!(true));
+        let text = stored["text"].as_str().unwrap();
+        assert!(text.contains("Composed confirmation"), "{text}");
+        assert!(
+            !text.contains("↪︎ reply:"),
+            "plain text resurrected answered approval hints: {text}"
+        );
     }
 
     /// Review 8, finding 1, driven: the reach loop writes to a Mistral thread that is not there, so the
