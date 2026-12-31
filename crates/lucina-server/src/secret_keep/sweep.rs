@@ -83,7 +83,72 @@ pub fn note_suspect(n: &Value) -> Option<Suspect> {
             whole: !short,
         });
     }
+    if moved {
+        return None;
+    }
+    if holds_bare_login(text) {
+        return Some(Suspect {
+            why: "a login without a label",
+            whole: false,
+        });
+    }
+    if looks_like_password(text) {
+        return Some(Suspect {
+            why: "looks like a password",
+            whole: false,
+        });
+    }
     None
+}
+
+/// A word that could be a password: letters and digits, and none of the things notes are full of.
+fn password_like(word: &str) -> bool {
+    let len = word.chars().count();
+    let has = |f: fn(char) -> bool| word.chars().any(f);
+    if !(6..=40).contains(&len) || !has(char::is_alphabetic) || !has(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let lower = word.to_lowercase();
+    let link = lower.contains("://") || lower.starts_with("www.") || lower.contains('@');
+    let path = lower.contains('/') || lower.contains('\\');
+    // `report.pdf`, `v1.2.3`, `12.jan.2026`, `10:30pm`, `DKK120`: a name or an amount.
+    let file = lower.rsplit_once('.').is_some_and(|(_, ext)| {
+        (2..=4).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric())
+    });
+    let digits_first = lower.trim_start_matches(|c: char| c.is_ascii_digit() || ".,:-".contains(c));
+    let digits_last = lower.trim_end_matches(|c: char| c.is_ascii_digit() || ".,:-".contains(c));
+    let amount = digits_first.chars().count() <= 3 || digits_last.chars().count() <= 3;
+    !(link || path || file || amount)
+}
+
+/// "Example shop / someone@example.org / <one word>": a login nobody labelled. Long notes stay out.
+fn holds_bare_login(text: &str) -> bool {
+    if text.chars().count() > 300 {
+        return false;
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words.windows(2).any(|pair| {
+        let address = pair[0].trim_matches(|c: char| !c.is_alphanumeric());
+        let mail = address
+            .split_once('@')
+            .is_some_and(|(who, host)| !who.is_empty() && host.contains('.'));
+        mail && password_like(pair[1])
+    })
+}
+
+/// A short note whose only long word mixes capitals, small letters, digits and a mark.
+fn looks_like_password(text: &str) -> bool {
+    if text.chars().count() > 60 {
+        return false;
+    }
+    let mut long = text.split_whitespace().filter(|w| w.chars().count() >= 8);
+    let (Some(word), None) = (long.next(), long.next()) else {
+        return false;
+    };
+    password_like(word)
+        && word.chars().any(char::is_lowercase)
+        && word.chars().any(char::is_uppercase)
+        && word.chars().any(|c| "!@#$%^&*?".contains(c))
 }
 
 fn load(path: &std::path::Path) -> Sweep {
@@ -201,6 +266,38 @@ fn offer(st: &crate::AppState, notes: &[(String, String)], more: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_login_or_a_password_without_a_label_is_a_suspect() {
+        let why = |text: &str| {
+            note_suspect(&json!({"title": "Example shop", "content": text})).map(|s| s.why)
+        };
+        assert_eq!(
+            why("someone@example.org Kiwi12!moon"),
+            Some("a login without a label")
+        );
+        assert_eq!(
+            why("someone@example.org\nkiwimoon77"),
+            Some("a login without a label")
+        );
+        assert_eq!(why("Kiwi12!moon"), Some("looks like a password"));
+        for text in [
+            "someone@example.org 12.jan.2026",
+            "someone@example.org https://example.org/a1b2c3",
+            "write to someone@example.org about report2026.pdf",
+            "someone@example.org tomorrow at 10:30pm",
+            "someone@example.org DKK1200",
+            "Update to v1.2.3-beta4",
+            "CPU i7-12700K",
+            "RTX4090 or RX7900XTX",
+            "Meet at Building5 tomorrow!",
+        ] {
+            assert_eq!(why(text), None, "{text}");
+        }
+        let long = format!("someone@example.org Kiwi12!moon {}", "plan ".repeat(80));
+        assert_eq!(why(&long), None, "a project note stays out");
+        assert_eq!(why("someone@example.org Kiwi12!moon [secret:KEEP_X]"), None);
+    }
 
     #[test]
     fn what_counts_as_a_suspect() {

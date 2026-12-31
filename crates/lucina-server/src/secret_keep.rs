@@ -1124,11 +1124,12 @@ impl Keeper {
                 )
                 .await;
             if !r.ok {
-                return Err(ApiError::new(
-                    502,
-                    "notes_unavailable",
-                    "the notes could not be read",
-                ));
+                let why = format!(
+                    "the notes could not be read ({}, {}) on page {pages}",
+                    r.code, r.status
+                );
+                tracing::warn!(code = %r.code, status = r.status, page = pages, "secret scan: notes not read");
+                return Err(ApiError::new(502, "notes_unavailable", why));
             }
             for n in r.data["notes"].as_array().into_iter().flatten() {
                 if let Some(why) = sweep::note_suspect(n) {

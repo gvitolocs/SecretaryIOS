@@ -357,18 +357,27 @@ async fn changes(
     State(st): State<AppState>,
     QueryArgs(q): QueryArgs<ChangesQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let since = match q.since.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        None => 0,
-        Some(s) => s
-            .parse::<u64>()
-            .map_err(|_| bad_request("since: a cursor from a previous answer, or 0"))?,
+    let since = q.since.as_deref().map(str::trim).unwrap_or_default();
+    let (from_start, revision) = match since.strip_prefix(FROM_START) {
+        Some(at) => (true, at),
+        None => (false, if since.is_empty() { "0" } else { since }),
     };
+    let since = revision
+        .parse::<u64>()
+        .map_err(|_| bad_request("since: a cursor from a previous answer, or 0"))?;
     let limit = q
         .limit
         .unwrap_or(DEFAULT_CHANGES_LIMIT)
         .clamp(1, MAX_CHANGES_LIMIT);
     let store = st.notes.clone();
-    let c = blocking(move || store.changes(since, limit)).await??;
+    let c = blocking(move || {
+        if from_start {
+            store.changes_from_start(since, limit)
+        } else {
+            store.changes(since, limit)
+        }
+    })
+    .await??;
     Ok(Json(json!({
         "notes": c.notes,
         "removed": c.removed,
