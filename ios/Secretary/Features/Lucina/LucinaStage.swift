@@ -150,6 +150,9 @@ final class VoiceInput {
     private var recogniser: LiveSpeechRecogniser?
     private var silence: Task<Void, Never>?
     private var finished: ((String) -> Void)?
+    /// True once the turn is ending: reports still land, but no new silence timer is armed and only the
+    /// single closing `isFinal` delivers.
+    private var finishing = false
     private(set) var transcript = ""
     /// The language the recogniser last chose; kept so the next turn can seed the tie-break with it.
     private(set) var lastLanguage: String?
@@ -181,10 +184,12 @@ final class VoiceInput {
                 self.transcript = text
                 if let language { self.lastLanguage = language }
                 self.onPartial?(text)
-                // `isFinal` means a turn has ended: true only for `SFSpeechRecognizer`'s final result, never
-                // for a `SpeechTranscriber` phrase — there the silence timer below ends the turn instead.
-                if isFinal { self.stop(deliver: true); return }
-                self.armSilenceTimer()
+                // The single `isFinal` now means "the turn has closed" (see `LiveTurnClose`), arriving once,
+                // after the last words have been flushed. Deliver then; never here on an interim result.
+                if isFinal { self.deliverFinal(); return }
+                // While the turn is still open keep the silence timer running; once it is ending the flush is
+                // in flight, so the timer stays down and cannot start a second close.
+                if !self.finishing { self.armSilenceTimer() }
             }
         }
         guard let recogniser else { finished = nil; throw VoiceError.unavailable }
@@ -207,7 +212,10 @@ final class VoiceInput {
         }
     }
 
-    /// Ends the turn; with `deliver`, hands the transcript to `onFinish`.
+    /// Ends the turn. The microphone stops at once either way. With `deliver`, the recogniser is told there
+    /// is no more audio and the transcript is handed to `onFinish` when the turn closes — the last words
+    /// still arriving within the flush window, delivered once. Without `deliver`, the turn is cancelled and
+    /// nothing is delivered.
     func stop(deliver: Bool) {
         silence?.cancel()
         silence = nil
@@ -215,12 +223,39 @@ final class VoiceInput {
             engine.stop()
             engine.inputNode.removeTap(onBus: 0)
         }
-        lastLanguage = recogniser?.chosen.language ?? lastLanguage
-        recogniser?.finish()
-        recogniser = nil
+        guard let recogniser else {
+            // No recogniser to wait on: with `deliver` the text we already have is the answer.
+            if deliver { deliverFinal() }
+            else { finishing = true; finished = nil }
+            return
+        }
+        finishing = true
+        if deliver {
+            // `finish` means "no more audio": the recogniser flushes, then calls back once with `isFinal`,
+            // and that callback runs `deliverFinal`. Keep the recogniser alive until then.
+            lastLanguage = recogniser.chosen.language ?? lastLanguage
+            recogniser.finish()
+        } else {
+            recogniser.cancelTurn()
+            self.recogniser = nil
+            finished = nil
+        }
+    }
+
+    /// The one delivery of a turn: the recogniser has closed, so stop the microphone, hand over the text,
+    /// and release the recogniser so a fresh turn starts clean.
+    private func deliverFinal() {
+        silence?.cancel()
+        silence = nil
+        if engine.isRunning {
+            engine.stop()
+            engine.inputNode.removeTap(onBus: 0)
+        }
+        finishing = true
         let callback = finished
         finished = nil
-        if deliver { callback?(transcript.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        recogniser = nil
+        callback?(transcript.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 }
 

@@ -235,29 +235,54 @@ struct LiveTurnClose {
     private mutating func close() -> Bool { isClosed = true; return true }
 }
 
+/// Runs its body at most once, so an engine that reports its terminal event twice — a final result followed
+/// by the task's closing callback — decrements the waiting count only once.
+private final class OnceFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fired = false
+
+    func fire(_ body: () -> Void) {
+        lock.lock()
+        guard !fired else { lock.unlock(); return }
+        fired = true
+        lock.unlock()
+        body()
+    }
+}
+
 /// One recogniser for live speech over several languages: it listens to the same microphone buffers in
 /// each candidate and hands the winning candidate's text to `onUpdate`, seeded with the language last
 /// delivered. It is built synchronously (so the caller can open the microphone immediately) and brings its
 /// engines up in the background, holding up to three seconds of the buffers that arrive meanwhile, in order.
 final class LiveSpeechRecogniser: @unchecked Sendable {
-    /// A spoken update: the winning candidate's text, its language, and whether a turn has just ended.
-    /// A `SpeechTranscriber` finalising a phrase is not a turn ending; only `SFSpeechRecognizer`'s final
-    /// result and the caller's own silence timer end a turn.
+    /// A spoken update: the winning candidate's text, its language, and whether the turn has closed.
+    /// `isFinal` is true exactly once — on the close that ends the turn — never for a `SpeechTranscriber`
+    /// phrase that finalises mid-turn. Reports that arrive after `finish` (the last words) keep coming
+    /// with `isFinal` false until the turn closes.
     typealias Update = @Sendable (_ text: String, _ language: String?, _ isFinal: Bool) -> Void
 
     /// How much audio to hold while the engines come up: three seconds, in order.
     static let maxPendingSeconds = 3.0
+    /// How long to wait after `finish` for the last words before the turn closes for good.
+    static let turnCloseLimit: TimeInterval = 1.0
 
     private let lock = NSLock()
     private let candidateOrder: [String]
     private let onUpdate: Update
+    /// `finish` waits up to `turnCloseLimit` for the last words when true (the offline `VoiceInput`);
+    /// false closes at once (`StreamedCommand`, which shows the server's transcript in the end).
+    private let flushOnFinish: Bool
     private let log = Logger(subsystem: "tech.getsecretary.voice", category: "live")
 
     private var heard: [String: LiveHeard] = [:]
     private var current: String?
     private var chosenText = ""
     private var chosenLanguage: String?
-    private var finished = false
+    private var finished = false        // no more audio; results still flush until the turn closes
+    private var closed = false          // the turn closed for good; reports and new engines are ignored
+    private var enginesStopped = false  // the engine-audio stop runs once, when the engines are actually up
+    private var turnClose = LiveTurnClose()
+    private var deadlineTask: Task<Void, Never>?
 
     // The engines. Brought up by `setUp` (async) after the first buffer; a microphone buffer appended
     // before that is ring-buffered and flushed to them in order once `ready` flips.
@@ -283,10 +308,11 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
     /// allowed (it never prompts, matching the old `LivePartials`). `current` seeds the incumbent with the
     /// language last delivered. Building the engines themselves is deferred to the first `append` so this
     /// returns at once and the caller can start the microphone without waiting.
-    init?(current: String?, onUpdate: @escaping Update) {
+    init?(current: String?, flushOnFinish: Bool = true, onUpdate: @escaping Update) {
         guard SFSpeechRecognizer.authorizationStatus() == .authorized else { return nil }
         self.candidateOrder = VoiceLanguages.candidates()
         self.current = current
+        self.flushOnFinish = flushOnFinish
         self.onUpdate = onUpdate
     }
 
@@ -322,22 +348,108 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
         if #available(iOS 26.0, *) { for pump in currentPumps as? [AnalyzerPump] ?? [] { pump.push(buffer) } }
     }
 
-    /// No more audio: end every engine's stream so it can deliver its last words.
+    /// No more audio: end the engines' input so they can deliver their last words, then let the turn
+    /// close once every engine has drained or the limit has passed. A turn that shows the server's text
+    /// (`flushOnFinish` false) closes at once.
     func finish() {
         lock.lock()
         guard !finished else { lock.unlock(); return }
         finished = true
-        let requests = sfRequests
-        let tasks = sfTasks
-        let currentPumps = pumps
         lock.unlock()
-        endEngines(requests: requests, tasks: tasks, pumps: currentPumps)
+        maybeStopEngines()   // runs here or from `activate`, once the engines are actually up
     }
 
-    private func endEngines(requests: [SFSpeechAudioBufferRecognitionRequest], tasks: [SFSpeechRecognitionTask], pumps: [AnyObject]) {
+    /// A discard (a new turn, or `stop(deliver: false)`): close now and deliver nothing.
+    func cancelTurn() {
+        lock.lock()
+        guard !closed else { lock.unlock(); return }
+        finished = true
+        let requests = sfRequests
+        let currentPumps = pumps
+        let closing = turnClose.cancel()
+        lock.unlock()
+        stopEngineAudio(requests: requests, pumps: currentPumps)
+        if closing { closeTurn() }
+    }
+
+    /// Once the audio is over (`finished`) and the engines are up (`ready`), end their input exactly once
+    /// and open the close window: `SFSpeechRecognizer` gets `endAudio()` (cancelled only at the close) and
+    /// each analyser finalizes after its own start (B1). `turnClose` decides whether the turn is already
+    /// over or must wait for the engines or the limit.
+    private func maybeStopEngines() {
+        lock.lock()
+        guard ready, finished, !closed, !enginesStopped else { lock.unlock(); return }
+        enginesStopped = true
+        let requests = sfRequests
+        let currentPumps = pumps
+        let wait = flushOnFinish
+        let closing = turnClose.audioEnded()
+        lock.unlock()
+
+        stopEngineAudio(requests: requests, pumps: currentPumps)
+        if closing { closeTurn(); return }
+        if !wait {
+            lock.lock()
+            let forced = turnClose.deadlineReached()
+            lock.unlock()
+            if forced { closeTurn() }
+            return
+        }
+        scheduleDeadline()
+    }
+
+    /// Tells every live engine there is no more input, so it can flush its last words. `SFSpeechRecognizer`
+    /// is only `endAudio()`d here; it is cancelled at the close (B2). Safe to call before the engines exist.
+    private func stopEngineAudio(requests: [SFSpeechAudioBufferRecognitionRequest], pumps: [AnyObject]) {
         for request in requests { request.endAudio() }
-        for task in tasks { task.cancel() }
         if #available(iOS 26.0, *) { for pump in pumps as? [AnalyzerPump] ?? [] { pump.finish() } }
+    }
+
+    private func scheduleDeadline() {
+        let task = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(LiveSpeechRecogniser.turnCloseLimit))
+            guard !Task.isCancelled else { return }
+            self?.deadlineElapsed()
+        }
+        lock.lock()
+        deadlineTask = task
+        lock.unlock()
+    }
+
+    private func deadlineElapsed() {
+        lock.lock()
+        let closing = turnClose.deadlineReached()
+        lock.unlock()
+        if closing { closeTurn() }
+    }
+
+    /// The turn is over for good: cancel the engines and hand the caller the final text once (a cancelled
+    /// turn hands nothing). Every report after this point is dropped. Never holds the lock across a call out.
+    private func closeTurn() {
+        lock.lock()
+        guard !closed else { lock.unlock(); return }
+        closed = true
+        let tasks = sfTasks
+        let delivers = turnClose.delivers
+        let finalText = chosenText
+        let finalLanguage = chosenLanguage
+        let callback = onUpdate
+        let deadline = deadlineTask
+        deadlineTask = nil
+        lock.unlock()
+
+        deadline?.cancel()
+        for task in tasks { task.cancel() }   // B2: `SFSpeechRecognizer` is cancelled only at the close
+        if delivers { callback(finalText, finalLanguage, true) }   // the one delivery; a cancel delivers nothing
+    }
+
+    /// One engine drained its stream, so it can no longer change the text. Closes the turn when it was the
+    /// last, ahead of the limit. Called from the engine callbacks, never holding the recogniser lock.
+    private func engineFinishedSafe() {
+        lock.lock()
+        let closing = turnClose.engineFinished()
+        lock.unlock()
+        if closing { closeTurn() }
     }
 
     /// Brings the engines up on the microphone's hardware format (held from the first buffer), then
@@ -381,7 +493,7 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
     /// afterwards. Synchronous: it takes the lock, which an `async` function may not do directly.
     private func activate() {
         lock.lock()
-        if finished { let reqs = sfRequests, tasks = sfTasks, ps = pumps; ready = true; lock.unlock(); endEngines(requests: reqs, tasks: tasks, pumps: ps); return }
+        if closed { ready = true; lock.unlock(); return }   // discarded while coming up: nothing to flush
         let ring = drainRingLocked()
         let requests = sfRequests
         let currentPumps = pumps
@@ -391,6 +503,10 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
             if #available(iOS 26.0, *) { for pump in currentPumps as? [AnalyzerPump] ?? [] { pump.push(buffer) } }
         }
         lock.unlock()
+
+        // The held words go to the engines first, so a `finish` that arrived during the set-up now stops
+        // them with everything they were given.
+        maybeStopEngines()
 
         let servedAnalyzer: Set<String> = {
             if #available(iOS 26.0, *) { return Set((currentPumps as? [AnalyzerPump] ?? []).flatMap(\.covered)) }
@@ -418,7 +534,8 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
                                                            reportingOptions: [.volatileResults], attributeOptions: [.transcriptionConfidence]) }
         guard await installIfNeeded(transcribers, languages: languages) else { startFallbacks(languages); return }
 
-        let combined = AnalyzerPump(modules: transcribers, languages: languages, report: report, onStartFailed: onFailed)
+        let combined = AnalyzerPump(modules: transcribers, languages: languages, report: report,
+                                    onStartFailed: onFailed, onDone: { [weak self] in self?.engineFinishedSafe() })
         if await combined.prepare(sourceFormat: sourceFormat) {
             addPump(combined)
             return
@@ -428,7 +545,8 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
         for entry in entries {
             let module = SpeechTranscriber(locale: entry.locale, transcriptionOptions: [],
                                            reportingOptions: [.volatileResults], attributeOptions: [.transcriptionConfidence])
-            let single = AnalyzerPump(modules: [module], languages: [entry.language], report: report, onStartFailed: onFailed)
+            let single = AnalyzerPump(modules: [module], languages: [entry.language], report: report,
+                                      onStartFailed: onFailed, onDone: { [weak self] in self?.engineFinishedSafe() })
             if await single.prepare(sourceFormat: sourceFormat) {
                 addPump(single)
             } else {
@@ -437,10 +555,18 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
         }
     }
 
-    /// Registers a pump with the recogniser. Synchronous: it takes the lock.
+    /// Registers an analyser pump with the recogniser as a live engine, unless the turn has already ended
+    /// its audio (N3: no engine starts after the close — the pump is shut down instead of added).
+    /// Synchronous: it takes the lock.
     private func addPump(_ pump: AnyObject) {
         lock.lock()
+        if finished || closed {
+            lock.unlock()
+            if #available(iOS 26.0, *) { (pump as? AnalyzerPump)?.cancelNow() }
+            return
+        }
         pumps.append(pump)
+        turnClose.engineStarted()
         lock.unlock()
     }
 
@@ -472,30 +598,41 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
     private func startFallbacks(_ languages: [String]) {
         for language in languages {
             lock.lock()
-            let skip = servedFallback.contains(language)
+            let skip = servedFallback.contains(language) || finished || closed
             lock.unlock()
             guard !skip, let wanted = VoiceLanguages.locale(for: language),
                   let recognizer = SFSpeechRecognizer(locale: wanted), recognizer.isAvailable else {
-                log.notice("live speech: engine=SFSpeechRecognizer language=\(language, privacy: .public) — no on-device engine")
+                if !skip {
+                    log.notice("live speech: engine=SFSpeechRecognizer language=\(language, privacy: .public) — no on-device engine")
+                }
                 continue
             }
             let request = SFSpeechAudioBufferRecognitionRequest()
             request.shouldReportPartialResults = true
             // Keep the audio on the phone whenever the language can be recognised there.
             request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
-            lock.lock()
-            sfRequests.append(request)
-            servedFallback.insert(language)
-            lock.unlock()
+            let done = OnceFlag()   // this engine counts as drained once, whether it ends on a final or on its closing callback
             let task = recognizer.recognitionTask(with: request) { [weak self] result, _ in
-                guard let self, let result else { return }
+                guard let self else { return }
+                guard let result else { done.fire { self.engineFinishedSafe() }; return }   // the task errored out: it is done
                 let segments = result.bestTranscription.segments
                 let text = result.bestTranscription.formattedString
                 let turn = LiveSpeechTurn.whole(text, meanConfidence: Self.confidence(of: segments), length: Double(text.count))
-                self.report(language: language, turn: turn, turnEnded: result.isFinal)
+                self.report(language: language, turn: turn)
+                if result.isFinal { done.fire { self.engineFinishedSafe() } }   // its last words are in; this engine is done
             }
+            // N3: re-check under the lock — if the turn ended while the task was being made, cancel what we
+            // just made rather than register an engine no one will ever stop.
             lock.lock()
+            if finished || closed {
+                lock.unlock()
+                task.cancel()
+                return
+            }
+            sfRequests.append(request)
             sfTasks.append(task)
+            servedFallback.insert(language)
+            turnClose.engineStarted()
             lock.unlock()
         }
     }
@@ -505,12 +642,14 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
         return servedFallback.contains(language)
     }
 
-    /// Takes one engine's report, re-runs the choice over the candidates and delivers the winner.
-    private func report(language: String, turn: LiveSpeechTurn, turnEnded: Bool) {
+    /// Takes one engine's report, re-runs the choice over the candidates and delivers the winner. A report
+    /// that arrives after `finish` (the last words) still updates the text — the turn has not closed yet, so
+    /// only `closed` stops it. The single turn-ending `isFinal` is emitted by `closeTurn`, not here.
+    private func report(language: String, turn: LiveSpeechTurn) {
         let text = turn.text
         let confidence = turn.confidence
         lock.lock()
-        guard !finished else { lock.unlock(); return }
+        guard !closed else { lock.unlock(); return }
         heard[language] = LiveHeard(language: language, text: text, confidence: confidence)
         let candidates = candidateOrder.compactMap { heard[$0] }
         guard let winner = LiveSpeechChoice.winner(of: candidates, current: current), let winnerHeard = heard[winner] else {
@@ -523,11 +662,11 @@ final class LiveSpeechRecogniser: @unchecked Sendable {
         current = winner   // the shown language becomes the incumbent (no flicker)
         let callback = onUpdate
         lock.unlock()
-        callback(winnerHeard.text, winner, turnEnded)
+        callback(winnerHeard.text, winner, false)
     }
 
     private var pumpReport: @Sendable (String, LiveSpeechTurn) -> Void {
-        { [weak self] language, turn in self?.report(language: language, turn: turn, turnEnded: false) }
+        { [weak self] language, turn in self?.report(language: language, turn: turn) }
     }
 
     private var pumpFailed: @Sendable ([String]) -> Void {
@@ -569,6 +708,7 @@ private final class AnalyzerPump: @unchecked Sendable {
     private let languages: [String]
     private let report: @Sendable (String, LiveSpeechTurn) -> Void
     private let onStartFailed: @Sendable ([String]) -> Void
+    private let onDone: @Sendable () -> Void
     private let log = Logger(subsystem: "tech.getsecretary.voice", category: "live")
 
     private let stream: AsyncStream<AnalyzerInput>
@@ -581,13 +721,16 @@ private final class AnalyzerPump: @unchecked Sendable {
     private var pendingSeconds = 0.0
     private var resultsTasks: [Task<Void, Never>] = []
     private var startTask: Task<Void, Never>?         // the task that calls `start(inputSequence:)`; finalize waits on it
+    private var pendingResults = 0                    // result streams not yet drained; the pump is done at 0
+    private var doneFired = false                     // `onDone` fires at most once
 
     /// The languages this pump covers, for the caller to see which are already heard by an analyser.
     var covered: [String] { languages }
 
     init(modules: [SpeechTranscriber], languages: [String],
          report: @escaping @Sendable (String, LiveSpeechTurn) -> Void,
-         onStartFailed: @escaping @Sendable ([String]) -> Void) {
+         onStartFailed: @escaping @Sendable ([String]) -> Void,
+         onDone: @escaping @Sendable () -> Void) {
         let made = AsyncStream.makeStream(of: AnalyzerInput.self)
         self.stream = made.stream
         self.continuation = made.continuation
@@ -596,6 +739,8 @@ private final class AnalyzerPump: @unchecked Sendable {
         self.analyzer = SpeechAnalyzer(modules: modules)
         self.report = report
         self.onStartFailed = onStartFailed
+        self.onDone = onDone
+        self.pendingResults = modules.count
     }
 
     /// Brings the analyser up on the microphone's `sourceFormat` and starts it consuming the stream, so
@@ -687,6 +832,8 @@ private final class AnalyzerPump: @unchecked Sendable {
         for (module, language) in zip(modules, languages) {
             let results = module.results   // capture the (Sendable) stream, not the module
             resultsTasks.append(Task { [weak self] in
+                guard let self else { return }
+                defer { self.resultTaskEnded() }   // B2: the pump is done once every result stream has drained
                 var turn = LiveSpeechTurn()
                 do {
                     for try await result in results {
@@ -695,35 +842,65 @@ private final class AnalyzerPump: @unchecked Sendable {
                         report(language, turn)
                     }
                 } catch {
-                    self?.handleSegmentFailed(error)
+                    self.handleSegmentFailed(error)
                 }
             })
         }
     }
 
-    private func handleStartFailed(_ error: Error) {
+    /// One result stream ended (drained, threw, or was cancelled). The pump is fully drained — and the
+    /// recogniser may stop waiting for it — once all of them have. Fires `onDone` at most once.
+    private func resultTaskEnded() {
+        lock.lock()
+        guard !doneFired else { lock.unlock(); return }
+        pendingResults -= 1
+        let last = pendingResults <= 0
+        if last { doneFired = true }
+        lock.unlock()
+        if last { onDone() }
+    }
+
+    private func handleStartFailed(_ error: Error) { failNow("start threw \(error.localizedDescription)") }
+
+    private func handleSegmentFailed(_ error: Error) { failNow("results threw \(error.localizedDescription)") }
+
+    /// The analyser failed (at start or mid-stream): stop it cleanly, then hand these languages to the
+    /// caller's `SFSpeechRecognizer` fallback so no failure is silent. N2 — end the input, cancel the
+    /// analyser and its result tasks, so nothing keeps running on an input stream that can no longer produce.
+    private func failNow(_ reason: String) {
         lock.lock()
         guard !failed, !closed else { lock.unlock(); return }
         failed = true
         live = false
         pending.removeAll()
+        pendingSeconds = 0
         let langs = languages
+        let analyzer = self.analyzer
+        let tasks = resultsTasks
         lock.unlock()
-        logFailure("start threw \(error.localizedDescription)")
+        logFailure(reason)
         continuation.finish()
+        for task in tasks { task.cancel() }   // their defers run `resultTaskEnded`, which fires `onDone`
+        Task { [analyzer] in try? await analyzer.cancelAndFinishNow() }
         onStartFailed(langs)   // move these languages to SFSpeechRecognizer for the rest of the turn
     }
 
-    private func handleSegmentFailed(_ error: Error) {
+    /// Shuts a pump that was refused (the turn closed before it registered) down without flushing and without
+    /// reporting done — it was never counted as a live engine. N2: stop the analyser and its result tasks.
+    func cancelNow() {
         lock.lock()
         guard !failed, !closed else { lock.unlock(); return }
-        failed = true
+        closed = true
         live = false
+        doneFired = true   // suppress `onDone`: an unregistered pump must not decrement the close's count
         pending.removeAll()
-        let langs = languages
+        pendingSeconds = 0
+        let analyzer = self.analyzer
+        let tasks = resultsTasks
         lock.unlock()
-        logFailure("results threw \(error.localizedDescription)")
-        onStartFailed(langs)
+        continuation.finish()
+        for task in tasks { task.cancel() }
+        Task { [analyzer] in try? await analyzer.cancelAndFinishNow() }
     }
 
     private func logFailure(_ reason: String) {

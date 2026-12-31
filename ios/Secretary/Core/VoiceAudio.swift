@@ -526,7 +526,9 @@ final class LivePartials: @unchecked Sendable {
     /// with the one last delivered. Building is synchronous: the caller starts the microphone right after,
     /// and the recogniser brings its engines up in the background, holding the first buffers meanwhile.
     init?(current: String?, onPartial: @escaping @Sendable (String) -> Void) {
-        guard let recogniser = LiveSpeechRecogniser(current: current,
+        // This view only mirrors partials on screen; the transcript the caller acts on comes from the
+        // server. So a finish is not a flush: close at once and stop, nothing waits on the last words.
+        guard let recogniser = LiveSpeechRecogniser(current: current, flushOnFinish: false,
                                                     onUpdate: { text, _, _ in onPartial(text) }) else { return nil }
         self.recogniser = recogniser
     }
