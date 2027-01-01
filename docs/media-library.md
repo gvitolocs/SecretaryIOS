@@ -434,6 +434,9 @@ kernel DK3).
     `/gallery/shared`. The native iOS Gallery does not have these yet.
   - The public page is `src/share_page.html`: one file, no external resources, its text in English, Danish and Italian.
     Icons carry their words as `aria-label`; the only visible words are the title, the name field and the state of an upload.
+    Visitors can share and download one picture, chosen ones or the whole album (several become one zip, made in the browser
+    from the same item routes), choose several (long press, or the tick), zoom, and run a slideshow. A download is the original
+    where the link allows originals, else the 1600 px copy without metadata. `/a/<token>#<item id>` opens on that picture.
 - Links over chosen photos and the owner's list (2026-10-28, `share_sel.rs`, `share_http.rs`):
   - `POST shares {item_ids, title?, expires_in_days?, allow_original?, allow_upload?}` (1 to 500 ids; photos and videos that exist and
     are not in the Trash, the rest come back in `skipped`; none left: 400; `title` at most 200 characters, default
