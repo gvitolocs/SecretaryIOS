@@ -238,7 +238,7 @@ fn only_the_local_socket_may_change_approve_all_and_mcp_is_refused() {
     let stdout = mcp.stdout.take().unwrap();
     let responses: Vec<Value> = BufReader::new(stdout)
         .lines()
-        .filter_map(|l| l.ok())
+        .map_while(Result::ok)
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(&l).expect("jsonrpc response"))
         .collect();
