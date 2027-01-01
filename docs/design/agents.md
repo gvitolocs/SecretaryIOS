@@ -229,9 +229,19 @@ through the `permission_gate` kernel (Verus G1-G7):
   expires, with a timeline note.
 - **Tool policy:** an agent's `toolPolicy.preapproved` grants (exact `{kind: "mcp", server, tool}`) are allowed at
   once and never shown as pending. A grant can only allow an agent request, never an external one.
+- **Approve-all switch:** `lagent permit auto on|off|status` toggles a persistent switch (`approve-all.json` in the
+  daemon state folder, off by default) without restarting agentd. Only callers on the local unix socket may change it
+  (`Origin::Local`); MCP callers, agent processes, remote devices and loopback TCP callers are refused (403). While on,
+  tool permission requests (`kind: "tool"`) from agents supervised by this daemon are auto-approved immediately on the
+  preapproved path (never pending, no push, no owner approval, one redacted info log line), and switching it on allows
+  any already-pending local agent tool requests and withdraws their owner approvals. External requests (`ext_*`),
+  requests from external agents outside this daemon, questions (`kind: "question"`), plans/modes and anything else on
+  the signed owner approval path are never auto-approved.
 - **Pushes:** secretary-server pushes `agent` notifications (`data: {kind, agentId, reason, requestId, actions}`,
   with Allow and Deny actions) to the owner's devices. While an app is in front it keeps them in the inbox instead
-  (Paseo's rule).
+  (Paseo's rule). When the approvals bridge files an owner approval for a permission request, the separate `agent` push
+  for that same request is suppressed so each question sends one notification; when the bridge is off or fails to file
+  it, the `agent` push is sent as usual.
 
 **External requests** (the Infisical broker asking before it hands out a secret) use the same gate:
 

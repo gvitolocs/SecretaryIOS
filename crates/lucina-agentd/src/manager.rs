@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -57,7 +58,8 @@ pub use handoff::{
 pub use ids::{ImportIds, NewId, StateId};
 pub use orch::{Caller, DEPTH_LABEL, MAX_DEPTH, MCP_TOKEN_LABEL, ORIGIN_LABEL, PEERS_LABEL};
 pub use permissions::{
-    ApprovalCandidate, ExternalRequest, PermissionView, Resolution, EXPIRED_MESSAGE,
+    ApprovalCandidate, ApprovalsBridgeGuard, ApproveAllState, ExternalRequest, PermissionView,
+    Resolution, EXPIRED_MESSAGE,
 };
 pub use pipeline::{
     AdoptTask, DeployRequest, LeaseRequest, MergeRequest, ReleaseRequest, StartTask, STALE_DAYS,
@@ -716,6 +718,9 @@ struct Inner {
     closing: watch::Sender<bool>,
     generation: watch::Sender<u64>,
     book: Mutex<HashMap<String, permissions::Entry>>,
+    approve_all: permissions::ApproveAllSwitch,
+    /// Number of active approvals bridge tasks attached to this manager.
+    approvals_bridge_active: AtomicUsize,
     options: Options,
     workspaces: Workspaces,
     terminals: crate::terminals::Hub,
@@ -1017,6 +1022,8 @@ impl Manager {
         let work = work::Work::open(options.work.clone());
         let ids = ids::Ids::open(&options.work.dir);
         let breaker = Breaker::open(options.breaker_file.clone());
+        let approve_all =
+            permissions::ApproveAllSwitch::open(store.dir().join(permissions::APPROVE_ALL_FILE));
         let manager = Manager {
             inner: Arc::new(Inner {
                 workspaces,
@@ -1040,6 +1047,8 @@ impl Manager {
                 closing: watch::channel(false).0,
                 generation,
                 book: Mutex::new(HashMap::new()),
+                approve_all,
+                approvals_bridge_active: AtomicUsize::new(0),
                 cooldowns: Mutex::new(CooldownCache::default()),
                 options,
             }),

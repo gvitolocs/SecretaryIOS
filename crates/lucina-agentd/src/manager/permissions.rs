@@ -14,6 +14,9 @@
 //!   configured TTL, external ones after their own `expiresInSec`).
 
 use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lucina_agents::permission_gate::{
@@ -27,6 +30,68 @@ use serde_json::{json, Map, Value};
 use super::{Agent, BusEvent, Manager, ManagerError};
 use crate::notify::Push;
 use crate::now_iso;
+use crate::store::StoreError;
+
+/// State file inside agentd's state folder for the owner's approve-all switch.
+pub(super) const APPROVE_ALL_FILE: &str = "approve-all.json";
+
+/// Persisted state of the owner's approve-all switch (off by default).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApproveAllState {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+/// Owner switch that lets agentd auto-approve local agent tool requests.
+/// Stored in `<state>/approve-all.json` so it survives a daemon restart.
+pub(super) struct ApproveAllSwitch {
+    file: PathBuf,
+    enabled: AtomicBool,
+    state: Mutex<ApproveAllState>,
+}
+
+impl ApproveAllSwitch {
+    /// Load the switch from `file`; missing or unreadable defaults to off.
+    pub(super) fn open(file: PathBuf) -> Self {
+        let state: ApproveAllState = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        ApproveAllSwitch {
+            file,
+            enabled: AtomicBool::new(state.enabled),
+            state: Mutex::new(state),
+        }
+    }
+
+    pub(super) fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    pub(super) fn status(&self) -> ApproveAllState {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub(super) fn set(&self, enabled: bool) -> Result<ApproveAllState, ManagerError> {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let next = ApproveAllState {
+            enabled,
+            updated_at: Some(now_iso()),
+        };
+        let json = serde_json::to_string_pretty(&next).map_err(StoreError::from)?;
+        if let Some(parent) = self.file.parent() {
+            std::fs::create_dir_all(parent).map_err(StoreError::from)?;
+        }
+        let tmp = self.file.with_extension("json.tmp");
+        std::fs::write(&tmp, json).map_err(StoreError::from)?;
+        std::fs::rename(&tmp, &self.file).map_err(StoreError::from)?;
+        *guard = next.clone();
+        self.enabled.store(enabled, Ordering::Release);
+        Ok(next)
+    }
+}
 
 /// What a caller (the broker) asks the owner.
 #[derive(Debug, Clone, Deserialize)]
@@ -90,12 +155,45 @@ pub struct PermissionView {
     pub resolution: Option<Resolution>,
 }
 
+/// Held by a running approvals bridge task so the manager knows whether owner approvals
+/// will be filed for pending permission requests.
+pub struct ApprovalsBridgeGuard {
+    manager: Manager,
+}
+
+impl Drop for ApprovalsBridgeGuard {
+    fn drop(&mut self) {
+        self.manager
+            .inner
+            .approvals_bridge_active
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Coordination state between the `category: "agent"` push and the approvals bridge so
+/// each permission request produces one notification.
+enum PushState {
+    /// Waiting for the approvals bridge to either file an owner approval (suppressing the
+    /// agent push) or report a filing failure (releasing the fallback agent push).
+    Waiting {
+        push: Option<Push>,
+        bridge_failed: bool,
+    },
+    /// Settled: an owner approval was attached, the fallback push was sent, or the request
+    /// left pending.
+    Done,
+}
+
 pub(super) struct Entry {
     view: PermissionView,
     gate: Gate,
     resolved_at_ms: Option<u64>,
     /// Questions (AskUserQuestion-style) need an answer, not a Yes: no owner approval for them.
     question: bool,
+    /// Local agent tool request eligible for the owner's approve-all switch.
+    auto_approvable: bool,
+    /// Fallback `category: "agent"` push state while the approvals bridge is active.
+    push_state: PushState,
 }
 
 /// A pending request the approvals bridge may file as an owner approval.
@@ -109,7 +207,75 @@ pub struct ApprovalCandidate {
 
 /// Resolved entries stay readable this long.
 const KEEP_RESOLVED_MS: u64 = 3_600_000;
+/// Maximum length of the description logged when approve-all auto-approves a request.
+const MAX_LOG_DESCRIPTION: usize = 120;
 pub const EXPIRED_MESSAGE: &str = "Permission request expired";
+
+/// Whether `request` is a local agent tool request eligible for the owner's approve-all switch.
+/// Never covers external requests (`ext_*`), agents outside this daemon (`external`,
+/// `secretary-code`, `claude-session`), or non-tool kinds (questions, plans, modes, other).
+pub(super) fn is_auto_approvable_agent_tool(agent: &Agent, request: &PermissionRequest) -> bool {
+    is_auto_approvable_parts(
+        request.kind,
+        &request.id,
+        &request.name,
+        agent.record.external,
+        &agent.record.provider,
+    )
+}
+
+fn is_auto_approvable_parts(
+    kind: lucina_agents::permission::PermissionKind,
+    request_id: &str,
+    tool_name: &str,
+    external_agent: bool,
+    provider: &str,
+) -> bool {
+    kind == lucina_agents::permission::PermissionKind::Tool
+        && !request_id.starts_with("ext_")
+        && tool_name != "AskUserQuestion"
+        && tool_name != "ExitPlanMode"
+        && !external_agent
+        && provider != lucina_agents::external::PROVIDER
+        && !lucina_agents::external::is_session(provider)
+}
+
+/// One-line shortened description for the approve-all info log, with secrets redacted
+/// through [`crate::approvals_bridge::redact`].
+pub(super) fn short_redacted_description(
+    description: Option<&str>,
+    title: Option<&str>,
+    details: Option<&Map<String, Value>>,
+) -> String {
+    let raw = description
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let m = details?;
+            for k in ["command", "file_path", "path", "url", "pattern", "query"] {
+                if let Some(s) = m
+                    .get(k)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(s.to_string());
+                }
+            }
+            (!m.is_empty()).then(|| serde_json::to_string(m).unwrap_or_default())
+        })
+        .or_else(|| {
+            title
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "-".into());
+    let one_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let redacted = crate::approvals_bridge::redact(&one_line);
+    lucina_approvals::client::clip(&redacted, MAX_LOG_DESCRIPTION)
+}
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -239,11 +405,145 @@ impl Entry {
                 device_id: None,
             });
             self.resolved_at_ms = Some(now);
+            self.push_state = PushState::Done;
         }
     }
 }
 
 impl Manager {
+    /// Whether the owner's approve-all switch is currently on.
+    pub fn approve_all(&self) -> bool {
+        self.inner.approve_all.is_enabled()
+    }
+
+    /// Mark an approvals bridge task as active until the returned guard is dropped.
+    pub fn register_approvals_bridge(&self) -> ApprovalsBridgeGuard {
+        self.inner
+            .approvals_bridge_active
+            .fetch_add(1, Ordering::AcqRel);
+        ApprovalsBridgeGuard {
+            manager: self.clone(),
+        }
+    }
+
+    /// Whether an approvals bridge task is currently running for this manager.
+    pub fn approvals_bridge_active(&self) -> bool {
+        self.inner.approvals_bridge_active.load(Ordering::Acquire) > 0
+    }
+
+    /// Current persisted state of the owner's approve-all switch.
+    pub fn approve_all_status(&self) -> ApproveAllState {
+        self.inner.approve_all.status()
+    }
+
+    /// Turn the approve-all switch on or off. Only callers on the local socket
+    /// (`Origin::Local`) may change it; MCP callers, agent processes, remote devices,
+    /// services and TCP callers are refused. When turned on, already-pending local agent
+    /// tool requests are allowed too (and the approvals bridge withdraws their owner
+    /// approvals when their resolved events publish).
+    pub async fn set_approve_all(
+        &self,
+        enabled: bool,
+        origin: Origin,
+    ) -> Result<(ApproveAllState, usize), ManagerError> {
+        if origin != Origin::Local {
+            return Err(ManagerError::Forbidden(
+                "Only the local socket may change the approve-all switch".into(),
+            ));
+        }
+        let state = self.inner.approve_all.set(enabled)?;
+        tracing::info!(enabled = state.enabled, "approve-all switch updated");
+        let approved = if enabled {
+            self.approve_pending_agent_tools().await
+        } else {
+            0
+        };
+        Ok((state, approved))
+    }
+
+    async fn approve_pending_agent_tools(&self) -> usize {
+        let pending: Vec<(String, String, String, String, String)> = {
+            let agents = self.lock();
+            let book = self.book();
+            let mut list: Vec<(String, String, String, String, String, String)> = book
+                .values()
+                .filter(|e| {
+                    e.view.status == Status::Pending
+                        && e.auto_approvable
+                        && e.view.kind == RequestKind::Agent
+                        && !e.view.id.starts_with("ext_")
+                })
+                .filter_map(|e| {
+                    let agent_id = e.view.agent_id.as_ref()?;
+                    let agent = agents.get(agent_id)?;
+                    if agent.record.external
+                        || agent.record.provider == lucina_agents::external::PROVIDER
+                        || lucina_agents::external::is_session(&agent.record.provider)
+                    {
+                        return None;
+                    }
+                    let desc = short_redacted_description(
+                        e.view.description.as_deref(),
+                        Some(&e.view.title),
+                        e.view.details.as_ref(),
+                    );
+                    Some((
+                        e.view.created_at.clone(),
+                        agent_id.clone(),
+                        e.view.id.clone(),
+                        agent.record.provider.clone(),
+                        e.view.name.clone().unwrap_or_default(),
+                        desc,
+                    ))
+                })
+                .collect();
+            list.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+            list.into_iter()
+                .map(|(_, agent_id, req_id, provider, tool, desc)| {
+                    (agent_id, req_id, provider, tool, desc)
+                })
+                .collect()
+        };
+
+        let mut approved = 0usize;
+        for (agent_id, request_id, provider, tool, desc) in pending {
+            let allow = PermissionResponse::Allow {
+                selected_action_id: None,
+                updated_input: None,
+                updated_permissions: None,
+            };
+            match self
+                .respond_permission_as(&agent_id, &request_id, allow, Origin::Policy, None)
+                .await
+            {
+                Ok(()) => {
+                    approved += 1;
+                    tracing::info!(
+                        agent = %agent_id,
+                        provider = %provider,
+                        tool = %tool,
+                        description = %desc,
+                        "permission auto-approved"
+                    );
+                }
+                Err(
+                    ManagerError::AlreadyAnswered(_)
+                    | ManagerError::PermissionNotFound(_)
+                    | ManagerError::Expired(_),
+                ) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        agent = %agent_id,
+                        request = %request_id,
+                        error = %e,
+                        "approve-all: could not approve pending request"
+                    );
+                }
+            }
+        }
+        approved
+    }
+
     fn book(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, Entry>> {
         self.inner.book.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -315,8 +615,27 @@ impl Manager {
         // Juno shell tool follows the `juno-decide.ask` switch: by default (owner
         // decision 2026-11-08) it is preapproved like them; in ask mode every
         // `mcp__juno__*` call asks the owner again.
-        let preapproved = request.kind == lucina_agents::permission::PermissionKind::Tool
+        // While the owner's approve-all switch is on, every local agent tool request
+        // also takes this preapproved path (never pending, no push, no owner approval).
+        let by_policy = request.kind == lucina_agents::permission::PermissionKind::Tool
             && preapproved_by_policy(&policy, &request.name);
+        let auto_approvable = is_auto_approvable_agent_tool(agent, request);
+        let by_approve_all = !by_policy && auto_approvable && self.approve_all();
+        let preapproved = by_policy || by_approve_all;
+        if by_approve_all {
+            let desc = short_redacted_description(
+                request.description.as_deref(),
+                request.title.as_deref(),
+                request.input.as_ref(),
+            );
+            tracing::info!(
+                agent = %agent.record.id,
+                provider = %agent.record.provider,
+                tool = %request.name,
+                description = %desc,
+                "permission auto-approved"
+            );
+        }
         let mut resolved_at_ms = None;
         if preapproved {
             let step = pg::answer(&gate, Origin::Policy, Verdict::Allow, now);
@@ -335,6 +654,14 @@ impl Manager {
             let mut book = self.book();
             Self::prune(&mut book, now);
             let question = request.kind == lucina_agents::permission::PermissionKind::Question;
+            let push_state = if preapproved || question || !self.approvals_bridge_active() {
+                PushState::Done
+            } else {
+                PushState::Waiting {
+                    push: None,
+                    bridge_failed: false,
+                }
+            };
             book.insert(
                 agent_key(&agent.record.id, &request.id),
                 Entry {
@@ -342,6 +669,8 @@ impl Manager {
                     gate,
                     resolved_at_ms,
                     question,
+                    auto_approvable,
+                    push_state,
                 },
             );
         }
@@ -392,6 +721,7 @@ impl Manager {
                 device_id: None,
             });
             e.resolved_at_ms = Some(now);
+            e.push_state = PushState::Done;
             e.view.clone()
         };
         self.publish_permission(&view);
@@ -639,9 +969,30 @@ impl Manager {
             approval_id: None,
             resolution: None,
         };
-        {
+        let push = self.inner.options.notifier.is_some().then(|| Push {
+            category: "agent",
+            title: Some(view.title.clone()),
+            body: lucina_agents::notification::preview(view.description.as_deref())
+                .unwrap_or_else(|| format!("{} asks for your OK.", req.source)),
+            route: format!("/agents/permissions/{id}"),
+            dedup_key: format!("perm:{id}"),
+            data: json!({"kind": "external", "permissionId": id, "source": req.source, "reason": "permission",
+                "actions": [{"id": "allow", "behavior": "allow"}, {"id": "deny", "behavior": "deny"}]}),
+        });
+        let immediate_push = {
             let mut book = self.book();
             Self::prune(&mut book, now);
+            let (push_state, immediate) = if self.approvals_bridge_active() {
+                (
+                    PushState::Waiting {
+                        push,
+                        bridge_failed: false,
+                    },
+                    None,
+                )
+            } else {
+                (PushState::Done, push)
+            };
             book.insert(
                 id.clone(),
                 Entry {
@@ -649,21 +1000,15 @@ impl Manager {
                     gate,
                     resolved_at_ms: None,
                     question: false,
+                    auto_approvable: false,
+                    push_state,
                 },
             );
-        }
+            immediate
+        };
         self.publish_permission(&view);
-        if let Some(n) = &self.inner.options.notifier {
-            n.send(Push {
-                category: "agent",
-                title: Some(view.title.clone()),
-                body: lucina_agents::notification::preview(view.description.as_deref())
-                    .unwrap_or_else(|| format!("{} asks for your OK.", req.source)),
-                route: format!("/agents/permissions/{id}"),
-                dedup_key: format!("perm:{id}"),
-                data: json!({"kind": "external", "permissionId": id, "source": req.source, "reason": "permission",
-                    "actions": [{"id": "allow", "behavior": "allow"}, {"id": "deny", "behavior": "deny"}]}),
-            });
+        if let (Some(n), Some(p)) = (&self.inner.options.notifier, immediate_push) {
+            n.send(p);
         }
         let manager = self.clone();
         tokio::spawn(async move {
@@ -848,10 +1193,90 @@ impl Manager {
                 return false;
             }
             e.view.approval_id = Some(approval_id.to_string());
+            e.push_state = PushState::Done;
             e.view.clone()
         };
         self.publish_permission(&view);
         true
+    }
+
+    /// Called by the approvals bridge when filing an owner approval fails. Releases any held
+    /// fallback `category: "agent"` push once, or remembers the failure if `push_attention`
+    /// has not supplied the push yet.
+    pub fn note_approval_failed(&self, agent_id: Option<&str>, id: &str) {
+        let send_now = {
+            let mut book = self.book();
+            let Some(e) = book.get_mut(&book_key(agent_id, id)) else {
+                return;
+            };
+            if e.view.status != Status::Pending || e.view.approval_id.is_some() {
+                e.push_state = PushState::Done;
+                return;
+            }
+            match &mut e.push_state {
+                PushState::Done => None,
+                PushState::Waiting {
+                    push,
+                    bridge_failed,
+                } => {
+                    if let Some(p) = push.take() {
+                        e.push_state = PushState::Done;
+                        Some(p)
+                    } else {
+                        *bridge_failed = true;
+                        None
+                    }
+                }
+            }
+        };
+        if let (Some(n), Some(push)) = (&self.inner.options.notifier, send_now) {
+            n.send(push);
+        }
+    }
+
+    fn deliver_permission_push(&self, agent_id: Option<&str>, id: &str, push: Push) {
+        let Some(n) = &self.inner.options.notifier else {
+            return;
+        };
+        if !self.approvals_bridge_active() {
+            n.send(push);
+            return;
+        }
+        let send_now = {
+            let mut book = self.book();
+            match book.get_mut(&book_key(agent_id, id)) {
+                // Questions are never filed as owner approvals, so their agent push goes at once.
+                Some(e) if e.question => {
+                    e.push_state = PushState::Done;
+                    Some(push)
+                }
+                Some(e) if e.view.status != Status::Pending || e.view.approval_id.is_some() => {
+                    e.push_state = PushState::Done;
+                    None
+                }
+                Some(e) => match &mut e.push_state {
+                    PushState::Done => None,
+                    PushState::Waiting {
+                        bridge_failed: true,
+                        ..
+                    } => {
+                        e.push_state = PushState::Done;
+                        Some(push)
+                    }
+                    PushState::Waiting {
+                        push: slot,
+                        bridge_failed: false,
+                    } => {
+                        *slot = Some(push);
+                        None
+                    }
+                },
+                None => Some(push),
+            }
+        };
+        if let Some(push) = send_now {
+            n.send(push);
+        }
     }
 
     /// Owner-visible reason why a request is still waiting. A run blocked on a permission
@@ -957,29 +1382,37 @@ impl Manager {
         if let Some(p) = agent.record.labels.get(super::PARENT_LABEL) {
             data["parentAgentId"] = json!(p);
         }
-        let dedup = match (reason, agent.pending.last()) {
+        let (dedup, permission_request_id) = match (reason, agent.pending.last()) {
             (AttentionReason::Permission, Some(p)) => {
                 data["requestId"] = json!(p.id);
                 data["actions"] = json!([{"id": "allow", "behavior": "allow"}, {"id": "deny", "behavior": "deny"}]);
-                format!("perm:{}", agent_key(id, &p.id))
+                (format!("perm:{}", agent_key(id, &p.id)), Some(p.id.clone()))
             }
-            _ => format!(
-                "agent:{id}:{}",
-                agent
-                    .record
-                    .attention_timestamp
-                    .clone()
-                    .unwrap_or_else(now_iso)
+            _ => (
+                format!(
+                    "agent:{id}:{}",
+                    agent
+                        .record
+                        .attention_timestamp
+                        .clone()
+                        .unwrap_or_else(now_iso)
+                ),
+                None,
             ),
         };
-        n.send(Push {
+        let push = Push {
             category: "agent",
             title: None,
             body: body.to_string(),
             route: format!("/agents/{id}"),
             dedup_key: dedup,
             data,
-        });
+        };
+        if let Some(request_id) = permission_request_id {
+            self.deliver_permission_push(Some(id), &request_id, push);
+        } else {
+            n.send(push);
+        }
     }
 }
 
@@ -1128,5 +1561,104 @@ mod tests {
             requested_edit(&allow(json!({}))).is_none(),
             "an empty map is no edit"
         );
+    }
+
+    #[test]
+    fn short_redacted_description_clips_and_masks_secrets() {
+        let secret = format!("abcdef{}", "1234567890xyz");
+        let desc = short_redacted_description(
+            Some(&format!(
+                "run curl\n-H 'Authorization: Bearer {secret}' https://example.test"
+            )),
+            Some("Bash"),
+            None,
+        );
+        assert!(!desc.contains(&secret), "{desc}");
+        assert!(!desc.contains('\n'), "{desc}");
+        assert!(desc.contains("[redacted]"), "{desc}");
+
+        let token = format!("sk-{}", "abcdefghijklmnopqrstuv");
+        let details = json!({"command": format!("export API_KEY={token} && ls")})
+            .as_object()
+            .cloned();
+        let from_details = short_redacted_description(None, Some("Bash"), details.as_ref());
+        assert!(!from_details.contains(&token), "{from_details}");
+        assert!(from_details.contains("[redacted]"), "{from_details}");
+
+        let long = "a".repeat(300);
+        let clipped = short_redacted_description(Some(&long), None, None);
+        assert!(clipped.chars().count() <= MAX_LOG_DESCRIPTION, "{clipped}");
+
+        assert_eq!(short_redacted_description(None, Some("Read"), None), "Read");
+        assert_eq!(short_redacted_description(None, None, None), "-");
+    }
+
+    #[test]
+    fn approve_all_eligibility_excludes_external_and_non_tool_requests() {
+        use lucina_agents::permission::PermissionKind;
+
+        assert!(is_auto_approvable_parts(
+            PermissionKind::Tool,
+            "perm-1",
+            "Bash",
+            false,
+            "claude"
+        ));
+        // External ids are never auto-approved.
+        assert!(!is_auto_approvable_parts(
+            PermissionKind::Tool,
+            "ext_1234",
+            "Bash",
+            false,
+            "claude"
+        ));
+        // Agents outside this agentd are never auto-approved.
+        assert!(!is_auto_approvable_parts(
+            PermissionKind::Tool,
+            "perm-1",
+            "Bash",
+            true,
+            "secretary-code"
+        ));
+        assert!(!is_auto_approvable_parts(
+            PermissionKind::Tool,
+            "perm-1",
+            "Bash",
+            false,
+            "secretary-code"
+        ));
+        assert!(!is_auto_approvable_parts(
+            PermissionKind::Tool,
+            "perm-1",
+            "Bash",
+            false,
+            "claude-session"
+        ));
+        // Questions, plans, modes and other non-tool kinds are never auto-approved.
+        for kind in [
+            PermissionKind::Question,
+            PermissionKind::Plan,
+            PermissionKind::Mode,
+            PermissionKind::Other,
+        ] {
+            assert!(
+                !is_auto_approvable_parts(kind, "perm-1", "Tool", false, "claude"),
+                "{kind:?}"
+            );
+        }
+        assert!(!is_auto_approvable_parts(
+            PermissionKind::Tool,
+            "perm-1",
+            "AskUserQuestion",
+            false,
+            "claude"
+        ));
+        assert!(!is_auto_approvable_parts(
+            PermissionKind::Tool,
+            "perm-1",
+            "ExitPlanMode",
+            false,
+            "claude"
+        ));
     }
 }

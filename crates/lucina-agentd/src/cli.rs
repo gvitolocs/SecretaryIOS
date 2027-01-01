@@ -371,6 +371,19 @@ pub enum PermitCommand {
         #[arg(long)]
         interrupt: bool,
     },
+    /// Auto-approve local agent tool requests while on (Lucina only)
+    #[command(subcommand)]
+    Auto(PermitAutoCommand),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PermitAutoCommand {
+    /// Turn approve-all on (also approves pending local agent tool requests)
+    On,
+    /// Turn approve-all off
+    Off,
+    /// Show whether approve-all is on or off
+    Status,
 }
 
 #[derive(Args, Debug)]
@@ -1631,6 +1644,44 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
             }
             permit_answer(&client, agent, req_id.as_deref(), *all, response, true).await
         }
+        Command::Permit(PermitCommand::Auto(cmd)) => match cmd {
+            PermitAutoCommand::Status => {
+                let v = client.get("/permissions/auto").await?;
+                let text = if v["enabled"].as_bool().unwrap_or(false) {
+                    "approve-all: on".to_string()
+                } else {
+                    "approve-all: off".to_string()
+                };
+                Ok(Output {
+                    text,
+                    json: Some(v),
+                })
+            }
+            PermitAutoCommand::On => {
+                let v = client
+                    .post("/permissions/auto", &json!({"enabled": true}))
+                    .await?;
+                let approved = v["approved"].as_u64().unwrap_or(0);
+                let text = if approved > 0 {
+                    format!("approve-all: on (approved {approved} pending request(s))")
+                } else {
+                    "approve-all: on".to_string()
+                };
+                Ok(Output {
+                    text,
+                    json: Some(v),
+                })
+            }
+            PermitAutoCommand::Off => {
+                let v = client
+                    .post("/permissions/auto", &json!({"enabled": false}))
+                    .await?;
+                Ok(Output {
+                    text: "approve-all: off".to_string(),
+                    json: Some(v),
+                })
+            }
+        },
         Command::Project(cmd) => ws::project(&client, cmd).await,
         Command::Workspace(cmd) => ws::workspace(&client, cmd).await,
         Command::Clone(a) => ws::clone(&client, a).await,
