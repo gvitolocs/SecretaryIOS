@@ -696,3 +696,157 @@ async fn approve_all_never_touches_ext_external_agents_questions_or_plans() {
         "owner_device"
     );
 }
+
+#[tokio::test]
+async fn switching_approve_all_on_allows_pending_tools_and_withdraws_their_approvals() {
+    let rig = InProcessRig::start(true).await;
+
+    // 1. Pending local agent tool request, filed as an owner approval while switch is off.
+    let tool_agent = rig
+        .manager
+        .create(CreateRequest {
+            provider: "mock".into(),
+            cwd: rig.cwd(),
+            title: Some("Waiting tool".into()),
+            prompt: Some("lucina mock mcp permission demo/run_cmd".into()),
+            ..CreateRequest::default()
+        })
+        .await
+        .unwrap();
+    wait_until("tool request pending with approval", || {
+        rig.manager.permissions(false).iter().any(|p| {
+            p.agent_id.as_deref() == Some(tool_agent.id.as_str()) && p.approval_id.is_some()
+        })
+    })
+    .await;
+    let tool_perm = rig
+        .manager
+        .permissions(false)
+        .into_iter()
+        .find(|p| p.agent_id.as_deref() == Some(tool_agent.id.as_str()))
+        .unwrap();
+    let tool_approval_id = tool_perm.approval_id.clone().unwrap();
+
+    // 2. Pending ext_ request with its own owner approval.
+    let ext = rig
+        .manager
+        .request_external(
+            ExternalRequest {
+                kind: "external".into(),
+                source: "secret-broker".into(),
+                title: "Reveal key".into(),
+                description: None,
+                details: json!({"name": "KEY"}).as_object().cloned(),
+                expires_in_sec: Some(120),
+            },
+            Origin::Local,
+        )
+        .unwrap();
+    wait_until("ext approval attached", || {
+        rig.manager
+            .permission_view(None, &ext.id)
+            .is_some_and(|v| v.approval_id.is_some())
+    })
+    .await;
+    let ext_approval_id = rig
+        .manager
+        .permission_view(None, &ext.id)
+        .unwrap()
+        .approval_id
+        .unwrap();
+
+    // 3. Pending question (must remain pending).
+    let q_agent = rig
+        .manager
+        .create(CreateRequest {
+            provider: "mock".into(),
+            cwd: rig.cwd(),
+            prompt: Some("emit synthetic questions".into()),
+            ..CreateRequest::default()
+        })
+        .await
+        .unwrap();
+    wait_until("question pending", || {
+        rig.manager
+            .permissions(false)
+            .iter()
+            .any(|p| p.agent_id.as_deref() == Some(q_agent.id.as_str()))
+    })
+    .await;
+
+    // 4. Pending plan approval (must remain pending and its approval must not be withdrawn).
+    let plan_agent = rig
+        .manager
+        .create(CreateRequest {
+            provider: "mock".into(),
+            cwd: rig.cwd(),
+            prompt: Some("emit synthetic plan approval".into()),
+            ..CreateRequest::default()
+        })
+        .await
+        .unwrap();
+    wait_until("plan pending with approval", || {
+        rig.manager.permissions(false).iter().any(|p| {
+            p.agent_id.as_deref() == Some(plan_agent.id.as_str()) && p.approval_id.is_some()
+        })
+    })
+    .await;
+    let plan_perm = rig
+        .manager
+        .permissions(false)
+        .into_iter()
+        .find(|p| p.agent_id.as_deref() == Some(plan_agent.id.as_str()))
+        .unwrap();
+    let plan_approval_id = plan_perm.approval_id.clone().unwrap();
+
+    // Switching approve-all ON clears the pending local agent tool request and withdraws its approval.
+    let (state, approved) = rig
+        .manager
+        .set_approve_all(true, Origin::Local)
+        .await
+        .unwrap();
+    assert!(state.enabled);
+    assert_eq!(approved, 1);
+
+    wait_until("tool agent finishes", || {
+        rig.manager
+            .snapshot(&tool_agent.id)
+            .is_ok_and(|s| s.status == AgentStatus::Idle)
+    })
+    .await;
+    let tool_after = rig
+        .manager
+        .permission_view(Some(&tool_agent.id), &tool_perm.id)
+        .unwrap();
+    assert_eq!(tool_after.status, Status::Allowed);
+    assert_eq!(tool_after.resolution.unwrap().by, "policy");
+
+    // The tool's owner approval is withdrawn; the ext_ and plan approvals stay open.
+    wait_until("tool approval withdrawn", || {
+        rig.approvals.withdrawn().contains(&tool_approval_id)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(rig.approvals.withdrawn(), vec![tool_approval_id.clone()]);
+    assert_eq!(rig.approvals.status_of(&tool_approval_id), "expired");
+    assert_eq!(rig.approvals.status_of(&ext_approval_id), "pending");
+    assert_eq!(rig.approvals.status_of(&plan_approval_id), "pending");
+
+    // Non-tool requests remain pending.
+    assert_eq!(
+        rig.manager.permission_view(None, &ext.id).unwrap().status,
+        Status::Pending
+    );
+    assert_eq!(
+        rig.manager
+            .permission_view(Some(&plan_agent.id), &plan_perm.id)
+            .unwrap()
+            .status,
+        Status::Pending
+    );
+    assert!(rig
+        .manager
+        .permissions(false)
+        .iter()
+        .any(|p| p.agent_id.as_deref() == Some(q_agent.id.as_str())));
+}

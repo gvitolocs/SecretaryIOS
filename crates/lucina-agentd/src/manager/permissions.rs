@@ -161,6 +161,8 @@ pub(super) struct Entry {
     resolved_at_ms: Option<u64>,
     /// Questions (AskUserQuestion-style) need an answer, not a Yes: no owner approval for them.
     question: bool,
+    /// Local agent tool request eligible for the owner's approve-all switch.
+    auto_approvable: bool,
 }
 
 /// A pending request the approvals bridge may file as an owner approval.
@@ -389,7 +391,9 @@ impl Manager {
 
     /// Turn the approve-all switch on or off. Only callers on the local socket
     /// (`Origin::Local`) may change it; MCP callers, agent processes, remote devices,
-    /// services and TCP callers are refused.
+    /// services and TCP callers are refused. When turned on, already-pending local agent
+    /// tool requests are allowed too (and the approvals bridge withdraws their owner
+    /// approvals when their resolved events publish).
     pub async fn set_approve_all(
         &self,
         enabled: bool,
@@ -402,7 +406,95 @@ impl Manager {
         }
         let state = self.inner.approve_all.set(enabled)?;
         tracing::info!(enabled = state.enabled, "approve-all switch updated");
-        Ok((state, 0))
+        let approved = if enabled {
+            self.approve_pending_agent_tools().await
+        } else {
+            0
+        };
+        Ok((state, approved))
+    }
+
+    async fn approve_pending_agent_tools(&self) -> usize {
+        let pending: Vec<(String, String, String, String, String)> = {
+            let agents = self.lock();
+            let book = self.book();
+            let mut list: Vec<(String, String, String, String, String, String)> = book
+                .values()
+                .filter(|e| {
+                    e.view.status == Status::Pending
+                        && e.auto_approvable
+                        && e.view.kind == RequestKind::Agent
+                        && !e.view.id.starts_with("ext_")
+                })
+                .filter_map(|e| {
+                    let agent_id = e.view.agent_id.as_ref()?;
+                    let agent = agents.get(agent_id)?;
+                    if agent.record.external
+                        || agent.record.provider == lucina_agents::external::PROVIDER
+                        || lucina_agents::external::is_session(&agent.record.provider)
+                    {
+                        return None;
+                    }
+                    let desc = short_redacted_description(
+                        e.view.description.as_deref(),
+                        Some(&e.view.title),
+                        e.view.details.as_ref(),
+                    );
+                    Some((
+                        e.view.created_at.clone(),
+                        agent_id.clone(),
+                        e.view.id.clone(),
+                        agent.record.provider.clone(),
+                        e.view.name.clone().unwrap_or_default(),
+                        desc,
+                    ))
+                })
+                .collect();
+            list.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+            list.into_iter()
+                .map(|(_, agent_id, req_id, provider, tool, desc)| {
+                    (agent_id, req_id, provider, tool, desc)
+                })
+                .collect()
+        };
+
+        let mut approved = 0usize;
+        for (agent_id, request_id, provider, tool, desc) in pending {
+            let allow = PermissionResponse::Allow {
+                selected_action_id: None,
+                updated_input: None,
+                updated_permissions: None,
+            };
+            match self
+                .respond_permission_as(&agent_id, &request_id, allow, Origin::Policy, None)
+                .await
+            {
+                Ok(()) => {
+                    approved += 1;
+                    tracing::info!(
+                        agent = %agent_id,
+                        provider = %provider,
+                        tool = %tool,
+                        description = %desc,
+                        "permission auto-approved"
+                    );
+                }
+                Err(
+                    ManagerError::AlreadyAnswered(_)
+                    | ManagerError::PermissionNotFound(_)
+                    | ManagerError::Expired(_),
+                ) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        agent = %agent_id,
+                        request = %request_id,
+                        error = %e,
+                        "approve-all: could not approve pending request"
+                    );
+                }
+            }
+        }
+        approved
     }
 
     fn book(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, Entry>> {
@@ -522,6 +614,7 @@ impl Manager {
                     gate,
                     resolved_at_ms,
                     question,
+                    auto_approvable,
                 },
             );
         }
@@ -829,6 +922,7 @@ impl Manager {
                     gate,
                     resolved_at_ms: None,
                     question: false,
+                    auto_approvable: false,
                 },
             );
         }
