@@ -155,6 +155,35 @@ pub struct PermissionView {
     pub resolution: Option<Resolution>,
 }
 
+/// Held by a running approvals bridge task so the manager knows whether owner approvals
+/// will be filed for pending permission requests.
+pub struct ApprovalsBridgeGuard {
+    manager: Manager,
+}
+
+impl Drop for ApprovalsBridgeGuard {
+    fn drop(&mut self) {
+        self.manager
+            .inner
+            .approvals_bridge_active
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Coordination state between the `category: "agent"` push and the approvals bridge so
+/// each permission request produces one notification.
+enum PushState {
+    /// Waiting for the approvals bridge to either file an owner approval (suppressing the
+    /// agent push) or report a filing failure (releasing the fallback agent push).
+    Waiting {
+        push: Option<Push>,
+        bridge_failed: bool,
+    },
+    /// Settled: an owner approval was attached, the fallback push was sent, or the request
+    /// left pending.
+    Done,
+}
+
 pub(super) struct Entry {
     view: PermissionView,
     gate: Gate,
@@ -163,6 +192,8 @@ pub(super) struct Entry {
     question: bool,
     /// Local agent tool request eligible for the owner's approve-all switch.
     auto_approvable: bool,
+    /// Fallback `category: "agent"` push state while the approvals bridge is active.
+    push_state: PushState,
 }
 
 /// A pending request the approvals bridge may file as an owner approval.
@@ -374,6 +405,7 @@ impl Entry {
                 device_id: None,
             });
             self.resolved_at_ms = Some(now);
+            self.push_state = PushState::Done;
         }
     }
 }
@@ -382,6 +414,21 @@ impl Manager {
     /// Whether the owner's approve-all switch is currently on.
     pub fn approve_all(&self) -> bool {
         self.inner.approve_all.is_enabled()
+    }
+
+    /// Mark an approvals bridge task as active until the returned guard is dropped.
+    pub fn register_approvals_bridge(&self) -> ApprovalsBridgeGuard {
+        self.inner
+            .approvals_bridge_active
+            .fetch_add(1, Ordering::AcqRel);
+        ApprovalsBridgeGuard {
+            manager: self.clone(),
+        }
+    }
+
+    /// Whether an approvals bridge task is currently running for this manager.
+    pub fn approvals_bridge_active(&self) -> bool {
+        self.inner.approvals_bridge_active.load(Ordering::Acquire) > 0
     }
 
     /// Current persisted state of the owner's approve-all switch.
@@ -607,6 +654,14 @@ impl Manager {
             let mut book = self.book();
             Self::prune(&mut book, now);
             let question = request.kind == lucina_agents::permission::PermissionKind::Question;
+            let push_state = if preapproved || question || !self.approvals_bridge_active() {
+                PushState::Done
+            } else {
+                PushState::Waiting {
+                    push: None,
+                    bridge_failed: false,
+                }
+            };
             book.insert(
                 agent_key(&agent.record.id, &request.id),
                 Entry {
@@ -615,6 +670,7 @@ impl Manager {
                     resolved_at_ms,
                     question,
                     auto_approvable,
+                    push_state,
                 },
             );
         }
@@ -665,6 +721,7 @@ impl Manager {
                 device_id: None,
             });
             e.resolved_at_ms = Some(now);
+            e.push_state = PushState::Done;
             e.view.clone()
         };
         self.publish_permission(&view);
@@ -912,9 +969,30 @@ impl Manager {
             approval_id: None,
             resolution: None,
         };
-        {
+        let push = self.inner.options.notifier.is_some().then(|| Push {
+            category: "agent",
+            title: Some(view.title.clone()),
+            body: lucina_agents::notification::preview(view.description.as_deref())
+                .unwrap_or_else(|| format!("{} asks for your OK.", req.source)),
+            route: format!("/agents/permissions/{id}"),
+            dedup_key: format!("perm:{id}"),
+            data: json!({"kind": "external", "permissionId": id, "source": req.source, "reason": "permission",
+                "actions": [{"id": "allow", "behavior": "allow"}, {"id": "deny", "behavior": "deny"}]}),
+        });
+        let immediate_push = {
             let mut book = self.book();
             Self::prune(&mut book, now);
+            let (push_state, immediate) = if self.approvals_bridge_active() {
+                (
+                    PushState::Waiting {
+                        push,
+                        bridge_failed: false,
+                    },
+                    None,
+                )
+            } else {
+                (PushState::Done, push)
+            };
             book.insert(
                 id.clone(),
                 Entry {
@@ -923,21 +1001,14 @@ impl Manager {
                     resolved_at_ms: None,
                     question: false,
                     auto_approvable: false,
+                    push_state,
                 },
             );
-        }
+            immediate
+        };
         self.publish_permission(&view);
-        if let Some(n) = &self.inner.options.notifier {
-            n.send(Push {
-                category: "agent",
-                title: Some(view.title.clone()),
-                body: lucina_agents::notification::preview(view.description.as_deref())
-                    .unwrap_or_else(|| format!("{} asks for your OK.", req.source)),
-                route: format!("/agents/permissions/{id}"),
-                dedup_key: format!("perm:{id}"),
-                data: json!({"kind": "external", "permissionId": id, "source": req.source, "reason": "permission",
-                    "actions": [{"id": "allow", "behavior": "allow"}, {"id": "deny", "behavior": "deny"}]}),
-            });
+        if let (Some(n), Some(p)) = (&self.inner.options.notifier, immediate_push) {
+            n.send(p);
         }
         let manager = self.clone();
         tokio::spawn(async move {
@@ -1122,10 +1193,90 @@ impl Manager {
                 return false;
             }
             e.view.approval_id = Some(approval_id.to_string());
+            e.push_state = PushState::Done;
             e.view.clone()
         };
         self.publish_permission(&view);
         true
+    }
+
+    /// Called by the approvals bridge when filing an owner approval fails. Releases any held
+    /// fallback `category: "agent"` push once, or remembers the failure if `push_attention`
+    /// has not supplied the push yet.
+    pub fn note_approval_failed(&self, agent_id: Option<&str>, id: &str) {
+        let send_now = {
+            let mut book = self.book();
+            let Some(e) = book.get_mut(&book_key(agent_id, id)) else {
+                return;
+            };
+            if e.view.status != Status::Pending || e.view.approval_id.is_some() {
+                e.push_state = PushState::Done;
+                return;
+            }
+            match &mut e.push_state {
+                PushState::Done => None,
+                PushState::Waiting {
+                    push,
+                    bridge_failed,
+                } => {
+                    if let Some(p) = push.take() {
+                        e.push_state = PushState::Done;
+                        Some(p)
+                    } else {
+                        *bridge_failed = true;
+                        None
+                    }
+                }
+            }
+        };
+        if let (Some(n), Some(push)) = (&self.inner.options.notifier, send_now) {
+            n.send(push);
+        }
+    }
+
+    fn deliver_permission_push(&self, agent_id: Option<&str>, id: &str, push: Push) {
+        let Some(n) = &self.inner.options.notifier else {
+            return;
+        };
+        if !self.approvals_bridge_active() {
+            n.send(push);
+            return;
+        }
+        let send_now = {
+            let mut book = self.book();
+            match book.get_mut(&book_key(agent_id, id)) {
+                // Questions are never filed as owner approvals, so their agent push goes at once.
+                Some(e) if e.question => {
+                    e.push_state = PushState::Done;
+                    Some(push)
+                }
+                Some(e) if e.view.status != Status::Pending || e.view.approval_id.is_some() => {
+                    e.push_state = PushState::Done;
+                    None
+                }
+                Some(e) => match &mut e.push_state {
+                    PushState::Done => None,
+                    PushState::Waiting {
+                        bridge_failed: true,
+                        ..
+                    } => {
+                        e.push_state = PushState::Done;
+                        Some(push)
+                    }
+                    PushState::Waiting {
+                        push: slot,
+                        bridge_failed: false,
+                    } => {
+                        *slot = Some(push);
+                        None
+                    }
+                },
+                None => Some(push),
+            }
+        };
+        if let Some(push) = send_now {
+            n.send(push);
+        }
     }
 
     /// Owner-visible reason why a request is still waiting. A run blocked on a permission
@@ -1231,29 +1382,37 @@ impl Manager {
         if let Some(p) = agent.record.labels.get(super::PARENT_LABEL) {
             data["parentAgentId"] = json!(p);
         }
-        let dedup = match (reason, agent.pending.last()) {
+        let (dedup, permission_request_id) = match (reason, agent.pending.last()) {
             (AttentionReason::Permission, Some(p)) => {
                 data["requestId"] = json!(p.id);
                 data["actions"] = json!([{"id": "allow", "behavior": "allow"}, {"id": "deny", "behavior": "deny"}]);
-                format!("perm:{}", agent_key(id, &p.id))
+                (format!("perm:{}", agent_key(id, &p.id)), Some(p.id.clone()))
             }
-            _ => format!(
-                "agent:{id}:{}",
-                agent
-                    .record
-                    .attention_timestamp
-                    .clone()
-                    .unwrap_or_else(now_iso)
+            _ => (
+                format!(
+                    "agent:{id}:{}",
+                    agent
+                        .record
+                        .attention_timestamp
+                        .clone()
+                        .unwrap_or_else(now_iso)
+                ),
+                None,
             ),
         };
-        n.send(Push {
+        let push = Push {
             category: "agent",
             title: None,
             body: body.to_string(),
             route: format!("/agents/{id}"),
             dedup_key: dedup,
             data,
-        });
+        };
+        if let Some(request_id) = permission_request_id {
+            self.deliver_permission_push(Some(id), &request_id, push);
+        } else {
+            n.send(push);
+        }
     }
 }
 

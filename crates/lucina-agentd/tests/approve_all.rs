@@ -850,3 +850,202 @@ async fn switching_approve_all_on_allows_pending_tools_and_withdraws_their_appro
         .iter()
         .any(|p| p.agent_id.as_deref() == Some(q_agent.id.as_str())));
 }
+
+#[tokio::test]
+async fn switch_off_bridge_filing_suppresses_duplicate_agent_push() {
+    let rig = InProcessRig::start(true).await;
+    assert!(!rig.manager.approve_all());
+
+    // Agent tool request: bridge files an owner approval, so no separate agent push is sent.
+    let agent = rig
+        .manager
+        .create(CreateRequest {
+            provider: "mock".into(),
+            cwd: rig.cwd(),
+            title: Some("Single notification".into()),
+            prompt: Some("lucina mock mcp permission demo/run_cmd".into()),
+            ..CreateRequest::default()
+        })
+        .await
+        .unwrap();
+    wait_until("agent approval attached", || {
+        rig.manager
+            .permissions(false)
+            .iter()
+            .any(|p| p.agent_id.as_deref() == Some(agent.id.as_str()) && p.approval_id.is_some())
+    })
+    .await;
+
+    // External request: bridge files an owner approval, so no separate agent push is sent.
+    let ext = rig
+        .manager
+        .request_external(
+            ExternalRequest {
+                kind: "external".into(),
+                source: "secret-broker".into(),
+                title: "Reveal secret".into(),
+                description: None,
+                details: json!({"name": "TOKEN"}).as_object().cloned(),
+                expires_in_sec: Some(120),
+            },
+            Origin::Local,
+        )
+        .unwrap();
+    wait_until("ext approval attached", || {
+        rig.manager
+            .permission_view(None, &ext.id)
+            .is_some_and(|v| v.approval_id.is_some())
+    })
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(rig.approvals.created().len(), 2);
+    assert!(
+        rig.notify.received().is_empty(),
+        "expected no duplicate category=agent pushes when bridge filed approvals: {:?}",
+        rig.notify.received()
+    );
+}
+
+#[tokio::test]
+async fn switch_off_bridge_off_sends_agent_push_as_today() {
+    let rig = InProcessRig::start(false).await;
+    assert!(!rig.manager.approve_all());
+
+    let agent = rig
+        .manager
+        .create(CreateRequest {
+            provider: "mock".into(),
+            cwd: rig.cwd(),
+            title: Some("Bridge off".into()),
+            prompt: Some("lucina mock mcp permission demo/run_cmd".into()),
+            ..CreateRequest::default()
+        })
+        .await
+        .unwrap();
+    wait_until("agent request pending", || {
+        rig.manager
+            .permissions(false)
+            .iter()
+            .any(|p| p.agent_id.as_deref() == Some(agent.id.as_str()))
+    })
+    .await;
+
+    let _ext = rig
+        .manager
+        .request_external(
+            ExternalRequest {
+                kind: "external".into(),
+                source: "secret-broker".into(),
+                title: "Reveal secret".into(),
+                description: None,
+                details: json!({"name": "TOKEN"}).as_object().cloned(),
+                expires_in_sec: Some(120),
+            },
+            Origin::Local,
+        )
+        .unwrap();
+
+    wait_until("two agent pushes delivered", || {
+        rig.notify.received().len() == 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let pushes = rig.notify.received();
+    assert_eq!(pushes.len(), 2, "{pushes:?}");
+    assert!(pushes.iter().all(|p| p["category"] == "agent"));
+    assert!(pushes
+        .iter()
+        .any(|p| p["data"]["kind"] == "agent" && p["data"]["reason"] == "permission"));
+    assert!(pushes
+        .iter()
+        .any(|p| p["data"]["kind"] == "external" && p["data"]["reason"] == "permission"));
+    assert!(rig.approvals.created().is_empty());
+}
+
+#[tokio::test]
+async fn switch_off_bridge_failure_falls_back_to_agent_push_once() {
+    let rig = InProcessRig::start(true).await;
+    assert!(!rig.manager.approve_all());
+
+    // Non-retryable refusal (400): fallback agent push goes once.
+    rig.approvals.fail_create_with(400);
+    let agent = rig
+        .manager
+        .create(CreateRequest {
+            provider: "mock".into(),
+            cwd: rig.cwd(),
+            title: Some("Bridge refused".into()),
+            prompt: Some("lucina mock mcp permission demo/run_cmd".into()),
+            ..CreateRequest::default()
+        })
+        .await
+        .unwrap();
+    wait_until("fallback push for refused agent request", || {
+        rig.notify
+            .received()
+            .iter()
+            .any(|p| p["data"]["agentId"] == agent.id.as_str())
+    })
+    .await;
+
+    // Retryable server failure (500): fallback agent push goes once even across retries.
+    rig.approvals.fail_create_with(500);
+    let ext = rig
+        .manager
+        .request_external(
+            ExternalRequest {
+                kind: "external".into(),
+                source: "secret-broker".into(),
+                title: "Server down".into(),
+                description: None,
+                details: json!({"name": "TOKEN"}).as_object().cloned(),
+                expires_in_sec: Some(120),
+            },
+            Origin::Local,
+        )
+        .unwrap();
+    wait_until("fallback push for retryable failure", || {
+        rig.notify
+            .received()
+            .iter()
+            .any(|p| p["data"]["permissionId"] == ext.id.as_str())
+    })
+    .await;
+    // Wait past several retry intervals to verify no duplicate fallback pushes are sent.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let pushes = rig.notify.received();
+    assert_eq!(
+        pushes.len(),
+        2,
+        "expected exactly one fallback push per failed request: {pushes:?}"
+    );
+    assert!(rig.approvals.created().is_empty());
+}
+
+#[tokio::test]
+async fn switch_off_question_sends_agent_push_even_with_bridge_on() {
+    let rig = InProcessRig::start(true).await;
+    assert!(!rig.manager.approve_all());
+
+    let q = rig
+        .manager
+        .create(CreateRequest {
+            provider: "mock".into(),
+            cwd: rig.cwd(),
+            prompt: Some("emit synthetic questions".into()),
+            ..CreateRequest::default()
+        })
+        .await
+        .unwrap();
+    wait_until("question push delivered", || {
+        rig.notify
+            .received()
+            .iter()
+            .any(|p| p["data"]["agentId"] == q.id.as_str())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(rig.notify.received().len(), 1);
+    assert!(rig.approvals.created().is_empty());
+}
