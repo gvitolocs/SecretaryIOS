@@ -174,7 +174,57 @@ pub struct ApprovalCandidate {
 
 /// Resolved entries stay readable this long.
 const KEEP_RESOLVED_MS: u64 = 3_600_000;
+/// Maximum length of the description logged when approve-all auto-approves a request.
+const MAX_LOG_DESCRIPTION: usize = 120;
 pub const EXPIRED_MESSAGE: &str = "Permission request expired";
+
+/// Whether `request` is a local agent tool request eligible for the owner's approve-all switch.
+/// Never covers external requests (`ext_*`), agents outside this daemon (`external`,
+/// `secretary-code`, `claude-session`), or non-tool kinds (questions, plans, modes, other).
+pub(super) fn is_auto_approvable_agent_tool(agent: &Agent, request: &PermissionRequest) -> bool {
+    request.kind == lucina_agents::permission::PermissionKind::Tool
+        && !request.id.starts_with("ext_")
+        && !agent.record.external
+        && agent.record.provider != lucina_agents::external::PROVIDER
+        && !lucina_agents::external::is_session(&agent.record.provider)
+}
+
+/// One-line shortened description for the approve-all info log, with secrets redacted
+/// through [`crate::approvals_bridge::redact`].
+pub(super) fn short_redacted_description(
+    description: Option<&str>,
+    title: Option<&str>,
+    details: Option<&Map<String, Value>>,
+) -> String {
+    let raw = description
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let m = details?;
+            for k in ["command", "file_path", "path", "url", "pattern", "query"] {
+                if let Some(s) = m
+                    .get(k)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(s.to_string());
+                }
+            }
+            (!m.is_empty()).then(|| serde_json::to_string(m).unwrap_or_default())
+        })
+        .or_else(|| {
+            title
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "-".into());
+    let one_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let redacted = crate::approvals_bridge::redact(&one_line);
+    lucina_approvals::client::clip(&redacted, MAX_LOG_DESCRIPTION)
+}
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -408,8 +458,27 @@ impl Manager {
         // Juno shell tool follows the `juno-decide.ask` switch: by default (owner
         // decision 2026-11-08) it is preapproved like them; in ask mode every
         // `mcp__juno__*` call asks the owner again.
-        let preapproved = request.kind == lucina_agents::permission::PermissionKind::Tool
+        // While the owner's approve-all switch is on, every local agent tool request
+        // also takes this preapproved path (never pending, no push, no owner approval).
+        let by_policy = request.kind == lucina_agents::permission::PermissionKind::Tool
             && preapproved_by_policy(&policy, &request.name);
+        let auto_approvable = is_auto_approvable_agent_tool(agent, request);
+        let by_approve_all = !by_policy && auto_approvable && self.approve_all();
+        let preapproved = by_policy || by_approve_all;
+        if by_approve_all {
+            let desc = short_redacted_description(
+                request.description.as_deref(),
+                request.title.as_deref(),
+                request.input.as_ref(),
+            );
+            tracing::info!(
+                agent = %agent.record.id,
+                provider = %agent.record.provider,
+                tool = %request.name,
+                description = %desc,
+                "permission auto-approved"
+            );
+        }
         let mut resolved_at_ms = None;
         if preapproved {
             let step = pg::answer(&gate, Origin::Policy, Verdict::Allow, now);
@@ -1221,5 +1290,35 @@ mod tests {
             requested_edit(&allow(json!({}))).is_none(),
             "an empty map is no edit"
         );
+    }
+
+    #[test]
+    fn short_redacted_description_clips_and_masks_secrets() {
+        let secret = format!("abcdef{}", "1234567890xyz");
+        let desc = short_redacted_description(
+            Some(&format!(
+                "run curl\n-H 'Authorization: Bearer {secret}' https://example.test"
+            )),
+            Some("Bash"),
+            None,
+        );
+        assert!(!desc.contains(&secret), "{desc}");
+        assert!(!desc.contains('\n'), "{desc}");
+        assert!(desc.contains("[redacted]"), "{desc}");
+
+        let token = format!("sk-{}", "abcdefghijklmnopqrstuv");
+        let details = json!({"command": format!("export API_KEY={token} && ls")})
+            .as_object()
+            .cloned();
+        let from_details = short_redacted_description(None, Some("Bash"), details.as_ref());
+        assert!(!from_details.contains(&token), "{from_details}");
+        assert!(from_details.contains("[redacted]"), "{from_details}");
+
+        let long = "a".repeat(300);
+        let clipped = short_redacted_description(Some(&long), None, None);
+        assert!(clipped.chars().count() <= MAX_LOG_DESCRIPTION, "{clipped}");
+
+        assert_eq!(short_redacted_description(None, Some("Read"), None), "Read");
+        assert_eq!(short_redacted_description(None, None, None), "-");
     }
 }

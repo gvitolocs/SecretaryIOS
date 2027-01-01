@@ -8,10 +8,25 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use axum::extract::State;
+use axum::routing::post;
+use axum::{Json, Router};
 use common::{daemon_command, Daemon, Guard, LAGENT};
+use lucina_agentd::approvals_bridge::{Bridge, BridgeConfig};
+use lucina_agentd::lane::LaneConfig;
+use lucina_agentd::manager::{CreateRequest, Manager, ManagerError, Options};
+use lucina_agentd::mock::MockProvider;
+use lucina_agentd::notify::Notifier;
+use lucina_agentd::provider::Provider;
+use lucina_agentd::store::Store;
+use lucina_agents::permission_gate::{Origin, Status, Verdict};
+use lucina_agents::{AgentStatus, PermissionResponse};
+use lucina_approvals::testing::{Mock, SERVICE_TOKEN};
 use serde_json::{json, Value};
+use tokio::task::JoinHandle;
 
 fn http_unix(
     socket: &Path,
@@ -255,4 +270,252 @@ fn only_the_local_socket_may_change_approve_all_and_mcp_is_refused() {
     let (status, body) = http_unix(&socket, "GET", "/permissions/auto", &[], None);
     assert_eq!(status, 200);
     assert_eq!(body["enabled"], false);
+}
+
+struct NotifySpy {
+    url: String,
+    pushes: Arc<Mutex<Vec<Value>>>,
+    _task: JoinHandle<()>,
+}
+
+impl NotifySpy {
+    async fn start() -> Self {
+        let pushes: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route(
+                "/v1/notify",
+                post(
+                    |State(log): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| async move {
+                        log.lock().unwrap().push(body);
+                        Json(json!({"ok": true}))
+                    },
+                ),
+            )
+            .with_state(pushes.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        NotifySpy {
+            url: format!("http://{addr}"),
+            pushes,
+            _task: task,
+        }
+    }
+
+    fn received(&self) -> Vec<Value> {
+        self.pushes.lock().unwrap().clone()
+    }
+}
+
+struct InProcessRig {
+    dir: tempfile::TempDir,
+    notify: NotifySpy,
+    approvals: Mock,
+    manager: Manager,
+    _bridge_handle: Option<JoinHandle<()>>,
+}
+
+impl InProcessRig {
+    async fn start(run_bridge: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let notify = NotifySpy::start().await;
+        let approvals = Mock::start().await;
+        let pubkey = dir.path().join("approval-grant.pub");
+        approvals.write_pubkey_json(&pubkey);
+        let used = dir.path().join("used.jsonl");
+        let providers: Vec<Arc<dyn Provider>> = vec![Arc::new(MockProvider)];
+        let options = Options {
+            notifier: Notifier::new(&notify.url, SERVICE_TOKEN),
+            ..Options::default()
+        };
+        let manager = Manager::open_with(
+            Store::open(&dir.path().join("state")).unwrap(),
+            providers,
+            LaneConfig::default(),
+            options,
+        )
+        .unwrap();
+        let bridge_handle = if run_bridge {
+            let mut cfg = BridgeConfig::new(&approvals.url, SERVICE_TOKEN, pubkey, used);
+            cfg.retry_base = Duration::from_millis(40);
+            cfg.retry_max = Duration::from_millis(160);
+            cfg.wait_secs = 1;
+            let bridge = Bridge::new(manager.clone(), cfg).unwrap();
+            Some(bridge.spawn())
+        } else {
+            None
+        };
+        InProcessRig {
+            dir,
+            notify,
+            approvals,
+            manager,
+            _bridge_handle: bridge_handle,
+        }
+    }
+
+    fn cwd(&self) -> String {
+        self.dir.path().display().to_string()
+    }
+}
+
+async fn wait_until(what: &str, f: impl Fn() -> bool) {
+    for _ in 0..600 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+#[tokio::test]
+async fn approve_all_on_allows_tool_once_with_no_push_and_no_owner_approval() {
+    let rig = InProcessRig::start(true).await;
+    let (state, approved) = rig
+        .manager
+        .set_approve_all(true, Origin::Local)
+        .await
+        .unwrap();
+    assert!(state.enabled);
+    assert_eq!(approved, 0);
+
+    let snap = rig
+        .manager
+        .create(CreateRequest {
+            provider: "mock".into(),
+            cwd: rig.cwd(),
+            title: Some("Tool auto-approve".into()),
+            prompt: Some("lucina mock mcp permission demo/run_cmd".into()),
+            ..CreateRequest::default()
+        })
+        .await
+        .unwrap();
+    let agent_id = snap.id.clone();
+
+    wait_until("agent finishes without waiting for permission", || {
+        rig.manager
+            .snapshot(&agent_id)
+            .is_ok_and(|s| s.status == AgentStatus::Idle)
+    })
+    .await;
+
+    // Allow any background tasks a moment to make sure nothing spurious arrives.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Never pending; recorded as allowed once by policy, with no owner approval id.
+    assert!(rig.manager.permissions(false).is_empty());
+    let all = rig.manager.permissions(true);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0].status, Status::Allowed);
+    assert_eq!(all[0].name.as_deref(), Some("mcp__demo__run_cmd"));
+    assert_eq!(all[0].approval_id, None);
+    let res = all[0].resolution.as_ref().expect("resolution");
+    assert_eq!(res.behavior, Verdict::Allow);
+    assert_eq!(res.by, "policy");
+
+    // Trying to answer it again is refused (allowed once).
+    let again = rig
+        .manager
+        .respond_permission(
+            &agent_id,
+            &all[0].id,
+            PermissionResponse::Allow {
+                selected_action_id: None,
+                updated_input: None,
+                updated_permissions: None,
+            },
+            Origin::Local,
+        )
+        .await;
+    assert!(
+        matches!(
+            again,
+            Err(ManagerError::PermissionNotFound(_)) | Err(ManagerError::AlreadyAnswered(_))
+        ),
+        "{again:?}"
+    );
+
+    // No push notification and no owner approval (and therefore no live activity).
+    assert!(
+        rig.notify.received().is_empty(),
+        "no push should be sent while approve-all is on: {:?}",
+        rig.notify.received()
+    );
+    assert!(
+        rig.approvals.created().is_empty(),
+        "no owner approval should be filed while approve-all is on: {:?}",
+        rig.approvals.created()
+    );
+}
+
+fn lagent_json(socket: &Path, args: &[&str]) -> Value {
+    let mut cmd = Command::new(LAGENT);
+    cmd.args(args)
+        .arg("--json")
+        .env("LUCINA_AGENTD_SOCKET", socket)
+        .env_remove("LUCINA_WORKSPACE_ID")
+        .env_remove("LUCINA_AGENT_ID")
+        .stdin(Stdio::null());
+    let out = cmd.output().expect("run lagent");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "lagent {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("parse lagent json")
+}
+
+#[test]
+fn approve_all_logs_one_info_line_with_agent_provider_tool_and_description() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("agentd.sock");
+    let mut cmd = daemon_command(dir.path(), &[]);
+    cmd.env("RUST_LOG", "info").env("NO_COLOR", "1");
+    let child = cmd.spawn().expect("spawn lucina-agentd");
+    let _guard = Guard { child: Some(child) };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !socket.exists() {
+        assert!(Instant::now() < deadline, "daemon did not bind unix socket");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let cwd = dir.path().display().to_string();
+    assert_eq!(
+        lagent_json(&socket, &["permit", "auto", "on"])["enabled"],
+        true
+    );
+    let run = lagent_json(
+        &socket,
+        &[
+            "run",
+            "--provider",
+            "mock/e2e-fast-stream",
+            "--cwd",
+            &cwd,
+            "lucina mock mcp permission demo/run_cmd",
+        ],
+    );
+    assert_eq!(run["status"], "completed", "{run}");
+    let agent_id = run["agentId"].as_str().unwrap();
+
+    let log = std::fs::read_to_string(dir.path().join("agentd.log")).expect("read agentd.log");
+    let matching: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("permission auto-approved"))
+        .collect();
+    assert_eq!(
+        matching.len(),
+        1,
+        "expected exactly one info line for auto-approved permission, got:\n{log}"
+    );
+    let line = matching[0];
+    assert!(line.contains("INFO"), "{line}");
+    assert!(line.contains(agent_id), "{line}");
+    assert!(line.contains("provider=mock"), "{line}");
+    assert!(line.contains("tool=mcp__demo__run_cmd"), "{line}");
+    assert!(line.contains("description="), "{line}");
 }
