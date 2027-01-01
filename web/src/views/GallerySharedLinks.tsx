@@ -1,9 +1,11 @@
 import { A } from "@solidjs/router";
-import { Card, EmptyState, ErrorState, LoadingState, Page, PageGrid, PrimaryAction, RowList, useWide } from "../components/page";
+import { Card, EmptyState, ErrorState, LoadingState, Page, PageGrid, PrimaryAction, useWide } from "../components/page";
 import { GalleryHeader } from "../components/gallery/GalleryHeader";
 import { createMemo, createResource, createSignal, For, Show } from "solid-js";
-import { listAlbums, listShares, revokeShare, type GalleryShare } from "../api/gallery";
+import { listAlbums, listShares, revokeShare, setShareUploads, type GalleryShare } from "../api/gallery";
 import { AlbumIcon } from "../components/gallery/ViewerIcons";
+import { GuestUploads } from "../components/gallery/share/GuestUploads";
+import { RoundButton } from "../components/gallery/share/RoundButton";
 import { SharedLinkRow } from "../components/gallery/share/SharedLinkRow";
 import { ShareSheet } from "../components/gallery/share/ShareSheet";
 import { Modal } from "../components/gallery/Modal";
@@ -21,7 +23,8 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
-/** /gallery/shared: every link made from the Gallery (albums and chosen photos), with its views and expiry, and Turn off. */
+/** /gallery/shared: every link made from the Gallery (albums and chosen photos), with its views and expiry, and Turn off.
+ *  Above them, the pictures that people with a link added and that wait for approval. */
 export default function GallerySharedLinksView() {
   const { wide, track } = useWide();
   const [shares, { refetch, mutate }] = createResource(listShares);
@@ -41,11 +44,21 @@ export default function GallerySharedLinksView() {
     mutate((list) => list?.map((s) => (s.token === share.token ? { ...s, live: false, revokedAt: new Date().toISOString() } : s)));
   };
 
-  const rows = (list: GalleryShare[]) => <For each={list}>{(s) => <SharedLinkRow wide={wide()} share={s} onCopy={copy} onRevoke={revoke} />}</For>;
+  // The counts changed: load them without the page falling back to its loading state.
+  const refetchQuietly = async () => {
+    const fresh = await listShares().catch(() => null);
+    if (fresh) mutate(fresh);
+  };
+  const uploads = async (share: GalleryShare, allow: boolean) => {
+    const changed = await setShareUploads(share.token, allow);
+    mutate((list) => list?.map((s) => (s.token === share.token ? changed : s)));
+  };
+
+  const rows = (list: GalleryShare[]) => <For each={list}>{(s) => <SharedLinkRow share={s} onCopy={copy} onRevoke={revoke} onUploads={uploads} />}</For>;
   const group = (title: string, list: GalleryShare[]) => (
     <Show when={wide()} fallback={<><h2 class="sl-section">{title}</h2><ul class="sl-list">{rows(list)}</ul></>}>
-      <Card list title={title}>
-        <RowList>{rows(list)}</RowList>
+      <Card class="sl-group" title={title}>
+        <ul class="sl-list">{rows(list)}</ul>
       </Card>
     </Show>
   );
@@ -92,6 +105,7 @@ export default function GallerySharedLinksView() {
             </Show>
           }
         >
+          <GuestUploads onApproved={() => void refetchQuietly()} />
           {sections()}
         </Show>
       </Show>
@@ -109,9 +123,9 @@ export default function GallerySharedLinksView() {
                 <BackIcon />
               </A>
               <h1 class="sl-h1">{t("galleryShare.pageTitle")}</h1>
-              <button type="button" class="btn" onClick={() => setPicking(true)}>
-                <AlbumIcon /> {t("galleryShare.shareAlbum")}
-              </button>
+              <RoundButton tone="accent" label={t("galleryShare.shareAlbum")} onClick={() => setPicking(true)}>
+                <AlbumIcon />
+              </RoundButton>
             </header>
             {body()}
           </>

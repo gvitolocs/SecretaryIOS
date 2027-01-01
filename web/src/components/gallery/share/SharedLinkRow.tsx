@@ -1,17 +1,19 @@
 import { createSignal, Show } from "solid-js";
 import type { GalleryShare } from "../../../api/gallery";
 import { locale, t } from "../../../i18n";
-import { Button, ListRow } from "../../page";
 import { expiryState, shareUrl } from "../../../lib/galleryShare";
+import { CheckIcon, ClockIcon, CloseIcon, DownloadIcon, ExternalIcon, EyeIcon, LinkIcon } from "../../Icons";
+import { LinkOffIcon, PictureAddIcon, PicturesIcon } from "../ViewerIcons";
+import { RoundButton, Stat } from "./RoundButton";
 
 export interface SharedLinkRowProps {
-  /** The page-system row (desktop); the phone keeps its own markup. */
-  wide?: boolean;
   share: GalleryShare;
   /** Copies the link; resolves true when it was copied. */
   onCopy: (share: GalleryShare) => Promise<boolean>;
   /** Turns the link off; rejects when the server refuses. */
   onRevoke: (share: GalleryShare) => Promise<void>;
+  /** Lets people with the link add pictures, or stops it; rejects when the server refuses. */
+  onUploads: (share: GalleryShare, allow: boolean) => Promise<void>;
 }
 
 function when(iso: string | null, lang: string): string {
@@ -20,13 +22,14 @@ function when(iso: string | null, lang: string): string {
   return Number.isNaN(at) ? "" : new Intl.DateTimeFormat(lang, { year: "numeric", month: "short", day: "numeric" }).format(at);
 }
 
-/** One link in the list: what it shares, how it is doing, and Copy / Open / Turn off. */
+/** One link as a card: its picture and name, how it is doing as icons, and Copy / Open / Add pictures / Turn off. */
 export function SharedLinkRow(props: SharedLinkRowProps) {
   const [confirming, setConfirming] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   const [copied, setCopied] = createSignal(false);
   const [failed, setFailed] = createSignal(false);
   const share = () => props.share;
+  const name = () => share().title || t("galleryShare.untitled");
   const state = () => expiryState(share(), Date.now());
 
   const life = () => {
@@ -35,6 +38,11 @@ export function SharedLinkRow(props: SharedLinkRowProps) {
     if (s.kind === "expired") return t("galleryShare.stateExpired", { date: when(share().expiresAt, locale()) });
     if (s.kind === "never") return t("galleryShare.neverExpires");
     return t("galleryShare.expiresIn", { count: s.days });
+  };
+  const lifeShort = () => {
+    const s = state();
+    if (s.kind === "days") return new Intl.NumberFormat(locale(), { style: "unit", unit: "day", unitDisplay: "narrow" }).format(s.days);
+    return s.kind === "never" ? "∞" : when(share().revokedAt ?? share().expiresAt, locale());
   };
   const seen = () =>
     share().views === 0
@@ -48,12 +56,12 @@ export function SharedLinkRow(props: SharedLinkRowProps) {
     setFailed(!ok);
     if (ok) window.setTimeout(() => setCopied(false), 2000);
   };
-  const revoke = async () => {
+  const run = async (change: () => Promise<void>) => {
     if (busy()) return;
     setBusy(true);
     setFailed(false);
     try {
-      await props.onRevoke(share());
+      await change();
     } catch {
       setFailed(true);
     } finally {
@@ -61,28 +69,27 @@ export function SharedLinkRow(props: SharedLinkRowProps) {
       setConfirming(false);
     }
   };
+  const uploadsLabel = () => (share().allowUpload ? t("galleryShare.uploadsStop") : t("galleryShare.uploadsStart"));
 
-  const phoneRow = () => (
-    <li class="sl-row" classList={{ "sl-row--over": !share().live }}>
+  return (
+    <li class="sl-card" classList={{ "sl-card--over": !share().live }}>
       <div class="sl-cover" aria-hidden="true">
         <Show when={share().coverThumb}>{(src) => <img src={src()} alt="" loading="lazy" draggable={false} />}</Show>
       </div>
-      <div class="sl-main">
-        <div class="sl-title">
-          <span class="sl-name">{share().title || t("galleryShare.untitled")}</span>
-          <span class="sl-badge">{share().kind === "album" ? t("galleryShare.kindAlbum") : t("galleryShare.kindPhotos")}</span>
+      <div class="sl-info">
+        <p class="sl-name">{name()}</p>
+        <span class="gs-sr">{share().kind === "album" ? t("galleryShare.kindAlbum") : t("galleryShare.kindPhotos")}</span>
+        <div class="sl-stats">
+          <Stat icon={<PicturesIcon />} short={share().count} text={t("galleryShare.itemCount", { count: share().count })} />
+          <Stat icon={<EyeIcon />} short={share().views} text={seen()} />
+          <Stat icon={<ClockIcon />} short={lifeShort()} text={life()} />
+          <Show when={share().allowOriginal} fallback={<span class="gs-sr">{t("galleryShare.originalsNot")}</span>}>
+            <Stat icon={<DownloadIcon />} text={t("galleryShare.originalsAllowed")} />
+          </Show>
+          <Show when={share().live && share().allowUpload}>
+            <span class="gs-sr">{t("galleryShare.uploadsOn")}</span>
+          </Show>
         </div>
-        <p class="sl-meta">
-          {t("galleryShare.itemCount", { count: share().count })} · {seen()}
-        </p>
-        <p class="sl-meta">
-          {life()} · {share().allowOriginal ? t("galleryShare.originalsAllowed") : t("galleryShare.originalsNot")}
-        </p>
-        <Show when={failed()}>
-          <p class="gv-error" role="alert">
-            {t("galleryShare.rowFailed")}
-          </p>
-        </Show>
       </div>
       <Show when={share().live}>
         <div class="sl-actions">
@@ -91,87 +98,40 @@ export function SharedLinkRow(props: SharedLinkRowProps) {
             fallback={
               <>
                 <span class="sl-ask">{t("galleryShare.turnOffAsk")}</span>
-                <button type="button" class="btn btn--danger" disabled={busy()} onClick={() => void revoke()}>
-                  {busy() ? t("galleryShare.turningOff") : t("galleryShare.turnOffYes")}
-                </button>
-                <button type="button" class="btn" disabled={busy()} onClick={() => setConfirming(false)}>
-                  {t("common.cancel")}
-                </button>
+                <RoundButton label={t("common.cancel")} disabled={busy()} onClick={() => setConfirming(false)}>
+                  <CloseIcon />
+                </RoundButton>
+                <RoundButton tone="danger" label={t("galleryShare.turnOffYes")} disabled={busy()} onClick={() => void run(() => props.onRevoke(share()))}>
+                  <LinkOffIcon />
+                </RoundButton>
               </>
             }
           >
-            <button type="button" class="btn" onClick={() => void copy()} aria-label={`${t("galleryShare.copy")}: ${share().title}`}>
-              {copied() ? t("galleryShare.copiedShort") : t("galleryShare.copy")}
-            </button>
-            <a class="btn" href={shareUrl(share(), window.location)} target="_blank" rel="noopener noreferrer">
-              {t("galleryShare.open")}
-            </a>
-            <button type="button" class="btn" onClick={() => setConfirming(true)} aria-label={`${t("galleryShare.turnOff")}: ${share().title}`}>
-              {t("galleryShare.turnOff")}
-            </button>
+            <RoundButton tone={copied() ? "good" : "accent"} label={`${t("galleryShare.copy")}: ${name()}`} onClick={() => void copy()}>
+              <Show when={copied()} fallback={<LinkIcon />}>
+                <CheckIcon />
+              </Show>
+            </RoundButton>
+            <RoundButton label={t("galleryShare.open")} href={shareUrl(share(), window.location)}>
+              <ExternalIcon />
+            </RoundButton>
+            <RoundButton label={`${uploadsLabel()}: ${name()}`} on={share().allowUpload} disabled={busy()} onClick={() => void run(() => props.onUploads(share(), !share().allowUpload))}>
+              <PictureAddIcon />
+            </RoundButton>
+            <RoundButton label={`${t("galleryShare.turnOff")}: ${name()}`} onClick={() => setConfirming(true)}>
+              <LinkOffIcon />
+            </RoundButton>
           </Show>
+          <span class="gs-sr" role="status">
+            {copied() ? t("galleryShare.copiedShort") : ""}
+          </span>
         </div>
+      </Show>
+      <Show when={failed()}>
+        <p class="gv-error" role="alert">
+          {t("galleryShare.rowFailed")}
+        </p>
       </Show>
     </li>
   );
-
-  const wideRow = () => (
-    <ListRow
-      class={share().live ? "" : "sl-row--over"}
-      leading={
-        <div class="sl-cover" aria-hidden="true">
-          <Show when={share().coverThumb}>{(src) => <img src={src()} alt="" loading="lazy" draggable={false} />}</Show>
-        </div>
-      }
-      title={share().title || t("galleryShare.untitled")}
-      badge={share().kind === "album" ? t("galleryShare.kindAlbum") : t("galleryShare.kindPhotos")}
-      sub={
-        <>
-          <span class="sl-line">
-            {t("galleryShare.itemCount", { count: share().count })} · {seen()}
-          </span>
-          <span class="sl-line">
-            {life()} · {share().allowOriginal ? t("galleryShare.originalsAllowed") : t("galleryShare.originalsNot")}
-          </span>
-          <Show when={failed()}>
-            <span class="sl-line gv-error" role="alert">
-              {t("galleryShare.rowFailed")}
-            </span>
-          </Show>
-        </>
-      }
-      trailing={
-        <Show when={share().live}>
-          <div class="sl-actions">
-            <Show
-              when={!confirming()}
-              fallback={
-                <>
-                  <span class="sl-ask">{t("galleryShare.turnOffAsk")}</span>
-                  <Button variant="danger" disabled={busy()} onClick={() => void revoke()}>
-                    {busy() ? t("galleryShare.turningOff") : t("galleryShare.turnOffYes")}
-                  </Button>
-                  <Button variant="ghost" disabled={busy()} onClick={() => setConfirming(false)}>
-                    {t("common.cancel")}
-                  </Button>
-                </>
-              }
-            >
-              <Button onClick={() => void copy()} aria-label={`${t("galleryShare.copy")}: ${share().title}`}>
-                {copied() ? t("galleryShare.copiedShort") : t("galleryShare.copy")}
-              </Button>
-              <a class="pg-btn" href={shareUrl(share(), window.location)} target="_blank" rel="noopener noreferrer">
-                {t("galleryShare.open")}
-              </a>
-              <Button variant="ghost" onClick={() => setConfirming(true)} aria-label={`${t("galleryShare.turnOff")}: ${share().title}`}>
-                {t("galleryShare.turnOff")}
-              </Button>
-            </Show>
-          </div>
-        </Show>
-      }
-    />
-  );
-
-  return <Show when={props.wide} fallback={phoneRow()}>{wideRow()}</Show>;
 }

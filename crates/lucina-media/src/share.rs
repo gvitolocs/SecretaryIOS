@@ -23,8 +23,9 @@ include!("share_kernel_shared.rs");
 
 /// Length of a token: 16 bytes in base64url without padding.
 pub const TOKEN_LEN: usize = 22;
-/// Requests a minute one share answers before 429.
-pub const RATE_PER_MINUTE: u32 = 120;
+/// Requests a minute one share answers before 429. A visitor's first page is about 60 pictures, and
+/// several people open a link at once.
+pub const RATE_PER_MINUTE: u32 = 600;
 
 /// A row of `album_shares`.
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -35,6 +36,8 @@ pub struct ShareRow {
     pub expires_at: Option<String>,
     pub revoked_at: Option<String>,
     pub allow_original: bool,
+    /// People with the link may add pictures, which wait for the owner (`share_guest.rs`).
+    pub allow_upload: bool,
     pub views: i64,
     pub last_view_at: Option<String>,
 }
@@ -251,6 +254,7 @@ mod tests {
             expires_at: None,
             revoked_at: None,
             allow_original: false,
+            allow_upload: false,
             views: 0,
             last_view_at: None,
         }

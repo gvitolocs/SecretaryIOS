@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { createAlbumShare, createSelectionShare, getRenditions, listShares, parseRenditions, parseShare, revokeShare } from "./gallery";
+import { createAlbumShare, createSelectionShare, decideGuestUploads, getRenditions, listGuestUploads, listShares, parseRenditions, parseShare, revokeShare, setShareUploads } from "./gallery";
 
 vi.mock("./client", () => ({ request: vi.fn() }));
 import { request } from "./client";
@@ -40,6 +40,7 @@ describe("links", () => {
       expiresAt: row.expires_at,
       revokedAt: null,
       allowOriginal: true,
+      allowUpload: false,
       views: 4,
       lastViewAt: row.last_view_at,
       live: true,
@@ -133,5 +134,26 @@ describe("renditions", () => {
     mocked.mockResolvedValue(body);
     expect((await getRenditions("itm/1"))?.itemId).toBe("itm_1");
     expect(mocked).toHaveBeenCalledWith("GET", "/v1/media/items/itm%2F1/renditions");
+  });
+});
+
+describe("pictures from people with a link", () => {
+  it("opens a link for them only when asked, and closes it again", async () => {
+    mocked.mockResolvedValue({ ...row, allow_upload: true });
+    expect((await createAlbumShare("a", { expiresInDays: null, allowOriginal: false, allowUpload: true })).allowUpload).toBe(true);
+    expect(mocked).toHaveBeenLastCalledWith("POST", "/v1/media/albums/a/shares", { body: { allow_original: false, allow_upload: true } });
+    await setShareUploads("T/1", false);
+    expect(mocked).toHaveBeenLastCalledWith("PATCH", "/v1/media/shares/T%2F1", { body: { allow_upload: false } });
+  });
+
+  it("lists what waits, without pictures from another host", async () => {
+    const up = { id: "gst_1", token: "T", guest: "Anna", title: "Trip", album_id: "alb_1", preview: "/v1/media/share-uploads/gst_1/preview", width: 4, height: 3, created_at: "2027-01-01T10:00:00.000Z" };
+    mocked.mockResolvedValue({ uploads: [up, { ...up, id: "gst_2", preview: "https://elsewhere.example/x.jpg" }, null] });
+    expect((await listGuestUploads()).map((u) => [u.id, u.guest])).toEqual([["gst_1", "Anna"]]);
+  });
+
+  it("says which pictures were decided and how many were not", async () => {
+    mocked.mockResolvedValue({ approved: [{ id: "a", item_id: "itm_1" }], rejected: ["b"], failed: [{ id: "c", error: "not_waiting" }] });
+    expect(await decideGuestUploads({ approve: ["a", "c"], reject: ["b"] })).toEqual({ decided: ["a", "b"], failed: 1 });
   });
 });

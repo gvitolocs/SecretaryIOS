@@ -58,6 +58,7 @@ pub mod renditions;
 pub mod resumable;
 pub mod series;
 pub mod share;
+pub mod share_guest;
 pub mod share_http;
 pub mod share_sel;
 pub mod sheet;
