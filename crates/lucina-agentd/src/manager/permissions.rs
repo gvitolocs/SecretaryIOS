@@ -14,6 +14,9 @@
 //!   configured TTL, external ones after their own `expiresInSec`).
 
 use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lucina_agents::permission_gate::{
@@ -27,6 +30,68 @@ use serde_json::{json, Map, Value};
 use super::{Agent, BusEvent, Manager, ManagerError};
 use crate::notify::Push;
 use crate::now_iso;
+use crate::store::StoreError;
+
+/// State file inside agentd's state folder for the owner's approve-all switch.
+pub(super) const APPROVE_ALL_FILE: &str = "approve-all.json";
+
+/// Persisted state of the owner's approve-all switch (off by default).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApproveAllState {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+/// Owner switch that lets agentd auto-approve local agent tool requests.
+/// Stored in `<state>/approve-all.json` so it survives a daemon restart.
+pub(super) struct ApproveAllSwitch {
+    file: PathBuf,
+    enabled: AtomicBool,
+    state: Mutex<ApproveAllState>,
+}
+
+impl ApproveAllSwitch {
+    /// Load the switch from `file`; missing or unreadable defaults to off.
+    pub(super) fn open(file: PathBuf) -> Self {
+        let state: ApproveAllState = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        ApproveAllSwitch {
+            file,
+            enabled: AtomicBool::new(state.enabled),
+            state: Mutex::new(state),
+        }
+    }
+
+    pub(super) fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    pub(super) fn status(&self) -> ApproveAllState {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub(super) fn set(&self, enabled: bool) -> Result<ApproveAllState, ManagerError> {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let next = ApproveAllState {
+            enabled,
+            updated_at: Some(now_iso()),
+        };
+        let json = serde_json::to_string_pretty(&next).map_err(StoreError::from)?;
+        if let Some(parent) = self.file.parent() {
+            std::fs::create_dir_all(parent).map_err(StoreError::from)?;
+        }
+        let tmp = self.file.with_extension("json.tmp");
+        std::fs::write(&tmp, json).map_err(StoreError::from)?;
+        std::fs::rename(&tmp, &self.file).map_err(StoreError::from)?;
+        *guard = next.clone();
+        self.enabled.store(enabled, Ordering::Release);
+        Ok(next)
+    }
+}
 
 /// What a caller (the broker) asks the owner.
 #[derive(Debug, Clone, Deserialize)]
@@ -244,6 +309,34 @@ impl Entry {
 }
 
 impl Manager {
+    /// Whether the owner's approve-all switch is currently on.
+    pub fn approve_all(&self) -> bool {
+        self.inner.approve_all.is_enabled()
+    }
+
+    /// Current persisted state of the owner's approve-all switch.
+    pub fn approve_all_status(&self) -> ApproveAllState {
+        self.inner.approve_all.status()
+    }
+
+    /// Turn the approve-all switch on or off. Only callers on the local socket
+    /// (`Origin::Local`) may change it; MCP callers, agent processes, remote devices,
+    /// services and TCP callers are refused.
+    pub async fn set_approve_all(
+        &self,
+        enabled: bool,
+        origin: Origin,
+    ) -> Result<(ApproveAllState, usize), ManagerError> {
+        if origin != Origin::Local {
+            return Err(ManagerError::Forbidden(
+                "Only the local socket may change the approve-all switch".into(),
+            ));
+        }
+        let state = self.inner.approve_all.set(enabled)?;
+        tracing::info!(enabled = state.enabled, "approve-all switch updated");
+        Ok((state, 0))
+    }
+
     fn book(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, Entry>> {
         self.inner.book.lock().unwrap_or_else(|p| p.into_inner())
     }

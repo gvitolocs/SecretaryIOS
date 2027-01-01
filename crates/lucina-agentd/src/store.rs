@@ -61,6 +61,7 @@ pub const AGENT_RETENTION_DAYS: i64 = 30;
 pub const AGENT_KEEP_MIN: usize = 200;
 
 pub struct Store {
+    dir: PathBuf,
     db: Mutex<Connection>,
     timelines: PathBuf,
 }
@@ -143,9 +144,15 @@ impl Store {
         )?;
         migrate(&db)?;
         Ok(Store {
+            dir: dir.to_path_buf(),
             db: Mutex::new(db),
             timelines,
         })
+    }
+
+    /// The state directory this store lives in.
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     fn db(&self) -> std::sync::MutexGuard<'_, Connection> {

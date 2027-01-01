@@ -24,6 +24,8 @@
 //! | POST | `/agents/{id}/permissions/{requestId}` | permission response | `{agentId, requestId, behavior}` |
 //! | GET | `/permissions` | `?all=true` | `{permissions: [view]}` (agent and external) |
 //! | POST | `/permissions` | external request | view |
+//! | GET | `/permissions/auto` | | `{enabled, updatedAt?}` (approve-all switch) |
+//! | POST | `/permissions/auto` | `{enabled}` | `{enabled, approved, updatedAt?}` (local socket only) |
 //! | GET | `/permissions/{id}` | `?waitMs=` (long-poll, up to 120 s) | view |
 //! | POST | `/permissions/{id}` | `{behavior, message}` | view |
 //! | GET | `/stream` | `Last-Event-ID` (or `?lastEventId=`) | SSE of numbered bus events, resumable |
@@ -195,6 +197,10 @@ pub fn router(manager: Manager) -> Router {
             post(respond_permission),
         )
         .route("/permissions", get(permissions).post(request_permission))
+        .route(
+            "/permissions/auto",
+            get(permission_auto_status).post(set_permission_auto),
+        )
         .route("/permissions/{id}", get(permission).post(answer_permission))
         .route("/stream", get(stream))
         .merge(workspaces::routes())
@@ -736,6 +742,33 @@ async fn request_permission(
     let who = peer::requester(&peer, &headers, &m.provider_pids());
     let view = m.request_external(req, who)?;
     Ok((StatusCode::CREATED, to_json(view)?))
+}
+
+#[derive(Deserialize)]
+struct ApproveAllBody {
+    enabled: bool,
+}
+
+async fn permission_auto_status(State(m): State<Manager>) -> ApiResult {
+    to_json(m.approve_all_status())
+}
+
+async fn set_permission_auto(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Json(body): Json<ApproveAllBody>,
+) -> ApiResult {
+    let who = caller(&m, &peer, &headers);
+    let (state, approved) = m.set_approve_all(body.enabled, who).await?;
+    let mut out = json!({
+        "enabled": state.enabled,
+        "approved": approved,
+    });
+    if let Some(updated_at) = state.updated_at {
+        out["updatedAt"] = json!(updated_at);
+    }
+    to_json(out)
 }
 
 #[derive(Deserialize, Default)]
