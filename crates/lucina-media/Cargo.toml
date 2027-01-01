@@ -47,6 +47,7 @@ reqwest = { workspace = true }
 subtle = "2"
 mime_guess = "2"
 walkdir = "2"
+regex = "1.13.1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 thumbhash = "0.1"
 base64 = "0.22"
@@ -66,6 +67,8 @@ jpegxl-rs = { version = "0.16", features = ["vendored"] }
 jpegxl-sys = { version = "=0.13.0", features = ["vendored"] }
 # CPU time of a thread, for the archive-jxl measurements (load-independent timings).
 libc = "0.2"
+# The owner's corrections of the film table (`series.rs`): a TOML file he edits himself.
+toml = { version = "=1.1.6", default-features = false, features = ["parse", "serde"] }
 
 [dev-dependencies]
 tempfile = "3"

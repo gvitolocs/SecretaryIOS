@@ -8,7 +8,7 @@ import { resetInstagramBadges, setInstagramBadges } from "../state/instagramBadg
 import Plugins, { PLUGINS, visiblePlugins } from "./Plugins";
 beforeEach(() => { stubWide(); setShowAdult(false); });
 afterEach(() => { vi.unstubAllGlobals(); resetInstagramBadges(); });
-const routes = () => <><Route path="/plugins" component={Plugins} /><Route path="/films" component={() => <p>Films opened</p>} /></>;
+const routes = () => <><Route path="/plugins" component={Plugins} /><Route path="/films" component={() => <p>Theater opened</p>} /></>;
 it("renders the full grid, count, badges and working adult toggle", async () => {
   const { container } = renderAt("/plugins", routes);
   expect(screen.getByRole("heading", { level: 1, name: "Plugins" })).toHaveClass("pg-title");
@@ -23,8 +23,8 @@ it("renders the full grid, count, badges and working adult toggle", async () => 
   expect(screen.getByRole("button", { name: /^NClient/ })).toBeInTheDocument();
   setInstagramBadges({ total: 3, accounts: { natgeo: 3 } });
   expect(screen.getByRole("img", { name: "3 new" })).toHaveTextContent("3");
-  fireEvent.click(screen.getByRole("button", { name: /^Films/ }));
-  expect(await screen.findByText("Films opened")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: /^Theater/ }));
+  expect(await screen.findByText("Theater opened")).toBeInTheDocument();
 });
 it("has a friendly empty state if no plugins can run", () => {
   const saved = PLUGINS.splice(0);

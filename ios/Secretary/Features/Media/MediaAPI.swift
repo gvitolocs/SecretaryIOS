@@ -17,9 +17,12 @@ struct MediaItem: Codable, Identifiable, Hashable, Sendable {
     var height: Int?
     var posterUrl: String?
     var thumbUrl: String?
+    /// What the server says this file's film is (TC-C086). nil for a file that is no film, and for every
+    /// file on a server that says nothing — the Theater then shows one card per file, as it did.
+    var film: MediaFilm?
 
     private enum CodingKeys: String, CodingKey {
-        case id, kind, title, mime, album, size, width, height
+        case id, kind, title, mime, album, size, width, height, film
         case durationMs = "duration_ms"
         case posterUrl = "poster_url"
         case thumbUrl = "thumb_url"
@@ -29,6 +32,29 @@ struct MediaItem: Codable, Identifiable, Hashable, Sendable {
     var isAudio: Bool { kind == "audio" }
     var isPhoto: Bool { kind == "photo" }
     var duration: TimeInterval? { durationMs.map { TimeInterval($0) / 1000 } }
+}
+
+/// The server's word for the film a file is an edition of (the contract of 2026-12-31): the same `key` on
+/// every file of one film is what makes its editions one film.
+struct MediaFilm: Codable, Hashable, Sendable {
+    /// The same for every file of the same film.
+    let key: String
+    /// The film's own title, clean: no edition, no year, no disc label.
+    let name: String
+    var year: Int?
+    /// What tells this file from another of the same film, as the file name says it.
+    var edition: String?
+    /// The series the film is in, nil when it is in none. A film is in at most one.
+    var series: MediaSeries?
+}
+
+/// A film series: `film.series` on an item, and a row of `GET /v1/media/series`. The list's rows name the
+/// series and say nothing about a film's place in it; the place is on the item.
+struct MediaSeries: Codable, Hashable, Sendable {
+    let id: String
+    let name: String
+    /// The film's place in the series, nil when it is not known.
+    var order: Int?
 }
 
 struct MediaPage: Decodable, Sendable {
@@ -199,6 +225,16 @@ struct MediaAPI: Sendable {
         if !query.isEmpty { q.append(URLQueryItem(name: "q", value: query)) }
         if let cursor { q.append(URLQueryItem(name: "cursor", value: cursor)) }
         return try await client.get("/v1/media/items", query: q)
+    }
+
+    /// The series of a scope (`GET /v1/media/series`), in the order of the server's table. The Theater reads
+    /// it for that order: a server before the contract does not answer, and the page then orders the series
+    /// by name. The counts the answer carries are not what the page shows — the page counts the films it has.
+    func series(scope: String) async throws -> [MediaSeries] {
+        struct Page: Decodable { let series: [MediaSeries] }
+        let page: Page = try await client.get("/v1/media/series",
+                                              query: [URLQueryItem(name: "scope", value: scope)])
+        return page.series
     }
 
     func play(id: String) async throws -> PlayInfo {

@@ -906,6 +906,23 @@ async fn pinned_note_for_tomorrows_meeting_is_pulse_material() {
 }
 
 #[tokio::test]
+async fn a_public_holiday_needs_no_note_but_his_own_all_day_event_does() {
+    for (calendar, offered) in [("Holidays in Denmark", false), ("Giuseppe", true)] {
+        let w = world(config(false));
+        let now = at(NOON_ISH);
+        let pinned = note("easter-lunch", "Easter lunch shopping", true);
+        w.api.notes.lock().unwrap().push(pinned);
+        let mut day = event("google:e", "Easter Monday", now + Duration::hours(24));
+        day.all_day = true;
+        day.calendar = Some(calendar.into());
+        w.api.events.lock().unwrap().push(day);
+        let r = w.engine.tick(now, false).await.unwrap();
+        let found = r.decisions.iter().any(|d| d.kind == Kind::NoteForEvent);
+        assert_eq!(found, offered, "{calendar}: {:#?}", r.decisions);
+    }
+}
+
+#[tokio::test]
 async fn an_archived_pinned_keep_note_is_not_pulse_material() {
     let w = world(config(false));
     let now = at(NOON_ISH);

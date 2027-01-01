@@ -70,3 +70,25 @@ export const PinIcon = () => (
     <circle cx="12" cy="10" r="2.3" />
   </Svg>
 );
+
+/** A picture: how many there are. */
+export const PicturesIcon = () => (
+  <Svg>
+    <rect x="3.5" y="5" width="17" height="14" rx="3" />
+    <path d="m4 16 4.5-4.5 4 4 2.5-2.5 5 5" />
+  </Svg>
+);
+
+/** A picture with a plus: people may add theirs. */
+export const PictureAddIcon = () => (
+  <Svg>
+    <path d="M13 5H6.5a3 3 0 0 0-3 3v8a3 3 0 0 0 3 3h11a3 3 0 0 0 3-3v-4.5" />
+    <path d="m4 16 4.5-4.5 4 4 2.5-2.5 5 5M18 3v6M15 6h6" />
+  </Svg>
+);
+
+export const LinkOffIcon = () => (
+  <Svg>
+    <path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7M4 4l16 16" />
+  </Svg>
+);

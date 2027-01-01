@@ -44,7 +44,7 @@ pub struct Connection {
 pub struct ConnectError(pub u16, pub &'static str);
 impl Connection {
     pub fn new(cfg: Config) -> Arc<Self> {
-        let configured = cfg.broker.token_file.is_some();
+        let configured = cfg.broker.configured();
         Arc::new(Self {
             cfg,
             inner: Mutex::new(Inner {
@@ -71,7 +71,7 @@ impl Connection {
         let c = self.clone();
         let generation = c.inner.lock().unwrap().generation;
         tokio::spawn(async move {
-            if c.cfg.broker.token_file.is_none() {
+            if !c.cfg.broker.configured() {
                 return;
             }
             loop {
@@ -152,7 +152,7 @@ impl Connection {
         i.store == Some("waiting_approval") || i.removal == Some("waiting_approval")
     }
     pub fn start(&self) -> Result<Value, ConnectError> {
-        if self.cfg.broker.token_file.is_none() {
+        if !self.cfg.broker.configured() {
             return Err(ConnectError(503, "broker_unconfigured"));
         }
         let mut i = self.inner.lock().unwrap();
@@ -266,15 +266,10 @@ impl Connection {
             i.error = None;
             i.logins.clear();
             // Reserve the removal slot before checking the broker to fence a concurrent connect.
-            i.removal = self
-                .cfg
-                .broker
-                .token_file
-                .as_ref()
-                .map(|_| "waiting_approval");
+            i.removal = self.cfg.broker.configured().then_some("waiting_approval");
             (i.generation, saved, Self::snapshot(&i))
         };
-        if self.cfg.broker.token_file.is_none() {
+        if !self.cfg.broker.configured() {
             return result;
         }
         let c = self.clone();
@@ -378,7 +373,10 @@ mod tests {
         cfg.broker.token_file = Some("/no-such-test-token".into());
         let c = Connection::new(cfg);
         c.inner.lock().unwrap().broker_down = true;
-        assert_eq!(c.start().unwrap_err(), ConnectError(503, "broker_unavailable"));
+        assert_eq!(
+            c.start().unwrap_err(),
+            ConnectError(503, "broker_unavailable")
+        );
         c.inner.lock().unwrap().broker_down = false;
         assert!(c.start().is_ok());
     }

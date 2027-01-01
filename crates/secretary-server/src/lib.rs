@@ -458,6 +458,7 @@ pub fn app(state: AppState) -> Router {
         .merge(insights::routes(state.clone()))
         .merge(avatar::routes(state.clone()))
         .merge(notify::routes::service_routes(state.clone()))
+        .merge(mail::service_routes(state.clone()))
         .merge(monitor::routes(state.clone()))
         .merge(proactive::service_routes(state.clone()))
         .merge(system_health::service_routes(state.clone()))

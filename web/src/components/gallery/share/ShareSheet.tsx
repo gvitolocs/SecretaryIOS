@@ -1,7 +1,7 @@
 import { useNavigate } from "@solidjs/router";
 import { createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { createAlbumShare, createSelectionShare, revokeShare, type GalleryItem, type GalleryShare } from "../../../api/gallery";
-import { t, type MessageKey } from "../../../i18n";
+import { locale, t, type MessageKey } from "../../../i18n";
 import {
   canShareFiles,
   canShareLinks,
@@ -18,7 +18,10 @@ import {
   startDownload,
   type ExpiryChoice,
 } from "../../../lib/galleryShare";
+import { CheckIcon, ClockIcon, CloseIcon, CopyIcon, DownloadIcon, FileIcon, LinkIcon, ListIcon, ShareIcon } from "../../Icons";
 import { Modal } from "../Modal";
+import { LinkOffIcon, PictureAddIcon } from "../ViewerIcons";
+import { RoundButton, Stat } from "./RoundButton";
 import "../../../styles/gallery-share.css";
 
 /** What a sheet shares: chosen photos and videos, or one whole album. */
@@ -61,10 +64,12 @@ export function ShareSheet(props: ShareSheetProps) {
   const isAlbum = () => props.target.kind === "album";
   const [expiry, setExpiry] = createSignal<ExpiryChoice>(DEFAULT_EXPIRY);
   const [original, setOriginal] = createSignal(false);
+  const [upload, setUpload] = createSignal(false);
   const [title, setTitle] = createSignal("");
   const [link, setLink] = createSignal<GalleryShare | null>(null);
   const [busy, setBusy] = createSignal<"link" | "off" | "files" | "download" | null>(null);
   const [message, setMessage] = createSignal<{ text: string; error: boolean } | null>(null);
+  const [copied, setCopied] = createSignal(false);
   let field: HTMLInputElement | undefined;
   let closed = false;
   // The desktop shell's viewer lives outside the router: there the link is an ordinary page load.
@@ -95,7 +100,7 @@ export function ShareSheet(props: ShareSheetProps) {
   const create = async (): Promise<GalleryShare | null> => {
     const existing = link();
     if (existing?.live) return existing;
-    const options = { expiresInDays: expiryDays(expiry()), allowOriginal: original(), title: title() };
+    const options = { expiresInDays: expiryDays(expiry()), allowOriginal: original(), title: title(), ...(upload() ? { allowUpload: true } : {}) };
     setBusy("link");
     setMessage(null);
     try {
@@ -123,6 +128,8 @@ export function ShareSheet(props: ShareSheetProps) {
     if (!made) return;
     const ok = await copyText(shareUrl(made, window.location), field);
     say(ok ? "galleryShare.copied" : "galleryShare.copyFailed", !ok);
+    setCopied(ok);
+    if (ok) window.setTimeout(() => !closed && setCopied(false), 2000);
   };
 
   const shareLink = async () => {
@@ -214,114 +221,106 @@ export function ShareSheet(props: ShareSheetProps) {
     if (state.kind === "days") return t("galleryShare.expiresIn", { count: state.days });
     return "";
   };
+  const lifeShort = () => {
+    const state = link() ? expiryState(link()!, Date.now()) : null;
+    return state?.kind === "days" ? new Intl.NumberFormat(locale(), { style: "unit", unit: "day", unitDisplay: "narrow" }).format(state.days) : "∞";
+  };
 
   return (
-    <Modal labelledBy="gs-title" describedBy="gs-body" busy={busy() === "link" || busy() === "off"} onClose={props.onClose}>
-      <h2 id="gs-title" class="gv-dialog-title">
+    <Modal labelledBy="gs-title" busy={busy() === "link" || busy() === "off"} onClose={props.onClose}>
+      <h2 id="gs-title" class="gv-dialog-title gs-title">
         {heading()}
       </h2>
       <div id="gs-body" class="gv-dialog-body gs-body">
-        <section class="gs-section" aria-labelledby="gs-link-title">
-          <h3 id="gs-link-title" class="gs-h">
-            {t("galleryShare.linkTitle")}
-          </h3>
-          <Show
-            when={link()}
-            fallback={
-              <>
-                <p class="gv-muted">{t("galleryShare.linkHelp")}</p>
-                <Show when={!isAlbum() && items().length > 1}>
-                  <label class="gs-field">
-                    <span>{t("galleryShare.nameLabel")}</span>
-                    <input
-                      type="text"
-                      class="text-input"
-                      maxLength={200}
-                      value={title()}
-                      placeholder={t("galleryShare.namePlaceholder")}
-                      onInput={(e) => setTitle(e.currentTarget.value)}
-                    />
-                  </label>
-                </Show>
-                <label class="gs-field">
-                  <span>{t("galleryShare.expiryLabel")}</span>
-                  <select class="text-input" value={expiry()} onChange={(e) => setExpiry(e.currentTarget.value as ExpiryChoice)}>
+        <Show
+          when={link()}
+          fallback={
+            <>
+              <Show when={!isAlbum() && items().length > 1}>
+                <input
+                  type="text"
+                  class="text-input"
+                  maxLength={200}
+                  value={title()}
+                  aria-label={t("galleryShare.nameLabel")}
+                  placeholder={t("galleryShare.namePlaceholder")}
+                  onInput={(e) => setTitle(e.currentTarget.value)}
+                />
+              </Show>
+              <div class="gs-options">
+                <label class="gs-option">
+                  <ClockIcon />
+                  <span class="gs-sr">{t("galleryShare.expiryLabel")}</span>
+                  <select value={expiry()} onChange={(e) => setExpiry(e.currentTarget.value as ExpiryChoice)}>
                     <For each={EXPIRY_CHOICES}>
                       {(choice) => <option value={choice}>{t(`galleryShare.expiry_${choice}` as MessageKey)}</option>}
                     </For>
                   </select>
                 </label>
-                <label class="gv-check">
-                  <input type="checkbox" checked={original()} onChange={(e) => setOriginal(e.currentTarget.checked)} />
-                  <span>
-                    <span class="gv-check-label">{t("galleryShare.allowOriginal")}</span>
-                    <span class="gv-check-hint">{t("galleryShare.allowOriginalHint")}</span>
-                  </span>
+                <label class="gs-option">
+                  <DownloadIcon />
+                  <span>{t("galleryShare.allowOriginal")}</span>
+                  <input type="checkbox" class="gs-switch" checked={original()} onChange={(e) => setOriginal(e.currentTarget.checked)} />
                 </label>
-                <button type="button" class="btn btn--primary" disabled={busy() !== null || (!isAlbum() && items().length === 0)} onClick={() => void create()}>
-                  {busy() === "link" ? t("galleryShare.creating") : t("galleryShare.create")}
-                </button>
-              </>
-            }
-          >
-            {(made) => (
-              <>
-                <label class="gs-field">
-                  <span class="gs-sr">{t("galleryShare.linkLabel")}</span>
-                  <input ref={field} type="text" class="text-input gs-link" readOnly value={address()} onFocus={(e) => e.currentTarget.select()} />
+                <label class="gs-option">
+                  <PictureAddIcon />
+                  <span>{t("galleryShare.allowUpload")}</span>
+                  <input type="checkbox" class="gs-switch" checked={upload()} onChange={(e) => setUpload(e.currentTarget.checked)} />
                 </label>
-                <p class="gv-muted gs-life">
-                  {life()} · {made().allowOriginal ? t("galleryShare.originalsAllowed") : t("galleryShare.originalsNot")}
-                </p>
-                <div class="gs-row">
-                  <button type="button" class="btn btn--primary" onClick={() => void copy()}>
-                    {t("galleryShare.copy")}
-                  </button>
-                  <Show when={canShareLinks()}>
-                    <button type="button" class="btn" onClick={() => void shareLink()}>
-                      {t("galleryShare.shareLink")}
-                    </button>
-                  </Show>
-                  <button type="button" class="btn" disabled={busy() === "off"} onClick={() => void turnOff()}>
-                    {busy() === "off" ? t("galleryShare.turningOff") : t("galleryShare.turnOff")}
-                  </button>
-                </div>
-                <p class="gv-muted gs-note">{t("galleryShare.stripped")}</p>
-              </>
-            )}
-          </Show>
-        </section>
-
-        <Show when={!isAlbum()}>
-          <section class="gs-section" aria-labelledby="gs-files-title">
-            <h3 id="gs-files-title" class="gs-h">
-              {t("galleryShare.filesTitle", { count: items().length })}
-            </h3>
-            <div class="gs-row">
-              <Show when={canShareLinks()}>
-                <button type="button" class="btn" disabled={busy() !== null || items().length === 0} onClick={() => void sendFiles()}>
-                  {busy() === "files" ? t("galleryShare.preparing") : t("galleryShare.sendFiles")}
-                </button>
-              </Show>
-              <button type="button" class="btn" disabled={busy() !== null || downloadEntries(items()).length === 0} onClick={() => void download()}>
-                {busy() === "download" ? t("galleryShare.downloadingNow") : t("galleryShare.download", { count: items().length })}
+              </div>
+              <button type="button" class="btn btn--primary" disabled={busy() !== null || (!isAlbum() && items().length === 0)} onClick={() => void create()}>
+                <LinkIcon />
+                {busy() === "link" ? t("galleryShare.creating") : t("galleryShare.create")}
               </button>
+            </>
+          }
+        >
+          {(made) => (
+            <div class="gs-made">
+              <div class="gs-field">
+                <input ref={field} type="text" class="text-input gs-link" aria-label={t("galleryShare.linkLabel")} readOnly value={address()} onFocus={(e) => e.currentTarget.select()} />
+                <RoundButton tone={copied() ? "good" : "accent"} label={t("galleryShare.copy")} onClick={() => void copy()}>
+                  <Show when={copied()} fallback={<CopyIcon />}>
+                    <CheckIcon />
+                  </Show>
+                </RoundButton>
+              </div>
+              <div class="gs-row">
+                <div class="sl-stats">
+                  <Stat icon={<ClockIcon />} text={life()} short={lifeShort()} />
+                  <Show when={made().allowOriginal} fallback={<span class="gs-sr">{t("galleryShare.originalsNot")}</span>}>
+                    <Stat icon={<DownloadIcon />} text={t("galleryShare.originalsAllowed")} />
+                  </Show>
+                  <Show when={made().allowUpload}>
+                    <Stat icon={<PictureAddIcon />} text={t("galleryShare.uploadsOn")} />
+                  </Show>
+                </div>
+                <Show when={canShareLinks()}>
+                  <RoundButton label={t("galleryShare.shareLink")} onClick={() => void shareLink()}>
+                    <ShareIcon />
+                  </RoundButton>
+                </Show>
+                <RoundButton label={t("galleryShare.turnOff")} disabled={busy() === "off"} onClick={() => void turnOff()}>
+                  <LinkOffIcon />
+                </RoundButton>
+              </div>
             </div>
-          </section>
+          )}
         </Show>
-
         <Show when={message()}>
           {(m) => (
-            <p class={m().error ? "gv-error" : "gs-status"} role={m().error ? "alert" : "status"}>
+            <p class={m().error ? "gv-error" : copied() ? "gs-sr" : "gs-status"} role={m().error ? "alert" : "status"}>
               {m().text}
             </p>
           )}
         </Show>
       </div>
-      <div class="gv-dialog-actions gs-actions">
+      <div class="gs-actions">
         <a
-          class="gs-manage"
+          class="gb"
           href="/gallery/shared"
+          aria-label={t("galleryShare.manage")}
+          title={t("galleryShare.manage")}
           onClick={(e) => {
             if (!go || e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
             e.preventDefault();
@@ -329,11 +328,27 @@ export function ShareSheet(props: ShareSheetProps) {
             go("/gallery/shared");
           }}
         >
-          {t("galleryShare.manage")}
+          <ListIcon />
         </a>
-        <button type="button" class="btn" onClick={() => props.onClose()}>
-          {t("galleryShare.done")}
-        </button>
+        <Show when={!isAlbum()}>
+          <Show when={canShareLinks()}>
+            <RoundButton label={busy() === "files" ? t("galleryShare.preparing") : t("galleryShare.sendFiles")} disabled={busy() !== null || items().length === 0} onClick={() => void sendFiles()}>
+              <FileIcon />
+            </RoundButton>
+          </Show>
+          <RoundButton
+            label={busy() === "download" ? t("galleryShare.downloadingNow") : t("galleryShare.download", { count: items().length })}
+            disabled={busy() !== null || downloadEntries(items()).length === 0}
+            onClick={() => void download()}
+          >
+            <DownloadIcon />
+          </RoundButton>
+        </Show>
+      </div>
+      <div class="gs-close">
+        <RoundButton label={t("galleryShare.done")} onClick={() => props.onClose()}>
+          <CloseIcon />
+        </RoundButton>
       </div>
     </Modal>
   );

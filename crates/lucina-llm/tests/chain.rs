@@ -26,6 +26,10 @@ fn qoder(dir: &Path, from: &str) -> Arc<QoderFree> {
         ),
     };
     support::write_exec(&bin, &format!("#!/bin/sh\n{body}\n"));
+    qoder_at(bin, dir)
+}
+
+fn qoder_at(bin: std::path::PathBuf, dir: &Path) -> Arc<QoderFree> {
     QoderFree::new(QoderConfig {
         enabled: true,
         bin,
@@ -634,5 +638,99 @@ fn a_fake_tool_is_never_made_runnable_by_hand() {
     assert!(
         by_hand.is_empty(),
         "a script made executable inside this process is one another thread's fork can find busy: {by_hand:?}"
+    );
+}
+
+fn refused() -> LlmError {
+    LlmError::Status {
+        status: 403,
+        body: String::new(),
+    }
+}
+
+/// `gone` first, `ready` behind it.
+fn two(gone: &Arc<ScriptedModel>, ready: &Arc<ScriptedModel>) -> FreeChain {
+    FreeChain::new(
+        None,
+        vec![
+            ("gone", gone.clone() as Arc<dyn ChatModel>),
+            ("ready", ready.clone() as Arc<dyn ChatModel>),
+        ],
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_model_that_is_gone_costs_only_the_first_turn() {
+    let (gone, ready) = (
+        Arc::new(ScriptedModel::new()),
+        Arc::new(ScriptedModel::new()),
+    );
+    let c = two(&gone, &ready);
+    let mut benched = Vec::new();
+    for turn in 0..4 {
+        gone.push(Err(refused()));
+        ready.push_text("here");
+        let r = c.complete(req(None)).await.unwrap();
+        assert_eq!(r.message.text(), "here", "turn {turn}");
+        // The question beside the turn has had its say.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let state = c.states().remove(0);
+        assert_eq!(state.last_error.as_deref(), Some("status-403"));
+        benched.push(state.benched_for_secs.unwrap().div_ceil(60));
+        tokio::time::sleep(Duration::from_secs(7 * 3600)).await;
+    }
+    assert_eq!(benched, [30, 60, 120, 240], "twice as long each time");
+    assert_eq!(
+        gone.request_count(),
+        4,
+        "one call per window, none of them waited for after the first"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_model_that_is_back_is_noticed_beside_a_turn_and_answers_the_next() {
+    let (gone, ready) = (
+        Arc::new(ScriptedModel::new()),
+        Arc::new(ScriptedModel::new()),
+    );
+    let c = two(&gone, &ready);
+    gone.push(Err(refused()));
+    ready.push_text("first");
+    c.complete(req(None)).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(31 * 60)).await;
+    gone.push_text("ready");
+    ready.push_text("second");
+    assert_eq!(
+        c.complete(req(None)).await.unwrap().message.text(),
+        "second"
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(c.states()[0].ready);
+    gone.push_text("back");
+    assert_eq!(c.complete(req(None)).await.unwrap().message.text(), "back");
+}
+
+#[tokio::test]
+async fn the_reason_qoder_gives_in_errors_is_read() {
+    let d = tempfile::tempdir().unwrap();
+    let bin = d.path().join("qodercli");
+    let answer = r#"{"result":null,"is_error":true,"errors":["stream failed (403): {}"]}"#;
+    support::write_exec(
+        &bin,
+        &format!("#!/bin/sh\ncat >/dev/null; echo '{answer}'; exit 1\n"),
+    );
+    let ready = Arc::new(ScriptedModel::new());
+    ready.push_text("here");
+    let c = chain(
+        qoder_at(bin, d.path()),
+        ready,
+        Arc::new(ScriptedModel::new()),
+    );
+    assert_eq!(c.complete(req(None)).await.unwrap().message.text(), "here");
+    let state = c.states().remove(0);
+    assert_eq!(state.last_error.as_deref(), Some("status-401"));
+    assert!(
+        state.benched_for_secs.unwrap() > 29 * 60,
+        "a refusal, not a blip"
     );
 }

@@ -71,9 +71,12 @@ final class AppModel {
     var showMedia = false
     /// `/films/play/<id>` (a film Lucina found): Films opens and plays it.
     var openFilmID: String?
-    /// The Theater's chosen folder pill: kept while the app is open, so the page comes back to the filter
-    /// it had. nil is *All* (TC-C071).
-    var theaterFolderID: String?
+    /// The Theater's chosen pill — a folder or a series: kept while the app is open, so the page comes back
+    /// to the filter it had. nil is *All* (TC-C071, the series since TC-C086).
+    var theaterChoice: TheaterChoice?
+    /// Which file of a film the Theater last played, by the film's key: the owner's choice of *Version* is
+    /// what that film plays from now on (TC-C086). Kept while the app is open, as the chosen pill is.
+    var theaterEditionByFilm: [String: String] = [:]
     /// The Gallery, a plugin.
     var showGallery = false
     /// The Drive (films, shared files, voice memos: what is not a phone backup), a plugin.

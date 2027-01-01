@@ -39,6 +39,9 @@ struct GalleryItem: Codable, Identifiable, Hashable, Sendable {
     var drive: DriveInfo?
     /// Search results that matched the file's content: plain text around the match.
     var snippet: String?
+    /// What the server says a film file's film is (TC-C086); nil for a file that is no film and on a server
+    /// that says nothing. The Theater groups a film's editions by it.
+    var film: MediaFilm?
 
     struct URLs: Codable, Hashable, Sendable {
         var original: String?
@@ -60,7 +63,7 @@ struct GalleryItem: Codable, Identifiable, Hashable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id, kind, title, caption, mime, size, width, height, place, camera, favorite, albums, album, urls, thumbhash
-        case drive, snippet
+        case drive, snippet, film
         case takenAt = "taken_at"
         case createdAt = "created_at"
         case durationMs = "duration_ms"
@@ -75,7 +78,7 @@ struct GalleryItem: Codable, Identifiable, Hashable, Sendable {
     /// The player's model, for videos and audio.
     var mediaItem: MediaItem {
         MediaItem(id: id, kind: kind, title: title, mime: mime, album: album, size: size, durationMs: durationMs,
-                  width: width, height: height, posterUrl: posterUrl, thumbUrl: thumbUrl)
+                  width: width, height: height, posterUrl: posterUrl, thumbUrl: thumbUrl, film: film)
     }
 }
 

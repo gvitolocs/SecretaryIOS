@@ -12,6 +12,8 @@ final class GalleryStore {
     private(set) var total: Int?
     private(set) var loading = false
     var error: String?
+    /// The Shared links screen is open on top of the Gallery (`/gallery/shared` opens it).
+    var showShared = false
     var filter: GalleryAPI.Filter
     /// `gallery` (the Gallery: the phones' photos and videos) or `drive` (the Drive plugin).
     let scope: String?
@@ -208,6 +210,9 @@ struct GalleryScreen: View {
                 Button { showAlbums = true } label: { Image(systemName: "rectangle.stack") }
                     .accessibilityLabel("Albums")
                     .accessibilityIdentifier("galleryAlbums")
+                Button { store.showShared = true } label: { Image(systemName: "person.2") }
+                    .accessibilityLabel("Shared")
+                    .accessibilityIdentifier("galleryShared")
                 Button { showBackup = true } label: { Image(systemName: backup.settings.enabled ? "icloud.and.arrow.up" : "icloud.slash") }
                     .accessibilityLabel("Backup")
                     .accessibilityIdentifier("galleryBackup")
@@ -225,6 +230,7 @@ struct GalleryScreen: View {
                 if let item = store.items.first(where: { $0.id == id }) { open(item) }
             }
         }
+        .navigationDestination(isPresented: $store.showShared) { SharedAlbumsView() }
         .sheet(isPresented: $showBackup) { NavigationStack { BackupSettingsView() }.lucinaSheet() }
         .sheet(isPresented: $showAlbums) {
             NavigationStack {

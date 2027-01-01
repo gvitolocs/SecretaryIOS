@@ -83,6 +83,7 @@ Configuration (also in the env example):
 |---|---|---|
 | `PIXIV_BROKER_SOCKET` | `/run/infisical-broker/broker.sock` | broker Unix socket |
 | `PIXIV_BROKER_TOKEN_FILE` | unset | private caller token file, read when needed; unset disables Connect |
+| `PIXIV_TOKEN_FILE` | unset | on a machine without the broker: the refresh token in one 0600 file of the service's own; the broker is then never asked, and connecting has no approval step |
 | `PIXIV_TOKEN_REF` | `secret://lucina/prod#PIXIV_REFRESH_TOKEN` | exact secret reference |
 
 On startup the service reads the broker without blocking HTTP startup, refreshes a stored token, and

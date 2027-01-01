@@ -33,7 +33,7 @@ mod chain;
 mod fallback;
 mod qoder;
 
-pub use chain::FreeChain;
+pub use chain::{FreeChain, LegState};
 pub use fallback::{should_fallback, FallbackModel, FallbackSnapshot, PAYMENT_COOLDOWN};
 pub use qoder::{
     free_qoder_model, free_qoder_model_on, listed_free_models, paid_qoder_model,

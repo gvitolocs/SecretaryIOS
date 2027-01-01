@@ -34,6 +34,9 @@ pub struct Config {
     pub prepare: bool,
     /// The folder labels that are films (the Films plugin, `scope=films`), out of the Drive.
     pub film_folders: Vec<String>,
+    /// The owner's corrections of the film table (`LUCINA_MEDIA_SERIES_FILE`, TOML, `series.rs`):
+    /// optional, and the table in the code alone decides without it.
+    pub series_file: Option<PathBuf>,
     /// Background jobs run in a `systemd-run --user --scope` CPU quota.
     pub prepare_scope: bool,
     /// That scope's CPU quota in percent (100 = one core).
@@ -76,7 +79,12 @@ pub struct Config {
 
 /// `LUCINA_MEDIA_FILM_FOLDERS` when unset.
 pub fn default_film_folders() -> Vec<String> {
-    vec!["Film".into(), "Dansk film".into()]
+    vec![
+        "Film".into(),
+        "Dansk film".into(),
+        "TV Series".into(),
+        "Anime".into(),
+    ]
 }
 
 impl Config {
@@ -186,6 +194,7 @@ impl Config {
                         .collect()
                 })
                 .unwrap_or_else(default_film_folders),
+            series_file: var("LUCINA_MEDIA_SERIES_FILE").map(PathBuf::from),
             store_dir: var("LUCINA_MEDIA_STORE_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join("mnt/mybook/lucina-media")),
@@ -274,6 +283,7 @@ impl Config {
             folders: Vec::new(),
             prepare: false,
             film_folders: default_film_folders(),
+            series_file: None,
             prepare_scope: false,
             prepare_cpu_quota: 100,
             vaapi_device: None,
@@ -303,6 +313,10 @@ impl Config {
     }
     pub fn uploads_dir(&self) -> PathBuf {
         self.data_dir.join("uploads")
+    }
+    /// Pictures from people with a share link that wait for the owner (`share_guest.rs`).
+    pub fn guest_dir(&self) -> PathBuf {
+        self.data_dir.join("guest")
     }
     pub fn thumbs_dir(&self) -> PathBuf {
         self.data_dir.join("thumbs")

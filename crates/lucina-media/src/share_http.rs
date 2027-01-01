@@ -56,6 +56,7 @@ pub fn public_routes() -> Router<Library> {
 struct CreateReq {
     expires_in_days: Option<u32>,
     allow_original: Option<bool>,
+    allow_upload: Option<bool>,
 }
 
 /// The longest a link may live.
@@ -107,6 +108,7 @@ pub(crate) fn share_json(
         "expires_at": s.expires_at,
         "revoked_at": s.revoked_at,
         "allow_original": s.allow_original,
+        "allow_upload": s.allow_upload,
         "views": s.views,
         "last_view_at": s.last_view_at,
         "live": s.revoked_at.is_none() && !expired,
@@ -130,6 +132,7 @@ async fn create_share(
         expires_at,
         revoked_at: None,
         allow_original: r.allow_original.unwrap_or(false),
+        allow_upload: r.allow_upload.unwrap_or(false),
         views: 0,
         last_view_at: None,
     };
@@ -205,7 +208,7 @@ fn status_of(a: Access) -> Option<ApiError> {
 }
 
 /// Every public request: a token `new_token` could have made, under the rate limit, then the rule.
-async fn gate(
+pub(crate) async fn gate(
     lib: &Library,
     token: &str,
     item: Option<&str>,
@@ -242,7 +245,7 @@ async fn gate(
 }
 
 /// Headers on everything public: never indexed, no referrer, nothing framed or cached by others.
-fn public_headers(res: &mut Response, cache: &'static str) {
+pub(crate) fn public_headers(res: &mut Response, cache: &'static str) {
     let h = res.headers_mut();
     h.insert(
         "x-robots-tag",
@@ -293,10 +296,14 @@ async fn page(State(lib): State<Library>, Path(token): Path<String>) -> ApiResul
         .replace(
             "{{ORIGINALS}}",
             if row.allow_original { "true" } else { "false" },
+        )
+        .replace(
+            "{{UPLOADS}}",
+            if row.allow_upload { "true" } else { "false" },
         );
     let mut res = ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response();
     let csp = format!(
-        "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; \
+        "default-src 'none'; img-src 'self' blob:; media-src 'self'; style-src 'unsafe-inline'; \
          script-src 'nonce-{nonce}'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     );
     res.headers_mut().insert(
@@ -426,77 +433,4 @@ async fn item_file(
 }
 
 /// The share page: one file, no external resources; the script carries the CSP nonce.
-const SHARE_PAGE: &str = r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="robots" content="noindex, nofollow">
-<meta name="referrer" content="no-referrer">
-<title>{{TITLE}}</title>
-<style>
-:root{color-scheme:light dark;--bg:#fff;--fg:#1d1d1f;--muted:#6e6e73;--tile:#e9e9ee}
-@media (prefers-color-scheme:dark){:root{--bg:#000;--fg:#f5f5f7;--muted:#a1a1a6;--tile:#1c1c1e}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.4 -apple-system,system-ui,sans-serif}
-header{padding:20px 16px 12px}h1{margin:0;font-size:22px}p{margin:4px 0 0;color:var(--muted);font-size:14px}
-#grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:2px}
-#grid button{position:relative;border:0;padding:0;aspect-ratio:1;background:var(--tile);cursor:pointer;overflow:hidden}
-#grid img{width:100%;height:100%;object-fit:cover;display:block}
-#grid span{position:absolute;right:4px;bottom:4px;color:#fff;font-size:12px;text-shadow:0 1px 2px #000}
-#more{display:block;margin:16px auto;padding:10px 16px;border:0;border-radius:8px;background:var(--tile);color:var(--fg)}
-#view{position:fixed;inset:0;background:#000;display:none;align-items:center;justify-content:center;z-index:1}
-#view.on{display:flex}#view img,#view video{max-width:100%;max-height:100%}
-#view nav{position:absolute;top:0;left:0;right:0;display:flex;justify-content:space-between;padding:12px;
-  background:linear-gradient(#000b,#0000)}#view nav button,#view nav a{color:#fff;background:#0006;border:0;border-radius:16px;padding:6px 12px;text-decoration:none;font-size:14px}
-</style></head><body>
-<header><h1>{{TITLE}}</h1><p>{{COUNT}} items</p></header>
-<main id="grid"></main><button id="more" hidden>More</button>
-<div id="view"><nav><button id="close">Close</button><a id="dl" hidden download>Download</a></nav><div id="stage"></div></div>
-<script nonce="{{NONCE}}">
-(() => {
-  const base = location.pathname.replace(/\/$/, "") + "/";
-  const originals = {{ORIGINALS}};
-  const grid = document.getElementById("grid"), more = document.getElementById("more");
-  const view = document.getElementById("view"), stage = document.getElementById("stage"), dl = document.getElementById("dl");
-  let items = [], cursor = null, at = -1;
-  async function load() {
-    const r = await fetch(base + "items" + (cursor ? "?cursor=" + encodeURIComponent(cursor) : ""));
-    if (!r.ok) { grid.textContent = r.status === 410 ? "This link has been turned off." : "This album is not available."; return; }
-    const page = await r.json();
-    for (const it of page.items) {
-      const i = items.push(it) - 1;
-      const b = document.createElement("button");
-      const img = document.createElement("img");
-      img.loading = "lazy"; img.alt = ""; img.src = base + it.thumb;
-      b.append(img);
-      if (it.kind === "video") { const s = document.createElement("span"); s.textContent = "▶"; b.append(s); }
-      b.addEventListener("click", () => show(i));
-      grid.append(b);
-    }
-    cursor = page.next_cursor; more.hidden = !cursor;
-  }
-  function show(i) {
-    at = i; const it = items[i]; stage.replaceChildren();
-    if (it.kind === "video" && it.play) {
-      const v = document.createElement("video"); v.controls = true; v.playsInline = true; v.poster = base + it.large; v.src = it.play; stage.append(v);
-    } else { const img = document.createElement("img"); img.alt = ""; img.src = base + it.large; stage.append(img); }
-    dl.hidden = !(originals && it.original); if (!dl.hidden) dl.href = base + it.original;
-    view.classList.add("on");
-  }
-  function close() { view.classList.remove("on"); stage.replaceChildren(); at = -1; }
-  document.getElementById("close").addEventListener("click", close);
-  more.addEventListener("click", load);
-  document.addEventListener("keydown", e => {
-    if (at < 0) return;
-    if (e.key === "Escape") close();
-    if (e.key === "ArrowRight" && at + 1 < items.length) show(at + 1);
-    if (e.key === "ArrowLeft" && at > 0) show(at - 1);
-  });
-  let x0 = null;
-  view.addEventListener("touchstart", e => { x0 = e.touches[0].clientX; }, { passive: true });
-  view.addEventListener("touchend", e => {
-    if (x0 === null) return; const dx = e.changedTouches[0].clientX - x0; x0 = null;
-    if (dx < -50 && at + 1 < items.length) show(at + 1); else if (dx > 50 && at > 0) show(at - 1);
-  });
-  load();
-})();
-</script></body></html>
-"#;
+const SHARE_PAGE: &str = include_str!("share_page.html");

@@ -554,6 +554,8 @@ export interface GalleryShare {
   expiresAt: string | null;
   revokedAt: string | null;
   allowOriginal: boolean;
+  /** People with the link may add pictures, which wait for the owner's approval. */
+  allowUpload: boolean;
   views: number;
   lastViewAt: string | null;
   /** Not revoked and not expired. */
@@ -566,6 +568,7 @@ export interface ShareOptions {
   /** 1, 7, 30; null = never expires. */
   expiresInDays: number | null;
   allowOriginal: boolean;
+  allowUpload?: boolean;
   title?: string;
 }
 
@@ -585,6 +588,7 @@ export function parseShare(raw: unknown): GalleryShare | null {
     expiresAt: str(r.expires_at),
     revokedAt: str(r.revoked_at),
     allowOriginal: r.allow_original === true,
+    allowUpload: r.allow_upload === true,
     views: num(r.views) ?? 0,
     lastViewAt: str(r.last_view_at),
     live: r.live === true,
@@ -594,6 +598,7 @@ export function parseShare(raw: unknown): GalleryShare | null {
 
 function shareBody(opts: ShareOptions): Raw {
   const body: Raw = { allow_original: opts.allowOriginal };
+  if (opts.allowUpload) body.allow_upload = true;
   if (opts.expiresInDays !== null) body.expires_in_days = opts.expiresInDays;
   return body;
 }
@@ -623,6 +628,61 @@ export async function listShares(): Promise<GalleryShare[]> {
 /** Turns a link off for good (the page answers "gone"). */
 export async function revokeShare(token: string): Promise<void> {
   await request<unknown>("DELETE", `/v1/media/shares/${enc(token)}`);
+}
+
+/** Lets people with the link add pictures, or stops it. */
+export async function setShareUploads(token: string, allow: boolean): Promise<GalleryShare> {
+  const share = parseShare(await request<unknown>("PATCH", `/v1/media/shares/${enc(token)}`, { body: { allow_upload: allow } }));
+  if (!share) throw new Error("share not changed");
+  return share;
+}
+
+/** A picture someone added through a link; only the owner sees it until it is approved. */
+export interface GuestUpload {
+  id: string;
+  token: string;
+  /** The name they gave, if any. */
+  guest: string | null;
+  title: string;
+  albumId: string | null;
+  preview: string;
+  width: number;
+  height: number;
+  createdAt: string;
+}
+
+/** The pictures that wait for the owner, oldest first. */
+export async function listGuestUploads(): Promise<GuestUpload[]> {
+  const body = obj(await request<unknown>("GET", "/v1/media/share-uploads"));
+  return (Array.isArray(body.uploads) ? body.uploads : []).flatMap((raw) => {
+    const r = obj(raw);
+    const id = str(r.id);
+    const preview = sameOriginPath(r.preview);
+    if (!id || !preview) return [];
+    return [
+      {
+        id,
+        preview,
+        token: str(r.token) ?? "",
+        guest: str(r.guest),
+        title: str(r.title) ?? "",
+        albumId: str(r.album_id),
+        width: num(r.width) ?? 0,
+        height: num(r.height) ?? 0,
+        createdAt: str(r.created_at) ?? "",
+      },
+    ];
+  });
+}
+
+/** Approved pictures go into the album, rejected ones are deleted. `decided` holds the ids that went through. */
+export async function decideGuestUploads(d: { approve?: string[]; reject?: string[] }): Promise<{ decided: string[]; failed: number }> {
+  const r = obj(await request<unknown>("POST", "/v1/media/share-uploads/decide", { body: { approve: d.approve ?? [], reject: d.reject ?? [] } }));
+  const list = (v: unknown) => (Array.isArray(v) ? v : []);
+  return {
+    decided: [...list(r.approved).map((a) => str(obj(a).id)), ...list(r.rejected).map(str)].filter((id): id is string => id !== null),
+    failed: list(r.failed).length,
+  };
 }
 
 export type RenditionName = "grid" | "preview" | "thumb" | "large" | "poster" | "device_preview";
