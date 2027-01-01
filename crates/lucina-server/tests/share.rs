@@ -2518,9 +2518,12 @@ async fn share_prompts_place_picture_and_note_after_earlier_conversation_on_both
         let shared_open_idx = user
             .find("<Shared content>")
             .unwrap_or_else(|| panic!("{label}: <Shared content> missing: {user}"));
-        let pic_idx = user
-            .find("VISION_EXTRACTED")
-            .unwrap_or_else(|| panic!("{label}: picture text missing: {user}"));
+        let pic_idx = shared_open_idx
+            + user[shared_open_idx..]
+                .find("VISION_EXTRACTED")
+                .unwrap_or_else(|| {
+                    panic!("{label}: picture text missing inside Shared content: {user}")
+                });
         let shared_close_idx = user
             .find("</Shared content>")
             .unwrap_or_else(|| panic!("{label}: </Shared content> missing: {user}"));
