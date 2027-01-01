@@ -952,6 +952,26 @@ pub(crate) fn is_owner_or_pipeline_caller(created_by: Option<&str>) -> bool {
     }
 }
 
+/// The mode a run gets when nobody named one (VS-C119): the full-access mode of `provider_id` when
+/// that provider is listed in `full_access_providers` **and** `created_by` is the owner or an
+/// internal pipeline path ([`is_owner_or_pipeline_caller`]). Nothing — the provider's own default
+/// mode — for an unlisted provider (`claude`, `codex`), for a provider that takes full access
+/// through its environment (`lucinacode`), for a provider left out of the list, and for any other
+/// caller (`agent:x`, `mcp:x`, `service:lucina`, `unknown`). One rule decides the mode of a run
+/// everywhere: [`Manager::create`] and [`Manager::switch_lane`] both ask this and neither picks a
+/// mode of its own. A run this daemon does not execute itself — a hidden helper agent, an agent
+/// another host runs — is never asked about, so it keeps the provider's default there too.
+pub(crate) fn full_access_mode_for_created_by(
+    provider_id: &str,
+    full_access_providers: &[String],
+    created_by: Option<&str>,
+) -> Option<&'static str> {
+    if !is_owner_or_pipeline_caller(created_by) {
+        return None;
+    }
+    crate::config::full_access_mode_for(provider_id, full_access_providers)
+}
+
 fn session_config(record: &AgentRecord, env: Vec<(String, String)>) -> SessionConfig {
     SessionConfig {
         cwd: record.cwd.clone(),
@@ -2974,23 +2994,25 @@ impl Manager {
             }
         }
         let info = provider.info();
-        // Owner decision (2026-12-31): owner/pipeline runs that name no mode get full access on
-        // the providers listed in `full_access_providers` (`antigravity` -> `full`, `qoder` ->
-        // `bypass_permissions`, `lucinacode` -> `OC_PERMISSIONS`). Unlisted providers (`claude`,
-        // `codex`, ...) keep their own default, and non-owner callers never inherit full access.
-        let owner_or_pipeline = !req.internal
-            && !req.external
-            && is_owner_or_pipeline_caller(req.created_by.as_deref());
-        if owner_or_pipeline && req.mode_id.is_none() {
-            if let Some(full_mode) = crate::config::full_access_mode_for(
+        // Owner decision (2026-12-31): runs that name no mode get full access on the providers
+        // listed in `full_access_providers`, through one rule for every place a mode is decided
+        // (`full_access_mode_for_created_by`): `antigravity` -> `full`, `qoder` ->
+        // `bypass_permissions`, `lucinacode` -> `OC_PERMISSIONS`. A hidden helper agent
+        // (`internal`) and an agent another host runs (`external`) are not runs this daemon starts
+        // for its owner, so the rule is not asked for them, and unlisted providers (`claude`,
+        // `codex`, ...) keep their own default.
+        let started_here = !req.internal && !req.external;
+        if started_here && req.mode_id.is_none() {
+            if let Some(full_mode) = full_access_mode_for_created_by(
                 &provider_id,
                 &self.inner.options.full_access_providers,
+                req.created_by.as_deref(),
             ) {
                 req.mode_id = Some(full_mode.to_string());
             }
         }
-        if provider_id == "lucinacode" && !req.internal && !req.external {
-            let allow = owner_or_pipeline
+        if provider_id == "lucinacode" && started_here {
+            let allow = is_owner_or_pipeline_caller(req.created_by.as_deref())
                 && crate::config::is_full_access_provider(
                     "lucinacode",
                     &self.inner.options.full_access_providers,
@@ -4345,10 +4367,20 @@ impl Manager {
         agent.record.provider = provider.to_string();
         agent.record.config.model = lane.model.clone();
         agent.record.config.thinking_option_id = lane.effort.clone();
-        let chain_mode = crate::config::full_access_mode_for(
-            provider,
-            &self.inner.options.full_access_providers,
-        )
+        // The mode of the new lane follows the one rule of a run, on the agent's own creator
+        // (`lucina.created-by`, which only a create from the create route carries): an agent the
+        // owner or a pipeline path started keeps its full access through a change of lane, and any
+        // other agent gets the provider's default mode here too, as before VS-C119.
+        let creator = agent.record.labels.get(CALLER_LABEL).map(String::as_str);
+        let chain_mode = if agent.record.internal || agent.record.external {
+            None
+        } else {
+            full_access_mode_for_created_by(
+                provider,
+                &self.inner.options.full_access_providers,
+                creator,
+            )
+        }
         .map(str::to_string);
         agent.record.config.mode_id = chain_mode.clone();
         agent.record.last_mode_id = chain_mode.or_else(|| info.default_mode_id.clone());
@@ -4702,6 +4734,43 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn one_rule_decides_the_mode_of_a_run() {
+        let listed = ["antigravity".to_string(), "qoder".to_string()];
+        let mode = |p: &str, by: Option<&str>| full_access_mode_for_created_by(p, &listed, by);
+        // The owner and an internal pipeline path (no creator: jobs, chains, owner schedules,
+        // quota continuations) get the full mode of a listed provider.
+        for by in [Some("local"), Some("device"), Some("device:dev_1"), None] {
+            assert_eq!(mode("qoder", by), Some("bypass_permissions"), "{by:?}");
+            assert_eq!(mode("antigravity", by), Some("full"), "{by:?}");
+        }
+        // Every other caller gets nothing, which is the provider's own default mode.
+        for by in [
+            "unknown",
+            "mcp:hermes",
+            "service:lucina",
+            "agent:7",
+            "service:infisical-broker",
+        ] {
+            assert_eq!(mode("qoder", Some(by)), None, "{by}");
+            assert_eq!(mode("antigravity", Some(by)), None, "{by}");
+        }
+        // A provider that takes full access through its environment grants no mode.
+        let with_lucinacode = ["lucinacode".to_string()];
+        assert_eq!(
+            full_access_mode_for_created_by("lucinacode", &with_lucinacode, Some("local")),
+            None
+        );
+        // An unlisted provider, and nothing listed at all.
+        for p in ["claude", "codex", "mock"] {
+            assert_eq!(mode(p, Some("local")), None, "{p}");
+        }
+        assert_eq!(
+            full_access_mode_for_created_by("qoder", &[], Some("local")),
+            None
+        );
     }
 
     #[test]

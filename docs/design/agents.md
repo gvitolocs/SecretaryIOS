@@ -172,7 +172,10 @@ multiple Google accounts side by side instead of sharing a single active account
   (`local`, signed-in owner devices, pipeline jobs, chains, quota continuations) that name no mode default to `full`
   on `antigravity` (`--dangerously-skip-permissions` plus instant broadest-allow for any permission request) and
   `bypass_permissions` on `qoder`. `claude` and `codex` are excluded and keep their defaults; non-owner callers (MCP,
-  subagents, services, outside callers) can never choose or inherit full-access modes.
+  subagents, services, outside callers) can never choose or inherit full-access modes. One function decides this
+  mode for every run (`full_access_mode_for_created_by` in `manager.rs`): a create applies it, and so does a chain
+  that moves the run to another lane's provider, on the agent's own creator — where the rule says nothing, the
+  provider's own default mode applies.
 - **How to see it:** `GET /providers/antigravity/accounts` (owner-only) returns every account's identity, `preferred`,
   `isHostProfile`, `addedAt`, `lastUsed`, `running` (`count` and agent `id`/`title` list), `runsThisWeek`, `held`
   (`until`, `reason`), `models`, and `usage` (`checkedAt`, `stale` when older than 1 hour, `groups[]`/`buckets[]` with
