@@ -45,6 +45,12 @@ struct Fake {
     hold_open: Arc<AtomicBool>,
     hold_count: Arc<AtomicUsize>,
     open_turns: Arc<Mutex<Vec<(EventSink, String)>>>,
+    /// The mode this provider reports as its own default (VS-C119: where the full-access rule
+    /// says nothing, a run gets the provider's default mode).
+    default_mode: Option<&'static str>,
+    /// The mode id each session was started with, with the agent it was started for; an empty mode
+    /// id is the one that was named none (VS-C119).
+    sessions: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl Fake {
@@ -58,6 +64,8 @@ impl Fake {
             hold_open: Arc::new(AtomicBool::new(false)),
             hold_count: Arc::new(AtomicUsize::new(0)),
             open_turns: Arc::new(Mutex::new(Vec::new())),
+            default_mode: None,
+            sessions: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -75,6 +83,32 @@ impl Fake {
     /// The next turn of this provider stays open until `release_turns`.
     fn hold_next_turn(&self) {
         self.hold_count.store(1, Ordering::SeqCst);
+    }
+
+    /// The mode this provider reports as its own default.
+    fn with_default_mode(self, mode: &'static str) -> Fake {
+        Fake {
+            default_mode: Some(mode),
+            ..self
+        }
+    }
+
+    /// The modes this provider was asked to start `agent`'s sessions in, oldest first. Empty: it
+    /// was never asked to start a session for that agent.
+    fn session_modes(&self, agent: &str) -> Vec<Option<String>> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, _)| id == agent)
+            .map(|(_, mode)| {
+                if mode.is_empty() {
+                    None
+                } else {
+                    Some(mode.clone())
+                }
+            })
+            .collect()
     }
 
     /// Ends the turns standing open, so their agents go `idle`.
@@ -100,7 +134,7 @@ impl Provider for Fake {
         ProviderInfo {
             id: self.id.into(),
             label: self.id.into(),
-            default_mode_id: None,
+            default_mode_id: self.default_mode.map(str::to_string),
             modes: Vec::new(),
             models: Vec::new(),
             capabilities: Capabilities {
@@ -113,10 +147,14 @@ impl Provider for Fake {
 
     async fn create_session(
         &self,
-        _config: SessionConfig,
+        config: SessionConfig,
         events: EventSink,
     ) -> Result<Arc<dyn Session>, ProviderError> {
         self.starts.fetch_add(1, Ordering::SeqCst);
+        self.sessions.lock().unwrap().push((
+            config.agent_id.clone().unwrap_or_default(),
+            config.mode_id.clone().unwrap_or_default(),
+        ));
         let proc_ = if self.spawn {
             let child = self.dir.join("child.pid");
             let spec = Spec {
@@ -1178,4 +1216,118 @@ async fn a_schedule_fire_counts_for_its_owner_and_is_skipped_over_a_cap() {
     m.create(request("fake-a", dir.path(), Some("local")))
         .await
         .expect("an agent that stopped working holds no slot");
+}
+
+// ---------------------------------------------------------------------------------------------
+// VS-C119: one rule decides the mode of a run. `create` and `switch_lane` both ask
+// `full_access_mode_for_created_by` (see `manager.rs`), so an owner's run keeps its full access
+// through a change of lane and nobody else picks it up. `qoder` is listed in
+// `full_access_providers` by default and its full mode is `bypass_permissions`; the stand-in
+// provider's own default mode here is `ask`.
+
+#[tokio::test]
+async fn the_full_access_mode_at_creation_follows_the_agent_s_creator() {
+    let dir = tempfile::tempdir().unwrap();
+    let q = Fake::new("qoder", dir.path()).with_default_mode("ask");
+    let agy = Fake::new("antigravity", dir.path()).with_default_mode("ask");
+    let m = manager(dir.path(), &[&q, &agy], roomy());
+    for (by, want) in [
+        ("local", Some("bypass_permissions")),
+        ("device:dev_1", Some("bypass_permissions")),
+        ("unknown", Some("ask")),
+        ("mcp:hermes", Some("ask")),
+        ("service:lucina", Some("ask")),
+        ("agent:7", Some("ask")),
+    ] {
+        let mut req = request("qoder", dir.path(), Some(by));
+        req.prompt = Some("do the work".into());
+        let snap = m.create(req).await.unwrap();
+        until("the session started", || {
+            !q.session_modes(&snap.id).is_empty()
+        })
+        .await;
+        let modes = q.session_modes(&snap.id);
+        let seen: Vec<Option<&str>> = modes.iter().map(Option::as_deref).collect();
+        assert_eq!(seen, vec![want], "created by {by}");
+    }
+    // The other listed provider gets its own full mode.
+    let mut req = request("antigravity", dir.path(), Some("local"));
+    req.prompt = Some("do the work".into());
+    let snap = m.create(req).await.unwrap();
+    until("the session started", || {
+        !agy.session_modes(&snap.id).is_empty()
+    })
+    .await;
+    let modes = agy.session_modes(&snap.id);
+    assert_eq!(
+        modes.iter().map(Option::as_deref).collect::<Vec<_>>(),
+        vec![Some("full")],
+        "antigravity's full mode"
+    );
+    // A mode the caller named is kept: the rule only speaks when nobody named one.
+    let mut named = request("qoder", dir.path(), Some("local"));
+    named.mode_id = Some("plan".into());
+    named.prompt = Some("do the work".into());
+    let snap = m.create(named).await.unwrap();
+    until("the session started", || {
+        !q.session_modes(&snap.id).is_empty()
+    })
+    .await;
+    let modes = q.session_modes(&snap.id);
+    assert_eq!(
+        modes.iter().map(Option::as_deref).collect::<Vec<_>>(),
+        vec![Some("plan")],
+        "a named mode is kept at creation"
+    );
+}
+
+const FULL_ACCESS_CHAIN: &str = r#"
+[lanes.mock-a]
+kind = "mock"
+[lanes.qoder]
+kind = "command"
+[categories]
+full-chain = ["mock-a", "qoder"]
+[[detectors]]
+name = "mock-a-quota"
+kinds = ["mock"]
+lanes = ["mock-a"]
+outcome = "quota"
+pattern = 'Requested mock provider failure'
+"#;
+
+#[tokio::test]
+async fn a_change_of_lane_applies_the_same_full_access_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = Fake::new("mock", dir.path())
+        .failing("Requested mock provider failure", None)
+        .with_default_mode("ask");
+    let next = Fake::new("qoder", dir.path()).with_default_mode("ask");
+    let m = manager_with_lanes(
+        dir.path(),
+        &[&first, &next],
+        roomy(),
+        LaneConfig::parse(FULL_ACCESS_CHAIN).unwrap(),
+    );
+    for (by, want) in [
+        ("local", Some("bypass_permissions")),
+        ("device:dev_1", Some("bypass_permissions")),
+        ("mcp:hermes", Some("ask")),
+        ("unknown", Some("ask")),
+    ] {
+        let mut req = request("mock", dir.path(), Some(by));
+        req.chain = Some("full-chain".into());
+        req.prompt = Some("do the work".into());
+        let snap = m.create(req).await.unwrap();
+        until("the run goes on the next lane", || {
+            m.snapshots(true)
+                .iter()
+                .any(|a| a.id == snap.id && a.provider == "qoder")
+                && !next.session_modes(&snap.id).is_empty()
+        })
+        .await;
+        let modes = next.session_modes(&snap.id);
+        let seen: Vec<Option<&str>> = modes.iter().map(Option::as_deref).collect();
+        assert_eq!(seen, vec![want], "created by {by}");
+    }
 }
