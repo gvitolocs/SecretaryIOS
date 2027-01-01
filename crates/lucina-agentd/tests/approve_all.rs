@@ -17,14 +17,15 @@ use axum::{Json, Router};
 use common::{daemon_command, Daemon, Guard, LAGENT};
 use lucina_agentd::approvals_bridge::{Bridge, BridgeConfig};
 use lucina_agentd::lane::LaneConfig;
-use lucina_agentd::manager::{CreateRequest, Manager, ManagerError, Options};
+use lucina_agentd::manager::{CreateRequest, ExternalRequest, Manager, ManagerError, Options};
 use lucina_agentd::mock::MockProvider;
 use lucina_agentd::notify::Notifier;
 use lucina_agentd::provider::Provider;
 use lucina_agentd::store::Store;
+use lucina_agents::permission::{PermissionKind, PermissionRequest};
 use lucina_agents::permission_gate::{Origin, Status, Verdict};
-use lucina_agents::{AgentStatus, PermissionResponse};
-use lucina_approvals::testing::{Mock, SERVICE_TOKEN};
+use lucina_agents::{AgentStatus, PermissionResponse, StreamEvent};
+use lucina_approvals::testing::{GrantSpec, Mock, SERVICE_TOKEN};
 use serde_json::{json, Value};
 use tokio::task::JoinHandle;
 
@@ -518,4 +519,180 @@ fn approve_all_logs_one_info_line_with_agent_provider_tool_and_description() {
     assert!(line.contains("provider=mock"), "{line}");
     assert!(line.contains("tool=mcp__demo__run_cmd"), "{line}");
     assert!(line.contains("description="), "{line}");
+}
+
+#[tokio::test]
+async fn approve_all_never_touches_ext_external_agents_questions_or_plans() {
+    let rig = InProcessRig::start(true).await;
+    rig.manager
+        .set_approve_all(true, Origin::Local)
+        .await
+        .unwrap();
+
+    // 1. External request (`ext_...`) stays pending and goes through the signed owner approval path.
+    let ext = rig
+        .manager
+        .request_external(
+            ExternalRequest {
+                kind: "external".into(),
+                source: "secret-broker".into(),
+                title: "Reveal secret".into(),
+                description: Some("needs biometric approval".into()),
+                details: json!({"name": "APP_TOKEN"}).as_object().cloned(),
+                expires_in_sec: Some(120),
+            },
+            Origin::Local,
+        )
+        .unwrap();
+    assert!(ext.id.starts_with("ext_"));
+    assert_eq!(ext.status, Status::Pending);
+    let ext_ids = rig.approvals.wait_created(1).await;
+    wait_until("ext approval attached", || {
+        rig.manager
+            .permission_view(None, &ext.id)
+            .is_some_and(|v| v.approval_id.as_deref() == Some(ext_ids[0].as_str()))
+    })
+    .await;
+    // An invalid grant on the signed owner approval path is still refused even with approve-all on.
+    rig.approvals.approve_with(
+        &ext_ids[0],
+        &GrantSpec {
+            wrong_key: true,
+            ..GrantSpec::default()
+        },
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        rig.manager.permission_view(None, &ext.id).unwrap().status,
+        Status::Pending
+    );
+
+    // 2. Question (`PermissionKind::Question`) stays pending and is not auto-approved or filed as approval.
+    let q = rig
+        .manager
+        .create(CreateRequest {
+            provider: "mock".into(),
+            cwd: rig.cwd(),
+            prompt: Some("emit synthetic questions".into()),
+            ..CreateRequest::default()
+        })
+        .await
+        .unwrap();
+    wait_until("question is pending", || {
+        rig.manager
+            .permissions(false)
+            .iter()
+            .any(|p| p.agent_id.as_deref() == Some(q.id.as_str()))
+    })
+    .await;
+
+    // 3. Plan (`PermissionKind::Plan`) stays pending and goes through the owner approval path.
+    let plan = rig
+        .manager
+        .create(CreateRequest {
+            provider: "mock".into(),
+            cwd: rig.cwd(),
+            prompt: Some("emit synthetic plan approval".into()),
+            ..CreateRequest::default()
+        })
+        .await
+        .unwrap();
+    wait_until("plan is pending", || {
+        rig.manager
+            .permissions(false)
+            .iter()
+            .any(|p| p.agent_id.as_deref() == Some(plan.id.as_str()))
+    })
+    .await;
+    let plan_ids = rig.approvals.wait_created(2).await;
+    assert_eq!(plan_ids.len(), 2);
+
+    // 4. External agent (outside this agentd: `secretary-code`, `external: true`) asking for a Tool
+    // stays pending and goes through the owner approval path.
+    let ext_agent = rig
+        .manager
+        .create(CreateRequest {
+            provider: "secretary-code".into(),
+            cwd: rig.cwd(),
+            external: true,
+            host: Some("mac".into()),
+            owner_device_id: Some("dev_1".into()),
+            ..CreateRequest::default()
+        })
+        .await
+        .unwrap();
+    let remote_tool = PermissionRequest {
+        id: "remote-tool-1".into(),
+        provider: "secretary-code".into(),
+        name: "Bash".into(),
+        kind: PermissionKind::Tool,
+        title: Some("Run shell".into()),
+        description: Some("ls".into()),
+        input: json!({"command": "ls"}).as_object().cloned(),
+        detail: None,
+        suggestions: None,
+        actions: None,
+        metadata: None,
+    };
+    rig.manager
+        .post_events(
+            &ext_agent.id,
+            Some("dev_1"),
+            vec![
+                StreamEvent::TurnStarted {
+                    provider: "secretary-code".into(),
+                    turn_id: Some("t1".into()),
+                },
+                StreamEvent::PermissionRequested {
+                    provider: "secretary-code".into(),
+                    request: Box::new(remote_tool),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    wait_until("external agent tool request stays pending", || {
+        rig.manager
+            .permission_view(Some(&ext_agent.id), "remote-tool-1")
+            .is_some_and(|v| v.status == Status::Pending)
+    })
+    .await;
+    let all_approvals = rig.approvals.wait_created(3).await;
+    assert_eq!(all_approvals.len(), 3);
+
+    // Signed owner approval still resolves the plan request cleanly as `owner_device`.
+    let plan_perm = rig
+        .manager
+        .permissions(false)
+        .into_iter()
+        .find(|p| p.agent_id.as_deref() == Some(plan.id.as_str()))
+        .expect("plan permission");
+    wait_until("plan approval attached", || {
+        rig.manager
+            .permission_view(Some(&plan.id), &plan_perm.id)
+            .is_some_and(|v| v.approval_id.is_some())
+    })
+    .await;
+    let plan_approval_id = rig
+        .manager
+        .permission_view(Some(&plan.id), &plan_perm.id)
+        .unwrap()
+        .approval_id
+        .unwrap();
+    rig.approvals.approve(&plan_approval_id);
+    wait_until("plan allowed by owner device", || {
+        rig.manager
+            .permission_view(Some(&plan.id), &plan_perm.id)
+            .is_some_and(|v| v.status == Status::Allowed)
+    })
+    .await;
+    assert_eq!(
+        rig.manager
+            .permission_view(Some(&plan.id), &plan_perm.id)
+            .unwrap()
+            .resolution
+            .unwrap()
+            .by,
+        "owner_device"
+    );
 }

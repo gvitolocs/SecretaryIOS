@@ -182,11 +182,29 @@ pub const EXPIRED_MESSAGE: &str = "Permission request expired";
 /// Never covers external requests (`ext_*`), agents outside this daemon (`external`,
 /// `secretary-code`, `claude-session`), or non-tool kinds (questions, plans, modes, other).
 pub(super) fn is_auto_approvable_agent_tool(agent: &Agent, request: &PermissionRequest) -> bool {
-    request.kind == lucina_agents::permission::PermissionKind::Tool
-        && !request.id.starts_with("ext_")
-        && !agent.record.external
-        && agent.record.provider != lucina_agents::external::PROVIDER
-        && !lucina_agents::external::is_session(&agent.record.provider)
+    is_auto_approvable_parts(
+        request.kind,
+        &request.id,
+        &request.name,
+        agent.record.external,
+        &agent.record.provider,
+    )
+}
+
+fn is_auto_approvable_parts(
+    kind: lucina_agents::permission::PermissionKind,
+    request_id: &str,
+    tool_name: &str,
+    external_agent: bool,
+    provider: &str,
+) -> bool {
+    kind == lucina_agents::permission::PermissionKind::Tool
+        && !request_id.starts_with("ext_")
+        && tool_name != "AskUserQuestion"
+        && tool_name != "ExitPlanMode"
+        && !external_agent
+        && provider != lucina_agents::external::PROVIDER
+        && !lucina_agents::external::is_session(provider)
 }
 
 /// One-line shortened description for the approve-all info log, with secrets redacted
@@ -1320,5 +1338,74 @@ mod tests {
 
         assert_eq!(short_redacted_description(None, Some("Read"), None), "Read");
         assert_eq!(short_redacted_description(None, None, None), "-");
+    }
+
+    #[test]
+    fn approve_all_eligibility_excludes_external_and_non_tool_requests() {
+        use lucina_agents::permission::PermissionKind;
+
+        assert!(is_auto_approvable_parts(
+            PermissionKind::Tool,
+            "perm-1",
+            "Bash",
+            false,
+            "claude"
+        ));
+        // External ids are never auto-approved.
+        assert!(!is_auto_approvable_parts(
+            PermissionKind::Tool,
+            "ext_1234",
+            "Bash",
+            false,
+            "claude"
+        ));
+        // Agents outside this agentd are never auto-approved.
+        assert!(!is_auto_approvable_parts(
+            PermissionKind::Tool,
+            "perm-1",
+            "Bash",
+            true,
+            "secretary-code"
+        ));
+        assert!(!is_auto_approvable_parts(
+            PermissionKind::Tool,
+            "perm-1",
+            "Bash",
+            false,
+            "secretary-code"
+        ));
+        assert!(!is_auto_approvable_parts(
+            PermissionKind::Tool,
+            "perm-1",
+            "Bash",
+            false,
+            "claude-session"
+        ));
+        // Questions, plans, modes and other non-tool kinds are never auto-approved.
+        for kind in [
+            PermissionKind::Question,
+            PermissionKind::Plan,
+            PermissionKind::Mode,
+            PermissionKind::Other,
+        ] {
+            assert!(
+                !is_auto_approvable_parts(kind, "perm-1", "Tool", false, "claude"),
+                "{kind:?}"
+            );
+        }
+        assert!(!is_auto_approvable_parts(
+            PermissionKind::Tool,
+            "perm-1",
+            "AskUserQuestion",
+            false,
+            "claude"
+        ));
+        assert!(!is_auto_approvable_parts(
+            PermissionKind::Tool,
+            "perm-1",
+            "ExitPlanMode",
+            false,
+            "claude"
+        ));
     }
 }
