@@ -64,8 +64,12 @@ const DEFAULT_APP_DATA_DIR: &str = "antigravity-cli";
 const ACCOUNT_DIR_PREFIX: &str = "antigravity-cli-acct-";
 /// The accounts and the active one, in the owner's config.
 const MANIFEST_REL: &str = ".config/lucina-agentd/antigravity-accounts.json";
-/// The model a run gets when it names none, and what the picker offers first.
-const DEFAULT_MODEL: &str = "gemini-4-neon-high";
+/// The model a run gets when it names none, and what the picker offers first: Google's model for
+/// carrying out a task and for agents side by side. Neon plans and Carbon thinks longest; they draw
+/// on the same quota, so a run asks for them by name.
+const DEFAULT_MODEL: &str = "gemini-helium-high";
+/// The efforts `agy models` appends to a model's name.
+const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
 /// The mode a run gets when it names none.
 const DEFAULT_MODE_ID: &str = "default";
 /// The stall time of a session: an Antigravity turn that sends nothing for this long, with no tool
@@ -409,6 +413,29 @@ fn advertised(models: &Arc<Mutex<ModelCacheState>>) -> Vec<ModelInfo> {
     }
     out.truncate(MODELS_MAX);
     out
+}
+
+/// A listed id as the agent takes it: `agy models` lists one line per effort (`gemini-helium-high`),
+/// but a session is given the model (`gemini-helium`) and the effort apart, and refuses the joined id.
+fn model_and_effort(id: &str) -> (&str, Option<&str>) {
+    match id.rsplit_once('-') {
+        Some((model, effort)) if EFFORTS.contains(&effort) => (model, Some(effort)),
+        _ => (id, None),
+    }
+}
+
+/// The run as the agent takes it. An effort the run names itself wins over the one in the id.
+fn for_agent(mut config: SessionConfig) -> SessionConfig {
+    let wanted = config
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    let (model, effort) = model_and_effort(wanted.unwrap_or(DEFAULT_MODEL));
+    let (model, effort) = (model.to_string(), effort.map(str::to_string));
+    config.model = Some(model);
+    config.thinking_option_id = config.thinking_option_id.or(effort);
+    config
 }
 
 /// An id `agy models` reports that can be advertised and handed to the agent as data: non-empty,
@@ -1385,7 +1412,7 @@ impl AntigravityProvider {
                 "--app-data-dir".into(),
                 app_data_dir,
             ],
-            Some(DEFAULT_MODEL.into()),
+            Some(model_and_effort(DEFAULT_MODEL).0.into()),
             self.registry.clone(),
             Some(STALL),
         )
@@ -1435,7 +1462,7 @@ impl Provider for AntigravityProvider {
         events: EventSink,
     ) -> Result<Arc<dyn Session>, ProviderError> {
         let agent = self.agent();
-        agent.create_session(config, events).await
+        agent.create_session(for_agent(config), events).await
     }
 
     async fn resume_session(
@@ -1445,7 +1472,9 @@ impl Provider for AntigravityProvider {
         events: EventSink,
     ) -> Result<Arc<dyn Session>, ProviderError> {
         let agent = self.agent();
-        agent.resume_session(handle, config, events).await
+        agent
+            .resume_session(handle, for_agent(config), events)
+            .await
     }
 }
 
@@ -1586,20 +1615,46 @@ mod tests {
     #[test]
     fn the_models_of_the_cli_are_read_out() {
         let out = "Fetching models for owner@example.com\n\
-                   gemini-4-neon-high\tGemini 4 Neon High\n\
-                   gemini-4-neon-low\tGemini 4 Neon Low\n\
+                   gemini-4-neon-high\tGemini Neon (High)\n\
+                   gemini-helium-high\tGemini Helium (High)\n\
                    \n";
         let models = parse_agy_models_output(out);
         assert_eq!(models.len(), 2);
-        assert_eq!(models[0].id, "gemini-4-neon-high");
-        assert_eq!(models[0].label, "Gemini 4 Neon High");
+        assert_eq!(models[1].id, "gemini-helium-high");
+        assert_eq!(models[1].label, "Gemini Helium (High)");
         assert!(
-            models[0].is_default,
+            models[1].is_default,
             "the default model is the one a run gets"
         );
-        assert!(!models[1].is_default);
+        assert!(!models[0].is_default);
         assert!(parse_agy_models_output("no tab here\n").is_empty());
         assert!(parse_agy_models_output("").is_empty());
+    }
+
+    #[test]
+    fn a_listed_id_reaches_the_agent_as_model_and_effort() {
+        let asked = |model: Option<&str>, effort: Option<&str>| {
+            let config = SessionConfig {
+                model: model.map(Into::into),
+                thinking_option_id: effort.map(Into::into),
+                ..Default::default()
+            };
+            let got = for_agent(config);
+            (got.model.unwrap(), got.thinking_option_id)
+        };
+        let want =
+            |model: &str, effort: Option<&str>| (model.to_string(), effort.map(String::from));
+        assert_eq!(asked(None, None), want("gemini-helium", Some("high")));
+        assert_eq!(
+            asked(Some(" "), Some("low")),
+            want("gemini-helium", Some("low"))
+        );
+        let neon = want("gemini-4-neon", Some("xhigh"));
+        assert_eq!(asked(Some("gemini-4-neon-xhigh"), None), neon);
+        let chosen = want("gemini-4-neon", Some("low"));
+        assert_eq!(asked(Some("gemini-4-neon-high"), Some("low")), chosen);
+        let apart = want("gemini-pro-orchestrator", None);
+        assert_eq!(asked(Some("gemini-pro-orchestrator"), None), apart);
     }
 
     #[test]
