@@ -389,12 +389,12 @@ kernel DK3).
     found by id, in albums and by a share link (archiving is about browsing, not about access).
 
 - Share links (2026-10-27, `share.rs`, `share_http.rs`):
-  - owner: `POST albums/{id}/shares {expires_in_days?, allow_original?}` → `{token, url_path, …}`;
+  - owner: `POST albums/{id}/shares {expires_in_days?, allow_original?, allow_upload?}` → `{token, url_path, …}`;
     `GET albums/{id}/shares`, `GET shares` (with views and `live`); `DELETE shares/{token}` revokes (the row stays).
   - public, no key (`upstream_guard` lets `/v1/media/a/` through; p1 maps `/a/*` to it): `GET a/{token}` (a
     self-contained page: grid, lightbox, videos through the play-token `/file` route), `GET a/{token}/items`
     (no place, camera, caption or file name), `GET a/{token}/i/{item}/{thumb|large|poster|original}`.
-  - every public request: a well-formed 22-character token, 120 requests a minute per link, then the verified
+  - every public request: a well-formed 22-character token, 600 requests a minute per link, then the verified
     rule (`decide`, Verus AS1): unknown 404, revoked or expired 410, an item not in the album now (or trashed,
     hidden) 404, an original without permission 403. Renditions are served with their metadata stripped
     (`strip_jpeg_metadata`); anything that cannot be stripped is not served. Headers: `noindex`, no referrer,
@@ -414,8 +414,28 @@ kernel DK3).
     ```
     A link is `https://getsecretary.tech/a/<token>`. Checked from outside: the page, the items and a thumbnail
     (no EXIF) answer 200, an original without permission 403, a revoked link 410, `/v1/media/items` still 401.
+- Guest pictures (2027-01-01, `share_guest.rs`): people with a link add pictures, the owner approves each one.
+  - Off by default. `allow_upload` when the link is made, or `PATCH shares/{token} {allow_upload}` later; the page then
+    has "Add pictures" and an optional name.
+  - public: `POST a/{token}/uploads`, the body is one JPEG, PNG or WebP of at most 25 MB, the name in `x-guest-name`
+    (percent-encoded; letters, digits, spaces, `-` and `'`, 40 characters). 202 `{status: "waiting"}`; 403 when the link
+    takes none, 413, 415, 429 (60 a minute per link, next to the 600 of every public request), 507 when 200 wait on
+    this link (1000 or 4 GB in all).
+  - The picture is decoded and the kept file has no EXIF, GPS or appended bytes (an upright JPEG keeps its picture data,
+    everything else is encoded again); the date it was taken is kept in the row. It waits in `data_dir/guest/` with a
+    `share_uploads` row: it is no library item, and no public route reads it.
+  - owner: `GET share-uploads` (what waits, oldest first), `GET share-uploads/{id}/preview`,
+    `POST share-uploads/decide {approve: [id], reject: [id]}` → `{approved: [{id, item_id}], rejected, failed}`. Approved:
+    a library item (`source` `web-share-guest`, caption "From <name>") in the link's album. Rejected: the files are deleted.
+  - Lucina tells the owner once per batch: after 3 quiet minutes, or 15 minutes after the first picture, and at most one
+    email per link in 15 minutes. It goes through the gateway's `POST /v1/mail/owner` (service token; to the owner's login
+    address, from Lucina's mailbox; neither is the caller's to choose) plus `/v1/notify`; a failed email is tried again.
+  - In the app: the checkbox in the Share sheet, the switch on each link and "Waiting for your approval" on
+    `/gallery/shared`. The native iOS Gallery does not have these yet.
+  - The public page is `src/share_page.html`: one file, no external resources, its text in English, Danish and Italian.
+    Icons carry their words as `aria-label`; the only visible words are the title, the name field and the state of an upload.
 - Links over chosen photos and the owner's list (2026-10-28, `share_sel.rs`, `share_http.rs`):
-  - `POST shares {item_ids, title?, expires_in_days?, allow_original?}` (1 to 500 ids; photos and videos that exist and
+  - `POST shares {item_ids, title?, expires_in_days?, allow_original?, allow_upload?}` (1 to 500 ids; photos and videos that exist and
     are not in the Trash, the rest come back in `skipped`; none left: 400; `title` at most 200 characters, default
     "Shared photos") makes a link over a hidden system album `share:<token>` that holds the chosen items. The public
     side is the album-share machinery above, unchanged: `decide` (Verus AS1, `verification/verus/album_share.rs`) and
@@ -426,7 +446,7 @@ kernel DK3).
     batch `album_add|album_remove` answer 404 for it (`db::get_album`, `db::not_share_album`).
   - `GET shares` and `GET albums/{id}/shares` rows: `{token, url_path, public_path ("/a/<token>"), kind
     ("album"|"selection"), album_id (null for a selection), title, count (items served now), cover_item, cover_thumb,
-    created_at, expires_at, revoked_at, allow_original, views, last_view_at, live}`. `DELETE shares/{token}` revokes
+    created_at, expires_at, revoked_at, allow_original, allow_upload, views, last_view_at, live}`. `DELETE shares/{token}` revokes
     either kind.
   - `expires_in_days` is clamped to 1..3650 (it used to be unbounded and could overflow) for both kinds of link.
 - One item's stored forms, for the compare view (`renditions.rs`):

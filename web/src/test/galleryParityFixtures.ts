@@ -14,6 +14,7 @@ export function galleryShare(token: string, over: Partial<GalleryShare> = {}): G
     expiresAt: null,
     revokedAt: null,
     allowOriginal: false,
+    allowUpload: false,
     views: 0,
     lastViewAt: null,
     live: true,

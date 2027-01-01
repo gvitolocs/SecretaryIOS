@@ -4,6 +4,7 @@
 
 const DAY = 86_400_000;
 const shares = [];
+let guests = [];
 let counter = 0;
 
 const token = () => `${(++counter).toString(36).padStart(4, "0")}${Math.random().toString(36).slice(2, 20)}`.padEnd(22, "A").slice(0, 22);
@@ -13,7 +14,7 @@ function out(s) {
   return {
     token: s.token, url_path: `/v1/media/a/${s.token}`, public_path: `/a/${s.token}`, kind: s.kind, album_id: s.album_id,
     title: s.title, count: s.count, cover_item: s.cover_item, cover_thumb: s.cover_item ? `/v1/media/items/${s.cover_item}/thumb?size=256` : null,
-    created_at: s.created_at, expires_at: s.expires_at, revoked_at: s.revoked_at, allow_original: s.allow_original,
+    created_at: s.created_at, expires_at: s.expires_at, revoked_at: s.revoked_at, allow_original: s.allow_original, allow_upload: s.allow_upload,
     views: s.views, last_view_at: s.last_view_at, live: !s.revoked_at && !expired,
   };
 }
@@ -24,9 +25,11 @@ function make(body, kind, albumId, title, ids) {
     token: token(), kind, album_id: albumId, title, count: ids.length, cover_item: ids[0] ?? null,
     created_at: new Date(now).toISOString(),
     expires_at: body.expires_in_days ? new Date(now + Math.min(3650, Math.max(1, body.expires_in_days)) * DAY).toISOString() : null,
-    revoked_at: null, allow_original: body.allow_original === true, views: kind === "album" ? 12 : 0, last_view_at: null,
+    revoked_at: null, allow_original: body.allow_original === true, allow_upload: body.allow_upload === true, views: kind === "album" ? 12 : 0, last_view_at: null,
   };
   shares.unshift(s);
+  // A link that takes pictures has two waiting at once, so the approval can be tried.
+  if (s.allow_upload) for (const guest of ["Anna", null]) guests.push({ id: `gst_${++counter}`, token: s.token, guest, title, album_id: albumId, preview: `/v1/media/items/${ids[0]}/thumb?size=1024`, width: 1600, height: 1200, bytes: 300_000, taken_at: null, created_at: new Date(now).toISOString() });
   return s;
 }
 
@@ -74,12 +77,25 @@ export async function handleGalleryParity(req, res, { path, method, send, fail, 
     const body = await readJson(req);
     return send(res, 201, out(make(body, "album", decodeURIComponent(m[1]), "Album", ["a", "b", "c"]))), true;
   }
-  if ((m = /^shares\/([^/]+)$/.exec(rest)) && method === "DELETE") {
+  if ((m = /^shares\/([^/]+)$/.exec(rest)) && (method === "DELETE" || method === "PATCH")) {
     const s = shares.find((x) => x.token === decodeURIComponent(m[1]));
     if (!s) return fail(res, 404, "not_found", "no such share"), true;
+    if (method === "PATCH") return (s.allow_upload = (await readJson(req)).allow_upload === true), send(res, 200, out(s)), true;
     s.revoked_at ??= new Date().toISOString();
     res.statusCode = 204;
     return res.end(), true;
+  }
+  if (rest === "share-uploads" && method === "GET") return send(res, 200, { uploads: guests }), true;
+  if (rest === "share-uploads/decide" && method === "POST") {
+    const { approve = [], reject = [] } = await readJson(req);
+    const known = (id) => guests.some((g) => g.id === id);
+    const answer = {
+      approved: approve.filter(known).map((id) => ({ id, item_id: "a" })),
+      rejected: reject.filter(known),
+      failed: [...approve, ...reject].filter((id) => !known(id)).map((id) => ({ id, error: "not_waiting" })),
+    };
+    guests = guests.filter((g) => !approve.includes(g.id) && !reject.includes(g.id));
+    return send(res, 200, answer), true;
   }
   if ((m = /^items\/([^/]+)\/renditions$/.exec(rest)) && method === "GET") return send(res, 200, renditions(decodeURIComponent(m[1]))), true;
   return false;

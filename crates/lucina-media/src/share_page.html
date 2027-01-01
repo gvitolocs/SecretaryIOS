@@ -1,0 +1,346 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#0b0d1e">
+<title>{{TITLE}}</title>
+<style>
+/* Lucina's look (design/tokens.json): her navy, glass bars, 14/28 px corners. One file, nothing external. */
+:root {
+  color-scheme: dark;
+  --bg: #0b0d1e; --card: #1b1e35; --text: #fff; --dim: #ebebf599; --accent: #7f8fe0; --fill: #4a5bb5;
+  --glass: #14162899; --edge: #ffffff1f; --bad: #ff453a; --good: #30d158;
+  --ease: cubic-bezier(.22, 1, .36, 1); --spring: cubic-bezier(.3, 1.5, .5, 1);
+  --row: clamp(96px, 16vw, 230px); --gap: 6px; --pad: max(10px, env(safe-area-inset-left));
+}
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html { background: var(--bg); }
+body { margin: 0; min-height: 100dvh; color: var(--text); font: 16px/1.35 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable", Roboto, system-ui, sans-serif; overscroll-behavior-y: none; }
+body.lock { overflow: hidden; }
+button { font: inherit; color: inherit; border: 0; padding: 0; background: none; cursor: pointer; touch-action: manipulation; }
+button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+svg { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; display: block; }
+[hidden] { display: none !important; }
+.glass { border: 1px solid var(--edge); background: var(--glass); -webkit-backdrop-filter: blur(24px) saturate(1.4); backdrop-filter: blur(24px) saturate(1.4); box-shadow: inset 0 1px 0 #ffffff14, 0 10px 32px #0006; }
+.round { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 50%; transition: transform .25s var(--spring), background .2s; }
+.round:active { transform: scale(.88); }
+
+/* The cover */
+#hero { position: relative; display: flex; align-items: flex-end; height: clamp(230px, 44vh, 440px); overflow: hidden; }
+#hero img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0; transform: scale(1.08); transition: opacity .9s, transform 7s var(--ease); }
+#hero img.in { opacity: 1; transform: none; }
+#hero::after { content: ""; position: absolute; inset: 0 0 -1px; background: linear-gradient(#0b0d1e33, #0b0d1e00 35%, #0b0d1ecc 82%, var(--bg)); }
+#hero div { position: relative; z-index: 1; width: 100%; padding: 0 calc(var(--pad) + 8px) 18px; animation: rise .7s var(--ease) both; }
+h1 { margin: 0; font-size: clamp(28px, 6vw, 46px); font-weight: 700; letter-spacing: -.02em; line-height: 1.1; text-wrap: balance; overflow-wrap: anywhere; text-shadow: 0 2px 20px #0008; }
+#count { display: inline-flex; align-items: center; gap: 6px; margin-top: 10px; color: var(--dim); font-variant-numeric: tabular-nums; }
+#count svg { width: 18px; height: 18px; }
+
+/* Rows that fill the width, every picture whole */
+#grid { display: flex; flex-wrap: wrap; gap: var(--gap); padding: 0 var(--pad) 120px; }
+#grid::after { content: ""; flex: 1e9 1 0; }
+.tile { position: relative; flex: var(--r) 1 calc(var(--r) * var(--row)); max-width: calc(var(--r) * var(--row) * 1.7); overflow: hidden; border-radius: 14px; background: var(--card); aspect-ratio: var(--r); animation: rise .55s var(--ease) both; animation-delay: var(--d); }
+.tile::before { content: ""; position: absolute; inset: 0; background: linear-gradient(100deg, #fff0 30%, #ffffff12 50%, #fff0 70%) 0 0 / 220% 100%; animation: shine 1.4s linear infinite; }
+.tile.in::before { display: none; }
+.tile img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity .4s, transform .6s var(--ease); }
+.tile.in img { opacity: 1; }
+.tile svg { position: absolute; right: 8px; bottom: 8px; fill: #fff; filter: drop-shadow(0 1px 3px #000a); }
+@media (hover: hover) { .tile:hover img { transform: scale(1.045); } }
+.tile:active img { transform: scale(.98); }
+#end { height: 1px; }
+#gone { display: grid; place-items: center; min-height: 100dvh; color: var(--dim); gap: 14px; align-content: center; text-align: center; padding: 24px; animation: rise .6s var(--ease); }
+#gone svg { width: 56px; height: 56px; }
+
+/* The viewer: a strip that snaps from picture to picture, so a swipe follows the finger */
+#view { position: fixed; inset: 0; z-index: 5; background: #000; display: none; }
+#view.on { display: block; animation: fade .25s; }
+#strip { display: flex; height: 100%; overflow: auto hidden; scroll-snap-type: x mandatory; scrollbar-width: none; overscroll-behavior: contain; }
+#strip::-webkit-scrollbar { display: none; }
+.slide { flex: 0 0 100%; height: 100%; display: grid; place-items: center; scroll-snap-align: center; scroll-snap-stop: always; }
+.slide img, .slide video { max-width: 100%; max-height: 100dvh; width: 100%; height: 100%; object-fit: contain; }
+#bar { position: absolute; inset: 0 0 auto; display: flex; gap: 10px; align-items: center; padding: max(12px, env(safe-area-inset-top)) 14px 0; pointer-events: none; transition: opacity .25s, transform .35s var(--ease); }
+#bar > * { pointer-events: auto; } #dl { margin-left: auto; } #bar span { position: absolute; left: 50%; transform: translateX(-50%); padding: 7px 14px; border-radius: 99px; font-size: 14px; font-variant-numeric: tabular-nums; }
+#view.quiet #bar, #view.quiet .side { opacity: 0; pointer-events: none; } #view.quiet #bar { transform: translateY(-12px); } #view.quiet #bar > * { pointer-events: none; }
+.side { position: absolute; top: 50%; margin-top: -22px; transition: opacity .25s, transform .25s var(--spring); } #prev { left: 14px; } #next { right: 14px; }
+@media (hover: none) { .side { display: none; } }
+
+/* Adding pictures */
+#add { position: fixed; z-index: 3; right: max(18px, env(safe-area-inset-right)); bottom: max(20px, env(safe-area-inset-bottom)); width: 62px; height: 62px; background: linear-gradient(140deg, #8fa0ff, var(--fill)); box-shadow: 0 10px 30px #4a5bb5aa, inset 0 1px 0 #fff5; animation: pop .6s .35s var(--spring) both; }
+#add svg { width: 28px; height: 28px; transition: transform .45s var(--spring); }
+@media (hover: hover) { #add:hover svg { transform: rotate(90deg); } }
+#shade { position: fixed; inset: 0; z-index: 6; background: #0009; opacity: 0; pointer-events: none; transition: opacity .3s; }
+#shade.on { opacity: 1; pointer-events: auto; }
+#sheet { position: fixed; z-index: 7; left: 50%; bottom: 0; width: min(560px, 100%); max-height: 82dvh; display: flex; flex-direction: column; gap: 16px; padding: 10px 18px max(18px, env(safe-area-inset-bottom)); border-radius: 28px 28px 0 0; background: #181b31; border: 1px solid var(--edge); border-bottom: 0; transform: translate(-50%, 105%); visibility: hidden; transition: transform .5s var(--ease), visibility 0s .5s; }
+#sheet.on { transform: translate(-50%, 0); visibility: visible; transition: transform .5s var(--ease); }
+@media (min-width: 700px) { #sheet { bottom: 24px; border-radius: 28px; border-bottom: 1px solid var(--edge); } }
+#sheet i { width: 38px; height: 5px; border-radius: 9px; background: #fff3; align-self: center; flex: none; }
+#picked { display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: 8px; overflow: auto; overscroll-behavior: contain; }
+.up { position: relative; aspect-ratio: 1; border-radius: 14px; overflow: hidden; background: var(--card); animation: pop .4s var(--ease) both; transition: transform .3s var(--ease), opacity .3s; }
+.up.out { transform: scale(.6); opacity: 0; }
+.up img { width: 100%; height: 100%; object-fit: cover; transition: filter .3s; }
+.up b { position: absolute; inset: 0; display: grid; place-items: center; opacity: 0; transition: opacity .25s; }
+.up svg { width: 34px; height: 34px; }
+.up .x { position: absolute; top: 5px; right: 5px; width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; background: #000a; transition: opacity .2s; } .up .x svg { width: 15px; height: 15px; stroke-width: 2.6; }
+.up[data-s] .x { opacity: 0; pointer-events: none; } .up[data-s] b { opacity: 1; } .up[data-s] img { filter: brightness(.45); }
+.up circle { transition: stroke-dashoffset .2s linear; }
+.up .ring { transform: rotate(-90deg); width: 42px; height: 42px; stroke-width: 2.6; }
+.up[data-s=wait] b { animation: pop .45s var(--spring); } .up[data-s=bad] b { color: var(--bad); } .up[data-s=bad] { box-shadow: inset 0 0 0 2px var(--bad); }
+#row { display: flex; gap: 10px; align-items: center; }
+#row label { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; height: 50px; padding: 0 16px; border-radius: 99px; background: #76768033; color: var(--dim); }
+#who { flex: 1; min-width: 0; height: 100%; font: inherit; color: var(--text); background: none; border: 0; outline: 0; }
+#who::placeholder { color: var(--dim); } #row label:focus-within { box-shadow: 0 0 0 2px var(--accent); }
+#send { flex: none; width: 50px; height: 50px; background: var(--fill); transition: transform .25s var(--spring), opacity .2s, background .3s; }
+#send:disabled { opacity: .45; }
+#say { min-height: 1.35em; margin: -6px 0 0; text-align: center; color: var(--dim); font-size: 14px; } #say:empty { display: none; }
+#drop { position: fixed; inset: 12px; z-index: 8; border: 2px dashed var(--accent); border-radius: 28px; display: grid; place-items: center; background: #0b0d1ecc; opacity: 0; pointer-events: none; transition: opacity .2s; } #drop.on { opacity: 1; } #drop svg { width: 64px; height: 64px; }
+
+@keyframes rise { from { opacity: 0; transform: translateY(18px) scale(.985); } }
+@keyframes pop { from { opacity: 0; transform: scale(.4); } }
+@keyframes fade { from { opacity: 0; } }
+@keyframes shine { to { background-position: -220% 0; } }
+::view-transition-group(picture) { animation-duration: .38s; animation-timing-function: cubic-bezier(.22, 1, .36, 1); }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition-duration: .01ms !important; } }
+</style>
+</head>
+<body data-originals="{{ORIGINALS}}" data-uploads="{{UPLOADS}}">
+<svg hidden>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="m6.5 6.5 11 11m0-11-11 11"/></symbol>
+  <symbol id="i-left" viewBox="0 0 24 24"><path d="m14.5 5.5-6.5 6.5 6.5 6.5"/></symbol>
+  <symbol id="i-right" viewBox="0 0 24 24"><path d="m9.5 5.5 6.5 6.5-6.5 6.5"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 19.5h14"/></symbol>
+  <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></symbol>
+  <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8.5" r="3.5"/><path d="M5 19.5c1.2-3.2 3.8-4.8 7-4.8s5.8 1.6 7 4.8"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
+  <symbol id="i-again" viewBox="0 0 24 24"><path d="M19.5 12a7.5 7.5 0 1 1-2.4-5.5M19.6 4.5v4.2h-4.2"/></symbol>
+  <symbol id="i-bad" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5v5.5m0 3v.1"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z"/></symbol>
+  <symbol id="i-pics" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="3"/><path d="m4 16 4.5-4.5 4 4 2.5-2.5 5 5"/></symbol>
+  <symbol id="i-off" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7M4 4l16 16"/></symbol>
+</svg>
+<header id="hero"><div><h1>{{TITLE}}</h1><p id="count"><svg aria-hidden="true"><use href="#i-pics"/></svg><span>{{COUNT}}</span></p></div></header>
+<main id="grid"></main>
+<div id="end"></div>
+
+<div id="view" role="dialog" aria-modal="true">
+  <div id="strip"></div>
+  <div id="bar"><button id="close" class="round glass"><svg><use href="#i-x"/></svg></button><span id="at" class="glass"></span><a id="dl" class="round glass" download hidden><svg><use href="#i-down"/></svg></a></div>
+  <button id="prev" class="round glass side"><svg><use href="#i-left"/></svg></button>
+  <button id="next" class="round glass side"><svg><use href="#i-right"/></svg></button>
+</div>
+
+<button id="add" class="round" hidden><svg><use href="#i-plus"/></svg></button>
+<input id="files" type="file" accept="image/jpeg,image/png,image/webp" multiple hidden>
+<div id="shade"></div>
+<section id="sheet" role="dialog" aria-modal="true">
+  <i></i>
+  <div id="picked"></div>
+  <p id="say" role="status"></p>
+  <form id="row"><label><svg aria-hidden="true"><use href="#i-user"/></svg><input id="who" type="text" maxlength="40" autocomplete="given-name" enterkeyhint="send"></label><button id="send" class="round"><svg><use href="#i-up"/></svg></button></form>
+</section>
+<div id="drop"><svg><use href="#i-plus"/></svg></div>
+
+<script nonce="{{NONCE}}">
+(() => {
+  "use strict";
+  // What screen readers say, and the few words that are shown.
+  const words = {
+    en: { close: "Close", prev: "Previous", next: "Next", save: "Download", add: "Add pictures", name: "Name", send: "Send", remove: "Remove", open: "Picture", wait: "Waiting for approval", gone: "This link is turned off", big: "Over 25 MB", type: "JPEG, PNG or WebP only", full: "Full for now, try later", off: "No longer open", net: "No connection" },
+    da: { close: "Luk", prev: "Forrige", next: "Næste", save: "Hent", add: "Tilføj billeder", name: "Navn", send: "Send", remove: "Fjern", open: "Billede", wait: "Venter på godkendelse", gone: "Linket er slået fra", big: "Over 25 MB", type: "Kun JPEG, PNG eller WebP", full: "Fuldt lige nu, prøv senere", off: "Ikke åbent længere", net: "Ingen forbindelse" },
+    it: { close: "Chiudi", prev: "Precedente", next: "Successiva", save: "Scarica", add: "Aggiungi foto", name: "Nome", send: "Invia", remove: "Rimuovi", open: "Foto", wait: "In attesa di approvazione", gone: "Il link è disattivato", big: "Oltre 25 MB", type: "Solo JPEG, PNG o WebP", full: "Pieno per ora, riprova dopo", off: "Non più aperto", net: "Nessuna connessione" },
+  };
+  const lang = (navigator.language || "en").slice(0, 2);
+  const w = words[lang] || words.en;
+  if (words[lang]) document.documentElement.lang = lang;
+  const $ = id => document.getElementById(id);
+  const SVG = "http://www.w3.org/2000/svg";
+  const icon = name => { const s = document.createElementNS(SVG, "svg"), u = document.createElementNS(SVG, "use"); u.setAttribute("href", "#i-" + name); s.append(u); return s; };
+  const make = (tag, cls, ...kids) => { const e = document.createElement(tag); if (cls) e.className = cls; e.append(...kids); return e; };
+  const label = (el, text) => { el.setAttribute("aria-label", text); el.title = text; };
+  const pause = ms => new Promise(r => setTimeout(r, ms));
+  const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const base = location.pathname.replace(/\/$/, "") + "/";
+  const { originals, uploads } = document.body.dataset;
+  const grid = $("grid"), view = $("view"), strip = $("strip");
+
+  // A picture that was just approved may not have its small copy yet: the tile keeps shining and asks again.
+  function load(img, src, done, n = 0) {
+    img.onload = () => done && done();
+    img.onerror = () => { if (n < 8) setTimeout(() => load(img, src + (src.includes("?") ? "&" : "?") + "n=" + n, done, n + 1), 1500 * (n + 1)); };
+    img.src = src;
+  }
+
+  // ---- the album ----
+  const items = [];
+  let cursor = null, loading = false, ended = false;
+  async function more() {
+    if (loading || ended) return;
+    loading = true;
+    try {
+      const r = await fetch(base + "items" + (cursor ? "?cursor=" + encodeURIComponent(cursor) : ""));
+      if (r.status === 404 || r.status === 410) { ended = true; if (!items.length) gone(); return; }
+      if (!r.ok) throw new Error(r.status);
+      const page = await r.json();
+      page.items.forEach((it, k) => tile(it, k));
+      cursor = page.next_cursor; ended = !cursor;
+    } catch { await pause(3000); } finally { loading = false; }
+    if (!ended) watch.unobserve($("end")), watch.observe($("end"));
+  }
+  function gone() {
+    const box = make("div", "", icon("off"), make("span", "", w.gone)); box.id = "gone";
+    document.body.replaceChildren(document.querySelector("svg"), box);
+  }
+  function tile(it, k) {
+    const i = items.push(it) - 1;
+    const b = make("button", "tile"), img = document.createElement("img");
+    const ratio = it.width && it.height ? Math.min(2.4, Math.max(.6, it.width / it.height)) : 1;
+    b.style.setProperty("--r", ratio.toFixed(3)); b.style.setProperty("--d", Math.min(k, 14) * 35 + "ms");
+    label(b, `${w.open} ${i + 1}`); b.removeAttribute("title");
+    img.alt = ""; img.loading = "lazy"; img.decoding = "async"; img.draggable = false;
+    load(img, base + it.thumb, () => b.classList.add("in"));
+    b.append(img); if (it.kind === "video") b.append(icon("play"));
+    b.addEventListener("click", () => open(i));
+    it.tile = b; grid.append(b); slide(it);
+    if (i === 0) { const c = document.createElement("img"); c.alt = ""; load(c, base + it.large, () => c.classList.add("in")); $("hero").prepend(c); }
+  }
+  const watch = new IntersectionObserver(es => es.some(e => e.isIntersecting) && more(), { rootMargin: "900px" });
+  watch.observe($("end"));
+
+  // ---- the viewer ----
+  let at = -1;
+  function slide(it) { it.slide = make("div", "slide"); strip.append(it.slide); }
+  function fill(i) {
+    const it = items[i]; if (!it || it.slide.firstChild) return;
+    if (it.kind === "video" && it.play) {
+      const v = make("video"); v.controls = true; v.playsInline = true; v.preload = "none"; v.poster = base + it.large; v.src = it.play; it.slide.append(v); return;
+    }
+    const img = document.createElement("img"); img.alt = ""; img.draggable = false; img.src = base + it.thumb; it.slide.append(img);
+    const big = new Image(); load(big, base + it.large, () => { img.src = big.src; });
+  }
+  function settle(i) {
+    if (!items[i]) return;
+    if (i !== at) items[at]?.slide.querySelector("video")?.pause();
+    at = i; [i, i + 1, i - 1].forEach(fill);
+    $("at").textContent = `${i + 1} / ${$("count").textContent.trim()}`;
+    $("prev").style.visibility = i ? "" : "hidden"; $("next").style.visibility = items[i + 1] ? "" : "hidden";
+    const it = items[i], dl = $("dl"); dl.hidden = !(originals === "true" && it.original); if (!dl.hidden) dl.href = base + it.original;
+    if (i > items.length - 8) more();
+  }
+  const jump = (i, smooth) => strip.scrollTo({ left: i * strip.clientWidth, behavior: smooth && !calm ? "smooth" : "instant" });
+  const step = d => items[at + d] && jump(at + d, true);
+  // The tapped tile grows into the viewer, and shrinks back to where that picture is.
+  function morph(from, to, change) {
+    if (!document.startViewTransition || calm) return change();
+    from.style.viewTransitionName = "picture";
+    document.startViewTransition(() => { from.style.viewTransitionName = ""; change(); const e = to(); if (e) { e.style.viewTransitionName = "picture"; morph.last = e; } })
+      .finished.finally(() => { if (morph.last) morph.last.style.viewTransitionName = ""; });
+  }
+  function open(i) {
+    fill(i);
+    morph(items[i].tile, () => items[i].slide.firstChild, () => { view.classList.add("on"); view.classList.remove("quiet"); document.body.classList.add("lock"); jump(i); settle(i); });
+    history.pushState({ view: 1 }, ""); $("close").focus({ preventScroll: true });
+  }
+  function shut() {
+    if (at < 0) return;
+    const it = items[at]; it.slide.querySelector("video")?.pause();
+    it.tile.scrollIntoView({ block: "nearest" });
+    morph(it.slide.firstChild, () => it.tile, () => { view.classList.remove("on"); document.body.classList.remove("lock"); });
+    at = -1; it.tile.focus({ preventScroll: true });
+  }
+  addEventListener("popstate", shut);
+  $("close").addEventListener("click", () => history.back());
+  $("prev").addEventListener("click", () => step(-1)); $("next").addEventListener("click", () => step(1));
+  strip.addEventListener("scroll", () => { if (at < 0) return; const i = Math.round(strip.scrollLeft / strip.clientWidth); if (i !== at) settle(i); }, { passive: true });
+  strip.addEventListener("click", e => { if (e.target.tagName !== "VIDEO") view.classList.toggle("quiet"); });
+  addEventListener("resize", () => at >= 0 && jump(at));
+  addEventListener("keydown", e => {
+    if (e.key === "Escape") return at >= 0 ? history.back() : sheet(false);
+    if (at < 0) return;
+    if (e.key === "ArrowRight") step(1); if (e.key === "ArrowLeft") step(-1);
+  });
+  label($("close"), w.close); label($("prev"), w.prev); label($("next"), w.next); label($("dl"), w.save); label(view, w.open); view.removeAttribute("title");
+
+  // ---- adding pictures ----
+  if (uploads !== "true") return;
+  const MAX = 25 * 1024 * 1024, add = $("add"), files = $("files"), who = $("who"), sendB = $("send"), picked = $("picked"), say = $("say");
+  let list = [], sending = false, left = 0;
+  add.hidden = false; label(add, w.add); label(sendB, w.send); label($("sheet"), w.add); $("sheet").removeAttribute("title");
+  who.placeholder = w.name; who.setAttribute("aria-label", w.name);
+  try { who.value = localStorage.getItem("guest-name") || ""; } catch {}
+  function sheet(on) {
+    if (!on && sending) return;
+    $("sheet").classList.toggle("on", on); $("shade").classList.toggle("on", on); document.body.classList.toggle("lock", on);
+    if (!on) { clearTimeout(left); list.forEach(u => URL.revokeObjectURL(u.url)); list = []; setTimeout(() => { if (!list.length) picked.replaceChildren(); }, 500); }
+  }
+  const mark = (u, s, art) => { u.state = s; if (s) u.el.dataset.s = s; else delete u.el.dataset.s; u.art.replaceChildren(...(art ? [art] : [])); };
+  function ring() {
+    const s = document.createElementNS(SVG, "svg"); s.setAttribute("viewBox", "0 0 24 24"); s.classList.add("ring");
+    for (const o of [.25, 1]) { const c = document.createElementNS(SVG, "circle"); for (const [k, v] of [["cx", 12], ["cy", 12], ["r", 9], ["pathLength", 100], ["stroke-opacity", o], ["stroke-dasharray", 100], ["stroke-dashoffset", o === 1 ? 100 : 0]]) c.setAttribute(k, v); s.append(c); }
+    return s;
+  }
+  function pick(chosen) {
+    if (sending) return;
+    clearTimeout(left);
+    if (!$("sheet").classList.contains("on")) picked.replaceChildren();
+    for (const file of chosen) {
+      const u = { file, url: URL.createObjectURL(file) }, img = document.createElement("img"), x = make("button", "x", icon("x"));
+      img.alt = ""; img.src = u.url; x.type = "button"; label(x, w.remove);
+      u.art = make("b"); u.el = make("div", "up", img, u.art, x);
+      x.addEventListener("click", () => { list = list.filter(o => o !== u); u.el.classList.add("out"); setTimeout(() => u.el.remove(), 280); if (!list.length) sheet(false); });
+      list.push(u); picked.append(u.el);
+    }
+    say.textContent = ""; sendB.replaceChildren(icon("up")); sendB.disabled = false;
+    if (list.length) sheet(true);
+  }
+  const post = (u, seen) => new Promise(ok => {
+    const r = new XMLHttpRequest(); r.open("POST", base + "uploads");
+    r.setRequestHeader("content-type", u.file.type || "application/octet-stream"); r.setRequestHeader("x-guest-name", encodeURIComponent(who.value.trim()));
+    r.upload.onprogress = e => e.lengthComputable && seen(e.loaded / e.total);
+    r.onload = () => ok(r.status); r.onerror = r.onabort = () => ok(0); r.send(u.file);
+  });
+  async function one(u) {
+    const art = ring(); mark(u, "go", art);
+    const seen = p => art.lastChild.setAttribute("stroke-dashoffset", 100 - p * 96);
+    let why = u.file.size > MAX ? w.big : "";
+    for (let n = 0; !why; n++) {
+      const s = await post(u, seen);
+      if (s >= 200 && s < 300) return mark(u, "wait", icon("clock"));
+      why = { 403: w.off, 404: w.off, 410: w.off, 413: w.big, 415: w.type, 507: w.full }[s] || (n < (s === 429 ? 5 : 2) ? "" : w.net);
+      if (!why) await pause(s === 429 ? 12000 : 2000 * (n + 1));
+    }
+    u.why = why; mark(u, "bad", icon("bad"));
+  }
+  $("row").addEventListener("submit", async e => {
+    e.preventDefault();
+    if (sending) return;
+    const todo = list.filter(u => u.state !== "wait");
+    if (!todo.length) return sheet(false);
+    sending = true; sendB.disabled = who.disabled = true; say.textContent = "";
+    try { localStorage.setItem("guest-name", who.value.trim()); } catch {}
+    const lane = async () => { for (let u; (u = todo.shift());) { u.el.scrollIntoView({ block: "nearest", behavior: "smooth" }); await one(u); } };
+    await Promise.all([lane(), lane()]);
+    sending = false; sendB.disabled = who.disabled = false;
+    const bad = list.filter(u => u.state === "bad");
+    say.textContent = bad.length ? [...new Set(bad.map(u => u.why))].join(" · ") : w.wait;
+    sendB.replaceChildren(icon(bad.length ? "again" : "check"));
+    if (!bad.length) left = setTimeout(() => sheet(false), 2600);
+  });
+  add.addEventListener("click", () => files.click());
+  files.addEventListener("change", () => { const c = [...files.files]; files.value = ""; if (c.length) pick(c); });
+  $("shade").addEventListener("click", () => sheet(false));
+  let y0 = null;
+  $("sheet").addEventListener("touchstart", e => { y0 = picked.scrollTop > 0 ? null : e.touches[0].clientY; }, { passive: true });
+  $("sheet").addEventListener("touchend", e => { if (y0 !== null && e.changedTouches[0].clientY - y0 > 90) sheet(false); y0 = null; });
+  let over = 0;
+  const drag = e => [...(e.dataTransfer?.types || [])].includes("Files");
+  addEventListener("dragenter", e => { if (drag(e)) { over++; $("drop").classList.add("on"); } });
+  addEventListener("dragleave", e => { if (drag(e) && --over <= 0) { over = 0; $("drop").classList.remove("on"); } });
+  addEventListener("dragover", e => drag(e) && e.preventDefault());
+  addEventListener("drop", e => { if (!drag(e)) return; e.preventDefault(); over = 0; $("drop").classList.remove("on"); const c = [...e.dataTransfer.files].filter(f => f.type.startsWith("image/")); if (c.length) pick(c); });
+})();
+</script>
+</body>
+</html>

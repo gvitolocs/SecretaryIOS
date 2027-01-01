@@ -275,6 +275,8 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     crate::categories::migrate(conn)?;
     // Background uploads from the PhotoKit extension (2026-11-01): `bgupload.rs`.
     crate::bgupload::migrate(conn)?;
+    // Pictures added by people with a share link (2027-01-01): `share_guest.rs`.
+    crate::share_guest::migrate(conn)?;
     Ok(())
 }
 
@@ -1128,7 +1130,7 @@ pub fn list_albums_in(
 }
 
 const SHARE_COLS: &str =
-    "token, album_id, created_at, expires_at, revoked_at, allow_original, views, last_view_at";
+    "token, album_id, created_at, expires_at, revoked_at, allow_original, views, last_view_at, allow_upload";
 
 fn share_from_row(r: &Row) -> rusqlite::Result<crate::share::ShareRow> {
     Ok(crate::share::ShareRow {
@@ -1140,13 +1142,21 @@ fn share_from_row(r: &Row) -> rusqlite::Result<crate::share::ShareRow> {
         allow_original: r.get::<_, i64>(5)? != 0,
         views: r.get(6)?,
         last_view_at: r.get(7)?,
+        allow_upload: r.get::<_, i64>(8)? != 0,
     })
 }
 
 pub fn insert_share(c: &Connection, s: &crate::share::ShareRow) -> rusqlite::Result<()> {
     c.execute(
-        "INSERT INTO album_shares (token, album_id, created_at, expires_at, allow_original) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![s.token, s.album_id, s.created_at, s.expires_at, s.allow_original as i64],
+        "INSERT INTO album_shares (token, album_id, created_at, expires_at, allow_original, allow_upload) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            s.token,
+            s.album_id,
+            s.created_at,
+            s.expires_at,
+            s.allow_original as i64,
+            s.allow_upload as i64
+        ],
     )?;
     Ok(())
 }

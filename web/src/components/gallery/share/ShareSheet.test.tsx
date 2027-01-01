@@ -140,6 +140,19 @@ describe("making a link", () => {
   });
 });
 
+describe("letting people add pictures", () => {
+  it("is off until it is ticked, and the link then says so", async () => {
+    createAlbumShare.mockResolvedValue(galleryShare("TOKEN2", { kind: "album", albumId: "alb_1", title: "Trip", allowUpload: true }));
+    open({ kind: "album", id: "alb_1", title: "Trip" });
+    const box = screen.getByRole("checkbox", { name: /Others can add pictures/ });
+    expect(box).not.toBeChecked();
+    fireEvent.click(box);
+    fireEvent.click(screen.getByRole("button", { name: "Create link" }));
+    await waitFor(() => expect(createAlbumShare).toHaveBeenCalledWith("alb_1", expect.objectContaining({ allowUpload: true })));
+    expect(await screen.findByText(/People can add pictures/)).toBeInTheDocument();
+  });
+});
+
 describe("sending the files", () => {
   const stubFiles = () => {
     vi.stubGlobal(

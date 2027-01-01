@@ -314,6 +314,10 @@ impl Config {
     pub fn uploads_dir(&self) -> PathBuf {
         self.data_dir.join("uploads")
     }
+    /// Pictures from people with a share link that wait for the owner (`share_guest.rs`).
+    pub fn guest_dir(&self) -> PathBuf {
+        self.data_dir.join("guest")
+    }
     pub fn thumbs_dir(&self) -> PathBuf {
         self.data_dir.join("thumbs")
     }
