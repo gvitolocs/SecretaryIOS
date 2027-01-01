@@ -1623,6 +1623,38 @@
         }
       }
     },
+    "1 day" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 dag"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 giorno"
+          }
+        }
+      }
+    },
+    "7 days" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "7 dage"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "7 giorni"
+          }
+        }
+      }
+    },
     "A PIN is 6 digits." : {},
     "A device can't approve its own request." : {},
     "A device is asking to sign in to your Secretary. Approve only if it's yours and in front of you." : {
@@ -1772,6 +1804,38 @@
         }
       }
     },
+    "Album" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Album"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Album"
+          }
+        }
+      }
+    },
+    "Always" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Altid"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sempre"
+          }
+        }
+      }
+    },
     "API token" : {
       "localizations" : {
         "da" : {
@@ -1784,6 +1848,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Token API"
+          }
+        }
+      }
+    },
+    "Approve all" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Godkend alle"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Approva tutte"
           }
         }
       }
@@ -6164,6 +6244,22 @@
         }
       }
     },
+    "Create link" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Opret link"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Crea link"
+          }
+        }
+      }
+    },
     "Create project" : {
       "localizations" : {
         "da" : {
@@ -6623,6 +6719,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Elimina"
+          }
+        }
+      }
+    },
+    "Delete all of them?" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Slet dem alle?"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eliminarle tutte?"
           }
         }
       }
@@ -9474,6 +9586,22 @@
         }
       }
     },
+    "Guest" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gæst"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ospite"
+          }
+        }
+      }
+    },
     "Guests" : {
       "localizations" : {
         "da" : {
@@ -10779,6 +10907,22 @@
       }
     },
     "Length" : {},
+    "Let people add pictures" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lad andre tilføje billeder"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Consenti di aggiungere foto"
+          }
+        }
+      }
+    },
     "Lets Lucina know which Focus is on." : {
       "localizations" : {
         "da" : {
@@ -14873,6 +15017,22 @@
         }
       }
     },
+    "Nothing shared" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Intet delt"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Niente di condiviso"
+          }
+        }
+      }
+    },
     "Nothing to buy" : {
       "localizations" : {
         "da" : {
@@ -15951,6 +16111,22 @@
         }
       }
     },
+    "Opened %lld times" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Åbnet %lld gange"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aperto %lld volte"
+          }
+        }
+      }
+    },
     "Opening on %@." : {
       "localizations" : {
         "da" : {
@@ -16195,6 +16371,38 @@
         }
       }
     },
+    "Originals" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Originaler"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Originali"
+          }
+        }
+      }
+    },
+    "Originals can be downloaded" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Originalerne kan downloades"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gli originali si possono scaricare"
+          }
+        }
+      }
+    },
     "Other" : {
       "localizations" : {
         "da" : {
@@ -16207,6 +16415,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Altro"
+          }
+        }
+      }
+    },
+    "Others can add pictures" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Andre kan tilføje"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Altri possono aggiungere"
           }
         }
       }
@@ -16294,6 +16518,22 @@
       }
     },
     "PDFs, documents, audio and video from Files, up to 200 MB." : {},
+    "Picture from %@" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Billede fra %@"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Foto da %@"
+          }
+        }
+      }
+    },
     "PIN: not set" : {},
     "PIN: set" : {},
     "Page" : {
@@ -17061,6 +17301,166 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "In riproduzione su %@."
+          }
+        }
+      }
+    },
+    "Reject" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Afvis"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rifiuta"
+          }
+        }
+      }
+    },
+    "Reject all" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Afvis alle"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rifiuta tutte"
+          }
+        }
+      }
+    },
+    "Share an album" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Del et album"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Condividi un album"
+          }
+        }
+      }
+    },
+    "Share link" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Del link"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Condividi link"
+          }
+        }
+      }
+    },
+    "Shared" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Delt"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Condivisi"
+          }
+        }
+      }
+    },
+    "Shared photos" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Delte billeder"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Foto condivise"
+          }
+        }
+      }
+    },
+    "Stop new pictures" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tag ikke imod flere billeder"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Non accettare più foto"
+          }
+        }
+      }
+    },
+    "That didn't work. Try again." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Det virkede ikke. Prøv igen."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Non ha funzionato. Riprova."
+          }
+        }
+      }
+    },
+    "Turn it off for good?" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Slå det fra for altid?"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disattivarlo per sempre?"
+          }
+        }
+      }
+    },
+    "Turn off link" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Slå link fra"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disattiva link"
           }
         }
       }
@@ -25790,6 +26190,22 @@
       }
     },
     "Waiting for the network" : {},
+    "Waiting for your approval: %lld" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Venter på din godkendelse: %lld"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "In attesa della tua approvazione: %lld"
+          }
+        }
+      }
+    },
     "Waiting for your OK" : {
       "localizations" : {
         "da" : {
@@ -26678,6 +27094,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Opzioni allenamento"
+          }
+        }
+      }
+    },
+    "Works for" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virker i"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Funziona per"
           }
         }
       }

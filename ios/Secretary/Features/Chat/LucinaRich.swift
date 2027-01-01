@@ -666,7 +666,8 @@ extension AppModel {
         openPlace = place
     }
 
-    /// `/gallery`, `/gallery/album/<id>` (what Lucina found is in `sys-lucina`), `/gallery/search/<words>`.
+    /// `/gallery`, `/gallery/album/<id>` (what Lucina found is in `sys-lucina`), `/gallery/search/<words>`,
+    /// `/gallery/shared` (links, and the pictures that wait for approval).
     private func openGallery(_ path: String) {
         let parts = path.split(separator: "/").map { String($0).removingPercentEncoding ?? String($0) }
         var filter = GalleryAPI.Filter(scope: gallery.scope)
@@ -674,6 +675,7 @@ extension AppModel {
         if parts.count >= 3, parts[1] == "album" { filter.album = parts[2]; filter.scope = nil }
         if parts.count >= 3, parts[1] == "search" { filter.query = parts[2...].joined(separator: " ") }
         gallery.filter = filter
+        gallery.showShared = parts.count >= 2 && parts[1] == "shared"
         selectedTab = .plugins
         showGallery = true
     }
