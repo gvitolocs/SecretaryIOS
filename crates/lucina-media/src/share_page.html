@@ -37,6 +37,9 @@ svg { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width:
 h1 { margin: 0; font-size: clamp(28px, 6vw, 46px); font-weight: 700; letter-spacing: -.02em; line-height: 1.1; text-wrap: balance; overflow-wrap: anywhere; text-shadow: 0 2px 20px #0008; }
 #count { display: inline-flex; align-items: center; gap: 6px; margin-top: 10px; color: var(--dim); font-variant-numeric: tabular-nums; }
 #count svg { width: 18px; height: 18px; }
+#hero .acts { position: absolute; right: calc(var(--pad) + 8px); bottom: 18px; width: auto; padding: 0; display: flex; gap: 8px; }
+.acts .round { flex: none; } .acts .round:disabled { opacity: .6; cursor: default; }
+@media (max-width: 560px) { #hero h1 { padding-right: 0; } #hero > div:not(.acts) { padding-bottom: 24px; } }
 
 /* Rows that fill the width, every picture whole */
 #grid { display: flex; flex-wrap: wrap; gap: var(--gap); padding: 0 var(--pad) 120px; }
@@ -49,6 +52,15 @@ h1 { margin: 0; font-size: clamp(28px, 6vw, 46px); font-weight: 700; letter-spac
 .tile svg { position: absolute; right: 8px; bottom: 8px; fill: #fff; filter: drop-shadow(0 1px 3px #000a); }
 @media (hover: hover) { .tile:hover img { transform: scale(1.045); } }
 .tile:active img { transform: scale(.98); }
+.tile { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+.tick { position: absolute; z-index: 1; top: 8px; left: 8px; width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; border: 2px solid #fffc; background: #0005; opacity: 0; transform: scale(.6); transition: opacity .2s, transform .3s var(--spring), background .2s, border-color .2s; }
+.tile .tick svg { position: static; width: 16px; height: 16px; fill: none; stroke-width: 3; opacity: 0; filter: none; }
+.sel .tick { opacity: 1; transform: none; } @media (hover: hover) { .tile:hover .tick { opacity: 1; transform: none; } }
+.tile.on .tick { background: var(--accent); border-color: var(--accent); } .tile.on .tick svg { opacity: 1; }
+.tile.on img { transform: scale(.9); border-radius: 12px; } .sel .tile:not(.on) img { filter: brightness(.72); } .tile img { transition: opacity .4s, transform .35s var(--ease), filter .25s; }
+#tray { position: fixed; z-index: 4; left: 50%; bottom: max(20px, env(safe-area-inset-bottom)); display: flex; align-items: center; gap: 6px; padding: 7px; border-radius: 99px; transform: translate(-50%, 160%); visibility: hidden; transition: transform .45s var(--ease), visibility 0s .45s; }
+.sel #tray { transform: translate(-50%, 0); visibility: visible; transition: transform .45s var(--ease); } .sel #add { opacity: 0; pointer-events: none; }
+#tray b { min-width: 34px; text-align: center; font-weight: 600; font-variant-numeric: tabular-nums; } #tray .round:hover, #acts .round:hover { background: #fff2; }
 #end { height: 1px; }
 #gone { display: grid; place-items: center; min-height: 100dvh; color: var(--dim); gap: 14px; align-content: center; text-align: center; padding: 24px; animation: rise .6s var(--ease); }
 #gone svg { width: 56px; height: 56px; }
@@ -61,7 +73,9 @@ h1 { margin: 0; font-size: clamp(28px, 6vw, 46px); font-weight: 700; letter-spac
 .slide { flex: 0 0 100%; height: 100%; display: grid; place-items: center; scroll-snap-align: center; scroll-snap-stop: always; }
 .slide img, .slide video { max-width: 100%; max-height: 100dvh; width: 100%; height: 100%; object-fit: contain; }
 #bar { position: absolute; inset: 0 0 auto; display: flex; gap: 10px; align-items: center; padding: max(12px, env(safe-area-inset-top)) 14px 0; pointer-events: none; transition: opacity .25s, transform .35s var(--ease); }
-#bar > * { pointer-events: auto; } #dl { margin-left: auto; } #bar span { position: absolute; left: 50%; transform: translateX(-50%); padding: 7px 14px; border-radius: 99px; font-size: 14px; font-variant-numeric: tabular-nums; }
+#bar > * { pointer-events: auto; } #bar span { position: absolute; left: 50%; transform: translateX(-50%); padding: 7px 14px; border-radius: 99px; font-size: 14px; font-variant-numeric: tabular-nums; }
+#strip { touch-action: pan-x; } #strip.zoomed { overflow: hidden; touch-action: none; cursor: grab; } .slide img { transition: transform .3s var(--ease); will-change: transform; } #strip.held .slide img { transition: none; }
+#acts { position: absolute; left: 50%; bottom: max(18px, env(safe-area-inset-bottom)); transform: translateX(-50%); display: flex; gap: 4px; padding: 6px; border-radius: 99px; transition: opacity .25s, transform .35s var(--ease); } #view.quiet #acts { opacity: 0; pointer-events: none; transform: translate(-50%, 14px); }
 #view.quiet #bar, #view.quiet .side { opacity: 0; pointer-events: none; } #view.quiet #bar { transform: translateY(-12px); } #view.quiet #bar > * { pointer-events: none; }
 .side { position: absolute; top: 50%; margin-top: -22px; transition: opacity .25s, transform .25s var(--spring); } #prev { left: 14px; } #next { right: 14px; }
 @media (hover: none) { .side { display: none; } }
@@ -84,8 +98,8 @@ h1 { margin: 0; font-size: clamp(28px, 6vw, 46px); font-weight: 700; letter-spac
 .up svg { width: 34px; height: 34px; }
 .up .x { position: absolute; top: 5px; right: 5px; width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; background: #000a; transition: opacity .2s; } .up .x svg { width: 15px; height: 15px; stroke-width: 2.6; }
 .up[data-s] .x { opacity: 0; pointer-events: none; } .up[data-s] b { opacity: 1; } .up[data-s] img { filter: brightness(.45); }
-.up circle { transition: stroke-dashoffset .2s linear; }
-.up .ring { transform: rotate(-90deg); width: 42px; height: 42px; stroke-width: 2.6; }
+.ring circle { transition: stroke-dashoffset .2s linear; }
+.ring { transform: rotate(-90deg); width: 42px; height: 42px; stroke-width: 2.6; }
 .up[data-s=wait] b { animation: pop .45s var(--spring); } .up[data-s=bad] b { color: var(--bad); } .up[data-s=bad] { box-shadow: inset 0 0 0 2px var(--bad); }
 #row { display: flex; gap: 10px; align-items: center; }
 #row label { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; height: 50px; padding: 0 16px; border-radius: 99px; background: #76768033; color: var(--dim); }
@@ -96,6 +110,7 @@ h1 { margin: 0; font-size: clamp(28px, 6vw, 46px); font-weight: 700; letter-spac
 #say { min-height: 1.35em; margin: -6px 0 0; text-align: center; color: var(--dim); font-size: 14px; } #say:empty { display: none; }
 #drop { position: fixed; inset: 12px; z-index: 8; border: 2px dashed var(--accent); border-radius: 28px; display: grid; place-items: center; background: #0b0d1ecc; opacity: 0; pointer-events: none; transition: opacity .2s; } #drop.on { opacity: 1; } #drop svg { width: 64px; height: 64px; }
 
+.round .ring { width: 26px; height: 26px; }
 @keyframes rise { from { opacity: 0; transform: translateY(18px) scale(.985); } }
 @keyframes pop { from { opacity: 0; transform: scale(.4); } }
 @keyframes fade { from { opacity: 0; } }
@@ -119,18 +134,26 @@ h1 { margin: 0; font-size: clamp(28px, 6vw, 46px); font-weight: 700; letter-spac
   <symbol id="i-bad" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5v5.5m0 3v.1"/></symbol>
   <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z"/></symbol>
   <symbol id="i-pics" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="3"/><path d="m4 16 4.5-4.5 4 4 2.5-2.5 5 5"/></symbol>
+  <symbol id="i-share" viewBox="0 0 24 24"><path d="M12 15V4m-4 4 4-4 4 4M6 11.5H5a1 1 0 0 0-1 1V19a1.5 1.5 0 0 0 1.5 1.5h13A1.5 1.5 0 0 0 20 19v-6.5a1 1 0 0 0-1-1h-1"/></symbol>
+  <symbol id="i-select" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="m8.3 12.3 2.6 2.6 4.9-5"/></symbol>
+  <symbol id="i-all" viewBox="0 0 24 24"><path d="m2.5 12.5 4 4L15 8M11.5 15.5l1 1L21 8"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8.5 6v12M15.5 6v12"/></symbol>
   <symbol id="i-off" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7M4 4l16 16"/></symbol>
 </svg>
-<header id="hero"><div><h1>{{TITLE}}</h1><p id="count"><svg aria-hidden="true"><use href="#i-pics"/></svg><span>{{COUNT}}</span></p></div></header>
+<header id="hero"><div><h1>{{TITLE}}</h1><p id="count"><svg aria-hidden="true"><use href="#i-pics"/></svg><span>{{COUNT}}</span></p></div>
+  <div class="acts"><button id="pickMode" class="round glass"><svg><use href="#i-select"/></svg></button><button id="shareAll" class="round glass"><svg><use href="#i-share"/></svg></button><button id="saveAll" class="round glass"><svg><use href="#i-down"/></svg></button></div></header>
 <main id="grid"></main>
 <div id="end"></div>
 
 <div id="view" role="dialog" aria-modal="true">
   <div id="strip"></div>
-  <div id="bar"><button id="close" class="round glass"><svg><use href="#i-x"/></svg></button><span id="at" class="glass"></span><a id="dl" class="round glass" download hidden><svg><use href="#i-down"/></svg></a></div>
+  <div id="bar"><button id="close" class="round glass"><svg><use href="#i-x"/></svg></button><span id="at" class="glass"></span></div>
+  <div id="acts" class="glass"><button id="share" class="round"><svg><use href="#i-share"/></svg></button><button id="save" class="round"><svg><use href="#i-down"/></svg></button><button id="show" class="round"><svg><use href="#i-play"/></svg></button></div>
   <button id="prev" class="round glass side"><svg><use href="#i-left"/></svg></button>
   <button id="next" class="round glass side"><svg><use href="#i-right"/></svg></button>
 </div>
+
+<div id="tray" class="glass" role="toolbar"><button id="selOff" class="round"><svg><use href="#i-x"/></svg></button><b id="selN" role="status"></b><button id="selAll" class="round"><svg><use href="#i-all"/></svg></button><button id="selShare" class="round"><svg><use href="#i-share"/></svg></button><button id="selSave" class="round"><svg><use href="#i-down"/></svg></button></div>
 
 <button id="add" class="round" hidden><svg><use href="#i-plus"/></svg></button>
 <input id="files" type="file" accept="image/jpeg,image/png,image/webp" multiple hidden>
@@ -148,9 +171,9 @@ h1 { margin: 0; font-size: clamp(28px, 6vw, 46px); font-weight: 700; letter-spac
   "use strict";
   // What screen readers say, and the few words that are shown.
   const words = {
-    en: { close: "Close", prev: "Previous", next: "Next", save: "Download", add: "Add pictures", name: "Name", send: "Send", remove: "Remove", open: "Picture", wait: "Waiting for approval", gone: "This link is turned off", big: "Over 25 MB", type: "JPEG, PNG or WebP only", full: "Full for now, try later", off: "No longer open", net: "No connection" },
-    da: { close: "Luk", prev: "Forrige", next: "Næste", save: "Hent", add: "Tilføj billeder", name: "Navn", send: "Send", remove: "Fjern", open: "Billede", wait: "Venter på godkendelse", gone: "Linket er slået fra", big: "Over 25 MB", type: "Kun JPEG, PNG eller WebP", full: "Fuldt lige nu, prøv senere", off: "Ikke åbent længere", net: "Ingen forbindelse" },
-    it: { close: "Chiudi", prev: "Precedente", next: "Successiva", save: "Scarica", add: "Aggiungi foto", name: "Nome", send: "Invia", remove: "Rimuovi", open: "Foto", wait: "In attesa di approvazione", gone: "Il link è disattivato", big: "Oltre 25 MB", type: "Solo JPEG, PNG o WebP", full: "Pieno per ora, riprova dopo", off: "Non più aperto", net: "Nessuna connessione" },
+    en: { close: "Close", prev: "Previous", next: "Next", save: "Download", share: "Share", select: "Select", all: "Select all", clear: "Clear selection", play: "Slideshow", stop: "Stop slideshow", copied: "Link copied", add: "Add pictures", name: "Name", send: "Send", remove: "Remove", open: "Picture", wait: "Waiting for approval", gone: "This link is turned off", big: "Over 25 MB", type: "JPEG, PNG or WebP only", full: "Full for now, try later", off: "No longer open", net: "No connection" },
+    da: { close: "Luk", prev: "Forrige", next: "Næste", save: "Hent", share: "Del", select: "Vælg", all: "Vælg alle", clear: "Ryd valg", play: "Diasshow", stop: "Stop diasshow", copied: "Link kopieret", add: "Tilføj billeder", name: "Navn", send: "Send", remove: "Fjern", open: "Billede", wait: "Venter på godkendelse", gone: "Linket er slået fra", big: "Over 25 MB", type: "Kun JPEG, PNG eller WebP", full: "Fuldt lige nu, prøv senere", off: "Ikke åbent længere", net: "Ingen forbindelse" },
+    it: { close: "Chiudi", prev: "Precedente", next: "Successiva", save: "Scarica", share: "Condividi", select: "Seleziona", all: "Seleziona tutto", clear: "Annulla selezione", play: "Presentazione", stop: "Ferma presentazione", copied: "Link copiato", add: "Aggiungi foto", name: "Nome", send: "Invia", remove: "Rimuovi", open: "Foto", wait: "In attesa di approvazione", gone: "Il link è disattivato", big: "Oltre 25 MB", type: "Solo JPEG, PNG o WebP", full: "Pieno per ora, riprova dopo", off: "Non più aperto", net: "Nessuna connessione" },
   };
   const lang = (navigator.language || "en").slice(0, 2);
   const w = words[lang] || words.en;
@@ -163,7 +186,8 @@ h1 { margin: 0; font-size: clamp(28px, 6vw, 46px); font-weight: 700; letter-spac
   const pause = ms => new Promise(r => setTimeout(r, ms));
   const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
   const base = location.pathname.replace(/\/$/, "") + "/";
-  const { originals, uploads } = document.body.dataset;
+  const { uploads } = document.body.dataset;
+  const title = document.querySelector("h1").textContent;
   const grid = $("grid"), view = $("view"), strip = $("strip");
 
   // A picture that was just approved may not have its small copy yet: the tile keeps shining and asks again.
@@ -172,6 +196,13 @@ h1 { margin: 0; font-size: clamp(28px, 6vw, 46px); font-weight: 700; letter-spac
     img.onerror = () => { if (n < 8) setTimeout(() => load(img, src + (src.includes("?") ? "&" : "?") + "n=" + n, done, n + 1), 1500 * (n + 1)); };
     img.src = src;
   }
+
+  function ring() {
+    const s = document.createElementNS(SVG, "svg"); s.setAttribute("viewBox", "0 0 24 24"); s.classList.add("ring");
+    for (const o of [.25, 1]) { const c = document.createElementNS(SVG, "circle"); for (const [k, v] of [["cx", 12], ["cy", 12], ["r", 9], ["pathLength", 100], ["stroke-opacity", o], ["stroke-dasharray", 100], ["stroke-dashoffset", o === 1 ? 100 : 0]]) c.setAttribute(k, v); s.append(c); }
+    return s;
+  }
+  const turn = (r, p) => r.lastChild.setAttribute("stroke-dashoffset", 100 - p * 96);
 
   // ---- the album ----
   const items = [];
@@ -201,11 +232,114 @@ h1 { margin: 0; font-size: clamp(28px, 6vw, 46px); font-weight: 700; letter-spac
     label(b, `${w.open} ${i + 1}`); b.removeAttribute("title");
     img.alt = ""; img.loading = "lazy"; img.decoding = "async"; img.draggable = false;
     load(img, base + it.thumb, () => b.classList.add("in"));
-    b.append(img); if (it.kind === "video") b.append(icon("play"));
-    b.addEventListener("click", () => open(i));
+    b.append(img, make("span", "tick", icon("check"))); if (it.kind === "video") b.append(icon("play"));
+    let press = 0, held = false;
+    b.addEventListener("pointerdown", e => { held = false; if (e.pointerType !== "mouse") press = setTimeout(() => { held = true; navigator.vibrate?.(12); mark1(i, true); }, 420); });
+    for (const k of ["pointerup", "pointercancel", "pointerleave"]) b.addEventListener(k, () => clearTimeout(press));
+    b.addEventListener("contextmenu", e => { if (held || picking) e.preventDefault(); });
+    b.addEventListener("click", e => { if (held) { held = false; return; } picking || e.target.closest(".tick") ? mark1(i) : open(i); });
     it.tile = b; grid.append(b); slide(it);
     if (i === 0) { const c = document.createElement("img"); c.alt = ""; load(c, base + it.large, () => c.classList.add("in")); $("hero").prepend(c); }
   }
+  async function everything() { while (!ended) { await more(); if (loading) await pause(200); } return items; }
+
+  // ---- choosing several ----
+  const chosen = new Set();
+  let picking = false;
+  function choose(on) {
+    picking = on; document.body.classList.toggle("sel", on);
+    if (!on) { for (const i of chosen) items[i].tile.classList.remove("on"); chosen.clear(); }
+    paint();
+  }
+  function paint() {
+    $("selN").textContent = chosen.size; $("selShare").disabled = $("selSave").disabled = !chosen.size;
+    for (const it of items) picking ? it.tile.setAttribute("aria-pressed", it.tile.classList.contains("on")) : it.tile.removeAttribute("aria-pressed");
+  }
+  function mark1(i, on = !chosen.has(i)) {
+    if (!picking) choose(true);
+    on ? chosen.add(i) : chosen.delete(i); items[i].tile.classList.toggle("on", on); paint();
+    if (!chosen.size) choose(false);
+  }
+  const picks = () => [...chosen].sort((a, b) => a - b).map(i => items[i]);
+
+  // ---- taking pictures along ----
+  // The file people get is the original where the link allows it, else the large copy (no place, no camera).
+  const source = it => it.kind === "video" ? it.play : base + (it.original || it.large);
+  const kinds = { "image/png": "png", "image/webp": "webp", "image/heic": "heic", "image/gif": "gif" };
+  const named = (it, type) => `${title.replace(/[\\/:*?"<>|]+/g, " ").trim() || "album"} ${String(items.indexOf(it) + 1).padStart(3, "0")}.${it.kind === "video" ? "mp4" : kinds[type] || "jpg"}`;
+  async function fetched(it) {
+    for (let n = 0; n < 6; n++) {
+      const r = await fetch(source(it)).catch(() => null);
+      if (r?.ok) { const b = await r.blob(); return new File([b], named(it, b.type), { type: b.type || "image/jpeg" }); }
+      if (r && r.status !== 429 && r.status < 500) break;
+      await pause(r?.status === 429 ? 8000 : 1000 * (n + 1));
+    }
+    throw new Error("not loaded");
+  }
+  async function filesOf(list, seen) {
+    const out = [], todo = list.map((it, i) => [it, i]); let done = 0;
+    const lane = async () => { for (let t; (t = todo.shift());) { out[t[1]] = await fetched(t[0]); seen(++done / list.length); } };
+    await Promise.all([lane(), lane(), lane(), lane()]);
+    return out;
+  }
+  // A zip without compression: pictures are compressed already.
+  const crcs = Uint32Array.from({ length: 256 }, (_, n) => { for (let k = 0; k < 8; k++) n = n & 1 ? 0xEDB88320 ^ (n >>> 1) : n >>> 1; return n >>> 0; });
+  async function zip(files) {
+    const parts = [], dir = []; let at = 0;
+    const head = (sig, size, set) => { const v = new DataView(new ArrayBuffer(size)); v.setUint32(0, sig, true); set(v); return v.buffer; };
+    for (const f of files) {
+      const data = new Uint8Array(await f.arrayBuffer()), name = new TextEncoder().encode(f.name); let crc = ~0;
+      for (const b of data) crc = crcs[(crc ^ b) & 255] ^ (crc >>> 8);
+      crc = ~crc >>> 0;
+      // From byte `o`: version, UTF-8 names, stored, 1 January 2027, CRC, both sizes, the name's length.
+      const common = (v, o) => { v.setUint16(o, 20, true); v.setUint16(o + 2, 0x800, true); v.setUint16(o + 8, (47 << 9) | 33, true); v.setUint32(o + 10, crc, true); v.setUint32(o + 14, data.length, true); v.setUint32(o + 18, data.length, true); v.setUint16(o + 22, name.length, true); };
+      parts.push(head(0x04034b50, 30, v => common(v, 4)), name, data);
+      dir.push(head(0x02014b50, 46, v => { v.setUint16(4, 20, true); common(v, 6); v.setUint32(42, at, true); }), name);
+      at += 30 + name.length + data.length;
+    }
+    const size = dir.reduce((n, p) => n + p.byteLength, 0);
+    return new Blob([...parts, ...dir, head(0x06054b50, 22, v => { v.setUint16(8, files.length, true); v.setUint16(10, files.length, true); v.setUint32(12, size, true); v.setUint32(16, at, true); })], { type: "application/zip" });
+  }
+  function keep(href, name) { const a = document.createElement("a"); a.href = href; a.download = name; document.body.append(a); a.click(); a.remove(); }
+  function keepBlob(blob, name) { const u = URL.createObjectURL(blob); keep(u, name); setTimeout(() => URL.revokeObjectURL(u), 60000); }
+  /** Runs `job` with the button as its progress ring, then a tick or an exclamation mark for a moment. */
+  async function work(button, job) {
+    if (button.disabled) return;
+    const old = [...button.childNodes], r = ring(); let end = "check";
+    button.disabled = true; button.replaceChildren(r); turn(r, .06);
+    try { if (await job(p => turn(r, p)) === false) end = ""; } catch { end = "bad"; }
+    if (end) { button.replaceChildren(icon(end)); await pause(1300); }
+    button.replaceChildren(...old); button.disabled = false;
+  }
+  async function save(list, seen) {
+    const videos = list.filter(it => it.kind === "video"), photos = list.filter(it => it.kind !== "video");
+    for (const v of videos) { keep(source(v), named(v)); await pause(400); }
+    if (!photos.length) return;
+    const files = await filesOf(photos, seen);
+    if (files.length === 1) keepBlob(files[0], files[0].name); else keepBlob(await zip(files), `${title}.zip`);
+  }
+  let ready = null;
+  async function share(list, seen) {
+    const key = list.map(it => it.id).join(), few = list.length && list.length <= 30 && !list.some(it => it.kind === "video");
+    if (few && navigator.canShare) {
+      if (ready?.key !== key) ready = { key, files: await filesOf(list, seen) };
+      if (navigator.canShare({ files: ready.files })) {
+        // Loading can outlast the tap's permission to open the share sheet: the files stay ready for the next tap.
+        try { await navigator.share({ files: ready.files }); ready = null; } catch (e) { if (e.name === "AbortError") ready = null; }
+        return false;
+      }
+    }
+    const url = location.origin + base.slice(0, -1) + (list.length === 1 ? "#" + list[0].id : "");
+    if (navigator.share) { try { await navigator.share({ title, url }); } catch {} return false; }
+    await navigator.clipboard.writeText(url); said(w.copied);
+  }
+  function said(text) { $("selN").setAttribute("aria-label", text); }
+  for (const [id, text, list] of [["shareAll", w.share, () => []], ["selShare", w.share, picks], ["share", w.share, () => [items[at]]]]) { label($(id), text); $(id).addEventListener("click", () => work($(id), p => share(list(), p))); }
+  for (const [id, list] of [["saveAll", everything], ["selSave", picks], ["save", () => [items[at]]]]) { label($(id), w.save); $(id).addEventListener("click", () => work($(id), async p => save([...await list()], p))); }
+  label($("pickMode"), w.select); $("pickMode").addEventListener("click", () => choose(!picking));
+  label($("selOff"), w.clear); $("selOff").addEventListener("click", () => choose(false));
+  label($("selAll"), w.all); $("selAll").addEventListener("click", async () => { await everything(); items.forEach((it, i) => { chosen.add(i); it.tile.classList.add("on"); }); paint(); });
+
   const watch = new IntersectionObserver(es => es.some(e => e.isIntersecting) && more(), { rootMargin: "900px" });
   watch.observe($("end"));
 
@@ -223,10 +357,11 @@ h1 { margin: 0; font-size: clamp(28px, 6vw, 46px); font-weight: 700; letter-spac
   function settle(i) {
     if (!items[i]) return;
     if (i !== at) items[at]?.slide.querySelector("video")?.pause();
+    if (i !== at) zoom(1);
     at = i; [i, i + 1, i - 1].forEach(fill);
-    $("at").textContent = `${i + 1} / ${$("count").textContent.trim()}`;
+    const day = items[i].taken_at && new Date(items[i].taken_at + "T12:00"), year = day && day.getFullYear() !== new Date().getFullYear() ? "numeric" : undefined;
+    $("at").textContent = `${i + 1} / ${$("count").textContent.trim()}` + (day ? " · " + day.toLocaleDateString(lang, { day: "numeric", month: "short", year }) : "");
     $("prev").style.visibility = i ? "" : "hidden"; $("next").style.visibility = items[i + 1] ? "" : "hidden";
-    const it = items[i], dl = $("dl"); dl.hidden = !(originals === "true" && it.original); if (!dl.hidden) dl.href = base + it.original;
     if (i > items.length - 8) more();
   }
   const jump = (i, smooth) => strip.scrollTo({ left: i * strip.clientWidth, behavior: smooth && !calm ? "smooth" : "instant" });
@@ -248,23 +383,69 @@ h1 { margin: 0; font-size: clamp(28px, 6vw, 46px); font-weight: 700; letter-spac
     const it = items[at]; it.slide.querySelector("video")?.pause();
     it.tile.scrollIntoView({ block: "nearest" });
     morph(it.slide.firstChild, () => it.tile, () => { view.classList.remove("on"); document.body.classList.remove("lock"); });
-    at = -1; it.tile.focus({ preventScroll: true });
+    at = -1; slides(false); zoom(1); it.tile.focus({ preventScroll: true });
   }
   addEventListener("popstate", shut);
   $("close").addEventListener("click", () => history.back());
   $("prev").addEventListener("click", () => step(-1)); $("next").addEventListener("click", () => step(1));
   strip.addEventListener("scroll", () => { if (at < 0) return; const i = Math.round(strip.scrollLeft / strip.clientWidth); if (i !== at) settle(i); }, { passive: true });
-  strip.addEventListener("click", e => { if (e.target.tagName !== "VIDEO") view.classList.toggle("quiet"); });
+
+  // Zoom: two fingers, a double tap, or the wheel with Ctrl. A zoomed picture is dragged, and the strip stands still.
+  let z = { s: 1, x: 0, y: 0 }, tap = 0;
+  const pic = () => items[at]?.slide.querySelector("img");
+  function zoom(s, x = z.x, y = z.y) {
+    const img = pic(), W = strip.clientWidth, H = strip.clientHeight; s = Math.min(6, Math.max(1, s));
+    const lim = (v, side) => Math.max(-side * (s - 1) / 2, Math.min(side * (s - 1) / 2, v));
+    z = s === 1 ? { s, x: 0, y: 0 } : { s, x: lim(x, W), y: lim(y, H) };
+    strip.classList.toggle("zoomed", s > 1); if (img) img.style.transform = s === 1 ? "" : `translate(${z.x}px, ${z.y}px) scale(${s})`;
+  }
+  /** Zooms to `s` with the picture's point under (px, py) staying there. */
+  function zoomAt(s, px, py) { s = Math.min(6, Math.max(1, s)); const cx = px - strip.clientWidth / 2, cy = py - strip.clientHeight / 2, k = s / z.s; zoom(s, cx - (cx - z.x) * k, cy - (cy - z.y) * k); }
+  const down = new Map(); let gap = 0, moved = false;
+  const spread = () => { const [a, b] = [...down.values()]; return Math.hypot(a.x - b.x, a.y - b.y); };
+  strip.addEventListener("pointerdown", e => { slides(false); if (pic() === null) return; down.set(e.pointerId, { x: e.clientX, y: e.clientY }); moved = false; if (down.size === 2) gap = spread(); });
+  strip.addEventListener("pointermove", e => {
+    const p = down.get(e.pointerId); if (!p) return;
+    const dx = e.clientX - p.x, dy = e.clientY - p.y; if (Math.abs(dx) + Math.abs(dy) > 3) moved = true;
+    p.x = e.clientX; p.y = e.clientY;
+    if (down.size === 2) { strip.classList.add("held"); const [a, b] = [...down.values()], now = spread(); if (gap) zoomAt(z.s * now / gap, (a.x + b.x) / 2, (a.y + b.y) / 2); gap = now; }
+    else if (z.s > 1) { strip.classList.add("held"); zoom(z.s, z.x + dx, z.y + dy); }
+  });
+  for (const k of ["pointerup", "pointercancel"]) addEventListener(k, e => { if (down.delete(e.pointerId) && !down.size) strip.classList.remove("held"); gap = 0; });
+  strip.addEventListener("wheel", e => { if (e.ctrlKey && pic()) { e.preventDefault(); zoomAt(z.s * Math.exp(-e.deltaY / 200), e.clientX, e.clientY); } }, { passive: false });
+  strip.addEventListener("click", e => {
+    if (e.target.tagName === "VIDEO" || moved) return;
+    if (tap) { clearTimeout(tap); tap = 0; zoomAt(z.s > 1 ? 1 : 2.5, e.clientX, e.clientY); return; }
+    tap = setTimeout(() => { tap = 0; view.classList.toggle("quiet"); }, 260);
+  });
+
+  // Slideshow: the next picture every four seconds, from the start again after the last.
+  let showing = 0;
+  function slides(on) {
+    if (!on === !showing) return;
+    clearInterval(showing); showing = on ? setInterval(() => items[at + 1] ? step(1) : ended && jump(0), 4000) : 0;
+    $("show").replaceChildren(icon(on ? "pause" : "play")); label($("show"), on ? w.stop : w.play); view.classList.toggle("quiet", on);
+  }
+  label($("show"), w.play); $("show").addEventListener("click", () => slides(!showing));
   addEventListener("resize", () => at >= 0 && jump(at));
   addEventListener("keydown", e => {
-    if (e.key === "Escape") return at >= 0 ? history.back() : sheet(false);
+    if (e.key === "Escape") return at >= 0 ? history.back() : picking ? choose(false) : closeSheet();
     if (at < 0) return;
-    if (e.key === "ArrowRight") step(1); if (e.key === "ArrowLeft") step(-1);
+    if (e.key === "ArrowRight") step(1); if (e.key === "ArrowLeft") step(-1); if (e.key === " " && e.target.tagName !== "BUTTON") slides(!showing);
   });
-  label($("close"), w.close); label($("prev"), w.prev); label($("next"), w.next); label($("dl"), w.save); label(view, w.open); view.removeAttribute("title");
+
+  // A link to one picture (`#<item>`) opens on it.
+  const wanted = location.hash.slice(1);
+  if (wanted) {
+    history.replaceState(null, "", location.pathname);
+    (async () => { for (;;) { const i = items.findIndex(it => it.id === wanted); if (i >= 0) return open(i); if (ended) return; await more(); if (loading) await pause(200); } })();
+  }
+  label($("close"), w.close); label($("prev"), w.prev); label($("next"), w.next); label(view, w.open); view.removeAttribute("title");
 
   // ---- adding pictures ----
+  var closeSheet = () => {};
   if (uploads !== "true") return;
+  closeSheet = () => sheet(false);
   const MAX = 25 * 1024 * 1024, add = $("add"), files = $("files"), who = $("who"), sendB = $("send"), picked = $("picked"), say = $("say");
   let list = [], sending = false, left = 0;
   add.hidden = false; label(add, w.add); label(sendB, w.send); label($("sheet"), w.add); $("sheet").removeAttribute("title");
@@ -276,11 +457,6 @@ h1 { margin: 0; font-size: clamp(28px, 6vw, 46px); font-weight: 700; letter-spac
     if (!on) { clearTimeout(left); list.forEach(u => URL.revokeObjectURL(u.url)); list = []; setTimeout(() => { if (!list.length) picked.replaceChildren(); }, 500); }
   }
   const mark = (u, s, art) => { u.state = s; if (s) u.el.dataset.s = s; else delete u.el.dataset.s; u.art.replaceChildren(...(art ? [art] : [])); };
-  function ring() {
-    const s = document.createElementNS(SVG, "svg"); s.setAttribute("viewBox", "0 0 24 24"); s.classList.add("ring");
-    for (const o of [.25, 1]) { const c = document.createElementNS(SVG, "circle"); for (const [k, v] of [["cx", 12], ["cy", 12], ["r", 9], ["pathLength", 100], ["stroke-opacity", o], ["stroke-dasharray", 100], ["stroke-dashoffset", o === 1 ? 100 : 0]]) c.setAttribute(k, v); s.append(c); }
-    return s;
-  }
   function pick(chosen) {
     if (sending) return;
     clearTimeout(left);
@@ -303,7 +479,7 @@ h1 { margin: 0; font-size: clamp(28px, 6vw, 46px); font-weight: 700; letter-spac
   });
   async function one(u) {
     const art = ring(); mark(u, "go", art);
-    const seen = p => art.lastChild.setAttribute("stroke-dashoffset", 100 - p * 96);
+    const seen = p => turn(art, p);
     let why = u.file.size > MAX ? w.big : "";
     for (let n = 0; !why; n++) {
       const s = await post(u, seen);
