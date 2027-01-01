@@ -65,6 +65,12 @@ struct TheaterShelf: Identifiable, Hashable, Sendable {
     /// What *See all* opens: that folder's pill, or that series' (TC-C086). nil for the built-in shelves.
     var opens: TheaterChoice?
 
+    /// A series' films: the page shows it as one tile, and the series' own page has the films (TC-C093).
+    var isSeries: Bool {
+        if case .series = opens { return true }
+        return false
+    }
+
     init(id: String, title: String, films: [TheaterMovie], showsAll: Bool, verbatim: Bool = false,
          opens: TheaterChoice? = nil) {
         self.id = id
@@ -424,5 +430,36 @@ enum TheaterRules {
         if let year { parts.append(String(year)) }
         if let remaining { parts.append(remaining) } else if let length { parts.append(length) }
         return parts.joined(separator: " · ")
+    }
+
+    /// A length as the owner says it: "2 h 11 min", "2 h", "44 min" (TC-C093). Whole minutes, and never less
+    /// than one of them; nil where there is no length to say.
+    static func span(_ seconds: TimeInterval) -> String? {
+        guard seconds.isFinite, seconds > 0 else { return nil }
+        let minutes = max(1, Int((seconds / 60).rounded()))
+        let (hours, rest) = (minutes / 60, minutes % 60)
+        if hours == 0 { return String(localized: "\(minutes) min") }
+        if rest == 0 { return String(localized: "\(hours) h") }
+        return String(localized: "\(hours) h \(rest) min")
+    }
+
+    /// The quiet line of a card, a row and the opener: the year, and what is left of the film or how long it
+    /// is. Where the server says nothing about films it is the length and the edition after " - ".
+    static func line(of movie: TheaterMovie, progress: Double?, showsRemaining: Bool) -> String {
+        let file = movie.playing.film
+        var remaining: String?
+        if showsRemaining, let progress, progress < 1, let length = file.duration,
+           let left = span(length * (1 - progress)) {
+            remaining = String(localized: "\(left) left")
+        }
+        let length = file.duration.flatMap { span($0) }
+        if let film = movie.film { return detail(year: film.year, remaining: remaining, length: length) }
+        return detail(remaining: remaining, length: length, edition: split(file.title).edition)
+    }
+
+    /// Whether these are a show's episodes and not films: the server names an episode "Episode 2" and gives
+    /// it a place (the series' contract). Only the word that counts them hangs on it.
+    static func isShow(_ films: [TheaterMovie]) -> Bool {
+        !films.isEmpty && films.allSatisfy { $0.place != nil && $0.name.hasPrefix("Episode ") }
     }
 }

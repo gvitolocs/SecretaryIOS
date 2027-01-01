@@ -900,6 +900,22 @@
         }
       }
     },
+    "%lld episodes" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld afsnit"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld episodi"
+          }
+        }
+      }
+    },
     "%lld films" : {
       "localizations" : {
         "da" : {
@@ -928,6 +944,38 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%lld dalla tua lista"
+          }
+        }
+      }
+    },
+    "%lld h" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld t"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld h"
+          }
+        }
+      }
+    },
+    "%lld h %lld min" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld t %lld min"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld h %lld min"
           }
         }
       }
@@ -20143,6 +20191,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Inviato ✓"
+          }
+        }
+      }
+    },
+    "Series" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Serier"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Serie"
           }
         }
       }

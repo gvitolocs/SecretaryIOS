@@ -57,11 +57,6 @@ struct FilmsView: View {
     /// The most films read out of one folder, as before. Nonisolated: a folder's pages are read in a task of
     /// its own, off the main actor, and that task is what counts them.
     private nonisolated static let pageLimit = 2000
-    /// The hero's height as a share of the page.
-    private static let heroShare: CGFloat = 0.46
-    /// …and its ceiling, so a tall screen does not turn the opener into a banner the films have to scroll
-    /// past. It is a clamp on the share, not a second rule.
-    private static let heroMax: CGFloat = 440
 
     var body: some View {
         @Bindable var media = media
@@ -70,50 +65,31 @@ struct FilmsView: View {
         let shown = TheaterRules.films(for: choice, in: folders, all: library, query: query, watched: watched)
 
         GeometryReader { page in
+            let sizes = TheaterSizes(page: page.size.width)
             ScrollViewReader { edge in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: LucinaTokens.Space.lg) {
+                    LazyVStack(alignment: .leading, spacing: LucinaTokens.Space.xl) {
+                        // The strip is part of the page and mounted from the first frame, so nothing jumps when
+                        // the first folder lands. It scrolls away with the page: pinned under the bar it stood
+                        // over the film below it.
+                        if loading || !folders.isEmpty {
+                            TheaterPills(folders: folders, series: seriesOnPage, chosen: choice) { select($0, edge: edge) }
+                        }
                         if let loadError {
                             Text(loadError).font(LucinaTokens.Fonts.footnote).foregroundStyle(Theme.textSecondary)
                                 .padding(.horizontal, LucinaTokens.Space.gutter)
                         }
                         if let hero {
                             TheaterHero(movie: hero, album: albums[hero.playing.id],
-                                        height: heroHeight(page)) { edition, fromStart in
+                                        width: sizes.hero) { edition, fromStart in
                                 play(hero, edition, fromStart: fromStart)
                             }
                         }
-                        ForEach(pages) { shelf in
-                            TheaterShelfRow(shelf: shelf, albums: albums,
-                                            play: { movie, edition, fromStart in
-                                play(movie, edition, fromStart: fromStart)
-                            }) { shelf in
-                                if let opens = shelf.opens { select(opens, edge: edge) }
-                            }
-                        }
-                        if case let .folder(id) = choice {
-                            TheaterGrid(films: shown, album: id) { movie, edition, fromStart in
-                                play(movie, edition, fromStart: fromStart)
-                            }
-                            .padding(.horizontal, LucinaTokens.Space.gutter)
-                        }
-                        // A series' page: its name as the server gives it, how many films, and the films in
-                        // their place in it (TC-C086).
-                        if case let .series(id) = choice, let one = seriesNamed(id) {
-                            SectionHeader(verbatim: one.name) {
-                                Text("\(shown.count) films")
-                                    .font(LucinaTokens.Fonts.footnote)
-                                    .foregroundStyle(Theme.textSecondary)
-                            }
-                            .padding(.horizontal, LucinaTokens.Space.gutter)
-                            TheaterGrid(films: shown, album: nil, showsPlace: true) { movie, edition, fromStart in
-                                play(movie, edition, fromStart: fromStart)
-                            }
-                            .padding(.horizontal, LucinaTokens.Space.gutter)
-                        }
+                        shelfRows(pages, sizes: sizes, edge: edge)
+                        chosenPage(shown, sizes: sizes)
                         // Where the films will be while the folders read, so nothing jumps when they land.
                         if loading && folders.isEmpty {
-                            TheaterPlaceholders().padding(.horizontal, LucinaTokens.Space.gutter)
+                            TheaterPlaceholders(sizes: sizes).padding(.horizontal, LucinaTokens.Space.gutter)
                         }
                         if folders.isEmpty, !loading, loadError == nil {
                             ContentUnavailableView("Nothing in the Theater yet", systemImage: "film",
@@ -123,24 +99,10 @@ struct FilmsView: View {
                     .padding(.bottom, LucinaTokens.Space.xxl)
                     .id(Self.topID)
                 }
-                // The hero's own picture, blurred and dark, behind the page's top — under the pills, and
-                // under the page's colour, which `lucinaScreen` puts in behind this.
-                .background(alignment: .top) {
-                    if let hero {
-                        TheaterHeroBackdrop(movie: hero, size: CGSize(width: page.size.width,
-                                                                      height: heroHeight(page) + LucinaTokens.Space.xxxl))
-                            .frame(maxHeight: .infinity, alignment: .top)
-                    }
-                }
                 .lucinaScreen("Theater")
-                .safeAreaInset(edge: .top, spacing: 0) {
-                    // Mounted from the first frame, showing only the *All* pill while the folders are on their
-                    // way: the strip's place is part of the page, so the top inset does not grow by its 60
-                    // points the moment the first folder lands and push the page down (TC-C071 fix2).
-                    if loading || !folders.isEmpty {
-                        TheaterPills(folders: folders, series: seriesOnPage, chosen: choice) { select($0, edge: edge) }
-                    }
-                }
+                // A bar with a floor: films scroll away under it instead of showing through the title.
+                .toolbarBackground(Theme.page, for: .navigationBar)
+                .toolbarBackground(.visible, for: .navigationBar)
                 .searchable(text: $query, prompt: Text("Search films"))
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     if media.current != nil, !media.presented { MiniPlayer() }
@@ -263,12 +225,57 @@ struct FilmsView: View {
         return TheaterRules.hero(all: here, resumed: resumed, watched: watched)
     }
 
-    /// The hero's height: the page's share of itself, between 200 points and one screen's worth.
-    /// `page.size.height` alone, with no safe-area terms: the large title collapsing, the mini player
-    /// appearing and the search keyboard are all changes to the safe area, and a height read from them
-    /// resized the hero and moved the page under it mid-read (TC-C071 fix2).
-    private func heroHeight(_ page: GeometryProxy) -> CGFloat {
-        min(Self.heroMax, max(200, page.size.height * Self.heroShare))
+    /// The *All* page: what to go on with, then the series as one row of tiles, then the other shelves.
+    @ViewBuilder private func shelfRows(_ pages: [TheaterShelf], sizes: TheaterSizes, edge: ScrollViewProxy) -> some View {
+        let series = pages.filter { $0.isSeries }
+        ForEach(pages.filter { $0.id == TheaterShelf.continueID }) { shelf in
+            row(shelf, sizes: sizes, edge: edge)
+        }
+        if !series.isEmpty {
+            TheaterSeriesRow(shelves: series, sizes: sizes) { shelf in
+                if let opens = shelf.opens { select(opens, edge: edge) }
+            }
+        }
+        ForEach(pages.filter { $0.id != TheaterShelf.continueID && !$0.isSeries }) { shelf in
+            row(shelf, sizes: sizes, edge: edge)
+        }
+    }
+
+    /// A folder's page is its films; a series' page is its name as the server gives it, how many films, and
+    /// the films in their place in it (TC-C086).
+    @ViewBuilder private func chosenPage(_ shown: [TheaterMovie], sizes: TheaterSizes) -> some View {
+        switch choice {
+        case .all:
+            EmptyView()
+        case let .folder(id):
+            TheaterList(films: shown, album: id, sizes: sizes) { movie, edition, fromStart in
+                play(movie, edition, fromStart: fromStart)
+            }
+            .padding(.horizontal, LucinaTokens.Space.gutter)
+        case let .series(id):
+            if let one = seriesNamed(id) {
+                VStack(alignment: .leading, spacing: LucinaTokens.Space.md) {
+                    SectionHeader(verbatim: one.name) {
+                        TheaterSeriesCount(films: shown)
+                            .font(LucinaTokens.Fonts.footnote)
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                    TheaterList(films: shown, album: nil, sizes: sizes, showsPlace: true) { movie, edition, fromStart in
+                        play(movie, edition, fromStart: fromStart)
+                    }
+                }
+                .padding(.horizontal, LucinaTokens.Space.gutter)
+            }
+        }
+    }
+
+    /// One shelf of the *All* page.
+    private func row(_ shelf: TheaterShelf, sizes: TheaterSizes, edge: ScrollViewProxy) -> some View {
+        TheaterShelfRow(shelf: shelf, albums: albums, sizes: sizes, play: { movie, edition, fromStart in
+            play(movie, edition, fromStart: fromStart)
+        }, seeAll: { shelf in
+            if let opens = shelf.opens { select(opens, edge: edge) }
+        })
     }
 
     private func select(_ pick: TheaterChoice, edge: ScrollViewProxy) {

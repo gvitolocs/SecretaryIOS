@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import Secretary
 
@@ -460,5 +461,71 @@ final class TheaterTests: XCTestCase {
         """)
         XCTAssertEqual(rows, [MediaSeries(id: "hp", name: "Harry Potter"), MediaSeries(id: "dc", name: "DC")],
                        "a row of the table says no place, and what it counts is the page's own business")
+    }
+
+    // MARK: The layout (TC-C093)
+
+    func testEveryWidthComesFromThePageAndLeavesTheNextFilmInSight() {
+        for page in [320, 375, 393, 430] as [CGFloat] {
+            let sizes = TheaterSizes(page: page)
+            XCTAssertEqual(sizes.hero, page - 2 * LucinaTokens.Space.gutter)
+            // One film to go on with and the start of the next; two small ones and the start of a third.
+            XCTAssertLessThan(sizes.large + LucinaTokens.Space.gridGap, sizes.inner)
+            XCTAssertLessThan(2 * sizes.small + 2 * LucinaTokens.Space.gridGap, page - LucinaTokens.Space.gutter)
+            XCTAssertEqual(sizes.columns, 1)
+            XCTAssertLessThan(sizes.row, sizes.inner / 2)
+        }
+        let wide = TheaterSizes(page: 820)
+        XCTAssertEqual(wide.columns, 2)
+        XCTAssertLessThanOrEqual(2 * wide.column + LucinaTokens.Space.lg, wide.inner)
+        XCTAssertLessThanOrEqual(wide.hero, 560)
+        // A page that has not been measured yet asks for nothing below zero.
+        XCTAssertEqual(TheaterSizes(page: 0).hero, 0)
+    }
+
+    /// The fault this layout is for: a poster of another shape made its card bigger than it was told to be.
+    func testAPosterOfAnyShapeNeverMakesItsBoxBigger() {
+        let posters: [CGSize] = [CGSize(width: 1600, height: 1200), CGSize(width: 2390, height: 1000), CGSize(width: 600, height: 900)]
+        for width in [141, 165, 259, 361] as [CGFloat] {
+            for poster in posters {
+                let box = UIHostingController(rootView: FilmBox(width: width) {
+                    Color.red.frame(width: poster.width, height: poster.height)
+                })
+                let size = box.sizeThatFits(in: CGSize(width: 4000, height: 4000))
+                XCTAssertEqual(size.width, width, accuracy: 0.5)
+                XCTAssertEqual(size.height, TheaterSizes.height(width), accuracy: 0.5)
+            }
+        }
+    }
+
+    func testALengthIsSaidInHoursAndMinutes() {
+        XCTAssertEqual(TheaterRules.span(7_860), String(localized: "\(2) h \(11) min"))
+        XCTAssertEqual(TheaterRules.span(7_200), String(localized: "\(2) h"))
+        XCTAssertEqual(TheaterRules.span(2_640), String(localized: "\(44) min"))
+        // Seconds from the end is still a minute, and an hour less a second is an hour.
+        XCTAssertEqual(TheaterRules.span(5), String(localized: "\(1) min"))
+        XCTAssertEqual(TheaterRules.span(3_599), String(localized: "\(1) h"))
+        XCTAssertNil(TheaterRules.span(0))
+        XCTAssertNil(TheaterRules.span(.infinity))
+    }
+
+    func testOnlyASeriesShelfIsATile() {
+        XCTAssertTrue(TheaterShelf(id: "s", title: "S", films: [] as [TheaterMovie], showsAll: true, opens: .series("s")).isSeries)
+        XCTAssertFalse(TheaterShelf(id: "f", title: "F", films: [] as [TheaterMovie], showsAll: true, opens: .folder("f")).isSeries)
+        XCTAssertFalse(TheaterShelf(id: TheaterShelf.continueID, title: "C", films: [] as [TheaterMovie], showsAll: false).isSeries)
+    }
+
+    func testEpisodesAreCountedAsEpisodes() {
+        func movie(_ name: String, place: Int?) -> TheaterMovie {
+            let file = film(name, name)
+            return TheaterMovie(key: name, name: name,
+                                film: MediaFilm(key: name, name: name, year: nil, edition: nil,
+                                                series: MediaSeries(id: "s", name: "S", order: place)),
+                                editions: [file], playing: file)
+        }
+        XCTAssertTrue(TheaterRules.isShow([movie("Episode 1", place: 1), movie("Episode 2", place: 2)]))
+        XCTAssertFalse(TheaterRules.isShow([movie("Episode 1", place: 1), movie("Up", place: 2)]))
+        XCTAssertFalse(TheaterRules.isShow([movie("Pokémon Heroes", place: 5)]))
+        XCTAssertFalse(TheaterRules.isShow([]))
     }
 }
