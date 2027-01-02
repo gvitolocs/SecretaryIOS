@@ -212,6 +212,102 @@ pub struct AgentArgs {
     pub agent_id: String,
 }
 
+/// Arguments of `agents_left` (`GET /left`).
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LeftArgs {
+    /// Filter by lead code (e.g. TC).
+    #[serde(default)]
+    pub lead: Option<String>,
+    /// Filter by repository name (e.g. SecretaryIOS).
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// Filter by session id.
+    #[serde(default)]
+    pub session: Option<String>,
+    /// Include clean merged rows.
+    #[serde(default)]
+    pub all: Option<bool>,
+}
+
+/// Arguments of `agent_resume` (`POST /agents/resume`).
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResumeArgs {
+    /// Agent ids, run ids, or workspaces to resume.
+    #[serde(default)]
+    pub targets: Vec<String>,
+    /// Filter by lead code (e.g. TC).
+    #[serde(default)]
+    pub lead: Option<String>,
+    /// Resume all cut-off agents.
+    #[serde(default)]
+    pub all_cut_off: Option<bool>,
+    /// Override provider.
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// Override model.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Preview only without starting or queueing runs.
+    #[serde(default)]
+    pub dry_run: Option<bool>,
+    /// Resume again even if already completed/resumed.
+    #[serde(default)]
+    pub again: Option<bool>,
+}
+
+/// Arguments of `agents_archive` (`POST /agents/archive`).
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveManyArgs {
+    /// Agent ids, run ids, or workspaces to archive.
+    #[serde(default)]
+    pub targets: Vec<String>,
+    /// Filter by lead code (e.g. TC).
+    #[serde(default)]
+    pub lead: Option<String>,
+    /// Filter by repository name (e.g. SecretaryIOS).
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// Only ended agents (done, error, or stopped).
+    #[serde(default)]
+    pub ended: Option<bool>,
+    /// Only agents older than this duration (e.g. 2d, 12h, 30m).
+    #[serde(default)]
+    pub older_than: Option<String>,
+    /// Preview only; change nothing.
+    #[serde(default)]
+    pub dry_run: Option<bool>,
+    /// Override safety checks only for agents explicitly named by id.
+    #[serde(default)]
+    pub force: Option<bool>,
+}
+
+/// Arguments of `agents_unarchive` (`POST /agents/unarchive`).
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UnarchiveManyArgs {
+    /// Agent ids, run ids, or workspaces to unarchive.
+    #[serde(default)]
+    pub targets: Vec<String>,
+    /// Filter by lead code (e.g. TC).
+    #[serde(default)]
+    pub lead: Option<String>,
+    /// Filter by repository name (e.g. SecretaryIOS).
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// Only ended agents (done, error, or stopped).
+    #[serde(default)]
+    pub ended: Option<bool>,
+    /// Only agents older than this duration (e.g. 2d, 12h, 30m).
+    #[serde(default)]
+    pub older_than: Option<String>,
+    /// Preview only; change nothing.
+    #[serde(default)]
+    pub dry_run: Option<bool>,
+}
+
 /// Arguments of `agent_logs`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1499,6 +1595,155 @@ pub fn logs_text(timeline: &Value, tail: usize) -> Result<String, ToolError> {
 
 // -- errors -----------------------------------------------------------------------
 
+/// For routes added after older daemons: answer `"this daemon is older than the tool"` on 404.
+fn older_or_refusal(e: BackendError) -> ToolError {
+    if e.status == 404 {
+        return bad("this daemon is older than the tool");
+    }
+    refusal(e)
+}
+
+fn left_text(v: &Value) -> String {
+    let rows = v["rows"].as_array().cloned().unwrap_or_default();
+    let total = v["totalCount"].as_u64().unwrap_or(rows.len() as u64);
+    let merged_clean = v["mergedCleanCount"].as_u64().unwrap_or(0);
+    let mut out = format!("{total} row(s)");
+    if merged_clean > 0 {
+        out.push_str(&format!(", {merged_clean} merged clean"));
+    }
+    if let Some(ms) = v["elapsedMs"].as_u64() {
+        out.push_str(&format!(" ({ms} ms)"));
+    }
+    out.push('\n');
+    for r in &rows {
+        let mut parts = Vec::new();
+        let label = match (r["repo"].as_str(), r["name"].as_str()) {
+            (Some(repo), Some(name)) => format!("{repo}/{name}"),
+            (None, Some(name)) => name.to_owned(),
+            (Some(repo), None) => repo.to_owned(),
+            (None, None) => r["path"].as_str().unwrap_or("-").to_owned(),
+        };
+        parts.push(label);
+        if let Some(b) = r["branch"].as_str() {
+            parts.push(b.to_owned());
+        }
+        if let Some(u) = r["uncommitted"].as_u64().filter(|n| *n > 0) {
+            parts.push(format!("{u} uncommitted"));
+        }
+        if let Some(ah) = r["ahead"].as_u64().filter(|n| *n > 0) {
+            parts.push(format!("+{ah}"));
+        }
+        if r["merged"].as_bool() == Some(true) {
+            parts.push("merged".to_owned());
+        }
+        if let Some(end) = r["agentEnd"].as_str() {
+            parts.push(end.to_owned());
+        }
+        if let Some(leads) = r["leads"].as_array().filter(|a| !a.is_empty()) {
+            let ls: Vec<&str> = leads.iter().filter_map(Value::as_str).collect();
+            if !ls.is_empty() {
+                parts.push(format!("lead={}", ls.join(",")));
+            }
+        }
+        if let Some(next) = r["next"].as_str() {
+            parts.push(format!("next: {next}"));
+        }
+        if let Some(err) = r["gitError"].as_str() {
+            parts.push(format!("gitError: {err}"));
+        }
+        out.push_str(&format!("- {}\n", parts.join(" · ")));
+    }
+    out.trim_end().to_owned()
+}
+
+fn resume_text(v: &Value) -> String {
+    let dry = v["dryRun"].as_bool().unwrap_or(false);
+    let items = v["items"].as_array().cloned().unwrap_or_default();
+    let started = v["started"].as_array().map(Vec::len).unwrap_or(0);
+    let queued = v["queued"].as_array().map(Vec::len).unwrap_or(0);
+    let skipped = v["skipped"].as_array().map(Vec::len).unwrap_or(0);
+    let mut out = format!(
+        "{}{} item(s): {started} started, {queued} queued, {skipped} skipped\n",
+        if dry { "dry run · " } else { "" },
+        items.len()
+    );
+    for it in &items {
+        let mut parts = vec![
+            it["label"]
+                .as_str()
+                .or_else(|| it["target"].as_str())
+                .or_else(|| it["agentId"].as_str())
+                .unwrap_or("-")
+                .to_owned(),
+            it["status"].as_str().unwrap_or("-").to_owned(),
+        ];
+        if let Some(nid) = it["newAgentId"].as_str() {
+            parts.push(format!("-> {nid}"));
+        }
+        if let Some(p) = it["provider"].as_str() {
+            match it["model"].as_str() {
+                Some(m) => parts.push(format!("{p}/{m}")),
+                None => parts.push(p.to_owned()),
+            }
+        }
+        if let Some(r) = it["reason"].as_str() {
+            parts.push(r.to_owned());
+        }
+        if let Some(e) = it["error"].as_str() {
+            parts.push(format!("error: {e}"));
+        }
+        out.push_str(&format!("- {}\n", parts.join(" · ")));
+    }
+    out.trim_end().to_owned()
+}
+
+fn shelf_text(v: &Value) -> String {
+    let dry = v["dryRun"].as_bool().unwrap_or(false);
+    let action = v["action"].as_str().unwrap_or("archive");
+    let done = v["done"].as_array().cloned().unwrap_or_default();
+    let skipped = v["skipped"].as_array().cloned().unwrap_or_default();
+    let not_found = v["notFound"].as_array().cloned().unwrap_or_default();
+    let verb = match (action, dry) {
+        ("unarchive", true) => "Would unarchive",
+        ("unarchive", false) => "Unarchived",
+        (_, true) => "Would archive",
+        (_, false) => "Archived",
+    };
+    let mut out = format!("{verb} {} agent(s)", done.len());
+    if !skipped.is_empty() {
+        out.push_str(&format!(", skipped {}", skipped.len()));
+    }
+    if !not_found.is_empty() {
+        out.push_str(&format!(", not found {}", not_found.len()));
+    }
+    out.push('\n');
+    for i in &done {
+        out.push_str(&format!(
+            "- {} · {} · {}",
+            i["shortId"].as_str().unwrap_or(""),
+            i["title"].as_str().unwrap_or("-"),
+            i["status"].as_str().unwrap_or("")
+        ));
+        if let Some(w) = i["warning"].as_str() {
+            out.push_str(&format!(" · Warning: {w}"));
+        }
+        out.push('\n');
+    }
+    for i in &skipped {
+        out.push_str(&format!(
+            "- skipped {} ({}): {}\n",
+            i["shortId"].as_str().unwrap_or(""),
+            i["status"].as_str().unwrap_or(""),
+            i["reason"].as_str().unwrap_or("")
+        ));
+    }
+    if !not_found.is_empty() {
+        let nf: Vec<&str> = not_found.iter().filter_map(Value::as_str).collect();
+        out.push_str(&format!("Not found: {}\n", nf.join(", ")));
+    }
+    out.trim_end().to_owned()
+}
+
 /// A refusal the model can act on.
 fn refusal(e: BackendError) -> ToolError {
     let msg = e.message.clone();
@@ -2607,6 +2852,105 @@ impl Tools<'_> {
                     ),
                     target: Some(full),
                 })
+            }
+            "agents_left" => {
+                let a: LeftArgs = parse(args)?;
+                let mut query: Vec<(&str, String)> = Vec::new();
+                if let Some(v) = a.lead.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    query.push(("lead", v.to_owned()));
+                }
+                if let Some(v) = a.repo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    query.push(("repo", v.to_owned()));
+                }
+                if let Some(v) = a.session.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    query.push(("session", v.to_owned()));
+                }
+                if a.all == Some(true) {
+                    query.push(("all", "true".to_owned()));
+                }
+                let v = self
+                    .areq(Method::GET, "/left", &query, None, CALL_TIMEOUT)
+                    .await
+                    .map_err(older_or_refusal)?;
+                Ok(Outcome::text(clip(&left_text(&v))))
+            }
+            "agent_resume" => {
+                let a: ResumeArgs = parse(args)?;
+                let mut body = json!({"targets": a.targets});
+                if let Some(v) = a.lead {
+                    body["lead"] = json!(v);
+                }
+                if let Some(v) = a.all_cut_off {
+                    body["allCutOff"] = json!(v);
+                }
+                if let Some(v) = a.provider {
+                    body["provider"] = json!(v);
+                }
+                if let Some(v) = a.model {
+                    body["model"] = json!(v);
+                }
+                if let Some(v) = a.dry_run {
+                    body["dryRun"] = json!(v);
+                }
+                if let Some(v) = a.again {
+                    body["again"] = json!(v);
+                }
+                let v = self
+                    .areq(Method::POST, "/resume", &[], Some(&body), CALL_TIMEOUT)
+                    .await
+                    .map_err(older_or_refusal)?;
+                Ok(Outcome::text(clip(&resume_text(&v))))
+            }
+            "agents_archive" => {
+                let a: ArchiveManyArgs = parse(args)?;
+                let mut body = json!({"targets": a.targets});
+                if let Some(v) = a.lead {
+                    body["lead"] = json!(v);
+                }
+                if let Some(v) = a.repo {
+                    body["repo"] = json!(v);
+                }
+                if let Some(v) = a.ended {
+                    body["ended"] = json!(v);
+                }
+                if let Some(v) = a.older_than {
+                    body["olderThan"] = json!(v);
+                }
+                if let Some(v) = a.dry_run {
+                    body["dryRun"] = json!(v);
+                }
+                if let Some(v) = a.force {
+                    body["force"] = json!(v);
+                }
+                let v = self
+                    .areq(Method::POST, "/archive", &[], Some(&body), CALL_TIMEOUT)
+                    .await
+                    .map_err(older_or_refusal)?;
+                Ok(Outcome::text(clip(&shelf_text(&v))))
+            }
+            "agents_unarchive" => {
+                let a: UnarchiveManyArgs = parse(args)?;
+                let mut body = json!({"targets": a.targets});
+                if let Some(v) = a.lead {
+                    body["lead"] = json!(v);
+                }
+                if let Some(v) = a.repo {
+                    body["repo"] = json!(v);
+                }
+                if let Some(v) = a.ended {
+                    body["ended"] = json!(v);
+                }
+                if let Some(v) = a.older_than {
+                    body["olderThan"] = json!(v);
+                }
+                if let Some(v) = a.dry_run {
+                    body["dryRun"] = json!(v);
+                }
+                let v = self
+                    .areq(Method::POST, "/unarchive", &[], Some(&body), CALL_TIMEOUT)
+                    .await
+                    .map_err(older_or_refusal)?;
+                Ok(Outcome::text(clip(&shelf_text(&v))))
             }
             "workspaces_list" => {
                 let a: WorkspacesArgs = parse(args)?;

@@ -18,8 +18,12 @@
 //! | PATCH | `/agents/{id}` | `{title}` | snapshot |
 //! | POST | `/agents/{id}/send` | `{prompt, activeTurnBehavior}` | `{disposition}` |
 //! | POST | `/agents/{id}/stop` | | `{agentId, stopped}` |
+//! | POST | `/agents/archive` | `{targets, lead?, repo?, ended?, olderThan?, dryRun?, force?}` | shelf report (one pass) |
+//! | POST | `/agents/unarchive` | `{targets, lead?, repo?, ended?, olderThan?, dryRun?}` | shelf report (one pass) |
 //! | POST | `/agents/{id}/archive` | | `{agentId, archivedAt}` |
 //! | POST | `/agents/{id}/unarchive` | | snapshot |
+//!
+//! Agent ids are UUIDs (`Uuid::new_v4`), so no agent can have the id `left`, `resume`, `archive` or `unarchive`.
 //! | DELETE | `/agents/{id}` | | `{agentId, deleted}` |
 //! | POST | `/agents/{id}/wait` | `?timeoutMs=` (0 = none) | wait result |
 //! | GET | `/agents/{id}/timeline` | `?afterSeq=&limit=` (`&subagent=<id>`: that provider subagent's, see below) | `{epoch, rows, nextSeq}` |
@@ -191,6 +195,8 @@ pub fn router(manager: Manager) -> Router {
         .route("/commands", get(commands))
         .route("/agents/{id}/send", post(send))
         .route("/agents/{id}/stop", post(stop))
+        .route("/agents/archive", post(archive_many))
+        .route("/agents/unarchive", post(unarchive_many))
         .route("/agents/{id}/archive", post(archive))
         .route("/agents/{id}/unarchive", post(unarchive))
         .route("/agents/{id}/wait", post(wait))
@@ -664,6 +670,26 @@ async fn stop(
     m.may_touch(&who(&m, &peer, &headers), &id)?;
     let stopped = m.stop(&id).await?;
     to_json(json!({"agentId": id, "stopped": stopped}))
+}
+
+async fn archive_many(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Json(body): Json<crate::manager::ShelfRequest>,
+) -> ApiResult {
+    let caller = who(&m, &peer, &headers);
+    to_json(m.archive_many(&caller, body).await?)
+}
+
+async fn unarchive_many(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Json(body): Json<crate::manager::ShelfRequest>,
+) -> ApiResult {
+    let caller = who(&m, &peer, &headers);
+    to_json(m.unarchive_many(&caller, body).await?)
 }
 
 async fn archive(

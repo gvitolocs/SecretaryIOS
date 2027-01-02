@@ -25,6 +25,7 @@ mod pipe;
 mod resume;
 mod rewind;
 mod session;
+mod shelf;
 mod term;
 mod work;
 mod ws;
@@ -67,10 +68,10 @@ pub enum Command {
     Stop(TargetArgs),
     /// Wait for an agent to become idle
     Wait(WaitArgs),
-    /// Archive an agent (soft-delete)
-    Archive(ArchiveArgs),
-    /// Restore an archived agent
-    Unarchive { id: String },
+    /// Archive one or more agents (soft-delete)
+    Archive(shelf::ArchiveArgs),
+    /// Restore one or more archived agents
+    Unarchive(shelf::UnarchiveArgs),
     /// Delete an agent (interrupt if running, then hard-delete)
     Delete(TargetArgs),
     /// Show detailed information about an agent
@@ -535,6 +536,8 @@ pub struct LsArgs {
     /// Only agents agentd runs itself, not the Claude sessions it shows (Lucina only)
     #[arg(long)]
     pub supervised: bool,
+    #[command(flatten)]
+    pub shelf: shelf::LsFilters,
 }
 
 #[derive(Args, Debug)]
@@ -583,14 +586,6 @@ pub struct WaitArgs {
     /// Also wait for the finished-run gate (Lucina only)
     #[arg(long)]
     pub gate: bool,
-}
-
-#[derive(Args, Debug)]
-pub struct ArchiveArgs {
-    pub id: String,
-    /// Archive a running agent (interrupts the active run first)
-    #[arg(long)]
-    pub force: bool,
 }
 
 /// A command failure, rendered like Paseo's `CommandError`.
@@ -1308,11 +1303,15 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
             ))
         }
         Command::Ls(a) => {
-            let v = client.get(&format!("/agents?archived={}", a.all)).await?;
+            let include_archived = a.all || a.shelf.archived;
+            let v = client
+                .get(&format!("/agents?archived={include_archived}"))
+                .await?;
             let mut agents: Vec<Value> = v["agents"].as_array().cloned().unwrap_or_default();
-            if !a.all {
+            if !include_archived {
                 agents.retain(|x| x["archivedAt"].is_null());
             }
+            shelf::filter_ls(&mut agents, &client, &a.shelf).await?;
             if a.supervised {
                 agents.retain(|x| x["provider"] != SESSION_PROVIDER);
             }
@@ -1568,44 +1567,8 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
             };
             Ok(single(result, &["agentId", "status", "message"]))
         }
-        Command::Archive(a) => {
-            let agent = resolve_as(&client, &a.id, NotFound::Plain).await?;
-            let id = agent["id"].as_str().unwrap_or_default().to_string();
-            let short = &id[..id.len().min(7)];
-            if !agent["archivedAt"].is_null() {
-                return Err(CmdError::new(
-                    "AGENT_ALREADY_ARCHIVED",
-                    format!("Agent {short} is already archived"),
-                ));
-            }
-            // A Claude session's refusal comes from the daemon, which knows if it is live.
-            if agent["status"] == "running" && !a.force && agent["provider"] != SESSION_PROVIDER {
-                return Err(CmdError::new("AGENT_RUNNING", format!("Agent {short} is currently running")).details(
-                    "Use --force to archive a running agent (it will interrupt the active run), or stop it first with: lagent stop. Use lagent delete to hard-delete it.",
-                ));
-            }
-            let v = client
-                .post(&format!("/agents/{id}/archive"), &json!({}))
-                .await
-                .map_err(|e| {
-                    CmdError::new("ARCHIVE_FAILED", format!("Failed to archive agent: {e}"))
-                })?;
-            Ok(single(
-                json!({"agentId": id, "status": "archived", "archivedAt": v["archivedAt"]}),
-                &["agentId", "status", "archivedAt"],
-            ))
-        }
-        Command::Unarchive { id } => {
-            let agent = resolve(&client, id).await?;
-            let id = agent["id"].as_str().unwrap_or_default().to_string();
-            let v = client
-                .post(&format!("/agents/{id}/unarchive"), &json!({}))
-                .await?;
-            Ok(single(
-                json!({"agentId": id, "status": v["status"]}),
-                &["agentId", "status"],
-            ))
-        }
+        Command::Archive(a) => shelf::archive(&client, a).await,
+        Command::Unarchive(a) => shelf::unarchive(&client, a).await,
         Command::Delete(a) => {
             let agents = targets(&client, a).await?;
             let mut deleted = Vec::new();
