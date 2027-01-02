@@ -21,6 +21,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1800,7 +1801,11 @@ impl Manager {
         }
 
         // Kick off one background read per valid worktree not already in flight.
-        // Detached tasks keep running if the 1.5 s answer budget expires!
+        // While this request is waiting (within the 1.5 s budget), tasks use `fg_sem` (16 permits,
+        // normal priority). Once the request returns at the budget cutoff, any unstarted leftover
+        // tasks switch to `bg_sem` (4 permits, low priority) so subsequent filtered calls
+        // (`--lead TC`, `--repo SecretaryIOS`) are never starved behind leftover reads.
+        let fg_active = Arc::new(AtomicBool::new(true));
         let mut fresh_results: HashMap<PathBuf, GitResult> = HashMap::new();
         let (tx, mut rx) = mpsc::unbounded_channel::<(PathBuf, GitResult)>();
         let mut pending = 0usize;
@@ -1820,22 +1825,59 @@ impl Manager {
                     .cloned()
                     .flatten();
                 let tx = tx.clone();
+                let fg_active = fg_active.clone();
                 pending += 1;
                 tokio::spawn(async move {
                     let _guard = guard;
-                    let res = match cache.fg_sem.acquire().await {
-                        Ok(_permit) => {
-                            read_worktree_live(
-                                &cache,
-                                &path,
-                                dirs,
-                                explicit_base.as_deref(),
-                                pre_trunk.as_deref(),
-                                false,
-                            )
-                            .await
+                    let res = if fg_active.load(Ordering::Relaxed) {
+                        match cache.fg_sem.acquire().await {
+                            Ok(permit) => {
+                                let low = !fg_active.load(Ordering::Relaxed);
+                                if low {
+                                    drop(permit);
+                                    match cache.bg_sem.acquire().await {
+                                        Ok(_bg) => {
+                                            read_worktree_live(
+                                                &cache,
+                                                &path,
+                                                dirs,
+                                                explicit_base.as_deref(),
+                                                pre_trunk.as_deref(),
+                                                true,
+                                            )
+                                            .await
+                                        }
+                                        Err(_) => GitResult::no_answer(None),
+                                    }
+                                } else {
+                                    read_worktree_live(
+                                        &cache,
+                                        &path,
+                                        dirs,
+                                        explicit_base.as_deref(),
+                                        pre_trunk.as_deref(),
+                                        false,
+                                    )
+                                    .await
+                                }
+                            }
+                            Err(_) => GitResult::no_answer(None),
                         }
-                        Err(_) => GitResult::no_answer(None),
+                    } else {
+                        match cache.bg_sem.acquire().await {
+                            Ok(_bg) => {
+                                read_worktree_live(
+                                    &cache,
+                                    &path,
+                                    dirs,
+                                    explicit_base.as_deref(),
+                                    pre_trunk.as_deref(),
+                                    true,
+                                )
+                                .await
+                            }
+                            Err(_) => GitResult::no_answer(None),
+                        }
                     };
                     cache.maybe_save(false);
                     let _ = tx.send((path, res));
@@ -1863,6 +1905,8 @@ impl Manager {
                 None => break,
             }
         }
+        // Any remaining spawned tasks now continue on `bg_sem` at low priority.
+        fg_active.store(false, Ordering::Relaxed);
 
         // Under --wait, also wait for reads that were already in flight before this call.
         if wait_all && !waiting_inflight.is_empty() {
