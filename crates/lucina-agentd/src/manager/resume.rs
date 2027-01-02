@@ -50,8 +50,7 @@ use crate::router::Kind;
 pub const RESUME_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Human-readable summary of the lanes and models `lagent resume` may use.
-pub const ALLOWED_LANES_HELP: &str =
-    "allowed lanes: qoder, antigravity (gemini-helium, gemini-4-hydrogen), claude (claude-haiku-5-5 at medium), opencode (models ending in -free)";
+pub const ALLOWED_LANES_HELP: &str = "allowed lanes: qoder, antigravity (gemini-helium, gemini-4-hydrogen), claude (claude-haiku-5-5 at medium), opencode (models ending in -free)";
 
 const RESTART_NOTE: &str = "The agent daemon restarted; this run was interrupted.";
 
@@ -410,10 +409,65 @@ pub fn handover_prompt(from_label: &str, reason: &str, task: &str, status: Optio
     format!("{msg}\n\n{cont}")
 }
 
+/// Kind of provider refusal detected from an agent's last turn message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RefusalKind {
+    Quota,
+    Refused,
+}
+
+/// How an agent's last turn actually stands or ended, independent of whether
+/// a daemon restart later transitioned `idle` to `closed`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum LastTurnOutcome {
+    Running,
+    Completed,
+    Quota(String),
+    Refused(String),
+    Error(String),
+    Stopped(String),
+}
+
+impl LastTurnOutcome {
+    pub(super) fn is_cut_off(&self) -> bool {
+        matches!(
+            self,
+            LastTurnOutcome::Quota(_)
+                | LastTurnOutcome::Refused(_)
+                | LastTurnOutcome::Error(_)
+                | LastTurnOutcome::Stopped(_)
+        )
+    }
+
+    pub(super) fn reason(&self) -> Option<&str> {
+        match self {
+            LastTurnOutcome::Quota(r)
+            | LastTurnOutcome::Refused(r)
+            | LastTurnOutcome::Error(r)
+            | LastTurnOutcome::Stopped(r) => Some(r.as_str()),
+            LastTurnOutcome::Running | LastTurnOutcome::Completed => None,
+        }
+    }
+}
+
 /// Whether `text` indicates a provider refusal / outage / quota / auth failure.
+/// Used for error/failure texts where the turn already failed.
 pub fn is_provider_refusal_text(provider: &str, text: &str) -> bool {
+    if crate::providers::acp::quota_reply_error(text).is_some() {
+        return true;
+    }
     let t = text.to_ascii_lowercase();
     if t.contains("code: quota")
+        || t.contains("individual quota reached")
+        || t.contains("upgrade your subscription to increase your limits")
+        || t.contains("upgrade your plan to continue")
+        || t.contains("exceeded your monthly quota")
+        || t.contains("exceeded your current quota")
+        || t.contains("quota exceeded")
+        || t.contains("insufficient_quota")
+        || t.contains("quota_exhausted")
+        || t.contains("out of quota")
+        || t.contains("free usage limit reached")
         || t.contains("http 403")
         || t.contains("status 403")
         || t.contains("403 forbidden")
@@ -436,6 +490,282 @@ pub fn is_provider_refusal_text(provider: &str, text: &str) -> bool {
     false
 }
 
+/// Match a provider refusal/quota notice written as the **last assistant message** of a
+/// normally-ended turn. Unlike [`is_provider_refusal_text`], this requires the whole
+/// provider phrase (via [`crate::providers::acp::quota_reply_error`] or an anchored prefix
+/// of a short reply), so a normal report that merely mentions "quota" or "429" never matches.
+pub(super) fn reply_refusal(provider: &str, reply: &str) -> Option<(RefusalKind, String)> {
+    if let Some(line) = crate::providers::acp::quota_reply_error(reply) {
+        return Some((RefusalKind::Quota, line));
+    }
+    let trimmed = reply.trim();
+    if trimmed.is_empty() || trimmed.len() >= 400 {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let whole = lower
+        .strip_prefix("error:")
+        .map(str::trim)
+        .unwrap_or(&lower);
+    let clip = |s: &str| s.chars().take(160).collect::<String>();
+
+    const REFUSED_PHRASES: &[&str] = &[
+        "http 403",
+        "status 403",
+        "403 forbidden",
+        "failed to authenticate",
+        "claude code can't use your claude subscription",
+        "can't use your claude subscription",
+        "your plan has ended",
+        "plan has ended",
+        "payment is past due",
+        "subscription has expired",
+        "oauth session expired",
+        "please sign in",
+    ];
+    if REFUSED_PHRASES.iter().any(|p| whole.starts_with(p)) {
+        return Some((RefusalKind::Refused, clip(trimmed)));
+    }
+
+    const QUOTA_PHRASES: &[&str] = &[
+        "you've hit your weekly limit",
+        "you've hit your session limit",
+        "free usage limit reached",
+        "exceeded your current quota",
+        "quota exceeded",
+        "insufficient_quota",
+        "quota_exhausted",
+        "out of quota",
+        "code: quota",
+        "http 429",
+        "status 429",
+        "too many requests",
+        "rate limit exceeded",
+        "rate limit reached",
+        "rate-limit exceeded",
+        "rate_limit_exceeded",
+        "upgrade your subscription to increase your limits",
+    ];
+    if QUOTA_PHRASES.iter().any(|p| whole.starts_with(p))
+        || (provider == "qoder" && whole.starts_with("remotechat.stream failed (403)"))
+    {
+        return Some((RefusalKind::Quota, clip(trimmed)));
+    }
+
+    None
+}
+
+fn first_non_empty_line(text: &str, max_chars: usize) -> String {
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+/// Slice rows belonging to the last turn (everything after the last `UserMessage`).
+pub(super) fn last_turn_rows(rows: &[lucina_agents::TimelineRow]) -> &[lucina_agents::TimelineRow] {
+    match rows
+        .iter()
+        .rposition(|r| matches!(r.item, TimelineItem::UserMessage { .. }))
+    {
+        Some(idx) => &rows[idx + 1..],
+        None => rows,
+    }
+}
+
+/// Slice rows belonging to the last assistant segment of the last turn
+/// (everything after the last `UserMessage` or `Notification`).
+fn last_message_rows(rows: &[lucina_agents::TimelineRow]) -> &[lucina_agents::TimelineRow] {
+    match rows.iter().rposition(|r| {
+        matches!(
+            r.item,
+            TimelineItem::UserMessage { .. } | TimelineItem::Notification { .. }
+        )
+    }) {
+        Some(idx) => &rows[idx + 1..],
+        None => rows,
+    }
+}
+
+/// Classify an error/failure text into `Refused`, `Quota`, `Stopped`, or `Error`,
+/// combining the existing `breaker`, `acp`, `left`, and `resume` rules in one place.
+pub(super) fn classify_failure_text(provider: &str, failure_text: &str) -> LastTurnOutcome {
+    let t = failure_text.to_ascii_lowercase();
+    let reason = {
+        let line = first_non_empty_line(failure_text, 160);
+        if line.is_empty() {
+            "turn failed".to_string()
+        } else {
+            line
+        }
+    };
+
+    // Qoder's remotechat.stream 403 is a quota/rate failure, not a login refusal.
+    if provider == "qoder" && t.contains("remotechat.stream failed (403)") {
+        return LastTurnOutcome::Quota(reason);
+    }
+
+    // Check refused (403, billing, sign-in, subscription) before quota so "billing" lands in refused.
+    if [
+        "403",
+        "forbidden",
+        "billing",
+        "payment required",
+        "402",
+        "sign-in",
+        "sign in",
+        "please sign",
+        "logged out",
+        "login",
+        "log in",
+        "failed to authenticate",
+        "authentication",
+        "unauthoriz",
+        "401",
+        "credential",
+        "api key",
+        "permission_error",
+    ]
+    .iter()
+    .any(|k| t.contains(k))
+        || is_subscription_failure(&t)
+        || is_auth_failure(&t)
+        || (provider == "qoder" && is_qoder_auth_failure(&t))
+    {
+        return LastTurnOutcome::Refused(reason);
+    }
+
+    if crate::providers::acp::quota_reply_error(failure_text).is_some()
+        || [
+            "individual quota reached",
+            "quota",
+            "rate limit",
+            "rate-limit",
+            "rate_limit",
+            "usage limit",
+            "usage_limit",
+            "weekly limit",
+            "daily limit",
+            "monthly limit",
+            "session limit",
+            "hit your limit",
+            "too many requests",
+            "429",
+            "code: quota",
+            "insufficient_quota",
+            "insufficient credits",
+            "out of credits",
+            "credits",
+            "exhausted",
+        ]
+        .iter()
+        .any(|k| t.contains(k))
+        || (provider == "qoder" && is_qoder_quota_failure(&t))
+    {
+        return LastTurnOutcome::Quota(reason);
+    }
+
+    if [
+        "interrupted",
+        "daemon restarted",
+        "cancelled",
+        "canceled",
+        "aborted",
+    ]
+    .iter()
+    .any(|k| t.contains(k))
+    {
+        return LastTurnOutcome::Stopped(reason);
+    }
+
+    LastTurnOutcome::Error(reason)
+}
+
+fn error_text_from_rows(rows: &[lucina_agents::TimelineRow]) -> Option<String> {
+    rows.iter().rev().find_map(|r| match &r.item {
+        TimelineItem::Error { message } => Some(message.clone()),
+        TimelineItem::AssistantMessage { text, .. }
+            if text.starts_with(lucina_agents::events::SYSTEM_ERROR_PREFIX) =>
+        {
+            Some(text.clone())
+        }
+        _ => None,
+    })
+}
+
+/// Same logic as [`classify_last_turn`], taking only the needed record fields so callers
+/// like `lagent left` do not have to clone full `AgentRecord`s for every agent.
+pub(super) fn classify_last_turn_parts(
+    status: AgentStatus,
+    provider: &str,
+    last_error: Option<&str>,
+    has_uncontinued_handoff: bool,
+    rows: &[lucina_agents::TimelineRow],
+) -> LastTurnOutcome {
+    match status {
+        AgentStatus::Initializing | AgentStatus::Running => LastTurnOutcome::Running,
+        AgentStatus::Error => {
+            let turn = last_turn_rows(rows);
+            let row_err = error_text_from_rows(turn).or_else(|| error_text_from_rows(rows));
+            let combined = format!(
+                "{}\n{}",
+                last_error.unwrap_or_default(),
+                row_err.as_deref().unwrap_or_default()
+            );
+            classify_failure_text(provider, &combined)
+        }
+        AgentStatus::Idle | AgentStatus::Closed => {
+            if let Some(err) = last_error.filter(|s| !s.trim().is_empty()) {
+                return classify_failure_text(provider, err);
+            }
+            if has_uncontinued_handoff {
+                return LastTurnOutcome::Stopped("a hand-off interruption".into());
+            }
+            let turn = last_turn_rows(rows);
+            if turn.iter().rev().any(|r| {
+                matches!(&r.item, TimelineItem::Notification { message, .. } if message == RESTART_NOTE)
+            }) {
+                return LastTurnOutcome::Stopped("a daemon restart".into());
+            }
+            if let Some(msg) = super::last_assistant_text(last_message_rows(rows)) {
+                if let Some((kind, line)) = reply_refusal(provider, &msg) {
+                    return match kind {
+                        RefusalKind::Quota => LastTurnOutcome::Quota(line),
+                        RefusalKind::Refused => LastTurnOutcome::Refused(line),
+                    };
+                }
+            }
+            LastTurnOutcome::Completed
+        }
+    }
+}
+
+/// Single source of truth for how an agent's last turn ended, shared by `lagent left`
+/// and `lagent resume`.
+///
+/// A daemon restart moves `idle` agents to `closed` without recording an error or a
+/// restart note; those agents return [`LastTurnOutcome::Completed`]. Only an error,
+/// an uncontinued hand-off, a restart note in the last turn, or a provider refusal/quota
+/// phrase as the last message of the last turn counts as cut off.
+pub(super) fn classify_last_turn(
+    status: AgentStatus,
+    record: &lucina_agents::AgentRecord,
+    rows: &[lucina_agents::TimelineRow],
+) -> LastTurnOutcome {
+    let has_uncontinued_handoff = record.labels.contains_key(HANDOFF_LABEL)
+        && !record.labels.contains_key(CONTINUED_ON_LABEL);
+    classify_last_turn_parts(
+        status,
+        &record.provider,
+        record.last_error.as_deref(),
+        has_uncontinued_handoff,
+        rows,
+    )
+}
+
 fn short_id(id: &str) -> String {
     id.chars().take(8).collect()
 }
@@ -447,19 +777,10 @@ fn display_label(title: Option<&str>, id: &str) -> String {
 }
 
 fn short_reason(a: &Agent) -> String {
-    if let Some(err) = a.record.last_error.as_deref() {
-        let first = err.lines().map(str::trim).find(|l| !l.is_empty());
-        if let Some(line) = first {
-            let clipped: String = line.chars().take(160).collect();
-            return clipped;
-        }
-    }
-    if a.rows.iter().rev().any(|r| {
-        matches!(&r.item, TimelineItem::Notification { message, .. } if message == RESTART_NOTE)
-    }) {
-        return "a daemon restart".into();
-    }
-    "an interruption".into()
+    classify_last_turn(a.k.status, &a.record, &a.rows)
+        .reason()
+        .unwrap_or("an interruption")
+        .to_string()
 }
 
 fn is_running_or_busy(a: &Agent) -> bool {
@@ -475,18 +796,7 @@ fn is_resumable_agent(a: &Agent) -> bool {
 }
 
 fn is_cut_off(a: &Agent) -> bool {
-    match a.k.status {
-        AgentStatus::Error => true,
-        AgentStatus::Closed => {
-            a.record.last_error.is_some()
-                || (a.record.labels.contains_key(HANDOFF_LABEL)
-                    && !a.record.labels.contains_key(CONTINUED_ON_LABEL))
-                || a.rows.iter().rev().any(|r| {
-                    matches!(&r.item, TimelineItem::Notification { message, .. } if message == RESTART_NOTE)
-                })
-        }
-        AgentStatus::Initializing | AgentStatus::Running | AgentStatus::Idle => false,
-    }
+    classify_last_turn(a.k.status, &a.record, &a.rows).is_cut_off()
 }
 
 struct HandoverCtx<'a> {
@@ -513,6 +823,12 @@ impl Manager {
     fn provider_already_refused(&self, a: &Agent) -> bool {
         let r = &a.record;
         if self.inner.breaker.holds(&r.provider, Utc::now()).is_some() {
+            return true;
+        }
+        if matches!(
+            classify_last_turn(a.k.status, r, &a.rows),
+            LastTurnOutcome::Quota(_) | LastTurnOutcome::Refused(_)
+        ) {
             return true;
         }
         let text = handoff::failure_text(a);
@@ -668,12 +984,15 @@ impl Manager {
                 .filter(|l| !l.is_empty())
                 .map(str::to_string);
 
-            // Hydrate closed agents without loaded rows that might have been interrupted by restart.
-            let maybe_closed: Vec<String> = self
+            // Hydrate closed/idle agents without loaded rows so restart notes and
+            // refusal messages in the last turn are visible.
+            let maybe_unloaded: Vec<String> = self
                 .lock()
                 .values()
                 .filter(|a| is_resumable_agent(a))
-                .filter(|a| !a.rows_loaded && a.k.status == AgentStatus::Closed)
+                .filter(|a| {
+                    !a.rows_loaded && matches!(a.k.status, AgentStatus::Closed | AgentStatus::Idle)
+                })
                 .filter(|a| !a.record.labels.contains_key(CONTINUED_ON_LABEL))
                 .filter(|a| {
                     lead_filter.as_deref().is_none_or(|l| {
@@ -682,7 +1001,7 @@ impl Manager {
                 })
                 .map(|a| a.record.id.clone())
                 .collect();
-            for id in maybe_closed {
+            for id in maybe_unloaded {
                 self.hydrate(&id);
             }
 
@@ -2054,5 +2373,354 @@ mod tests {
             "mock",
             "error[E0308]: mismatched types"
         ));
+    }
+
+    #[test]
+    fn reply_refusal_matches_exact_quota_phrase_and_ignores_reports_mentioning_quota() {
+        let exact = "Individual quota reached. Resets in 5m48s";
+        assert!(is_provider_refusal_text("antigravity", exact));
+        assert_eq!(
+            reply_refusal("antigravity", exact),
+            Some((RefusalKind::Quota, exact.to_string()))
+        );
+        // Antigravity may emit the quota notice as the last line after partial output.
+        let with_prefix = "I inspected left.rs first.\n\nIndividual quota reached. Resets in 5m48s";
+        assert_eq!(
+            reply_refusal("antigravity", with_prefix),
+            Some((RefusalKind::Quota, exact.to_string()))
+        );
+        // Reports talking about quotas or refusal words must NOT match.
+        for report in [
+            "I finished fixing the quota bug and added tests for quota limits and 429 rate limit handling.",
+            "Fixed the quota message handling.",
+            "Done. The report covers Individual quota reached. Resets in 5m48s and how it is handled.",
+            "Summary:\nAll tests pass, including quota and HTTP 403 Forbidden cases.",
+        ] {
+            assert_eq!(
+                reply_refusal("antigravity", report),
+                None,
+                "report falsely matched: {report}"
+            );
+            assert_eq!(
+                reply_refusal("qoder", report),
+                None,
+                "qoder report falsely matched: {report}"
+            );
+        }
+    }
+
+    fn test_row(seq: u64, item: TimelineItem) -> lucina_agents::TimelineRow {
+        lucina_agents::TimelineRow {
+            seq,
+            timestamp: crate::now_iso(),
+            item,
+            turn_id: None,
+        }
+    }
+
+    fn insert_agent_with_rows(
+        m: &Manager,
+        cwd: &str,
+        provider: &str,
+        model: Option<&str>,
+        title: &str,
+        status: AgentStatus,
+        last_error: Option<&str>,
+        rows: Vec<lucina_agents::TimelineRow>,
+    ) -> String {
+        let now = crate::now_iso();
+        let id = uuid::Uuid::new_v4().to_string();
+        let durable_seq = rows.iter().map(|r| r.seq).max().unwrap_or(0);
+        let mut agent = Agent {
+            k: lucina_agents::lifecycle::AgentState {
+                status,
+                archived: false,
+                deleted: false,
+                pending_permissions: 0,
+                internal: false,
+                requires_attention: false,
+                attention_reason: None,
+            },
+            record: lucina_agents::AgentRecord {
+                id: id.clone(),
+                provider: provider.into(),
+                cwd: cwd.into(),
+                workspace_id: None,
+                created_at: now.clone(),
+                updated_at: now,
+                last_activity_at: None,
+                last_user_message_at: None,
+                title: Some(title.into()),
+                labels: BTreeMap::new(),
+                last_status: status,
+                last_mode_id: None,
+                config: lucina_agents::types::AgentConfig {
+                    model: model.map(str::to_string),
+                    ..Default::default()
+                },
+                runtime_info: None,
+                persistence: None,
+                last_error: last_error.map(str::to_string),
+                last_usage: None,
+                requires_attention: false,
+                attention_reason: None,
+                attention_timestamp: None,
+                internal: false,
+                archived_at: None,
+                idempotency_key: None,
+                epoch: uuid::Uuid::new_v4().to_string(),
+                gate: None,
+                gate_request: None,
+                external: false,
+                owner_device_id: None,
+                guidelines_hash: None,
+                project_memory_hash: None,
+                host: None,
+                seed_context: None,
+            },
+            session: None,
+            pending: Vec::new(),
+            active_turn: None,
+            rows,
+            rows_loaded: true,
+            durable_seq,
+            capabilities: lucina_agents::types::Capabilities::stored(),
+            modes: Vec::new(),
+            echoes_user_message: false,
+            chain_active: false,
+            turn_base: None,
+            gate_pending: false,
+            gate_running: false,
+            gate_again: false,
+            subagents: Vec::new(),
+            rewinding: false,
+            released: true,
+            antigravity_recovering: false,
+            antigravity_rate_retries: 0,
+            antigravity_tried: Vec::new(),
+        };
+        m.persist(&mut agent);
+        m.lock().insert(id.clone(), agent);
+        id
+    }
+
+    #[tokio::test]
+    async fn resume_handles_quota_text_without_again_and_skips_completed_closed() {
+        let _env_lock = env_lock().lock().await;
+        struct EnvGuard(Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("LUCINA_AGENTD_CONFIG", v),
+                    None => std::env::remove_var("LUCINA_AGENTD_CONFIG"),
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg,
+            "[routing]\n[[routing.agents]]\nname = \"backup\"\nprovider = \"mock-alt\"\nmodel = \"e2e-fast-stream\"\ntier = \"free\"\n",
+        )
+        .unwrap();
+        let _env = EnvGuard(std::env::var_os("LUCINA_AGENTD_CONFIG"));
+        std::env::set_var("LUCINA_AGENTD_CONFIG", &cfg);
+
+        let m = test_manager(
+            &dir,
+            vec![
+                std::sync::Arc::new(NamedMock {
+                    id: "antigravity".into(),
+                }),
+                std::sync::Arc::new(NamedMock {
+                    id: "mock-alt".into(),
+                }),
+            ],
+        );
+        let cwd = work.path().display().to_string();
+
+        // A: Closed after completing normally (e.g. daemon restarted while idle).
+        let completed_closed = insert_agent_with_rows(
+            &m,
+            &cwd,
+            "antigravity",
+            Some("gemini-helium"),
+            "TC-R901: finished before restart",
+            AgentStatus::Closed,
+            None,
+            vec![
+                test_row(
+                    1,
+                    TimelineItem::UserMessage {
+                        text: "do task".into(),
+                        message_id: None,
+                        client_message_id: None,
+                    },
+                ),
+                test_row(
+                    2,
+                    TimelineItem::AssistantMessage {
+                        text: "All done, tests pass.".into(),
+                        message_id: None,
+                    },
+                ),
+            ],
+        );
+
+        // B: Ended normally with the exact Antigravity quota text.
+        let quota_text = "Individual quota reached. Resets in 5m48s";
+        let quota_id = insert_agent_with_rows(
+            &m,
+            &cwd,
+            "antigravity",
+            Some("gemini-helium"),
+            "TC-R902: quota text run",
+            AgentStatus::Idle,
+            None,
+            vec![
+                test_row(
+                    1,
+                    TimelineItem::UserMessage {
+                        text: "finish TC-C108".into(),
+                        message_id: None,
+                        client_message_id: None,
+                    },
+                ),
+                test_row(
+                    2,
+                    TimelineItem::AssistantMessage {
+                        text: quota_text.into(),
+                        message_id: None,
+                    },
+                ),
+            ],
+        );
+
+        // C: Ended normally with a report that mentions "quota".
+        let report_id = insert_agent_with_rows(
+            &m,
+            &cwd,
+            "antigravity",
+            Some("gemini-helium"),
+            "TC-R903: quota report run",
+            AgentStatus::Idle,
+            None,
+            vec![
+                test_row(
+                    1,
+                    TimelineItem::UserMessage {
+                        text: "report on quota bugs".into(),
+                        message_id: None,
+                        client_message_id: None,
+                    },
+                ),
+                test_row(
+                    2,
+                    TimelineItem::AssistantMessage {
+                        text: "I investigated the quota bugs and verified how quota resets behave."
+                            .into(),
+                        message_id: None,
+                    },
+                ),
+            ],
+        );
+
+        // D: Closed with a restart note in turn 1, then resumed & completed normally in turn 2.
+        let recovered_id = insert_agent_with_rows(
+            &m,
+            &cwd,
+            "antigravity",
+            Some("gemini-helium"),
+            "TC-R904: recovered after restart",
+            AgentStatus::Closed,
+            None,
+            vec![
+                test_row(
+                    1,
+                    TimelineItem::UserMessage {
+                        text: "first turn".into(),
+                        message_id: None,
+                        client_message_id: None,
+                    },
+                ),
+                test_row(
+                    2,
+                    TimelineItem::Notification {
+                        level: lucina_agents::timeline::NotificationLevel::Warning,
+                        message: RESTART_NOTE.into(),
+                    },
+                ),
+                test_row(
+                    3,
+                    TimelineItem::UserMessage {
+                        text: "resume".into(),
+                        message_id: None,
+                        client_message_id: None,
+                    },
+                ),
+                test_row(
+                    4,
+                    TimelineItem::AssistantMessage {
+                        text: "Completed cleanly.".into(),
+                        message_id: None,
+                    },
+                ),
+            ],
+        );
+
+        // `--lead TC` must pick ONLY the quota-text agent (NOT A, C, or D) and hand it over!
+        let batch = m
+            .resume(
+                &Caller::Owner("local".into()),
+                ResumeRequest {
+                    lead: Some("TC".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let ids: Vec<&str> = batch.items.iter().map(|i| i.agent_id.as_str()).collect();
+        assert_eq!(ids, vec![quota_id.as_str()], "batch={:?}", batch.items);
+        assert_eq!(batch.items[0].mode.as_deref(), Some("handover"));
+        assert_eq!(batch.items[0].status, "resumed");
+        assert_eq!(batch.items[0].reason.as_deref(), Some(quota_text));
+
+        // Explicit check on A, C, D: all reported as completed (left alone).
+        for cid in [&completed_closed, &report_id, &recovered_id] {
+            let res = m
+                .resume(
+                    &Caller::Owner("local".into()),
+                    ResumeRequest {
+                        targets: vec![cid.clone()],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                res.items[0].status, "completed",
+                "agent {cid}: {:?}",
+                res.items[0]
+            );
+        }
+
+        // Verify `--all-cut-off` also skips A, C, D.
+        let all_dry = m
+            .resume(
+                &Caller::Owner("local".into()),
+                ResumeRequest {
+                    all_cut_off: true,
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        for item in &all_dry.items {
+            assert_ne!(item.agent_id, completed_closed);
+            assert_ne!(item.agent_id, report_id);
+            assert_ne!(item.agent_id, recovered_id);
+        }
     }
 }
