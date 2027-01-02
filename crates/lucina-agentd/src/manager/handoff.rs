@@ -33,7 +33,7 @@ use lucina_agents::timeline::NotificationLevel::{Info, Warning};
 use lucina_agents::worktree_guard::OWNER_OVERRIDE_LABEL;
 use lucina_agents::{AgentStatus, TimelineItem};
 
-use super::breaker::is_subscription_failure;
+use super::breaker::{is_qoder_quota_failure, is_subscription_failure};
 use super::{rewind::FORKED_LABEL, routing::KIND_LABEL, Agent, CreateRequest, Manager, JUNO_LABEL};
 use crate::lane::{self, Outcome};
 use crate::router::{Kind, Settings};
@@ -84,7 +84,7 @@ struct Taker {
 }
 
 /// Labels the continuation doesn't inherit.
-fn inherited(key: &str) -> bool {
+pub(super) fn inherited(key: &str) -> bool {
     !(key.starts_with("lucina.handoff")
         || key.starts_with("lucina.continued-")
         || key.starts_with("lucina.routing")
@@ -98,7 +98,7 @@ fn inherited(key: &str) -> bool {
 
 /// Was this run started with the hand-off turned off (`lucina.handoff-off=1`)? Anything else, and
 /// an absent label, keeps the hand-off on.
-fn handoff_off(labels: &std::collections::BTreeMap<String, String>) -> bool {
+pub(super) fn handoff_off(labels: &std::collections::BTreeMap<String, String>) -> bool {
     labels.get(HANDOFF_OFF_LABEL).map(String::as_str) == Some("1")
 }
 
@@ -121,12 +121,12 @@ fn may_hand_off(agent: &Agent) -> bool {
 /// same task in the same tree, so it carries that word; without it the continuation is guarded from
 /// scratch, which is what keeps a run that never needed the approval (a plan-mode agent in a main
 /// checkout, say) from handing a *writing* agent into it.
-fn owner_approved(labels: &std::collections::BTreeMap<String, String>) -> bool {
+pub(super) fn owner_approved(labels: &std::collections::BTreeMap<String, String>) -> bool {
     labels.get(OWNER_OVERRIDE_LABEL).map(String::as_str) == Some("1")
 }
 
 /// The text a failure is classified on: the error and the last system error item.
-fn failure_text(a: &Agent) -> String {
+pub(super) fn failure_text(a: &Agent) -> String {
     let last_system = a.rows.iter().rev().find_map(|r| match &r.item {
         TimelineItem::AssistantMessage { text, .. }
             if text.starts_with(lucina_agents::events::SYSTEM_ERROR_PREFIX) =>
@@ -227,6 +227,9 @@ impl Manager {
         let (class, detector) = match outcome {
             Outcome::Quota(d) => (FailureClass::Quota, d),
             Outcome::Unavailable(d) => (FailureClass::Unavailable, d),
+            Outcome::Failed if r.provider == "qoder" && is_qoder_quota_failure(&text) => {
+                (FailureClass::Quota, "qoder-refused".into())
+            }
             Outcome::Failed if is_subscription_failure(&text) => {
                 (FailureClass::Unavailable, "subscription".into())
             }
@@ -295,7 +298,7 @@ impl Manager {
         self.bump();
     }
 
-    fn provider_label(&self, id: &str) -> String {
+    pub(super) fn provider_label(&self, id: &str) -> String {
         self.inner
             .providers
             .get(id)

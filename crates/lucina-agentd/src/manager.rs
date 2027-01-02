@@ -35,23 +35,29 @@ use crate::provider::{Provider, ProviderInfo, Session, SessionConfig};
 use crate::store::{Store, StoreError, AGENT_KEEP_MIN, AGENT_RETENTION_DAYS};
 
 mod breaker;
+pub use breaker::is_qoder_quota_failure;
 mod external_agents;
 mod gate;
 mod handoff;
 mod ids;
+mod left;
 mod one_workspace;
 mod orch;
 mod permissions;
 pub(crate) mod pipeline;
 mod provider_back;
 mod provider_subagents;
+mod resume;
 mod rewind;
 mod routing;
 mod schedules;
 mod search;
 mod sessions;
+mod shelf;
 mod work;
 mod workspaces;
+
+pub use shelf::{ShelfItem, ShelfReport, ShelfRequest, SkippedItem};
 
 pub use breaker::{parse_reset, Breaker, CapsConfig, QueueConfig, Trip, CALLER_LABEL};
 pub use gate::{GateConfig, GateRequest, CONFIG_FILE};
@@ -59,6 +65,7 @@ pub use handoff::{
     carry_mode, CONTINUED_FROM_LABEL, CONTINUED_ON_LABEL, CONTINUED_PROVIDER_LABEL, HANDOFF_LABEL,
 };
 pub use ids::{ImportIds, NewId, StateId};
+pub use left::{AgentEnd, LeftAgent, LeftQuery, LeftReport, LeftRow};
 pub use one_workspace::{JoinReport, JoinedGroup, MovedCounts, SkippedGroup};
 pub use orch::{Caller, DEPTH_LABEL, MAX_DEPTH, MCP_TOKEN_LABEL, ORIGIN_LABEL, PEERS_LABEL};
 pub use permissions::{
@@ -70,6 +77,7 @@ pub use pipeline::{
 };
 pub use provider_back::{Answer as ProviderAnswer, Subject as ProviderSubject, WatchSettings};
 pub use provider_subagents::{Direction as SubagentDirection, SubagentTimeline};
+pub use resume::{ResumeItem, ResumeOutcome, ResumeRequest, ALLOWED_LANES_HELP};
 pub use rewind::{
     ForkOutcome, ForkRequest, RewindOutcome, RewindRequest, SwapOutcome, SwapRequest,
     SWAPPED_FROM_LABEL, SWAPPED_TO_LABEL,
@@ -792,6 +800,7 @@ struct Inner {
     ids: ids::Ids,
     /// Providers whose last turn failed on authentication or a quota ([`breaker`]).
     breaker: Breaker,
+    left_cache: left::Cache,
     caps: breaker::Caps,
     /// The lane cooldowns as last scanned, with a [`COOLDOWN_TTL`] lifetime (LA-C169, P3).
     cooldowns: Mutex<CooldownCache>,
@@ -880,26 +889,32 @@ fn executable_for(id: &str) -> Option<PathBuf> {
     }
 }
 
-/// One lane's cooldown, read from `~/.cache/lane/cooldowns/<lane>.json`.
+/// One lane's hold, read from `<dir>/<lane>.json` of [`crate::lane::cooldown_dirs`].
 #[derive(Debug, Clone, Default)]
 struct Cooldown {
     cooling: bool,
     quota: bool,
     until: Option<String>,
     reason: Option<String>,
+    /// Somebody set it, or it waits for somebody: nothing here ends it or asks about it.
+    by_hand: bool,
 }
 
-/// The lane cooldowns on disk. A file agentd cannot read is skipped; the directory is
-/// `~/.cache/lane/cooldowns`, and a lane's file is named `<lane>.json`.
+/// The holds of `lane` on disk. A file agentd cannot read is skipped.
 fn lane_cooldowns() -> std::collections::BTreeMap<String, Cooldown> {
     let mut out = std::collections::BTreeMap::new();
-    let Some(home) = std::env::var_os("HOME") else {
-        return out;
-    };
-    let dir = PathBuf::from(home).join(".cache/lane/cooldowns");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return out;
-    };
+    for dir in crate::lane::cooldown_dirs() {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            read_cooldowns(entries, &mut out);
+        }
+    }
+    out
+}
+
+fn read_cooldowns(
+    entries: std::fs::ReadDir,
+    out: &mut std::collections::BTreeMap<String, Cooldown>,
+) {
     for e in entries.flatten() {
         let path = e.path();
         let Some(name) = path
@@ -930,6 +945,10 @@ fn lane_cooldowns() -> std::collections::BTreeMap<String, Cooldown> {
         // Cooling while the file names a future reset, or when it carries no time and lane's
         // own marker says so.
         let cooling = until.is_some() || v.get("cooling").and_then(Value::as_bool).unwrap_or(true);
+        let by_hand = v["manual"] == true
+            || reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("set by hand"));
         out.insert(
             name,
             Cooldown {
@@ -937,10 +956,10 @@ fn lane_cooldowns() -> std::collections::BTreeMap<String, Cooldown> {
                 quota,
                 until,
                 reason,
+                by_hand,
             },
         );
     }
-    out
 }
 
 /// The shared cargo target agentd hands an agent working in a worktree of a Rust repo:
@@ -1200,6 +1219,7 @@ impl Manager {
                 work,
                 ids,
                 breaker,
+                left_cache: left::Cache::open(Some(store.dir().join(left::CACHE_FILE))),
                 caps: Default::default(),
                 queue: Mutex::new(VecDeque::new()),
                 inflight_starts: Mutex::new(Vec::new()),
@@ -2971,6 +2991,9 @@ impl Manager {
         }
         if !req.external && !req.claude_session {
             self.check_paused(&provider_id)?;
+        }
+        if !req.external && !req.claude_session {
+            self.check_barred(&provider_id, &req.cwd)?;
         }
         self.check_breaker(&provider_id)?;
         // Caps (see `breaker`): only a create from the create route, for an agent whose provider

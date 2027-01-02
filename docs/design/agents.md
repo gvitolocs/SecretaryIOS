@@ -612,6 +612,29 @@ A provider that runs out (a quota, a lane that is cooling, an Antigravity accoun
 
 Fixed in the code, not settings: the question at the reset plus 1 minute and every 10 minutes; a question takes at most 60 seconds; the flap window is 5 minutes; the second good answer comes 1 minute after the first; at most 2 continued runs a minute.
 
+## Coming back to work
+
+Four commands cover returning to paused, cut-off, or finished work across worktrees and chats:
+
+- **`left`**: shows worktrees and sessions with uncommitted files, unmerged commits, or unfinished runs (`GET /left`). Filter by lead, repo, session, or `--all` for clean merged rows.
+  ```sh
+  lagent left --lead TC --repo SecretaryIOS
+  ```
+- **`resume`**: restarts or continues cut-off or stopped agents by id, run id, or workspace (`POST /agents/resume`). Supports `--dry-run`, `--provider`/`--model`, `--all-cut-off`, and `--again`.
+  ```sh
+  lagent resume TC-R443 --dry-run
+  ```
+- **`archive`**: hides one or many agents from the active list in one pass over the store (`POST /agents/archive`) without deleting any file or worktree. With a filter (`--lead`, `--repo`, `--ended`, `--older-than`), running agents, queued agents, and worktrees with uncommitted files or commits on no other branch are skipped and listed with the reason unless named by id with `--force`. Use `lagent ls --ended` or `lagent ls --archived` with the same filters to inspect first.
+  ```sh
+  lagent archive --lead TC --ended --older-than 2d --dry-run
+  ```
+- **`unarchive`**: restores one or many archived chats (`POST /agents/unarchive`) and keeps their place in the list (`createdAt`). If a worktree directory is gone, it warns and names the branch if that branch still exists in the main repository.
+  ```sh
+  lagent unarchive --lead TC --repo SecretaryIOS
+  ```
+
+Every command accepts `--json`. The same four operations are available to agents through MCP (`agents_left`, `agent_resume`, `agents_archive`, `agents_unarchive`).
+
 ## UIs
 
 - **Web** (Solid, `web/`): an Agents plugin at `/agents` in `PLUGIN_PATHS` (`web/src/views/Shell.tsx`) and the grid in

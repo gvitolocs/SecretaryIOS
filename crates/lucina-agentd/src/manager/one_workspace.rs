@@ -469,7 +469,10 @@ impl Manager {
                 .filter(|t| entries.iter().any(|w| w.workspace_id == t.workspace_id))
                 .collect();
             if group_tasks.len() > 1 {
-                let ids: Vec<&str> = group_tasks.iter().map(|t| t.workspace_id.as_str()).collect();
+                let ids: Vec<&str> = group_tasks
+                    .iter()
+                    .map(|t| t.workspace_id.as_str())
+                    .collect();
                 reasons.push(format!("multiple pipeline tasks: {}", ids.join(", ")));
             }
             if !reasons.is_empty() {
@@ -518,11 +521,19 @@ impl Manager {
             let flaws_count = moved_tasks.iter().filter(|t| t.flaw.is_some()).count();
             let jobs_count = jobs
                 .iter()
-                .filter(|j| j.workspace_id.as_deref().is_some_and(|id| removed_set.contains(id)))
+                .filter(|j| {
+                    j.workspace_id
+                        .as_deref()
+                        .is_some_and(|id| removed_set.contains(id))
+                })
                 .count();
             let leases_count = leases
                 .iter()
-                .filter(|l| l.workspace_id.as_deref().is_some_and(|id| removed_set.contains(id)))
+                .filter(|l| {
+                    l.workspace_id
+                        .as_deref()
+                        .is_some_and(|id| removed_set.contains(id))
+                })
                 .count();
             let sessions_count = sessions
                 .iter()
@@ -550,7 +561,11 @@ impl Manager {
                 schedules_count += s
                     .runs
                     .iter()
-                    .filter(|r| r.workspace_id.as_deref().is_some_and(|id| removed_set.contains(id)))
+                    .filter(|r| {
+                        r.workspace_id
+                            .as_deref()
+                            .is_some_and(|id| removed_set.contains(id))
+                    })
                     .count();
             }
             let device_refs_count = self.inner.devices.count_workspace_refs(&removed_set);
@@ -669,7 +684,9 @@ impl Manager {
                     } else {
                         Some(new_id.clone())
                     };
-                    self.inner.workspaces.set_parent_link(&w.workspace_id, next)?;
+                    self.inner
+                        .workspaces
+                        .set_parent_link(&w.workspace_id, next)?;
                 }
             }
         }
@@ -736,9 +753,9 @@ mod tests {
 
     #[test]
     fn pick_keeper_prefers_oldest_with_agent_task_or_title_else_oldest() {
-        let a = ws("wks_a", "/tmp/x", "2026-01-01T00:00:00.000Z");
-        let b = ws("wks_b", "/tmp/x", "2026-01-02T00:00:00.000Z");
-        let mut c = ws("wks_c", "/tmp/x", "2026-01-03T00:00:00.000Z");
+        let a = ws("wks_a", "/work-trees/x", "2026-01-01T00:00:00.000Z");
+        let b = ws("wks_b", "/work-trees/x", "2026-01-02T00:00:00.000Z");
+        let mut c = ws("wks_c", "/work-trees/x", "2026-01-03T00:00:00.000Z");
         c.title = Some("Named".into());
         let entries = vec![a.clone(), b.clone(), c.clone()];
 
@@ -760,8 +777,8 @@ mod tests {
 
     #[test]
     fn diff_reasons_catches_branch_and_distinct_titles() {
-        let mut a = ws("wks_a", "/tmp/x", "2026-01-01T00:00:00.000Z");
-        let mut b = ws("wks_b", "/tmp/x", "2026-01-02T00:00:00.000Z");
+        let mut a = ws("wks_a", "/work-trees/x", "2026-01-01T00:00:00.000Z");
+        let mut b = ws("wks_b", "/work-trees/x", "2026-01-02T00:00:00.000Z");
         assert!(diff_reasons(&[a.clone(), b.clone()]).is_empty());
 
         a.title = Some("Only one title".into());

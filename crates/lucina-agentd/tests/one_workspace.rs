@@ -113,10 +113,7 @@ impl Env {
 
     fn restart(&mut self) {
         let extra = vec![
-            (
-                "WT_ROOT",
-                self.root.path().join("wt").display().to_string(),
-            ),
+            ("WT_ROOT", self.root.path().join("wt").display().to_string()),
             (
                 "WT_PROJECTS",
                 self.root.path().join("proj").display().to_string(),
@@ -220,7 +217,11 @@ fn second_run_reuses_follows_links_and_ignores_archived() {
     assert_eq!(ws3[0]["workspaceId"], id1);
 
     // Archive it: a new run must register a fresh workspace, not silently unarchive the old one.
-    let arch = e.http("POST", &format!("/workspaces/{id1}/archive"), Some(&json!({})));
+    let arch = e.http(
+        "POST",
+        &format!("/workspaces/{id1}/archive"),
+        Some(&json!({})),
+    );
     assert_eq!(arch.0, 200, "{arch:?}");
     assert!(e.active_workspaces().is_empty());
 
@@ -428,7 +429,10 @@ fn join_duplicates_dry_run_apply_moves_everything_and_backs_up() {
             Some(&json!({"isolation": "local", "path": p.display().to_string()})),
         );
         assert_eq!(r.0, 200, "{r:?}");
-        r.1["workspace"]["workspaceId"].as_str().unwrap().to_string()
+        r.1["workspace"]["workspaceId"]
+            .as_str()
+            .unwrap()
+            .to_string()
     };
     let w1 = make(&dir);
     std::thread::sleep(Duration::from_millis(20));
@@ -593,7 +597,10 @@ fn join_duplicates_dry_run_apply_moves_everything_and_backs_up() {
     let backups_before: Vec<_> = std::fs::read_dir(e.d.state())
         .unwrap()
         .flatten()
-        .filter(|x| x.file_name().to_string_lossy().contains(".bak") || x.file_name().to_string_lossy().contains("join-duplicates"))
+        .filter(|x| {
+            x.file_name().to_string_lossy().contains(".bak")
+                || x.file_name().to_string_lossy().contains("join-duplicates")
+        })
         .collect();
     assert!(backups_before.is_empty(), "{backups_before:?}");
 
@@ -601,7 +608,11 @@ fn join_duplicates_dry_run_apply_moves_everything_and_backs_up() {
     let applied = e.json(&["workspace", "join-duplicates", "--apply"]);
     assert_eq!(applied["dryRun"], false, "{applied}");
     let backup_path = PathBuf::from(applied["backup"].as_str().expect("backup path"));
-    assert!(backup_path.is_file(), "backup must exist: {}", backup_path.display());
+    assert!(
+        backup_path.is_file(),
+        "backup must exist: {}",
+        backup_path.display()
+    );
     assert_eq!(
         backup_path.parent(),
         Some(e.d.state().as_path()),
@@ -646,29 +657,55 @@ fn join_duplicates_dry_run_apply_moves_everything_and_backs_up() {
     // Task (with flaw), job, lease and session all point to w2 now.
     let db = e.db();
     let task_json: String = db
-        .query_row("SELECT record FROM pipeline_tasks WHERE id = ?1", params![w2], |r| r.get(0))
+        .query_row(
+            "SELECT record FROM pipeline_tasks WHERE id = ?1",
+            params![w2],
+            |r| r.get(0),
+        )
         .unwrap();
     let task_val: Value = serde_json::from_str(&task_json).unwrap();
     assert_eq!(task_val["workspaceId"], w2);
     assert_eq!(task_val["flaw"], "fl-123");
     assert_eq!(task_val["flawTarget"], "web");
     let old_task_count: i64 = db
-        .query_row("SELECT COUNT(*) FROM pipeline_tasks WHERE id = ?1", params![w3], |r| r.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM pipeline_tasks WHERE id = ?1",
+            params![w3],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(old_task_count, 0);
 
     let job_json: String = db
-        .query_row("SELECT record FROM pipeline_jobs WHERE id = 'job-1'", [], |r| r.get(0))
+        .query_row(
+            "SELECT record FROM pipeline_jobs WHERE id = 'job-1'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
-    assert_eq!(serde_json::from_str::<Value>(&job_json).unwrap()["workspaceId"], w2);
+    assert_eq!(
+        serde_json::from_str::<Value>(&job_json).unwrap()["workspaceId"],
+        w2
+    );
 
     let lease_json: String = db
-        .query_row("SELECT record FROM device_leases WHERE device = 'iphone'", [], |r| r.get(0))
+        .query_row(
+            "SELECT record FROM device_leases WHERE device = 'iphone'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
-    assert_eq!(serde_json::from_str::<Value>(&lease_json).unwrap()["workspaceId"], w2);
+    assert_eq!(
+        serde_json::from_str::<Value>(&lease_json).unwrap()["workspaceId"],
+        w2
+    );
 
     let sess_json: String = db
-        .query_row("SELECT record FROM claude_sessions WHERE id = 'local_sess1'", [], |r| r.get(0))
+        .query_row(
+            "SELECT record FROM claude_sessions WHERE id = 'local_sess1'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     let sess_ws = serde_json::from_str::<Value>(&sess_json).unwrap()["workspaces"]
         .as_array()
@@ -697,7 +734,10 @@ fn join_duplicates_skips_entries_that_differ_in_title_or_branch() {
         }
         let r = e.http("POST", "/workspaces", Some(&body));
         assert_eq!(r.0, 200, "{r:?}");
-        r.1["workspace"]["workspaceId"].as_str().unwrap().to_string()
+        r.1["workspace"]["workspaceId"]
+            .as_str()
+            .unwrap()
+            .to_string()
     };
     let _t1 = make(&dir_t, Some("Auth work"));
     let _t2 = make(&dir_t, Some("Billing work"));
@@ -708,7 +748,11 @@ fn join_duplicates_skips_entries_that_differ_in_title_or_branch() {
     {
         let db = e.db();
         let raw: String = db
-            .query_row("SELECT record FROM workspaces WHERE id = ?1", params![b2], |r| r.get(0))
+            .query_row(
+                "SELECT record FROM workspaces WHERE id = ?1",
+                params![b2],
+                |r| r.get(0),
+            )
             .unwrap();
         let mut v: Value = serde_json::from_str(&raw).unwrap();
         v["branch"] = json!("other-branch");
@@ -720,7 +764,11 @@ fn join_duplicates_skips_entries_that_differ_in_title_or_branch() {
     }
     e.restart();
 
-    let res = e.http("POST", "/workspaces/join-duplicates", Some(&json!({"apply": true})));
+    let res = e.http(
+        "POST",
+        "/workspaces/join-duplicates",
+        Some(&json!({"apply": true})),
+    );
     assert_eq!(res.0, 200, "{res:?}");
     let body = res.1;
     assert_eq!(body["joined"].as_array().unwrap().len(), 0, "{body}");
@@ -754,7 +802,14 @@ fn join_duplicates_leaves_dirty_worktree_byte_for_byte_same() {
     );
     git(
         &repo,
-        &["worktree", "add", "-q", "-b", "feat/dirty", &wt.display().to_string()],
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/dirty",
+            &wt.display().to_string(),
+        ],
     );
     std::fs::write(wt.join("tracked.txt"), "uncommitted edit\x00\n").unwrap();
     std::fs::write(wt.join("untracked.bin"), [0u8, 1, 2, 255, 42]).unwrap();

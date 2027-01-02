@@ -85,6 +85,9 @@ pub struct LaneDefaults {
     pub light_slots: Option<usize>,
     #[serde(default)]
     pub max_concurrent_runs: Option<usize>,
+    /// Where `lane` keeps its state, its holds among them.
+    #[serde(default)]
+    pub state_dir: Option<String>,
 }
 
 /// How a failed attempt is classified.
@@ -142,6 +145,32 @@ pub fn agentd_provider(name: &str, lane: &Lane) -> Option<(&'static str, Option<
         "qcode" => Some(("lucinacode", None)),
         _ => None,
     }
+}
+
+/// The directories a lane's hold may lie in, the one that counts last: an old one, and `_cooldown` under
+/// `lane`'s own state (`$LANE_STATE_DIR`, else `[defaults] state_dir` of its config). Until 2027-01-02 only
+/// the first was read, which `lane` never writes, so no hold was ever seen here (VS-C154).
+pub fn cooldown_dirs() -> Vec<PathBuf> {
+    #[derive(Default, Deserialize)]
+    struct Only {
+        #[serde(default)]
+        defaults: LaneDefaults,
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let state = std::env::var_os("LANE_STATE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let text = std::fs::read_to_string(default_path()).ok()?;
+            let dir = toml::from_str::<Only>(&text).ok()?.defaults.state_dir?;
+            Some(match dir.strip_prefix("~/") {
+                Some(rest) => home.join(rest),
+                None => PathBuf::from(dir),
+            })
+        });
+    let mut dirs = vec![home.join(".cache/lane/cooldowns")];
+    dirs.extend(state.map(|s| s.join("_cooldown")));
+    dirs
 }
 
 pub fn default_path() -> PathBuf {

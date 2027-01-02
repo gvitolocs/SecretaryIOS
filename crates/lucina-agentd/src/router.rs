@@ -201,7 +201,7 @@ impl Default for Settings {
             owner_account_reserve: 0.2,
             subscription_reserve: 0.15,
             public_repos: vec!["SecretaryIOS".into(), "Vesta".into()],
-            local_only_repos: vec!["LucinaNet".into()],
+            local_only_repos: vec!["LucinaNet".into(), "Lucinet".into()],
         }
     }
 }
@@ -248,6 +248,11 @@ impl Settings {
                 .any(|p| !p.is_empty() && r.starts_with(p.as_str()))
         })
     }
+
+    /// The same for a directory: also a clone or a worktree somewhere else, by the names in its path.
+    pub fn is_local_only_dir(&self, repo: Option<&str>, cwd: &str) -> bool {
+        self.is_local_only(repo) || cwd.split('/').any(|part| self.is_local_only(Some(part)))
+    }
 }
 
 /// One limit of an agent: what is left of it, and when it renews.
@@ -282,6 +287,8 @@ pub struct Out {
 pub struct Account {
     pub label: Option<String>,
     pub out: Option<Out>,
+    /// The owner's own: taken when none of the others is open, as the account pool takes it.
+    pub own: bool,
     /// The share of it that is not for agents.
     pub reserve: f64,
     pub windows: Vec<Window>,
@@ -392,6 +399,16 @@ fn next_daily(hour: u32, now: DateTime<Utc>) -> DateTime<Utc> {
     }
 }
 
+/// When the daily free use of `provider` comes back, for one whose settings name an hour.
+pub fn daily_renewal(provider: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    Settings::load()
+        .agents
+        .iter()
+        .find(|e| e.provider == provider)
+        .and_then(|e| e.renews_daily_at)
+        .map(|h| next_daily(h, now))
+}
+
 struct Judged {
     out: Option<Out>,
     score: f64,
@@ -495,15 +512,17 @@ pub fn rank(
             let (account, j) = accounts
                 .iter()
                 .map(|a| (a, judge(e, a, reserve.max(a.reserve), now)))
-                .min_by(|(_, a), (_, b)| {
-                    (a.out.is_some())
-                        .cmp(&b.out.is_some())
-                        .then_with(|| match (&a.out, &b.out) {
+                .min_by(|(x, a), (y, b)| {
+                    let (a, b) = ((a, x.own), (b, y.own));
+                    (a.0.out.is_some())
+                        .cmp(&b.0.out.is_some())
+                        .then(a.1.cmp(&b.1))
+                        .then_with(|| match (&a.0.out, &b.0.out) {
                             (Some(x), Some(y)) => match (x.until, y.until) {
                                 (Some(p), Some(q)) => p.cmp(&q),
                                 (p, q) => q.is_some().cmp(&p.is_some()),
                             },
-                            _ => b.score.total_cmp(&a.score),
+                            _ => b.0.score.total_cmp(&a.0.score),
                         })
                 })?;
             Some(Ranked {
@@ -671,7 +690,50 @@ mod tests {
     fn a_repository_that_may_not_leave_the_house_stays_there() {
         for k in [Kind::Easy, Kind::Build, Kind::Plan, Kind::Background] {
             assert_eq!(open(k, Some("LucinaNet-servo"), &[]), ["local"]);
+            assert_eq!(open(k, Some("Lucinet"), &[]), ["local"]);
         }
+    }
+
+    #[test]
+    fn a_clone_of_it_elsewhere_is_known_by_its_path() {
+        let s = Settings::default();
+        assert!(s.is_local_only_dir(None, "/home/nez/scratch/review/Lucinet/src"));
+        assert!(s.is_local_only_dir(Some("Lucinet"), "/anywhere"));
+        assert!(!s.is_local_only_dir(Some("LucinaOS"), "/home/nez/Projects/Lucina/LucinaOS"));
+    }
+
+    #[test]
+    fn the_owners_own_account_is_taken_when_no_other_is_open() {
+        let account = |label: &str, own: bool, w: Vec<Window>| Account {
+            label: Some(label.into()),
+            own,
+            windows: w,
+            ..Account::default()
+        };
+        let pick = |other: Vec<Window>| {
+            let f = Facts {
+                accounts: vec![
+                    account("his", true, vec![week(0.9, "2027-01-03T09:00:00Z")]),
+                    account("other", false, other),
+                ],
+                ..Facts::default()
+            };
+            rank(
+                &Settings::default(),
+                Kind::Build,
+                None,
+                &facts(&[("antigravity", f)]),
+                now(),
+            )
+            .into_iter()
+            .find(|r| r.entry.name == "antigravity")
+            .and_then(|r| r.account)
+        };
+        assert_eq!(pick(Vec::new()).as_deref(), Some("other"));
+        assert_eq!(
+            pick(vec![week(0.0, "2027-01-06T09:00:00Z")]).as_deref(),
+            Some("his")
+        );
     }
 
     #[test]

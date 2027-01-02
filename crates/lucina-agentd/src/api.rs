@@ -18,8 +18,12 @@
 //! | PATCH | `/agents/{id}` | `{title}` | snapshot |
 //! | POST | `/agents/{id}/send` | `{prompt, activeTurnBehavior}` | `{disposition}` |
 //! | POST | `/agents/{id}/stop` | | `{agentId, stopped}` |
+//! | POST | `/agents/archive` | `{targets, lead?, repo?, ended?, olderThan?, dryRun?, force?}` | shelf report (one pass) |
+//! | POST | `/agents/unarchive` | `{targets, lead?, repo?, ended?, olderThan?, dryRun?}` | shelf report (one pass) |
 //! | POST | `/agents/{id}/archive` | | `{agentId, archivedAt}` |
 //! | POST | `/agents/{id}/unarchive` | | snapshot |
+//!
+//! Agent ids are UUIDs (`Uuid::new_v4`), so no agent can have the id `left`, `resume`, `archive` or `unarchive`.
 //! | DELETE | `/agents/{id}` | | `{agentId, deleted}` |
 //! | POST | `/agents/{id}/wait` | `?timeoutMs=` (0 = none) | wait result |
 //! | GET | `/agents/{id}/timeline` | `?afterSeq=&limit=` (`&subagent=<id>`: that provider subagent's, see below) | `{epoch, rows, nextSeq}` |
@@ -85,7 +89,7 @@ use lucina_agents::PermissionResponse;
 use crate::journal::{Sequenced, Subscription};
 use crate::manager::{
     ActiveTurnBehavior, Caller, CreateRequest, ExternalRequest, Manager, ManagerError,
-    SubagentDirection, Trip,
+    ResumeRequest, SubagentDirection, Trip,
 };
 use crate::peer::{self, origin, Peer};
 use crate::workspaces::WsError;
@@ -172,6 +176,7 @@ fn to_json<T: serde::Serialize>(v: T) -> ApiResult {
 pub fn router(manager: Manager) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/left", get(left))
         .route("/providers", get(providers))
         .route("/providers/watch", get(provider_watch))
         .route("/providers/watch/log", get(provider_watch_log))
@@ -183,12 +188,15 @@ pub fn router(manager: Manager) -> Router {
         .route("/agents", get(list).post(create))
         .route("/agents/items", get(items))
         .route("/agents/summary", get(summary))
+        .route("/agents/resume", post(resume))
         .route("/agents/{id}", get(inspect).delete(delete).patch(rename))
         .route("/agents/{id}/events", post(post_events))
         .route("/agents/{id}/commands/{command_id}/ack", post(ack_command))
         .route("/commands", get(commands))
         .route("/agents/{id}/send", post(send))
         .route("/agents/{id}/stop", post(stop))
+        .route("/agents/archive", post(archive_many))
+        .route("/agents/unarchive", post(unarchive_many))
         .route("/agents/{id}/archive", post(archive))
         .route("/agents/{id}/unarchive", post(unarchive))
         .route("/agents/{id}/wait", post(wait))
@@ -233,6 +241,20 @@ pub fn router(manager: Manager) -> Router {
 
 async fn health() -> Json<Value> {
     Json(json!({"ok": true, "version": env!("CARGO_PKG_VERSION")}))
+}
+
+async fn resume(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Json(body): Json<ResumeRequest>,
+) -> ApiResult {
+    let caller = who(&m, &peer, &headers);
+    to_json(m.resume(&caller, body).await?)
+}
+
+async fn left(State(m): State<Manager>, Query(q): Query<crate::manager::LeftQuery>) -> ApiResult {
+    to_json(m.left(q).await)
 }
 
 /// The breaker of one provider (`manager/breaker.rs`): open while it is tripped.
@@ -645,6 +667,26 @@ async fn stop(
     m.may_touch(&who(&m, &peer, &headers), &id)?;
     let stopped = m.stop(&id).await?;
     to_json(json!({"agentId": id, "stopped": stopped}))
+}
+
+async fn archive_many(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Json(body): Json<crate::manager::ShelfRequest>,
+) -> ApiResult {
+    let caller = who(&m, &peer, &headers);
+    to_json(m.archive_many(&caller, body).await?)
+}
+
+async fn unarchive_many(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Json(body): Json<crate::manager::ShelfRequest>,
+) -> ApiResult {
+    let caller = who(&m, &peer, &headers);
+    to_json(m.unarchive_many(&caller, body).await?)
 }
 
 async fn archive(

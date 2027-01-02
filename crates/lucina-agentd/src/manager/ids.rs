@@ -303,8 +303,7 @@ impl Ids {
             .rows
             .iter()
             .filter(|r| {
-                ids.contains(&r.where_)
-                    || r.workspace.as_deref().is_some_and(|w| ids.contains(w))
+                ids.contains(&r.where_) || r.workspace.as_deref().is_some_and(|w| ids.contains(w))
             })
             .map(|r| r.id.clone())
             .collect();

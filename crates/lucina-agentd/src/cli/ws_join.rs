@@ -22,9 +22,7 @@ pub async fn join_duplicates(
         .post("/workspaces/join-duplicates", &body)
         .await
         .map_err(|e| match e {
-            ClientError::Api { message, .. } => {
-                CmdError::new("WORKSPACE_JOIN_FAILED", message)
-            }
+            ClientError::Api { message, .. } => CmdError::new("WORKSPACE_JOIN_FAILED", message),
             other => other.into(),
         })?;
 
