@@ -253,10 +253,7 @@ async fn resume(
     to_json(m.resume(&caller, body).await?)
 }
 
-async fn left(
-    State(m): State<Manager>,
-    Query(q): Query<crate::manager::LeftQuery>,
-) -> ApiResult {
+async fn left(State(m): State<Manager>, Query(q): Query<crate::manager::LeftQuery>) -> ApiResult {
     to_json(m.left(q).await)
 }
 

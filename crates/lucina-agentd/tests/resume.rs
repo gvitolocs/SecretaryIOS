@@ -60,11 +60,7 @@ impl Env {
                 .current_dir(work.path()),
         );
         assert_eq!(init.code, 0, "{}", init.stderr);
-        Env {
-            d,
-            _cfg: cfg,
-            work,
-        }
+        Env { d, _cfg: cfg, work }
     }
 
     fn cwd(&self) -> String {
@@ -153,27 +149,24 @@ impl Env {
 #[test]
 fn same_session_goes_on_and_unarchives() {
     let e = Env::start(&[]);
-    let id = e.create_bg("mock", "TC-R101: fix parser", "emit synthetic turn failure", None);
+    let id = e.create_bg(
+        "mock",
+        "TC-R101: fix parser",
+        "emit synthetic turn failure",
+        None,
+    );
     e.wait_status(&id, "error", Duration::from_secs(10));
 
     // Archive it first: archived agents must count and be unarchived.
     e.d.lagent(&["archive", &id]);
     let archived = e.all_agents();
-    assert!(archived
-        .iter()
-        .find(|a| a["id"] == id)
-        .unwrap()["archivedAt"]
-        .is_string());
+    assert!(archived.iter().find(|a| a["id"] == id).unwrap()["archivedAt"].is_string());
 
     // Dry run must NOT unarchive or start anything.
     let dry = e.d.json(&["resume", "TC-R101", "--dry-run"]);
     assert_eq!(dry["dryRun"], true);
     assert_eq!(dry["items"][0]["status"], "continued");
-    assert!(e.all_agents()
-        .iter()
-        .find(|a| a["id"] == id)
-        .unwrap()["archivedAt"]
-        .is_string());
+    assert!(e.all_agents().iter().find(|a| a["id"] == id).unwrap()["archivedAt"].is_string());
 
     // Real resume by run id continues the same session and unarchives it.
     let res = e.d.json(&["resume", "TC-R101"]);
@@ -184,7 +177,10 @@ fn same_session_goes_on_and_unarchives() {
     assert_eq!(res["items"][0]["unarchived"], true, "{res}");
     assert_eq!(res["started"][0], id, "{res}");
     assert_eq!(e.all_agents().len(), 1, "no second agent should be created");
-    assert!(e.all_agents()[0]["archivedAt"].is_null(), "should be unarchived");
+    assert!(
+        e.all_agents()[0]["archivedAt"].is_null(),
+        "should be unarchived"
+    );
 
     let logs = e.d.lagent(&["logs", &id]).stdout;
     assert!(logs.contains("not by a mistake of yours"), "{logs}");
@@ -278,7 +274,10 @@ fn batch_resume_queues_and_drains() {
             .into_iter()
             .find(|a| a["id"] == *oid)
             .unwrap();
-        assert!(old["archivedAt"].is_string(), "old agent {oid} should be archived");
+        assert!(
+            old["archivedAt"].is_string(),
+            "old agent {oid} should be archived"
+        );
     }
 }
 
@@ -373,7 +372,10 @@ fn running_and_completed_agents_are_left_alone() {
 
     let res_done = e.d.json(&["resume", "TC-R701"]);
     assert_eq!(res_done["items"][0]["status"], "completed", "{res_done}");
-    assert!(res_done["started"].as_array().unwrap().is_empty(), "{res_done}");
+    assert!(
+        res_done["started"].as_array().unwrap().is_empty(),
+        "{res_done}"
+    );
 
     let res_again = e.d.json(&["resume", "TC-R701", "--again"]);
     assert_eq!(res_again["items"][0]["status"], "continued", "{res_again}");

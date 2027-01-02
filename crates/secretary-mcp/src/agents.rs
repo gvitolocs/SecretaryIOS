@@ -2862,7 +2862,12 @@ impl Tools<'_> {
                 if let Some(v) = a.repo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     query.push(("repo", v.to_owned()));
                 }
-                if let Some(v) = a.session.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(v) = a
+                    .session
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     query.push(("session", v.to_owned()));
                 }
                 if a.all == Some(true) {

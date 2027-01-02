@@ -141,7 +141,12 @@ fn left_end_to_end_order_filters_cache_and_broken_worktree() {
     git_ok(&wt_done_ahead, &["add", "-A"]);
     git_ok(
         &wt_done_ahead,
-        &["commit", "-q", "-m", "add feature\n\nLead: TC\nChange: TC-C104"],
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "add feature\n\nLead: TC\nChange: TC-C104",
+        ],
     );
 
     let wt_rest = make_worktree(&repo, &wt_root, "Demo", "pf-rest-dirty");
@@ -223,7 +228,10 @@ fn left_end_to_end_order_filters_cache_and_broken_worktree() {
     assert!(names.contains(&"pf-rest-dirty"), "rest present: {names:?}");
     assert!(!names.contains(&"tc-broken"), "broken hidden without --all");
     assert!(!names.contains(&"tc-nogit"), "no-git hidden without --all");
-    assert!(!names.contains(&"tc-merged-clean"), "merged hidden without --all");
+    assert!(
+        !names.contains(&"tc-merged-clean"),
+        "merged hidden without --all"
+    );
 
     let row_cut_dirty = find_row(&r1, "tc-cut-dirty");
     assert_eq!(row_cut_dirty["agentEnd"], "quota");
@@ -242,7 +250,10 @@ fn left_end_to_end_order_filters_cache_and_broken_worktree() {
     assert_eq!(row_done["agent"]["id"], ag_done);
     assert_eq!(row_done["ahead"], 1);
     assert_eq!(row_done["uncommitted"], 0);
-    assert!(row_done["next"].as_str().unwrap().starts_with("lagent merge "));
+    assert!(row_done["next"]
+        .as_str()
+        .unwrap()
+        .starts_with("lagent merge "));
 
     let row_rest = find_row(&r1, "pf-rest-dirty");
     assert_eq!(row_rest["agentEnd"], "none");
@@ -256,7 +267,8 @@ fn left_end_to_end_order_filters_cache_and_broken_worktree() {
     let txt = d.lagent(&["left", "--wait"]);
     assert_eq!(txt.code, 0, "stderr: {}", txt.stderr);
     assert!(
-        txt.stdout.contains("1 merged and clean, 1 without .git, 1 broken hidden"),
+        txt.stdout
+            .contains("1 merged and clean, 1 without .git, 1 broken hidden"),
         "stdout:\n{}",
         txt.stdout
     );
@@ -266,7 +278,10 @@ fn left_end_to_end_order_filters_cache_and_broken_worktree() {
     assert_eq!(r_all["mergedCleanCount"].as_u64(), Some(0));
     assert_eq!(r_all["noGitCount"].as_u64(), Some(0));
     assert_eq!(r_all["brokenCount"].as_u64(), Some(0));
-    assert_eq!(find_row(&r_all, "tc-merged-clean")["next"], "nothing: merged");
+    assert_eq!(
+        find_row(&r_all, "tc-merged-clean")["next"],
+        "nothing: merged"
+    );
     assert_eq!(find_row(&r_all, "tc-merged-clean")["rank"], 4);
     assert_eq!(find_row(&r_all, "tc-broken")["gitError"], "git: no answer");
     assert_eq!(find_row(&r_all, "tc-nogit")["gitError"], "git: no answer");
@@ -274,7 +289,11 @@ fn left_end_to_end_order_filters_cache_and_broken_worktree() {
     // 3. Second call hits cache for all 5 healthy worktrees.
     let r2 = d.json(&["left", "--all", "--wait"]);
     assert_eq!(r2["cacheHits"].as_u64(), Some(5), "warm cache: {r2}");
-    assert_eq!(r2["cacheMisses"].as_u64(), Some(2), "only nogit+broken miss: {r2}");
+    assert_eq!(
+        r2["cacheMisses"].as_u64(),
+        Some(2),
+        "only nogit+broken miss: {r2}"
+    );
 
     // 4. Cache notices new uncommitted file and new commit.
     write_file(&wt_done_ahead, "extra.txt", "more\n");
@@ -292,7 +311,11 @@ fn left_end_to_end_order_filters_cache_and_broken_worktree() {
     let r4 = d.json(&["left", "--all", "--wait"]);
     assert_eq!(find_row(&r4, "tc-done-ahead")["ahead"], 2);
     assert_eq!(find_row(&r4, "tc-done-ahead")["uncommitted"], 0);
-    assert_eq!(r4["cacheMisses"].as_u64(), Some(3), "changed wt + nogit + broken: {r4}");
+    assert_eq!(
+        r4["cacheMisses"].as_u64(),
+        Some(3),
+        "changed wt + nogit + broken: {r4}"
+    );
 
     // 5. `--lead TC` excludes pf-rest-dirty.
     let r_lead = d.json(&["left", "--lead", "TC", "--wait"]);
@@ -350,7 +373,10 @@ fn left_budget_stale_age_filter_before_git_single_flight_and_persistence() {
     std::fs::create_dir_all(&repo_b).unwrap();
 
     for r in [&repo_a, &repo_b] {
-        git_ok(&projects, &["init", "-q", "-b", "main", &r.display().to_string()]);
+        git_ok(
+            &projects,
+            &["init", "-q", "-b", "main", &r.display().to_string()],
+        );
         git_ok(r, &["config", "user.email", "t@t"]);
         git_ok(r, &["config", "user.name", "t"]);
         write_file(r, "a.txt", "1\n");
@@ -487,9 +513,16 @@ os.execv({real_git:?}, [{real_git:?}] + args)
     let r_cold_json_run = h_json.join().unwrap();
     let r_cold_txt = h_txt.join().unwrap();
     let took = t0.elapsed();
-    assert_eq!(r_cold_json_run.code, 0, "stderr: {}", r_cold_json_run.stderr);
+    assert_eq!(
+        r_cold_json_run.code, 0,
+        "stderr: {}",
+        r_cold_json_run.stderr
+    );
     assert_eq!(r_cold_txt.code, 0, "stderr: {}", r_cold_txt.stderr);
-    assert!(took < Duration::from_millis(2400), "budget exceeded: {took:?}");
+    assert!(
+        took < Duration::from_millis(2400),
+        "budget exceeded: {took:?}"
+    );
     assert!(
         r_cold_txt.stdout.contains("reading"),
         "expected 'reading' in table:\n{}",
@@ -507,7 +540,10 @@ os.execv({real_git:?}, [{real_git:?}] + args)
         .trim()
         .parse()
         .unwrap_or(0);
-    assert_eq!(max_inflight, 1, "expected single-flight read on tc-slow, got {max_inflight}");
+    assert_eq!(
+        max_inflight, 1,
+        "expected single-flight read on tc-slow, got {max_inflight}"
+    );
 
     // 4. Now tc-slow has a cached reading (`uncommitted: 1`). Write a second file; a non-waiting
     //    call hits the 1.5 s budget and returns the OLD reading (`1`) with `readAgeSecs`!
@@ -515,10 +551,19 @@ os.execv({real_git:?}, [{real_git:?}] + args)
     let t1 = Instant::now();
     let r_stale = d.json(&["left", "--repo", "Alpha", "--lead", "TC"]);
     let took_stale = t1.elapsed();
-    assert!(took_stale < Duration::from_millis(2400), "stale budget exceeded: {took_stale:?}");
+    assert!(
+        took_stale < Duration::from_millis(2400),
+        "stale budget exceeded: {took_stale:?}"
+    );
     let stale_row = find_row(&r_stale, "tc-slow");
-    assert_eq!(stale_row["uncommitted"], 1, "stale old reading expected: {stale_row}");
-    assert!(stale_row["readAgeSecs"].is_u64(), "readAgeSecs expected: {stale_row}");
+    assert_eq!(
+        stale_row["uncommitted"], 1,
+        "stale old reading expected: {stale_row}"
+    );
+    assert!(
+        stale_row["readAgeSecs"].is_u64(),
+        "readAgeSecs expected: {stale_row}"
+    );
     assert_eq!(stale_row["reading"], true, "{stale_row}");
 
     // Wait for the background refresh to finish so the new reading (`2`) is stored & saved.
@@ -572,7 +617,11 @@ os.execv({real_git:?}, [{real_git:?}] + args)
     let r_after_json_run = h_after_json.join().unwrap();
     assert!(t2.elapsed() < Duration::from_millis(2400));
     assert_eq!(r_after.code, 0, "stderr: {}", r_after.stderr);
-    assert_eq!(r_after_json_run.code, 0, "stderr: {}", r_after_json_run.stderr);
+    assert_eq!(
+        r_after_json_run.code, 0,
+        "stderr: {}",
+        r_after_json_run.stderr
+    );
     assert!(
         r_after.stdout.contains("2 files,"),
         "expected cached '2 files, ... ago' after restart:\n{}",

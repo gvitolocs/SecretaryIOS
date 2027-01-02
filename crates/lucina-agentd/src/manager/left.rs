@@ -687,7 +687,9 @@ async fn resolve_trunk_cached(
     let root_for_resolve = root.clone();
     let resolved = tokio::time::timeout(
         GIT_TIMEOUT,
-        tokio::task::spawn_blocking(move || trunks::resolve(&root_for_resolve).map(|t| t.base_ref())),
+        tokio::task::spawn_blocking(move || {
+            trunks::resolve(&root_for_resolve).map(|t| t.base_ref())
+        }),
     )
     .await
     .ok()
@@ -704,7 +706,12 @@ async fn resolve_trunk_cached(
             let upstream_arg = format!("{br}@{{upstream}}");
             if let Some(up) = run_git(
                 &root,
-                &["rev-parse", "--abbrev-ref", "--symbolic-full-name", &upstream_arg],
+                &[
+                    "rev-parse",
+                    "--abbrev-ref",
+                    "--symbolic-full-name",
+                    &upstream_arg,
+                ],
                 low_priority,
             )
             .await
@@ -1203,8 +1210,12 @@ async fn read_worktree_live(
     }
 
     // Cache miss: ask HEAD short hash + commit timestamp, and ahead + Lead: trailers.
-    let Some(head_out) = run_git(path, &["log", "-1", "--format=%h%x09%ct", "HEAD"], low_priority)
-        .await
+    let Some(head_out) = run_git(
+        path,
+        &["log", "-1", "--format=%h%x09%ct", "HEAD"],
+        low_priority,
+    )
+    .await
     else {
         return GitResult::no_answer(branch);
     };
@@ -1515,7 +1526,9 @@ impl Manager {
             };
             unique_commons.insert(dirs.common_dir.clone());
             let cached = cache.get_any_entry(&c.path);
-            let slow = cached.as_ref().is_some_and(|e| e.last_duration_ms > SLOW_MS);
+            let slow = cached
+                .as_ref()
+                .is_some_and(|e| e.last_duration_ms > SLOW_MS);
             let mut best_updated = String::new();
             let iter_ws = c
                 .workspace
@@ -1564,10 +1577,7 @@ impl Manager {
         stream::iter(work)
             .for_each_concurrent(BG_CONCURRENT_GIT, |(_, _, path, dirs, explicit_base)| {
                 let cache = cache.clone();
-                let pre_trunk = resolved_trunks
-                    .get(&dirs.common_dir)
-                    .cloned()
-                    .flatten();
+                let pre_trunk = resolved_trunks.get(&dirs.common_dir).cloned().flatten();
                 async move {
                     let Some(_guard) = cache.try_begin_read(&path) else {
                         return;
@@ -1751,8 +1761,14 @@ impl Manager {
 
         // Order reading priority: fast (<=1s) first, then most recently worked on by an agent.
         prepared.sort_by(|a, b| {
-            let slow_a = a.cached.as_ref().is_some_and(|e| e.last_duration_ms > SLOW_MS);
-            let slow_b = b.cached.as_ref().is_some_and(|e| e.last_duration_ms > SLOW_MS);
+            let slow_a = a
+                .cached
+                .as_ref()
+                .is_some_and(|e| e.last_duration_ms > SLOW_MS);
+            let slow_b = b
+                .cached
+                .as_ref()
+                .is_some_and(|e| e.last_duration_ms > SLOW_MS);
             let upd_a = a.agent.as_ref().map_or("", |ag| ag.updated_at.as_str());
             let upd_b = b.agent.as_ref().map_or("", |ag| ag.updated_at.as_str());
             slow_a
@@ -1820,10 +1836,7 @@ impl Manager {
                 let cache = cache.clone();
                 let dirs = dirs.clone();
                 let explicit_base = p.explicit_base.clone();
-                let pre_trunk = resolved_trunks
-                    .get(&dirs.common_dir)
-                    .cloned()
-                    .flatten();
+                let pre_trunk = resolved_trunks.get(&dirs.common_dir).cloned().flatten();
                 let tx = tx.clone();
                 let fg_active = fg_active.clone();
                 pending += 1;
@@ -2110,7 +2123,10 @@ mod tests {
 
     #[test]
     fn extract_run_id_and_branch_lead() {
-        assert_eq!(extract_run_id("TC-R441 lagent left"), Some("TC-R441".into()));
+        assert_eq!(
+            extract_run_id("TC-R441 lagent left"),
+            Some("TC-R441".into())
+        );
         assert_eq!(extract_run_id("fix (la-r007): bug"), Some("LA-R007".into()));
         assert_eq!(extract_run_id("no run id here"), None);
         assert_eq!(extract_run_id("ABC-R123"), None);
@@ -2124,10 +2140,19 @@ mod tests {
 
     #[test]
     fn classify_agent_end_maps_all_seven_states() {
-        assert_eq!(classify_agent_end(AgentStatus::Running, ""), AgentEnd::Running);
-        assert_eq!(classify_agent_end(AgentStatus::Initializing, ""), AgentEnd::Running);
+        assert_eq!(
+            classify_agent_end(AgentStatus::Running, ""),
+            AgentEnd::Running
+        );
+        assert_eq!(
+            classify_agent_end(AgentStatus::Initializing, ""),
+            AgentEnd::Running
+        );
         assert_eq!(classify_agent_end(AgentStatus::Idle, ""), AgentEnd::Done);
-        assert_eq!(classify_agent_end(AgentStatus::Closed, ""), AgentEnd::Stopped);
+        assert_eq!(
+            classify_agent_end(AgentStatus::Closed, ""),
+            AgentEnd::Stopped
+        );
         assert_eq!(
             classify_agent_end(AgentStatus::Error, "429 rate limit exceeded"),
             AgentEnd::Quota
@@ -2174,18 +2199,48 @@ mod tests {
 
     #[test]
     fn rank_order_and_next_commands() {
-        let (r_cut_dirty, n_cut_dirty, h0) =
-            rank_and_next(AgentEnd::Quota, Some("ag_1"), "wks_1", Some(2), Some(1), None);
-        let (r_cut_clean, n_cut_clean, h1) =
-            rank_and_next(AgentEnd::Refused, Some("ag_2"), "wks_2", Some(0), Some(1), None);
-        let (r_done_clean, n_done_clean, h2) =
-            rank_and_next(AgentEnd::Done, Some("ag_3"), "wks_3", Some(0), Some(2), None);
-        let (r_done_dirty, n_done_dirty, h3) =
-            rank_and_next(AgentEnd::Done, Some("ag_4"), "wks_4", Some(1), Some(2), None);
+        let (r_cut_dirty, n_cut_dirty, h0) = rank_and_next(
+            AgentEnd::Quota,
+            Some("ag_1"),
+            "wks_1",
+            Some(2),
+            Some(1),
+            None,
+        );
+        let (r_cut_clean, n_cut_clean, h1) = rank_and_next(
+            AgentEnd::Refused,
+            Some("ag_2"),
+            "wks_2",
+            Some(0),
+            Some(1),
+            None,
+        );
+        let (r_done_clean, n_done_clean, h2) = rank_and_next(
+            AgentEnd::Done,
+            Some("ag_3"),
+            "wks_3",
+            Some(0),
+            Some(2),
+            None,
+        );
+        let (r_done_dirty, n_done_dirty, h3) = rank_and_next(
+            AgentEnd::Done,
+            Some("ag_4"),
+            "wks_4",
+            Some(1),
+            Some(2),
+            None,
+        );
         let (r_rest, n_rest, h4) =
             rank_and_next(AgentEnd::None, None, "wks_5", Some(1), Some(0), None);
-        let (r_merged, n_merged, h5) =
-            rank_and_next(AgentEnd::Done, Some("ag_6"), "wks_6", Some(0), Some(0), None);
+        let (r_merged, n_merged, h5) = rank_and_next(
+            AgentEnd::Done,
+            Some("ag_6"),
+            "wks_6",
+            Some(0),
+            Some(0),
+            None,
+        );
 
         assert!(r_cut_dirty < r_cut_clean);
         assert!(r_cut_clean < r_done_clean);
@@ -2273,11 +2328,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let broken = tmp.path().join("broken");
         std::fs::create_dir_all(&broken).unwrap();
-        std::fs::write(
-            broken.join(".git"),
-            "gitdir: /nonexistent/path/to/gitdir\n",
-        )
-        .unwrap();
+        std::fs::write(broken.join(".git"), "gitdir: /nonexistent/path/to/gitdir\n").unwrap();
 
         let cache = Cache::default();
         assert!(matches!(classify_git_dirs(&broken), DirKind::Broken));
@@ -2308,11 +2359,31 @@ mod tests {
 
         // Write one entry and save (first save always runs).
         let stamp = WorktreeStamp {
-            head: FileStamp { mtime: None, len: Some(10), text: Some("ref: refs/heads/tc-a".into()) },
-            index: FileStamp { mtime: None, len: None, text: None },
-            branch_ref: FileStamp { mtime: None, len: None, text: None },
-            packed_refs: FileStamp { mtime: None, len: None, text: None },
-            trunk_ref: FileStamp { mtime: None, len: None, text: None },
+            head: FileStamp {
+                mtime: None,
+                len: Some(10),
+                text: Some("ref: refs/heads/tc-a".into()),
+            },
+            index: FileStamp {
+                mtime: None,
+                len: None,
+                text: None,
+            },
+            branch_ref: FileStamp {
+                mtime: None,
+                len: None,
+                text: None,
+            },
+            packed_refs: FileStamp {
+                mtime: None,
+                len: None,
+                text: None,
+            },
+            trunk_ref: FileStamp {
+                mtime: None,
+                len: None,
+                text: None,
+            },
             base_ref: Some("origin/main".into()),
         };
         c1.put_entry(
@@ -2375,11 +2446,23 @@ mod tests {
         let wt = root.join("wt-eng");
         git_ok(
             &root,
-            &["init", "-q", "--bare", "-b", "lucina", &origin.display().to_string()],
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "lucina",
+                &origin.display().to_string(),
+            ],
         );
         git_ok(
             &root,
-            &["clone", "-q", &origin.display().to_string(), &repo.display().to_string()],
+            &[
+                "clone",
+                "-q",
+                &origin.display().to_string(),
+                &repo.display().to_string(),
+            ],
         );
         git_ok(&repo, &["config", "user.email", "t@t"]);
         git_ok(&repo, &["config", "user.name", "t"]);
@@ -2391,7 +2474,15 @@ mod tests {
         let _ = std::fs::remove_file(repo.join(".git/refs/remotes/origin/HEAD"));
         git_ok(
             &repo,
-            &["worktree", "add", "-q", "-b", "dx-test", &wt.display().to_string(), "lucina"],
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "dx-test",
+                &wt.display().to_string(),
+                "lucina",
+            ],
         );
         write(&wt, "b.txt", "2\n");
         git_ok(&wt, &["add", "-A"]);

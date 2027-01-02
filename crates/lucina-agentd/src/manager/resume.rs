@@ -132,7 +132,8 @@ struct ResumeGuard {
 impl ResumeGuard {
     fn acquire(id: &str) -> Option<Self> {
         let mut set = in_flight().lock().unwrap_or_else(|p| p.into_inner());
-        set.insert(id.to_string()).then(|| Self { id: id.to_string() })
+        set.insert(id.to_string())
+            .then(|| Self { id: id.to_string() })
     }
 }
 
@@ -273,11 +274,7 @@ pub fn validate_lane_with(
                     "antigravity model `{m}` is not allowed for resume; {ALLOWED_LANES_HELP}"
                 ));
             }
-            Ok((
-                prov,
-                Some(m.to_string()),
-                thinking.map(str::to_string),
-            ))
+            Ok((prov, Some(m.to_string()), thinking.map(str::to_string)))
         }
         "claude" => {
             let Some(m) = model else {
@@ -369,7 +366,9 @@ pub fn title_has_run_id(title: &str, run_id: &str) -> bool {
 
 /// The lead prefix of a run id (`TC-R435` -> `TC`).
 pub fn lead_of_run_id(run_id: &str) -> Option<&str> {
-    let (prefix, rest) = run_id.split_once("-R").or_else(|| run_id.split_once("-r"))?;
+    let (prefix, rest) = run_id
+        .split_once("-R")
+        .or_else(|| run_id.split_once("-r"))?;
     (!prefix.is_empty() && !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
         .then_some(prefix)
 }
@@ -405,12 +404,7 @@ pub fn resume_message(reason: &str) -> String {
 
 /// Prompt sent to a new agent on handover: keeps the exact resume message and wraps the
 /// original task with [`handoff::continuation_prompt`] so future handovers recover it.
-pub fn handover_prompt(
-    from_label: &str,
-    reason: &str,
-    task: &str,
-    status: Option<&str>,
-) -> String {
+pub fn handover_prompt(from_label: &str, reason: &str, task: &str, status: Option<&str>) -> String {
     let msg = resume_message(reason);
     let cont = handoff::continuation_prompt(from_label, reason, task, status);
     format!("{msg}\n\n{cont}")
@@ -645,10 +639,7 @@ impl Manager {
         req: &ResumeRequest,
     ) -> Result<Vec<ResolvedTarget>, ManagerError> {
         let has_targets = !req.targets.is_empty();
-        let has_lead = req
-            .lead
-            .as_deref()
-            .is_some_and(|l| !l.trim().is_empty());
+        let has_lead = req.lead.as_deref().is_some_and(|l| !l.trim().is_empty());
         if !has_targets && !has_lead && !req.all_cut_off {
             return Err(ManagerError::Invalid(
                 "Nothing to resume: pass <agent id | run id | workspace> ..., --lead <LEAD>, or --all-cut-off.".into(),
@@ -685,9 +676,9 @@ impl Manager {
                 .filter(|a| !a.rows_loaded && a.k.status == AgentStatus::Closed)
                 .filter(|a| !a.record.labels.contains_key(CONTINUED_ON_LABEL))
                 .filter(|a| {
-                    lead_filter
-                        .as_deref()
-                        .is_none_or(|l| agent_matches_lead(a.record.title.as_deref(), &a.record.labels, l))
+                    lead_filter.as_deref().is_none_or(|l| {
+                        agent_matches_lead(a.record.title.as_deref(), &a.record.labels, l)
+                    })
                 })
                 .map(|a| a.record.id.clone())
                 .collect();
@@ -714,8 +705,7 @@ impl Manager {
                 .collect();
 
             // When multiple cut-off agents share the same run id, keep only the newest one.
-            let mut newest_by_run: BTreeMap<String, (String, String, RecencyKey)> =
-                BTreeMap::new();
+            let mut newest_by_run: BTreeMap<String, (String, String, RecencyKey)> = BTreeMap::new();
             let mut without_run: Vec<(String, String, RecencyKey)> = Vec::new();
             for (id, label, run_id, key) in candidates {
                 if let Some(rid) = run_id {
@@ -828,21 +818,9 @@ impl Manager {
         ))
     }
 
-    async fn probe_same_session(
-        &self,
-        id: &str,
-        prompt: &str,
-        timeout: Duration,
-    ) -> ProbeResult {
-        let baseline_seq = self
-            .lock()
-            .get(id)
-            .map(|a| a.durable_seq)
-            .unwrap_or(0);
-        if let Err(e) = self
-            .send(id, prompt, ActiveTurnBehavior::Interrupt)
-            .await
-        {
+    async fn probe_same_session(&self, id: &str, prompt: &str, timeout: Duration) -> ProbeResult {
+        let baseline_seq = self.lock().get(id).map(|a| a.durable_seq).unwrap_or(0);
+        if let Err(e) = self.send(id, prompt, ActiveTurnBehavior::Interrupt).await {
             return ProbeResult::Refused(e.to_string());
         }
         let mut rx = self.inner.generation.subscribe();
@@ -1075,11 +1053,7 @@ impl Manager {
                         old.record
                             .labels
                             .insert(CONTINUED_PROVIDER_LABEL.into(), taker.provider.clone());
-                        let verb = if is_queued {
-                            "queued on"
-                        } else {
-                            "resumed on"
-                        };
+                        let verb = if is_queued { "queued on" } else { "resumed on" };
                         self.append(
                             old,
                             TimelineItem::Notification {
@@ -1219,7 +1193,8 @@ impl Manager {
                     tried,
                 )
             })
-        }) else {
+        })
+        else {
             return ResumeItem {
                 target: resolved.target,
                 label: short_id(&id),
@@ -1292,16 +1267,13 @@ impl Manager {
             };
         }
 
-        let forced_other_provider = override_lane
-            .is_some_and(|(p, _, _)| p != &provider);
+        let forced_other_provider = override_lane.is_some_and(|(p, _, _)| p != &provider);
         let old_lane_allowed = self
             .validate_resume_lane(&provider, model.as_deref(), thinking.as_deref())
             .is_ok();
         let old_registered = self.inner.providers.contains_key(&provider);
-        let try_same_session = !forced_other_provider
-            && old_lane_allowed
-            && old_registered
-            && !already_refused;
+        let try_same_session =
+            !forced_other_provider && old_lane_allowed && old_registered && !already_refused;
 
         if dry_run {
             if try_same_session {
@@ -1552,8 +1524,7 @@ impl Manager {
         caller: &Caller,
         req: ResumeRequest,
     ) -> Result<ResumeOutcome, ManagerError> {
-        let (prov, model) =
-            split_provider_spec(req.provider.as_deref(), req.model.as_deref())?;
+        let (prov, model) = split_provider_spec(req.provider.as_deref(), req.model.as_deref())?;
         let override_lane = match prov {
             Some(p) => {
                 let valid = self
@@ -1640,7 +1611,10 @@ mod tests {
         assert!(validate_lane("antigravity", Some("gemini-4-hydrogen"), None).is_ok());
         assert!(validate_lane("antigravity", Some("gemini-helium-high"), None).is_ok());
         assert_eq!(
-            validate_lane("antigravity", None, None).unwrap().1.as_deref(),
+            validate_lane("antigravity", None, None)
+                .unwrap()
+                .1
+                .as_deref(),
             Some("gemini-helium")
         );
         assert_eq!(
@@ -1697,8 +1671,11 @@ mod tests {
             &self,
             config: crate::provider::SessionConfig,
             events: crate::provider::EventSink,
-        ) -> Result<std::sync::Arc<dyn crate::provider::Session>, crate::provider::ProviderError> {
-            crate::mock::MockProvider.create_session(config, events).await
+        ) -> Result<std::sync::Arc<dyn crate::provider::Session>, crate::provider::ProviderError>
+        {
+            crate::mock::MockProvider
+                .create_session(config, events)
+                .await
         }
 
         async fn resume_session(
@@ -1706,7 +1683,8 @@ mod tests {
             handle: &lucina_agents::types::PersistenceHandle,
             config: crate::provider::SessionConfig,
             events: crate::provider::EventSink,
-        ) -> Result<std::sync::Arc<dyn crate::provider::Session>, crate::provider::ProviderError> {
+        ) -> Result<std::sync::Arc<dyn crate::provider::Session>, crate::provider::ProviderError>
+        {
             crate::mock::MockProvider
                 .resume_session(handle, config, events)
                 .await
@@ -1933,7 +1911,10 @@ mod tests {
         let item = &out.items[0];
         assert_eq!(item.status, "error", "{item:?}");
         let err = item.error.as_deref().unwrap_or("");
-        assert!(err.contains("ultimate") && err.contains("costs credits"), "{err}");
+        assert!(
+            err.contains("ultimate") && err.contains("costs credits"),
+            "{err}"
+        );
         // Only the original agent should exist; no stray agent left behind.
         assert_eq!(m.lock().len(), 1);
     }
@@ -1958,7 +1939,8 @@ mod tests {
             &self,
             _config: crate::provider::SessionConfig,
             _events: crate::provider::EventSink,
-        ) -> Result<std::sync::Arc<dyn crate::provider::Session>, crate::provider::ProviderError> {
+        ) -> Result<std::sync::Arc<dyn crate::provider::Session>, crate::provider::ProviderError>
+        {
             Err(crate::provider::ProviderError::new(self.message.clone()))
         }
 
@@ -1967,7 +1949,8 @@ mod tests {
             _handle: &lucina_agents::types::PersistenceHandle,
             _config: crate::provider::SessionConfig,
             _events: crate::provider::EventSink,
-        ) -> Result<std::sync::Arc<dyn crate::provider::Session>, crate::provider::ProviderError> {
+        ) -> Result<std::sync::Arc<dyn crate::provider::Session>, crate::provider::ProviderError>
+        {
             Err(crate::provider::ProviderError::new(self.message.clone()))
         }
     }
