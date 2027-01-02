@@ -400,8 +400,12 @@ pub struct RunArgs {
     /// Antigravity account id or label
     #[arg(long)]
     pub account: Option<String>,
+    /// Model id. `--provider claude` needs one: `claude-haiku-5-5` is the cheap one.
     #[arg(long)]
     pub model: Option<String>,
+    /// Let a Claude run on an Opus, Sonnet or Fable model start: it costs money (VS-C149).
+    #[arg(long)]
+    pub allow_costly: bool,
     #[arg(long)]
     pub thinking: Option<String>,
     #[arg(long)]
@@ -591,6 +595,37 @@ impl From<ClientError> for CmdError {
 pub struct Output {
     pub json: Option<Value>,
     pub text: String,
+}
+
+/// What `lagent run` refuses on the command line before it sends anything (VS-C149). A Claude run
+/// without a model starts Opus 5.6, and Opus, Sonnet and Fable cost money, so those need
+/// `--allow-costly`. Other providers are not looked at. The HTTP API and the apps are not either: the
+/// check belongs to this command alone, and `--chain` names its own lanes and is not checked here.
+fn costly_run_refusal(provider: &str, model: Option<&str>, allow_costly: bool) -> Option<CmdError> {
+    let (provider, provider_model) = match provider.split_once('/') {
+        Some((p, m)) if !m.is_empty() => (p, Some(m)),
+        _ => (provider, None),
+    };
+    if provider != "claude" {
+        return None;
+    }
+    let model = model.filter(|m| !m.trim().is_empty()).or(provider_model);
+    match model {
+        None => Some(CmdError::new(
+            "MODEL_REQUIRED",
+            "lagent run --provider claude needs --model: without one it starts Opus 5.6, which costs money. Use --model claude-haiku-5-5.",
+        )),
+        Some(m) => {
+            let lower = m.to_ascii_lowercase();
+            let costly = ["opus", "sonnet", "fable"].iter().any(|w| lower.contains(w));
+            (costly && !allow_costly).then(|| {
+                CmdError::new(
+                    "COSTLY_MODEL",
+                    format!("--model {m} costs money. Pass --allow-costly to run it, or use --model claude-haiku-5-5."),
+                )
+            })
+        }
+    }
 }
 
 fn parse_duration_ms(s: &str) -> Option<u64> {
@@ -1108,6 +1143,13 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
             if a.prompt.trim().is_empty() {
                 return Err(CmdError::new("MISSING_PROMPT", "A prompt is required")
                     .details("Usage: lagent run [options] <prompt>"));
+            }
+            if a.chain.is_none() {
+                if let Some(refusal) =
+                    costly_run_refusal(&a.provider, a.model.as_deref(), a.allow_costly)
+                {
+                    return Err(refusal);
+                }
             }
             let (workspace_id, cwd) = ws::for_run(&client, a, &cwd).await?;
             let body = json!({
@@ -2057,5 +2099,63 @@ mod tests {
         let memory = inspect_data(&json!({"id": "abc1234", "projectMemoryHash": "abc123abc123"}));
         assert_eq!(memory["ProjectMemoryHash"], "abc123abc123");
         assert!(none.get("ProjectMemoryHash").is_none(), "{none}");
+    }
+}
+
+/// VS-C149: the command line's `run` refuses a costly Claude run it was not told to make.
+#[cfg(test)]
+mod run_refusal_tests {
+    use super::costly_run_refusal;
+
+    /// Fails when a Claude run without a model goes on to start Opus 5.6.
+    #[test]
+    fn a_claude_run_without_a_model_is_refused_with_the_way_out() {
+        let e = costly_run_refusal("claude", None, false).expect("refused");
+        assert_eq!(e.code, "MODEL_REQUIRED");
+        assert!(
+            e.message.contains("--model claude-haiku-5-5"),
+            "{}",
+            e.message
+        );
+        assert!(!e.message.contains('\n'), "one plain line: {}", e.message);
+        // A blank model is no model.
+        assert!(costly_run_refusal("claude", Some("  "), false).is_some());
+        // The flag does not stand in for a model: without one the run is still not made.
+        assert!(costly_run_refusal("claude", None, true).is_some());
+    }
+
+    /// Fails when the cheap model is refused, or when a Haiku run needs the flag.
+    #[test]
+    fn haiku_passes() {
+        assert!(costly_run_refusal("claude", Some("claude-haiku-5-5"), false).is_none());
+        assert!(costly_run_refusal("claude/claude-haiku-5-5", None, false).is_none());
+    }
+
+    /// Fails when an Opus, Sonnet or Fable run goes without `--allow-costly`.
+    #[test]
+    fn opus_sonnet_and_fable_are_refused_without_the_flag() {
+        for model in ["claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-2"] {
+            let e = costly_run_refusal("claude", Some(model), false).expect("refused");
+            assert_eq!(e.code, "COSTLY_MODEL");
+            assert!(e.message.contains("--allow-costly"), "{}", e.message);
+        }
+        assert!(costly_run_refusal("claude/claude-opus-5-6", None, false).is_some());
+    }
+
+    /// Fails when the flag does not let the costly run through.
+    #[test]
+    fn opus_with_the_flag_passes() {
+        assert!(costly_run_refusal("claude", Some("claude-opus-5-6"), true).is_none());
+        assert!(costly_run_refusal("claude", Some("claude-sonnet-5-6"), true).is_none());
+    }
+
+    /// Fails when another provider is refused, or when a provider's own model is looked at.
+    #[test]
+    fn other_providers_are_untouched() {
+        assert!(costly_run_refusal("qoder", None, false).is_none());
+        assert!(costly_run_refusal("antigravity", None, false).is_none());
+        assert!(costly_run_refusal("zen-free", None, false).is_none());
+        assert!(costly_run_refusal("qoder", Some("claude-opus-5-6"), false).is_none());
+        assert!(costly_run_refusal("antigravity@Alpha", None, false).is_none());
     }
 }
