@@ -18,8 +18,12 @@
 //! | PATCH | `/agents/{id}` | `{title}` | snapshot |
 //! | POST | `/agents/{id}/send` | `{prompt, activeTurnBehavior}` | `{disposition}` |
 //! | POST | `/agents/{id}/stop` | | `{agentId, stopped}` |
+//! | POST | `/agents/archive` | `{targets, lead?, repo?, ended?, olderThan?, dryRun?, force?}` | shelf report (one pass) |
+//! | POST | `/agents/unarchive` | `{targets, lead?, repo?, ended?, olderThan?, dryRun?}` | shelf report (one pass) |
 //! | POST | `/agents/{id}/archive` | | `{agentId, archivedAt}` |
 //! | POST | `/agents/{id}/unarchive` | | snapshot |
+//!
+//! Agent ids are UUIDs (`Uuid::new_v4`), so no agent can have the id `left`, `resume`, `archive` or `unarchive`.
 //! | DELETE | `/agents/{id}` | | `{agentId, deleted}` |
 //! | POST | `/agents/{id}/wait` | `?timeoutMs=` (0 = none) | wait result |
 //! | GET | `/agents/{id}/timeline` | `?afterSeq=&limit=` (`&subagent=<id>`: that provider subagent's, see below) | `{epoch, rows, nextSeq}` |
