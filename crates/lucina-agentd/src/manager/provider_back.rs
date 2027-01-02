@@ -72,6 +72,15 @@ pub const ASK_EVERY: Duration = Duration::from_secs(10 * 60);
 pub const AFTER_RESET: Duration = Duration::from_secs(60);
 /// How often the watch task looks.
 pub const TICK: Duration = Duration::from_secs(30);
+
+/// [`TICK`], or `LUCINA_AGENTD_WATCH_TICK_MS` for a test that runs the real service.
+fn tick_every() -> Duration {
+    std::env::var("LUCINA_AGENTD_WATCH_TICK_MS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|ms| *ms > 0)
+        .map_or(TICK, Duration::from_millis)
+}
 /// One question takes at most this long.
 pub const ASK_LIMIT: Duration = Duration::from_secs(60);
 /// Back and out again inside this window is a flap: the next notice needs two good answers, and
@@ -733,6 +742,9 @@ fn stopped_on(a: &super::Agent, subject: &Subject) -> bool {
     if r.labels.contains_key(CONTINUED_ON_LABEL) {
         return false;
     }
+    if !stopped_on_a_limit(a, Utc::now()) {
+        return false;
+    }
     match subject {
         Subject::Provider { provider } => r.provider == *provider,
         Subject::Account { account } => {
@@ -743,6 +755,22 @@ fn stopped_on(a: &super::Agent, subject: &Subject) -> bool {
         }
         Subject::Lane { lane, .. } => r.labels.get(LANE_LABEL).map(String::as_str) == Some(lane),
     }
+}
+
+/// A run older than this has been settled some other way; it is not set going again by itself.
+const GOES_ON_WITHIN: i64 = 48;
+
+/// Whether what ended the run was a limit, and lately. A run that failed on its own work, or weeks ago, has
+/// nothing to do with its provider coming back.
+fn stopped_on_a_limit(a: &super::Agent, now: DateTime<Utc>) -> bool {
+    let text = super::breaker::failure_text(a);
+    let limit = quota_words(&text)
+        || text.contains("code: quota")
+        || super::breaker::is_subscription_failure(&text)
+        || (a.record.provider == "qoder" && super::breaker::is_qoder_quota_failure(&text));
+    let lately =
+        read_time(&a.record.updated_at).is_none_or(|t| now - t < Chrono::hours(GOES_ON_WITHIN));
+    limit && lately
 }
 
 /// An agent waiting for a slot on this subject: it counts as waiting, and the queue dispatcher —
@@ -833,16 +861,16 @@ impl Manager {
         tokio::spawn(async move {
             let settings = WatchSettings::load();
             let mut closing = manager.closing();
-            let mut tick = tokio::time::interval(TICK);
+            let mut tick = tokio::time::interval(tick_every());
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             tick.tick().await;
             loop {
                 tokio::select! {
                     _ = closing.changed() => { if *closing.borrow() { break } }
                     _ = tick.tick() => {
-                        if let Some(_guard) = Guard::try_new(&PASS_RUNNING) {
-                            manager.run_pass(Utc::now(), &settings).await;
-                        }
+                        // `run_pass` holds off a second pass itself. Taking its guard here as well made
+                        // every pass of the real service return at once (VS-C154).
+                        manager.run_pass(Utc::now(), &settings).await;
                     }
                 }
             }
@@ -1176,7 +1204,8 @@ impl Manager {
             }
         } else {
             for (name, cd) in self.lane_cooldowns_cached() {
-                if !cd.cooling {
+                // What somebody put on hold is theirs to end: not an outage to follow.
+                if !cd.cooling || cd.by_hand {
                     continue;
                 }
                 // As above: a marker whose reset has passed is asked, not taken as back.
@@ -1627,19 +1656,16 @@ impl Manager {
             tracing::warn!(lane, "a lane name cannot name its cooldown file");
             return;
         }
-        let Some(home) = std::env::var_os("HOME") else {
-            return;
-        };
-        let path = PathBuf::from(home)
-            .join(".cache/lane/cooldowns")
-            .join(format!("{lane}.json"));
-        match std::fs::remove_file(&path) {
-            Ok(()) => {
-                tracing::info!(lane, path = %path.display(), "cleared the lane cooldown: the watch asked and it answered");
-                self.forget_cooldown(lane);
+        for dir in crate::lane::cooldown_dirs() {
+            let path = dir.join(format!("{lane}.json"));
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    tracing::info!(lane, path = %path.display(), "cleared the lane cooldown: the watch asked and it answered");
+                    self.forget_cooldown(lane);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!(lane, error = %e, "could not clear the lane cooldown"),
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => tracing::warn!(lane, error = %e, "could not clear the lane cooldown"),
         }
     }
 

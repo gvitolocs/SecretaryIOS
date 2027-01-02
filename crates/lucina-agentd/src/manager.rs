@@ -35,6 +35,7 @@ use crate::provider::{Provider, ProviderInfo, Session, SessionConfig};
 use crate::store::{Store, StoreError, AGENT_KEEP_MIN, AGENT_RETENTION_DAYS};
 
 mod breaker;
+pub use breaker::is_qoder_quota_failure;
 mod external_agents;
 mod gate;
 mod handoff;
@@ -886,26 +887,32 @@ fn executable_for(id: &str) -> Option<PathBuf> {
     }
 }
 
-/// One lane's cooldown, read from `~/.cache/lane/cooldowns/<lane>.json`.
+/// One lane's hold, read from `<dir>/<lane>.json` of [`crate::lane::cooldown_dirs`].
 #[derive(Debug, Clone, Default)]
 struct Cooldown {
     cooling: bool,
     quota: bool,
     until: Option<String>,
     reason: Option<String>,
+    /// Somebody set it, or it waits for somebody: nothing here ends it or asks about it.
+    by_hand: bool,
 }
 
-/// The lane cooldowns on disk. A file agentd cannot read is skipped; the directory is
-/// `~/.cache/lane/cooldowns`, and a lane's file is named `<lane>.json`.
+/// The holds of `lane` on disk. A file agentd cannot read is skipped.
 fn lane_cooldowns() -> std::collections::BTreeMap<String, Cooldown> {
     let mut out = std::collections::BTreeMap::new();
-    let Some(home) = std::env::var_os("HOME") else {
-        return out;
-    };
-    let dir = PathBuf::from(home).join(".cache/lane/cooldowns");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return out;
-    };
+    for dir in crate::lane::cooldown_dirs() {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            read_cooldowns(entries, &mut out);
+        }
+    }
+    out
+}
+
+fn read_cooldowns(
+    entries: std::fs::ReadDir,
+    out: &mut std::collections::BTreeMap<String, Cooldown>,
+) {
     for e in entries.flatten() {
         let path = e.path();
         let Some(name) = path
@@ -936,6 +943,10 @@ fn lane_cooldowns() -> std::collections::BTreeMap<String, Cooldown> {
         // Cooling while the file names a future reset, or when it carries no time and lane's
         // own marker says so.
         let cooling = until.is_some() || v.get("cooling").and_then(Value::as_bool).unwrap_or(true);
+        let by_hand = v["manual"] == true
+            || reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("set by hand"));
         out.insert(
             name,
             Cooldown {
@@ -943,10 +954,10 @@ fn lane_cooldowns() -> std::collections::BTreeMap<String, Cooldown> {
                 quota,
                 until,
                 reason,
+                by_hand,
             },
         );
     }
-    out
 }
 
 /// The shared cargo target agentd hands an agent working in a worktree of a Rust repo:
@@ -2978,6 +2989,9 @@ impl Manager {
         }
         if !req.external && !req.claude_session {
             self.check_paused(&provider_id)?;
+        }
+        if !req.external && !req.claude_session {
+            self.check_barred(&provider_id, &req.cwd)?;
         }
         self.check_breaker(&provider_id)?;
         // Caps (see `breaker`): only a create from the create route, for an agent whose provider
