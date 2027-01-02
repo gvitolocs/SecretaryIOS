@@ -1007,6 +1007,30 @@ async fn a_run_that_failed_on_its_own_work_is_not_set_going_again() {
     );
 }
 
+/// An old "queued" mark is not a run that waits: the queue itself says who does (VESTA-150).
+///
+/// Fails when the mark counts: eighteen runs of weeks ago were told as waiting for Qoder.
+#[tokio::test]
+async fn an_old_queue_mark_does_not_count_as_waiting() {
+    let _gate = serial().await;
+    let qoder = Arc::new(StandIn::new("qoder"));
+    let w = World::start(vec![qoder.clone()]).await;
+    qoder.blocks("the parser test does not compile", None);
+    w.run_with("qoder", None, &[("lucina.queued", "true")])
+        .await;
+    let reset = Utc::now() + chrono::Duration::seconds(60);
+    qoder.blocks(&quota_error(reset), Some("quota"));
+    w.errored("qoder", None).await;
+    until("the breaker tripped", || {
+        w.m.tripped_providers().contains_key("qoder")
+    })
+    .await;
+    w.pass(Utc::now()).await;
+    let log = w.m.watch_log();
+    let out = log.iter().find(|l| l["kind"] == "out").expect("it is out");
+    assert_eq!(out["waiting"], json!(1), "only the run that stopped: {out}");
+}
+
 /// Point 4: a run the owner closed, or that another agent took on, is left alone.
 ///
 /// Fails when the watch starts everything it can find: the owner's archived run is running again, and
