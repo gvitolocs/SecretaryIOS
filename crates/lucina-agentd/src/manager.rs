@@ -40,18 +40,23 @@ mod external_agents;
 mod gate;
 mod handoff;
 mod ids;
+mod left;
 mod orch;
 mod permissions;
 pub(crate) mod pipeline;
 mod provider_back;
 mod provider_subagents;
+mod resume;
 mod rewind;
 mod routing;
 mod schedules;
 mod search;
 mod sessions;
+mod shelf;
 mod work;
 mod workspaces;
+
+pub use shelf::{ShelfItem, ShelfReport, ShelfRequest, SkippedItem};
 
 pub use breaker::{parse_reset, Breaker, CapsConfig, QueueConfig, Trip, CALLER_LABEL};
 pub use gate::{GateConfig, GateRequest, CONFIG_FILE};
@@ -59,6 +64,7 @@ pub use handoff::{
     carry_mode, CONTINUED_FROM_LABEL, CONTINUED_ON_LABEL, CONTINUED_PROVIDER_LABEL, HANDOFF_LABEL,
 };
 pub use ids::{ImportIds, NewId, StateId};
+pub use left::{AgentEnd, LeftAgent, LeftQuery, LeftReport, LeftRow};
 pub use orch::{Caller, DEPTH_LABEL, MAX_DEPTH, MCP_TOKEN_LABEL, ORIGIN_LABEL, PEERS_LABEL};
 pub use permissions::{
     ApprovalCandidate, ApprovalsBridgeGuard, ApproveAllState, ExternalRequest, PermissionView,
@@ -69,6 +75,7 @@ pub use pipeline::{
 };
 pub use provider_back::{Answer as ProviderAnswer, Subject as ProviderSubject, WatchSettings};
 pub use provider_subagents::{Direction as SubagentDirection, SubagentTimeline};
+pub use resume::{ResumeItem, ResumeOutcome, ResumeRequest, ALLOWED_LANES_HELP};
 pub use rewind::{
     ForkOutcome, ForkRequest, RewindOutcome, RewindRequest, SwapOutcome, SwapRequest,
     SWAPPED_FROM_LABEL, SWAPPED_TO_LABEL,
@@ -791,6 +798,7 @@ struct Inner {
     ids: ids::Ids,
     /// Providers whose last turn failed on authentication or a quota ([`breaker`]).
     breaker: Breaker,
+    left_cache: left::Cache,
     caps: breaker::Caps,
     /// The lane cooldowns as last scanned, with a [`COOLDOWN_TTL`] lifetime (LA-C169, P3).
     cooldowns: Mutex<CooldownCache>,
@@ -1209,6 +1217,7 @@ impl Manager {
                 work,
                 ids,
                 breaker,
+                left_cache: left::Cache::open(Some(store.dir().join(left::CACHE_FILE))),
                 caps: Default::default(),
                 queue: Mutex::new(VecDeque::new()),
                 inflight_starts: Mutex::new(Vec::new()),

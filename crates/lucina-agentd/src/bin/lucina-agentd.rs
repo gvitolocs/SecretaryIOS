@@ -122,6 +122,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let manager = Manager::open_with(Store::open(&state_dir)?, providers, lanes, options)?;
     manager.spawn_sweeper();
+    manager.spawn_left_refresher();
     manager.spawn_pipeline();
     manager.spawn_work();
     manager.spawn_command_sweeper();
