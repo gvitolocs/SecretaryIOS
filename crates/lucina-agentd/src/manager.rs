@@ -3091,9 +3091,10 @@ impl Manager {
                 true => (None, None, false),
                 false => match workspace {
                     Some(w) => (Some(w.workspace_id), None, false),
-                    None => self
-                        .ensure_workspace_for_cwd(&req.cwd, req.create_workspace)
-                        .await?,
+                    None => {
+                        self.ensure_workspace_for_cwd(&req.cwd, req.create_workspace)
+                            .await?
+                    }
                 },
             };
         let (_, provisional) = resolve_titles(req.title.as_deref(), req.prompt.as_deref());

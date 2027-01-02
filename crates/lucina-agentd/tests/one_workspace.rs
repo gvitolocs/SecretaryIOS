@@ -1038,7 +1038,14 @@ while True:
 sys.stdout.buffer.write(b"".join(chunks))
 "#;
     let child = Command::new("python3")
-        .args(["-c", script, &e.d.socket().display().to_string(), method, path, &body_str])
+        .args([
+            "-c",
+            script,
+            &e.d.socket().display().to_string(),
+            method,
+            path,
+            &body_str,
+        ])
         .env("LUCINA_AGENT_ID", agent_id)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1106,7 +1113,11 @@ fn wait_idle(e: &Env, agent_id: &str) {
 
 fn first_user_message_id(e: &Env, agent_id: &str) -> String {
     let tl = e
-        .http("GET", &format!("/agents/{agent_id}/timeline?limit=20"), None)
+        .http(
+            "GET",
+            &format!("/agents/{agent_id}/timeline?limit=20"),
+            None,
+        )
         .1;
     tl["rows"]
         .as_array()
@@ -1203,7 +1214,13 @@ fn assigned_workspace_grants_no_rights_in_rewind_fork_swap_files_terminals_or_mc
     );
 
     // 4. Workspace file read by Origin::Agent with assigned workspace: MUST be 403 OWNER_ONLY.
-    let (st, v) = http_as_agent(&e, &assigned_id, "GET", &format!("/workspaces/{wid}/files"), None);
+    let (st, v) = http_as_agent(
+        &e,
+        &assigned_id,
+        "GET",
+        &format!("/workspaces/{wid}/files"),
+        None,
+    );
     assert_eq!(
         (st, v["error"]["code"].as_str()),
         (403, Some("OWNER_ONLY")),
@@ -1330,11 +1347,25 @@ fn assigned_workspace_grants_no_rights_in_rewind_fork_swap_files_terminals_or_mc
         200
     );
     assert_eq!(
-        http_as_agent(&e, &given_id, "GET", &format!("/workspaces/{wid}/files"), None).0,
+        http_as_agent(
+            &e,
+            &given_id,
+            "GET",
+            &format!("/workspaces/{wid}/files"),
+            None
+        )
+        .0,
         200
     );
     assert_eq!(
-        http_as_agent(&e, &given_id, "GET", &format!("/workspaces/{wid}/scripts"), None).0,
+        http_as_agent(
+            &e,
+            &given_id,
+            "GET",
+            &format!("/workspaces/{wid}/scripts"),
+            None
+        )
+        .0,
         200
     );
     assert_eq!(
@@ -1394,7 +1425,10 @@ fn join_duplicates_preserves_workspace_assigned_mark_and_legacy_records_parse_as
         Some(&json!({"isolation": "local", "path": dir.display().to_string()})),
     );
     assert_eq!(r.0, 200, "{r:?}");
-    let w2 = r.1["workspace"]["workspaceId"].as_str().unwrap().to_string();
+    let w2 = r.1["workspace"]["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert_ne!(w1, w2);
 
     let (st, given_a) = e.http(
