@@ -44,6 +44,7 @@ mod permissions;
 pub(crate) mod pipeline;
 mod provider_back;
 mod provider_subagents;
+mod resume;
 mod rewind;
 mod routing;
 mod schedules;
@@ -68,6 +69,7 @@ pub use pipeline::{
 };
 pub use provider_back::{Answer as ProviderAnswer, Subject as ProviderSubject, WatchSettings};
 pub use provider_subagents::{Direction as SubagentDirection, SubagentTimeline};
+pub use resume::{ALLOWED_LANES_HELP, ResumeItem, ResumeOutcome, ResumeRequest};
 pub use rewind::{
     ForkOutcome, ForkRequest, RewindOutcome, RewindRequest, SwapOutcome, SwapRequest,
     SWAPPED_FROM_LABEL, SWAPPED_TO_LABEL,
