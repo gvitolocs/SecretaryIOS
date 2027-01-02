@@ -1832,8 +1832,15 @@ mod tests {
         assert!(m.validate_resume_lane("mock-alt", None, None).is_err());
     }
 
+    /// Serializes unit tests that override `LUCINA_AGENTD_CONFIG`.
+    fn env_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
     #[tokio::test]
     async fn paid_opencode_agent_hands_over_instead_of_continuing() {
+        let _env_lock = env_lock().lock().await;
         struct EnvGuard(Option<std::ffi::OsString>);
         impl Drop for EnvGuard {
             fn drop(&mut self) {
@@ -1929,6 +1936,107 @@ mod tests {
         assert!(err.contains("ultimate") && err.contains("costs credits"), "{err}");
         // Only the original agent should exist; no stray agent left behind.
         assert_eq!(m.lock().len(), 1);
+    }
+
+    /// A `Provider` that refuses `create_session`/`resume_session`, standing in for a provider
+    /// that rejects a same-session resume on start (e.g. paused in `[routing]`).
+    struct RefusingProvider {
+        id: String,
+        message: String,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::provider::Provider for RefusingProvider {
+        fn info(&self) -> crate::provider::ProviderInfo {
+            let mut info = crate::mock::MockProvider.info();
+            info.id = self.id.clone();
+            info.label = self.id.clone();
+            info
+        }
+
+        async fn create_session(
+            &self,
+            _config: crate::provider::SessionConfig,
+            _events: crate::provider::EventSink,
+        ) -> Result<std::sync::Arc<dyn crate::provider::Session>, crate::provider::ProviderError> {
+            Err(crate::provider::ProviderError::new(self.message.clone()))
+        }
+
+        async fn resume_session(
+            &self,
+            _handle: &lucina_agents::types::PersistenceHandle,
+            _config: crate::provider::SessionConfig,
+            _events: crate::provider::EventSink,
+        ) -> Result<std::sync::Arc<dyn crate::provider::Session>, crate::provider::ProviderError> {
+            Err(crate::provider::ProviderError::new(self.message.clone()))
+        }
+    }
+
+    #[tokio::test]
+    async fn same_session_refusal_falls_back_to_handover() {
+        struct EnvGuard(Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("LUCINA_AGENTD_CONFIG", v),
+                    None => std::env::remove_var("LUCINA_AGENTD_CONFIG"),
+                }
+            }
+        }
+        let _env_lock = env_lock().lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg,
+            "[routing]\n[[routing.agents]]\nname = \"backup\"\nprovider = \"mock-alt\"\nmodel = \"e2e-fast-stream\"\ntier = \"free\"\n",
+        )
+        .unwrap();
+        let _env = EnvGuard(std::env::var_os("LUCINA_AGENTD_CONFIG"));
+        std::env::set_var("LUCINA_AGENTD_CONFIG", &cfg);
+
+        let m = test_manager(
+            &dir,
+            vec![
+                std::sync::Arc::new(RefusingProvider {
+                    id: "claude".into(),
+                    message: "claude is paused for workers".into(),
+                }),
+                std::sync::Arc::new(NamedMock {
+                    id: "mock-alt".into(),
+                }),
+            ],
+        );
+        let old_id = insert_cut_off_agent(
+            &m,
+            &work.path().display().to_string(),
+            "claude",
+            Some("claude-haiku-5-5"),
+            "TC-R812: cut off claude run",
+            "finish the task",
+        );
+        let out = m
+            .resume(
+                &Caller::Owner("local".into()),
+                ResumeRequest {
+                    targets: vec![old_id.clone()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.items.len(), 1);
+        let item = &out.items[0];
+        assert_eq!(item.mode.as_deref(), Some("handover"), "{item:?}");
+        assert_eq!(item.status, "resumed", "{item:?}");
+        assert_eq!(item.provider.as_deref(), Some("mock-alt"), "{item:?}");
+        assert!(item.new_agent_id.is_some(), "{item:?}");
+        assert!(item.archived_old, "{item:?}");
+        let old_archived = m
+            .lock()
+            .get(&old_id)
+            .is_some_and(|a| a.record.archived_at.is_some());
+        assert!(old_archived);
     }
 
     #[test]
