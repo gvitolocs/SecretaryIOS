@@ -61,7 +61,7 @@ use super::breaker::AUTH_REASON;
 use super::orch::SERVER_ID;
 use super::{
     ActiveTurnBehavior, BusEvent, Manager, ACCOUNT_ID_LABEL, CALLER_LABEL, CONTINUED_ON_LABEL,
-    PARENT_LABEL, QUEUED_LABEL, STARTED_ON_DEVICE_LABEL,
+    PARENT_LABEL, STARTED_ON_DEVICE_LABEL,
 };
 use crate::provider::SessionConfig;
 
@@ -775,9 +775,9 @@ fn stopped_on_a_limit(a: &super::Agent, now: DateTime<Utc>) -> bool {
 
 /// An agent waiting for a slot on this subject: it counts as waiting, and the queue dispatcher —
 /// not the watch — starts it.
-fn queues_for(a: &super::Agent, subject: &Subject) -> bool {
+fn queues_for(a: &super::Agent, subject: &Subject, queue: &BTreeSet<String>) -> bool {
     let r = &a.record;
-    if !r.labels.contains_key(QUEUED_LABEL) {
+    if !queue.contains(&r.id) {
         return false;
     }
     match subject {
@@ -2067,10 +2067,11 @@ impl Manager {
     /// What waits on a subject: the runs that stopped on it and the agents queued for it. For a
     /// lane, `lane` itself adds the runs it holds behind the lane.
     fn waiting_on(&self, subject: &Subject) -> usize {
+        let queue = self.queued_ids();
         let agents = self.lock();
         agents
             .values()
-            .filter(|a| stopped_on(a, subject) || queues_for(a, subject))
+            .filter(|a| stopped_on(a, subject) || queues_for(a, subject, &queue))
             .count()
     }
 

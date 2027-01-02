@@ -1498,6 +1498,13 @@ impl Manager {
     // Bounded FIFO queue (LA-C156)
     // -----------------------------------------------------------------------
 
+    /// The agents that really wait in the queue. The queue lives in memory: an agent that only carries the
+    /// label was waiting before a restart, and nobody starts it any more (VESTA-150).
+    fn queued_ids(&self) -> std::collections::BTreeSet<String> {
+        let q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
+        q.iter().map(|e| e.id.clone()).collect()
+    }
+
     /// Wake the queue dispatcher: a run slot may have freed.
     fn wake_queue(&self) {
         self.inner.queue_wake.notify_one();
@@ -1887,20 +1894,12 @@ impl Manager {
         use crate::capabilities as caps_mod;
         let trips = self.tripped_providers();
         let info_of = |id: &str| self.inner.providers.get(id).map(|p| p.info());
-        let (live, queued) = {
+        let live = {
             let agents = self.lock();
             let live: usize = agents.values().filter(|a| breaker::is_capped(a)).count();
-            let queued: usize = agents
-                .values()
-                .filter(|a| {
-                    a.record
-                        .labels
-                        .get(QUEUED_LABEL)
-                        .is_some_and(|v| v == "true")
-                })
-                .count();
-            (live, queued)
+            live
         };
+        let queued = self.queued_ids().len();
 
         let caps = self.inner.options.caps;
         let queue = self.inner.options.queue;
