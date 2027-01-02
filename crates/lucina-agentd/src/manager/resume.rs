@@ -502,14 +502,12 @@ pub(super) fn reply_refusal(provider: &str, reply: &str) -> Option<(RefusalKind,
     if trimmed.is_empty() || trimmed.len() >= 400 {
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let whole = lower
-        .strip_prefix("error:")
-        .map(str::trim)
-        .unwrap_or(&lower);
+    let whole = crate::providers::acp::normalize_notice_prefix(trimmed);
     let clip = |s: &str| s.chars().take(160).collect::<String>();
 
     const REFUSED_PHRASES: &[&str] = &[
+        "http 403 forbidden",
+        "status 403 forbidden",
         "http 403",
         "status 403",
         "403 forbidden",
@@ -523,7 +521,10 @@ pub(super) fn reply_refusal(provider: &str, reply: &str) -> Option<(RefusalKind,
         "oauth session expired",
         "please sign in",
     ];
-    if REFUSED_PHRASES.iter().any(|p| whole.starts_with(p)) {
+    if REFUSED_PHRASES
+        .iter()
+        .any(|p| crate::providers::acp::starts_with_notice_phrase(&whole, p))
+    {
         return Some((RefusalKind::Refused, clip(trimmed)));
     }
 
@@ -537,6 +538,8 @@ pub(super) fn reply_refusal(provider: &str, reply: &str) -> Option<(RefusalKind,
         "quota_exhausted",
         "out of quota",
         "code: quota",
+        "http 429 too many requests",
+        "status 429 too many requests",
         "http 429",
         "status 429",
         "too many requests",
@@ -546,8 +549,14 @@ pub(super) fn reply_refusal(provider: &str, reply: &str) -> Option<(RefusalKind,
         "rate_limit_exceeded",
         "upgrade your subscription to increase your limits",
     ];
-    if QUOTA_PHRASES.iter().any(|p| whole.starts_with(p))
-        || (provider == "qoder" && whole.starts_with("remotechat.stream failed (403)"))
+    if QUOTA_PHRASES
+        .iter()
+        .any(|p| crate::providers::acp::starts_with_notice_phrase(&whole, p))
+        || (provider == "qoder"
+            && crate::providers::acp::starts_with_notice_phrase(
+                &whole,
+                "remotechat.stream failed (403)",
+            ))
     {
         return Some((RefusalKind::Quota, clip(trimmed)));
     }
@@ -2395,6 +2404,8 @@ mod tests {
             "Fixed the quota message handling.",
             "Done. The report covers Individual quota reached. Resets in 5m48s and how it is handled.",
             "Summary:\nAll tests pass, including quota and HTTP 403 Forbidden cases.",
+            "- Individual quota reached is now handled in left.rs",
+            "- Claude Code can't use your Claude subscription is covered by a test",
         ] {
             assert_eq!(
                 reply_refusal("antigravity", report),
@@ -2407,6 +2418,28 @@ mod tests {
                 "qoder report falsely matched: {report}"
             );
         }
+
+        // Real warning-prefixed and bold-wrapped notices must match and return the line as written.
+        let real_warning = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m48s.";
+        assert_eq!(
+            reply_refusal("antigravity", real_warning),
+            Some((RefusalKind::Quota, real_warning.to_string()))
+        );
+        assert_eq!(
+            reply_refusal("antigravity", "⚠️ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m48s."),
+            Some((RefusalKind::Quota, "⚠️ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m48s.".to_string()))
+        );
+        assert_eq!(
+            reply_refusal("antigravity", "**Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m48s.**"),
+            Some((RefusalKind::Quota, "**Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m48s.**".to_string()))
+        );
+        assert_eq!(
+            reply_refusal("claude", "⚠ Claude Code can't use your Claude subscription"),
+            Some((
+                RefusalKind::Refused,
+                "⚠ Claude Code can't use your Claude subscription".to_string()
+            ))
+        );
     }
 
     fn test_row(seq: u64, item: TimelineItem) -> lucina_agents::TimelineRow {
@@ -2425,7 +2458,6 @@ mod tests {
         model: Option<&str>,
         title: &str,
         status: AgentStatus,
-        last_error: Option<&str>,
         rows: Vec<lucina_agents::TimelineRow>,
     ) -> String {
         let now = crate::now_iso();
@@ -2460,7 +2492,7 @@ mod tests {
                 },
                 runtime_info: None,
                 persistence: None,
-                last_error: last_error.map(str::to_string),
+                last_error: None,
                 last_usage: None,
                 requires_attention: false,
                 attention_reason: None,
@@ -2548,7 +2580,6 @@ mod tests {
             Some("gemini-helium"),
             "TC-R901: finished before restart",
             AgentStatus::Closed,
-            None,
             vec![
                 test_row(
                     1,
@@ -2577,7 +2608,6 @@ mod tests {
             Some("gemini-helium"),
             "TC-R902: quota text run",
             AgentStatus::Idle,
-            None,
             vec![
                 test_row(
                     1,
@@ -2605,7 +2635,6 @@ mod tests {
             Some("gemini-helium"),
             "TC-R903: quota report run",
             AgentStatus::Idle,
-            None,
             vec![
                 test_row(
                     1,
@@ -2634,7 +2663,6 @@ mod tests {
             Some("gemini-helium"),
             "TC-R904: recovered after restart",
             AgentStatus::Closed,
-            None,
             vec![
                 test_row(
                     1,
