@@ -706,16 +706,25 @@ impl GitResult {
     }
 }
 
+#[cfg(test)]
 async fn inspect_worktree(
     cache: &Cache,
     path: &Path,
     explicit_base: Option<&str>,
     pre_resolved_trunk: Option<&str>,
 ) -> GitResult {
-    if !path.is_dir() {
-        return GitResult::no_answer(None);
-    }
-    let Some(dirs) = resolve_git_dirs(path) else {
+    let dirs = path.is_dir().then(|| resolve_git_dirs(path)).flatten();
+    inspect_worktree_with_dirs(cache, path, dirs, explicit_base, pre_resolved_trunk).await
+}
+
+async fn inspect_worktree_with_dirs(
+    cache: &Cache,
+    path: &Path,
+    dirs: Option<GitDirs>,
+    explicit_base: Option<&str>,
+    pre_resolved_trunk: Option<&str>,
+) -> GitResult {
+    let Some(dirs) = dirs else {
         return GitResult::no_answer(None);
     };
     let base_ref = match explicit_base {
@@ -1048,38 +1057,50 @@ impl Manager {
             });
         }
 
-        // Pre-resolve trunk once per unique common_dir so 400 worktrees of 1 repo only resolve once.
+        // Pre-resolve GitDirs once per candidate and resolve trunk once per unique common_dir in parallel.
         let mut unique_commons: HashSet<PathBuf> = HashSet::new();
-        for c in &candidates {
-            if let Some(dirs) = resolve_git_dirs(&c.path) {
-                unique_commons.insert(dirs.common_dir);
-            }
-        }
-        let mut resolved_trunks: HashMap<PathBuf, Option<String>> = HashMap::new();
+        let cand_dirs: Vec<(Candidate, Option<GitDirs>)> = candidates
+            .into_iter()
+            .map(|c| {
+                let dirs = c.path.is_dir().then(|| resolve_git_dirs(&c.path)).flatten();
+                if let Some(d) = &dirs {
+                    unique_commons.insert(d.common_dir.clone());
+                }
+                (c, dirs)
+            })
+            .collect();
         let cache = &self.inner.left_cache;
-        for common in unique_commons {
-            let t = resolve_trunk_cached(cache, &common).await;
-            resolved_trunks.insert(common, t);
-        }
+        let resolved_trunks: HashMap<PathBuf, Option<String>> = stream::iter(unique_commons)
+            .map(|common| async move {
+                let t = resolve_trunk_cached(cache, &common).await;
+                (common, t)
+            })
+            .buffer_unordered(MAX_CONCURRENT_GIT)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect();
 
         // Keep cache pruned only on full unfiltered scans so filtered runs don't evict entries.
         if repo_filter.is_none() && session_filter.is_none() {
-            let alive: HashSet<PathBuf> = candidates.iter().map(|c| c.path.clone()).collect();
+            let alive: HashSet<PathBuf> = cand_dirs.iter().map(|(c, _)| c.path.clone()).collect();
             cache.retain_entries(&alive);
         }
 
         let now_unix = chrono::Utc::now().timestamp();
 
-        let items: Vec<(Candidate, Option<AgentSnap>, GitResult)> = stream::iter(candidates)
-            .map(|c| {
+        let items: Vec<(Candidate, Option<AgentSnap>, GitResult)> = stream::iter(cand_dirs)
+            .map(|(c, dirs)| {
                 let agent = match_agent(&c).cloned();
                 let explicit_base = c.workspace.as_ref().and_then(|w| w.base_ref.clone());
-                let pre_trunk = resolve_git_dirs(&c.path)
+                let pre_trunk = dirs
+                    .as_ref()
                     .and_then(|d| resolved_trunks.get(&d.common_dir).cloned().flatten());
                 async move {
-                    let git = inspect_worktree(
+                    let git = inspect_worktree_with_dirs(
                         cache,
                         &c.path,
+                        dirs,
                         explicit_base.as_deref(),
                         pre_trunk.as_deref(),
                     )
