@@ -972,6 +972,41 @@ async fn a_restart_keeps_what_the_watch_knew() {
     );
 }
 
+/// A run that failed on its own work has nothing to do with its provider coming back (VS-C154).
+///
+/// Fails when every failed run of a provider counts as waiting for it: then old and unrelated runs start
+/// again by themselves the moment the provider answers.
+#[tokio::test]
+async fn a_run_that_failed_on_its_own_work_is_not_set_going_again() {
+    let _gate = serial().await;
+    let qoder = Arc::new(StandIn::new("qoder"));
+    let w = World::start(vec![qoder.clone()]).await;
+    qoder.blocks("the parser test does not compile", None);
+    let own = w.errored("qoder", None).await;
+    assert!(w.m.tripped_providers().is_empty());
+    let reset = Utc::now() + chrono::Duration::seconds(2);
+    qoder.blocks(&quota_error(reset), Some("quota"));
+    let stopped = w.errored("qoder", None).await;
+    until("the breaker tripped", || {
+        w.m.tripped_providers().contains_key("qoder")
+    })
+    .await;
+    qoder.free();
+    w.pass(reset + chrono::Duration::seconds(61)).await;
+    let backs = w.backs();
+    assert_eq!(backs.len(), 1, "{backs:?}");
+    assert_eq!(backs[0]["resumed"], json!(1), "{:?}", backs[0]);
+    until("the stopped run went on", || {
+        w.status(&stopped) != AgentStatus::Error
+    })
+    .await;
+    assert_eq!(
+        w.status(&own),
+        AgentStatus::Error,
+        "the other stays as it is"
+    );
+}
+
 /// Point 4: a run the owner closed, or that another agent took on, is left alone.
 ///
 /// Fails when the watch starts everything it can find: the owner's archived run is running again, and

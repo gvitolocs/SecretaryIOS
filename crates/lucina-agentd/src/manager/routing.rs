@@ -70,6 +70,7 @@ impl Manager {
                 out: antigravity::is_held(a, now)
                     .then(|| out("out of quota", time(a.exhausted_until.as_deref())))
                     .flatten(),
+                own: a.is_host_profile,
                 reserve: if a.is_host_profile {
                     settings.owner_account_reserve
                 } else {
@@ -114,6 +115,7 @@ impl Manager {
         e: &Entry,
         settings: &Settings,
         lanes: &BTreeMap<String, Value>,
+        holds: &BTreeMap<String, super::Cooldown>,
         now: DateTime<Utc>,
     ) -> Facts {
         if !self.inner.providers.contains_key(&e.provider) {
@@ -154,7 +156,16 @@ impl Manager {
                 _ => out("out of quota", time(t.until.as_deref())),
             };
         } else if f.out.is_none() {
-            // `lane` starts the same agents outside this service: what it found out is out here too.
+            // `lane` starts the same agents outside this service: what it found out is out here too, and
+            // so is what somebody put on hold there.
+            let hold = e.lane.as_ref().and_then(|l| holds.get(l));
+            if let Some(h) = hold.filter(|h| h.cooling) {
+                let until = time(h.until.as_deref());
+                if until.is_none_or(|t| t > now) {
+                    f.out = out("on hold in lane", until);
+                    return f;
+                }
+            }
             if let Some(w) = e.lane.as_ref().and_then(|l| lanes.get(l)) {
                 f.out = if w["deadLogin"] == true {
                     out("needs a sign-in", None)
@@ -174,14 +185,25 @@ impl Manager {
         let now = Utc::now();
         let settings = Settings::load();
         let lanes = self.lane_watch();
+        let holds = self.lane_cooldowns_cached();
         let facts = settings
             .agents
             .iter()
-            .map(|e| (e.name.clone(), self.facts_of(e, &settings, &lanes, now)))
+            .map(|e| {
+                (
+                    e.name.clone(),
+                    self.facts_of(e, &settings, &lanes, &holds, now),
+                )
+            })
             .collect();
         let repo =
             crate::workspaces::lucina_repo_name(&self.inner.options.workspaces, Path::new(cwd));
-        router::rank(&settings, kind, repo.as_deref(), &facts, now)
+        // A barred repository is known by its path as well: name the part that says so.
+        let barred = cwd
+            .split('/')
+            .find(|part| settings.is_local_only(Some(part)))
+            .map(str::to_string);
+        router::rank(&settings, kind, barred.or(repo).as_deref(), &facts, now)
     }
 
     /// `GET /routing`: who would get the work now, and why not the others.
@@ -243,6 +265,24 @@ impl Manager {
             label("lucina.fallback-reason", missed.why());
         }
         Ok(())
+    }
+
+    /// A repository no cloud agent may see (LANE-139, only the owner lifts it) takes the local model only,
+    /// also when another is named.
+    pub(super) fn check_barred(&self, provider: &str, cwd: &str) -> Result<(), ManagerError> {
+        let settings = Settings::load();
+        let repo =
+            crate::workspaces::lucina_repo_name(&self.inner.options.workspaces, Path::new(cwd));
+        let local = settings
+            .agents
+            .iter()
+            .any(|e| e.provider == provider && e.tier == router::Tier::Local);
+        if local || !settings.is_local_only_dir(repo.as_deref(), cwd) {
+            return Ok(());
+        }
+        Err(ManagerError::Forbidden(format!(
+            "{provider} may not see this repository: it is barred from cloud agents (only the owner lifts it). Leave the provider out and the local model takes it."
+        )))
     }
 
     /// A provider the owner has paused starts nothing and answers nothing (VS-C153): not by name, not in

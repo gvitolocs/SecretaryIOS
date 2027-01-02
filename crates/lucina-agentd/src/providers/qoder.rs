@@ -432,6 +432,15 @@ pub fn parse_result(stdout: &str) -> Option<QoderResult> {
     Some(QoderResult {
         session_id: v["session_id"].as_str().map(str::to_string),
         text: v["result"].as_str().map(str::to_string),
+        errors: v["errors"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|e| e.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
+            .unwrap_or_default(),
         is_error: v["is_error"].as_bool().unwrap_or(false),
         subtype: v["subtype"].as_str().map(str::to_string),
         usage: v.get("usage").map(|_| Usage {
@@ -453,6 +462,9 @@ pub fn parse_result(stdout: &str) -> Option<QoderResult> {
 pub struct QoderResult {
     pub session_id: Option<String>,
     pub text: Option<String>,
+    /// The CLI's `errors`: a refusal of the service (out of free use, 403) stands only here, with no
+    /// `result` at all.
+    pub errors: String,
     pub is_error: bool,
     pub subtype: Option<String>,
     pub usage: Option<Usage>,
@@ -462,7 +474,10 @@ impl QoderResult {
     /// Why the turn failed, as one line.
     pub fn error(&self, code: Option<i32>) -> String {
         if self.is_error {
-            let what = self.text.clone().unwrap_or_default();
+            let mut what = self.text.clone().unwrap_or_default();
+            if what.trim().is_empty() {
+                what = self.errors.clone();
+            }
             format!(
                 "qoder reported an error ({}): {}",
                 self.subtype.as_deref().unwrap_or("error"),
@@ -829,6 +844,15 @@ mod tests {
         assert_eq!(u.input_tokens.and_then(|n| n.as_u64()), Some(7));
         assert_eq!(u.output_tokens.and_then(|n| n.as_u64()), Some(2));
         assert!(parse_result("nothing here").is_none());
+    }
+
+    /// Word for word what the CLI answered on 2027-01-02, when the day's free use was gone.
+    #[test]
+    fn a_refusal_that_stands_only_in_errors_is_the_reason_and_a_quota() {
+        let r = parse_result(r#"{"type":"result","subtype":"error_during_execution","duration_ms":273,"is_error":true,"num_turns":1,"permission_denials":[],"errors":["inference.remoteChat.stream failed (403): {\"isHighestTier\":false,\"pricingUrl\":\"https://qoder.com/pricing?client=qoder\"}"]}"#).unwrap();
+        let e = r.error(Some(1));
+        assert!(e.contains("remoteChat.stream failed (403)"), "{e}");
+        assert!(crate::manager::is_qoder_quota_failure(&e), "{e}");
     }
 
     #[test]

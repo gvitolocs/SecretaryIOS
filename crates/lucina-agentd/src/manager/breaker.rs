@@ -515,6 +515,7 @@ pub fn is_qoder_quota_failure(text: &str) -> bool {
         "rate limit",
         "rate-limit",
         "rate_limit",
+        "remotechat.stream failed (403)",
         "credits",
         "usage limit",
         "insufficient",
@@ -680,7 +681,12 @@ impl Manager {
             if !quota {
                 return;
             }
-            ("quota", parse_reset(&text, Utc::now()))
+            // A provider that does not say when it is back may have a free use that renews daily.
+            (
+                "quota",
+                parse_reset(&text, Utc::now())
+                    .or_else(|| crate::router::daily_renewal(&r.provider, Utc::now())),
+            )
         };
         if until.is_some_and(|u| u <= Utc::now()) {
             return;
@@ -824,7 +830,7 @@ impl Manager {
 }
 
 /// The error and the last system error item of a failed run.
-fn failure_text(a: &Agent) -> String {
+pub(super) fn failure_text(a: &Agent) -> String {
     let last_system = a.rows.iter().rev().find_map(|r| match &r.item {
         TimelineItem::AssistantMessage { text, .. }
             if text.starts_with(lucina_agents::events::SYSTEM_ERROR_PREFIX) =>

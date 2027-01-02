@@ -33,7 +33,7 @@ use lucina_agents::timeline::NotificationLevel::{Info, Warning};
 use lucina_agents::worktree_guard::OWNER_OVERRIDE_LABEL;
 use lucina_agents::{AgentStatus, TimelineItem};
 
-use super::breaker::is_subscription_failure;
+use super::breaker::{is_qoder_quota_failure, is_subscription_failure};
 use super::{rewind::FORKED_LABEL, routing::KIND_LABEL, Agent, CreateRequest, Manager, JUNO_LABEL};
 use crate::lane::{self, Outcome};
 use crate::router::{Kind, Settings};
@@ -227,6 +227,9 @@ impl Manager {
         let (class, detector) = match outcome {
             Outcome::Quota(d) => (FailureClass::Quota, d),
             Outcome::Unavailable(d) => (FailureClass::Unavailable, d),
+            Outcome::Failed if r.provider == "qoder" && is_qoder_quota_failure(&text) => {
+                (FailureClass::Quota, "qoder-refused".into())
+            }
             Outcome::Failed if is_subscription_failure(&text) => {
                 (FailureClass::Unavailable, "subscription".into())
             }

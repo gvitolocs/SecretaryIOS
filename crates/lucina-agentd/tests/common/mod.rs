@@ -132,6 +132,9 @@ pub fn daemon_command(dir: &Path, env: &[(&str, String)]) -> Command {
         .env_remove("LUCINA_AGENTD_MAX_QUEUED_PER_CALLER")
         .env_remove("LUCINA_AGENTD_QWEN_MAX_CONCURRENT")
         .env_remove("LUCINA_AGENTD_QODER_MAX_CONCURRENT")
+        // Never the host's own `lane`: its holds, its runs and its providers are not the test's.
+        .env("LUCINA_AGENTD_LANE", "off")
+        .env("LANE_STATE_DIR", dir.join("lane-state"))
         .envs(env.iter().map(|(k, v)| (k.to_string(), v.clone())))
         // LA-R210 t: never the target root of the shell or of a test (on nezopt the real one is
         // the mybook disk): its own, in the test's temp dir.

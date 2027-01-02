@@ -15,6 +15,7 @@ name = "free"
 provider = "mock"
 model = "e2e-fast-stream"
 tier = "free"
+lane = "free-lane"
 [[routing.agents]]
 name = "paid"
 provider = "mock-alt"
@@ -58,6 +59,11 @@ impl Env {
         let d = Daemon::start_with_env(&[
             ("LUCINA_AGENTD_CONFIG", routing.display().to_string()),
             ("LANE_CONFIG", chains.display().to_string()),
+            ("LUCINA_AGENTD_WATCH_TICK_MS", "200".to_string()),
+            (
+                "LANE_STATE_DIR",
+                cfg.path().join("lane-state").display().to_string(),
+            ),
         ]);
         // A repository, as in `handoff.rs`: the mock reads what it is to do at the start of the prompt.
         let work = tempfile::tempdir().unwrap();
@@ -287,4 +293,73 @@ fn a_paused_provider_runs_nothing_until_it_is_taken_out_again() {
         e.provider(&["--provider", alt, "--kind", "easy"]),
         "mock-alt"
     );
+}
+
+/// The watch runs in the service itself, not only when a test calls its inside. On 2027-01-02 it held its
+/// own guard against itself and never made one pass.
+#[test]
+fn the_service_follows_an_outage_by_itself() {
+    let e = Env::start();
+    assert_eq!(e.get("/providers/watch")["outages"], serde_json::json!([]));
+    e.run(&[], "emit synthetic quota failure while fixing the parser");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        let v = e.get("/providers/watch");
+        if v["outages"].as_array().is_some_and(|o| !o.is_empty()) {
+            assert!(v.to_string().contains("\"mock\""), "{v}");
+            return;
+        }
+        assert!(std::time::Instant::now() < until, "no outage seen: {v}");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// A hold somebody set with `lane cooldown set` counts here at once, and ends when it is taken away.
+#[test]
+fn a_lane_on_hold_gets_no_work() {
+    let e = Env::start();
+    let dir = e.cfg.path().join("lane-state/_cooldown");
+    std::fs::create_dir_all(&dir).unwrap();
+    let hold = dir.join("free-lane.json");
+    std::fs::write(
+        &hold,
+        r#"{"until":null,"manual":true,"reason":"set by hand","set_at":"2027-01-02T11:05:22Z"}"#,
+    )
+    .unwrap();
+    assert_eq!(e.provider(&[]), "mock-alt");
+    let v = e.get(&format!("/routing?cwd={}", e.cwd()));
+    assert!(v.to_string().contains("on hold in lane"), "{v}");
+    std::fs::remove_file(&hold).unwrap();
+    // The scan of the folder is kept for five seconds.
+    std::thread::sleep(std::time::Duration::from_millis(5500));
+    assert_eq!(e.provider(&[]), "mock");
+}
+
+/// A barred repository never reaches a cloud agent: not by itself and not when one is named, wherever the
+/// copy lies.
+#[test]
+fn a_barred_repository_refuses_a_cloud_agent_named_by_hand() {
+    let e = Env::start();
+    let dir = e.work.path().join("review/Lucinet");
+    std::fs::create_dir_all(&dir).unwrap();
+    let cwd = dir.display().to_string();
+    for extra in [&["--provider", "mock/e2e-fast-stream"][..], &[][..]] {
+        let mut args = vec!["run", "--json", "--cwd", &cwd];
+        args.extend(extra);
+        args.push("hello");
+        let r = e.d.lagent(&args);
+        assert_ne!(r.code, 0, "{extra:?}: {}", r.stdout);
+    }
+    let named = e.d.lagent(&[
+        "run",
+        "--json",
+        "--cwd",
+        &cwd,
+        "--provider",
+        "mock/e2e-fast-stream",
+        "hello",
+    ]);
+    let said = format!("{}{}", named.stdout, named.stderr);
+    assert!(said.contains("barred from cloud agents"), "{said}");
+    assert!(e.agents().is_empty(), "nothing was started");
 }
