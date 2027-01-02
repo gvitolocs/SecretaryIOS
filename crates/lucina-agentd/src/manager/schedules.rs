@@ -1007,6 +1007,44 @@ impl Manager {
         result
     }
 
+    /// Rewrite `workspace_id` references inside stored schedules (`config` and `runs`) according
+    /// to `map`, persisting only schedules that changed (TC-C107).
+    pub(super) fn rewrite_schedule_workspace_ids(
+        &self,
+        map: &std::collections::HashMap<String, String>,
+    ) -> Result<usize, ManagerError> {
+        if map.is_empty() {
+            return Ok(0);
+        }
+        let _g = self.sched_lock();
+        let mut moved = 0usize;
+        for mut s in self.schedules() {
+            let mut changed = false;
+            if let Target::NewAgent { config } = &mut s.target {
+                if let Some(old) = config.workspace_id.as_deref() {
+                    if let Some(new) = map.get(old) {
+                        config.workspace_id = Some(new.clone());
+                        moved += 1;
+                        changed = true;
+                    }
+                }
+            }
+            for run in &mut s.runs {
+                if let Some(old) = run.workspace_id.as_deref() {
+                    if let Some(new) = map.get(old) {
+                        run.workspace_id = Some(new.clone());
+                        moved += 1;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                self.put_schedule(&s)?;
+            }
+        }
+        Ok(moved)
+    }
+
     /// Whether `id`'s current turn is a heartbeat's (no "finished" push); clears it.
     pub(super) fn take_quiet_turn(&self, id: &str) -> bool {
         self.inner

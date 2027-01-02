@@ -360,7 +360,10 @@ impl Manager {
         let inherit =
             |own: Option<String>, theirs: Option<String>| own.or(if same { theirs } else { None });
         let (cwd, workspace_id) = match (&req.cwd, &req.workspace_id) {
-            (None, None) => (source.cwd.clone(), source.workspace_id.clone()),
+            (None, None) => (
+                source.cwd.clone(),
+                source.given_workspace_id().map(str::to_string),
+            ),
             (cwd, workspace) => (cwd.clone().unwrap_or_default(), workspace.clone()),
         };
         let mut create = CreateRequest {
@@ -511,7 +514,7 @@ impl Manager {
                 .or(embedded_model)
                 .or_else(|| inherit(None, source.config.model.clone())),
             cwd: source.cwd.clone(),
-            workspace_id: source.workspace_id.clone(),
+            workspace_id: source.given_workspace_id().map(str::to_string),
             // No prompt with the create: the carried timeline and the swap notice go on first,
             // and the prompt is sent after them, so the chat reads history, notice, question.
             // That turn is also where the seed context is delivered.
@@ -718,8 +721,7 @@ impl Manager {
                 )
             };
             let workspace = record
-                .workspace_id
-                .as_deref()
+                .given_workspace_id()
                 .and_then(|w| self.inner.workspaces.get(w))
                 .filter(|w| w.archived_at.is_none())
                 .ok_or_else(outside)?;

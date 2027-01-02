@@ -501,6 +501,22 @@ impl Store {
         Ok(())
     }
 
+    /// Copy `agents.db` beside itself as a self-contained SQLite snapshot (`VACUUM INTO`),
+    /// safe under WAL mode. Returns the backup path (TC-C107).
+    pub fn backup_beside(&self, label: &str) -> Result<PathBuf, StoreError> {
+        let stamp = Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
+        let name = format!("agents.db.{label}-{stamp}");
+        let mut path = self.dir.join(&name);
+        let mut n = 1u32;
+        while path.exists() {
+            path = self.dir.join(format!("{name}-{n}"));
+            n += 1;
+        }
+        let path_str = path.display().to_string();
+        self.db().execute("VACUUM INTO ?1", params![path_str])?;
+        Ok(path)
+    }
+
     /// Drop the workspace rows whose directory is gone from disk and that no live agent
     /// refers to (LA-C169, P1-11B): the worktrees a finished run left behind, which on
     /// this host were 2 383 of 2 824 rows. A workspace an active or non-terminal agent
@@ -808,6 +824,7 @@ mod tests {
             provider: "mock".to_string(),
             cwd: std::env::temp_dir().display().to_string(),
             workspace_id: None,
+            workspace_assigned: false,
             created_at: created_at.to_string(),
             updated_at: created_at.to_string(),
             last_activity_at: None,
@@ -864,6 +881,7 @@ mod tests {
             auto_name: None,
             removed_reason: None,
             parent_workspace_id: None,
+            auto_created: false,
         }
     }
 

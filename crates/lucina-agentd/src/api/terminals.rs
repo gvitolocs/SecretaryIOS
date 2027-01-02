@@ -171,10 +171,12 @@ fn term_mut(m: &Manager, who: &Principal, id: &str) -> Result<Arc<Term>, ApiErro
 pub fn may_use_workspace(m: &Manager, who: &Principal, w: &WorkspaceRecord) -> bool {
     match who {
         Principal::Owner => true,
-        Principal::Agent(a) => m.snapshot(a).ok().is_some_and(|s| s.workspace_id.as_deref() == Some(w.workspace_id.as_str())),
+        Principal::Agent(a) => {
+            m.given_workspace_id(a).as_deref() == Some(w.workspace_id.as_str())
+        }
         Principal::Mcp(tok) => {
             w.labels.contains(&mcp_label(tok))
-                || m.snapshots(true).iter().any(|s| s.workspace_id.as_deref() == Some(w.workspace_id.as_str()) && s.labels.get(MCP_TOKEN_LABEL) == Some(tok))
+                || m.mcp_token_has_given_workspace(tok, &w.workspace_id)
         }
         Principal::Terminal(_) | Principal::Unknown => false,
     }

@@ -138,6 +138,11 @@ pub struct WorkspaceRecord {
     /// (TC-C010). `None` is top level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_workspace_id: Option<String>,
+    /// True when the daemon auto-registered this workspace for an agent create that passed no
+    /// workspace id and had no explicit workspace for the folder (TC-C107). A later bare create
+    /// matching it still gets `workspace_assigned = true` so it confers no new rights.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_created: bool,
 }
 
 impl WorkspaceRecord {

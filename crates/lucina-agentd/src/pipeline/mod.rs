@@ -598,6 +598,16 @@ impl Pipeline {
         Some(t)
     }
 
+    pub fn delete_task(&self, workspace_id: &str) -> Result<(), StoreError> {
+        self.store.with_db(|db| {
+            db.execute(
+                "DELETE FROM pipeline_tasks WHERE id = ?1",
+                params![workspace_id],
+            )
+        })?;
+        Ok(())
+    }
+
     pub fn save_job(&self, j: &Job) -> Result<(), StoreError> {
         let json = serde_json::to_string(j)?;
         let state = serde_json::to_value(j.state)?
@@ -636,6 +646,12 @@ impl Pipeline {
             "SELECT record FROM pipeline_jobs ORDER BY seq DESC LIMIT {limit}"
         ))
         .unwrap_or_default()
+    }
+
+    /// Every job, oldest first (for join-duplicates, TC-C107).
+    pub fn all_jobs(&self) -> Vec<Job> {
+        self.all("SELECT record FROM pipeline_jobs ORDER BY seq")
+            .unwrap_or_default()
     }
 
     /// Queued and running jobs, oldest first.

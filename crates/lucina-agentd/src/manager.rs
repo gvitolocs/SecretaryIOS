@@ -41,6 +41,7 @@ mod gate;
 mod handoff;
 mod ids;
 mod left;
+mod one_workspace;
 mod orch;
 mod permissions;
 pub(crate) mod pipeline;
@@ -65,6 +66,7 @@ pub use handoff::{
 };
 pub use ids::{ImportIds, NewId, StateId};
 pub use left::{AgentEnd, LeftAgent, LeftQuery, LeftReport, LeftRow};
+pub use one_workspace::{JoinReport, JoinedGroup, MovedCounts, SkippedGroup};
 pub use orch::{Caller, DEPTH_LABEL, MAX_DEPTH, MCP_TOKEN_LABEL, ORIGIN_LABEL, PEERS_LABEL};
 pub use permissions::{
     ApprovalCandidate, ApprovalsBridgeGuard, ApproveAllState, ExternalRequest, PermissionView,
@@ -561,6 +563,11 @@ pub struct CreateRequest {
     /// Run in this workspace (its cwd when `cwd` is empty).
     #[serde(default)]
     pub workspace_id: Option<String>,
+    /// Like `lagent run`: if `workspace_id` is absent, ensure an explicit workspace for `cwd`
+    /// (reusing an existing one, rolling back on refusal, serialized) instead of an auto-assigned
+    /// one that confers no rights (TC-C107).
+    #[serde(default)]
+    pub create_workspace: bool,
     /// The owner allows this run in a main checkout or a stray worktree. Honoured only
     /// from the owner (the API clears it for other callers).
     #[serde(default)]
@@ -2136,6 +2143,7 @@ impl Manager {
             provider: r.provider.clone(),
             cwd: r.cwd.clone(),
             workspace_id: r.workspace_id.clone(),
+            workspace_assigned: r.workspace_assigned,
             model: r.config.model.clone(),
             features: None,
             thinking_option_id: r.config.thinking_option_id.clone(),
@@ -3077,16 +3085,17 @@ impl Manager {
             )
             .await?;
         }
-        let workspace_id = match req.external && !req.claude_session {
-            // Its cwd is a path on another host.
-            true => None,
-            false => workspace.map(|w| w.workspace_id).or_else(|| {
-                self.inner
-                    .workspaces
-                    .find_by_cwd(&req.cwd)
-                    .map(|w| w.workspace_id)
-            }),
-        };
+        let (workspace_id, created_workspace, workspace_assigned) =
+            match req.external && !req.claude_session {
+                // Its cwd is a path on another host.
+                true => (None, None, false),
+                false => match workspace {
+                    Some(w) => (Some(w.workspace_id), None, false),
+                    None => self
+                        .ensure_workspace_for_cwd(&req.cwd, req.create_workspace)
+                        .await?,
+                },
+            };
         let (_, provisional) = resolve_titles(req.title.as_deref(), req.prompt.as_deref());
         let now = now_iso();
         let record = AgentRecord {
@@ -3094,6 +3103,7 @@ impl Manager {
             provider: provider_id,
             cwd: req.cwd.clone(),
             workspace_id,
+            workspace_assigned,
             created_at: now.clone(),
             updated_at: now,
             last_activity_at: None,
@@ -3135,14 +3145,20 @@ impl Manager {
             guidelines_hash: None,
             project_memory_hash: None,
         };
-        self.inner.store.save(&record)?;
+        if let Err(e) = self.inner.store.save(&record) {
+            self.rollback_new_workspace(created_workspace.as_deref(), None)
+                .await;
+            return Err(e.into());
+        }
         let id = record.id.clone();
         let provider_for_queue = record.provider.clone();
         let mut env: Vec<(String, String)> = req.env.clone().into_iter().collect();
         // A nested `lagent run` inside the agent reuses its workspace (Paseo: PASEO_WORKSPACE_ID).
         env.push(("LUCINA_AGENT_ID".into(), id.clone()));
+        if let Some(w) = record.given_workspace_id() {
+            env.push(("LUCINA_WORKSPACE_ID".into(), w.to_string()));
+        }
         if let Some(w) = &record.workspace_id {
-            env.push(("LUCINA_WORKSPACE_ID".into(), w.clone()));
             // Worktrees of a Rust repo share one target dir (one `target/` per worktree
             // filled nezopt's disk before).
             if let Some(root) = self
@@ -3226,8 +3242,11 @@ impl Manager {
             self.wake_queue();
             return self.snapshot(&id);
         }
-        self.activate(id.clone(), config, req.prompt.clone())
-            .await?;
+        if let Err(e) = self.activate(id.clone(), config, req.prompt.clone()).await {
+            self.rollback_new_workspace(created_workspace.as_deref(), Some(&id))
+                .await;
+            return Err(e);
+        }
         self.snapshot(&id)
     }
 
@@ -4216,8 +4235,8 @@ impl Manager {
                     return;
                 };
                 let mut env = vec![("LUCINA_AGENT_ID".into(), id.clone())];
-                if let Some(w) = &record.workspace_id {
-                    env.push(("LUCINA_WORKSPACE_ID".into(), w.clone()));
+                if let Some(w) = record.given_workspace_id() {
+                    env.push(("LUCINA_WORKSPACE_ID".into(), w.to_string()));
                 }
                 let mut config = session_config(&record, env);
                 config.account = None;
@@ -5011,6 +5030,7 @@ mod tests {
             provider: crate::mock::MOCK_ID.to_string(),
             cwd: std::env::temp_dir().display().to_string(),
             workspace_id: None,
+            workspace_assigned: false,
             created_at: created_at.to_string(),
             updated_at: created_at.to_string(),
             last_activity_at: None,
@@ -5067,6 +5087,7 @@ mod tests {
             auto_name: None,
             removed_reason: None,
             parent_workspace_id: None,
+            auto_created: false,
         }
     }
 

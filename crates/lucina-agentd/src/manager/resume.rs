@@ -1347,7 +1347,7 @@ impl Manager {
             )
             .or_else(|| taker.mode.clone()),
             cwd: record.cwd.clone(),
-            workspace_id: record.workspace_id.clone(),
+            workspace_id: record.given_workspace_id().map(str::to_string),
             title: record.title.clone(),
             labels,
             tool_policy: None,
@@ -2056,6 +2056,7 @@ mod tests {
                 provider: provider.into(),
                 cwd: cwd.into(),
                 workspace_id: None,
+                workspace_assigned: false,
                 created_at: now.clone(),
                 updated_at: now,
                 last_activity_at: None,

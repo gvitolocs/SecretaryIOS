@@ -480,6 +480,19 @@ impl Hub {
         lock(&self.inner.terms).values().cloned().collect()
     }
 
+    /// Whether a running terminal or script is attached to `workspace_id` (TC-C107).
+    pub fn running_in_workspace(&self, workspace_id: &str) -> bool {
+        let has_term = lock(&self.inner.terms)
+            .values()
+            .any(|t| t.workspace_id == workspace_id && t.running());
+        if has_term {
+            return true;
+        }
+        lock(&self.inner.runs)
+            .iter()
+            .any(|((ws, _), r)| ws == workspace_id && r.running)
+    }
+
     /// Id, unique id prefix, or unique (then partly matching) name, among `candidates`
     /// (Paseo `resolveTerminalIdentifier`).
     pub fn resolve_in(candidates: &[Arc<Term>], query: &str) -> Option<Arc<Term>> {

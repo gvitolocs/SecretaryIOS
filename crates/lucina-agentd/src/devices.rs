@@ -507,6 +507,74 @@ impl Devices {
         Ok(out)
     }
 
+    /// Count stored `workspace_id` references matching `ids` without writing (TC-C107).
+    pub fn count_workspace_refs(&self, ids: &std::collections::HashSet<String>) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut count = 0usize;
+        let hit = |slot: &Option<String>, c: &mut usize| {
+            if slot.as_deref().is_some_and(|w| ids.contains(w)) {
+                *c += 1;
+            }
+        };
+        for ds in state.values() {
+            if let Some(inst) = ds.installed.as_ref() {
+                hit(&inst.workspace_id, &mut count);
+            }
+            for inst in ds.apps.values() {
+                hit(&inst.workspace_id, &mut count);
+            }
+            for grant in &ds.grants {
+                hit(&grant.workspace_id, &mut count);
+            }
+        }
+        count
+    }
+
+    /// Rewrite stored `workspace_id` fields according to `map` (`old_id -> new_id`), saving
+    /// `state.json` only when at least one reference changed (TC-C107).
+    pub fn rewrite_workspace_ids(
+        &self,
+        map: &std::collections::HashMap<String, String>,
+    ) -> DevResult<usize> {
+        if map.is_empty() {
+            return Ok(0);
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut moved = 0usize;
+        let rewrite = |slot: &mut Option<String>, count: &mut usize| {
+            if let Some(old) = slot.as_deref() {
+                if let Some(new) = map.get(old) {
+                    *slot = Some(new.clone());
+                    *count += 1;
+                }
+            }
+        };
+        for ds in state.values_mut() {
+            if let Some(inst) = ds.installed.as_mut() {
+                rewrite(&mut inst.workspace_id, &mut moved);
+            }
+            for inst in ds.apps.values_mut() {
+                rewrite(&mut inst.workspace_id, &mut moved);
+            }
+            for grant in ds.grants.iter_mut() {
+                rewrite(&mut grant.workspace_id, &mut moved);
+            }
+        }
+        if moved > 0 {
+            std::fs::create_dir_all(&self.cfg.dir).map_err(|e| DevError::Failed(e.to_string()))?;
+            let tmp = self.cfg.dir.join(".state.json.tmp");
+            let body =
+                serde_json::to_vec_pretty(&*state).map_err(|e| DevError::Failed(e.to_string()))?;
+            std::fs::write(&tmp, body)
+                .and_then(|_| std::fs::rename(&tmp, self.cfg.dir.join("state.json")))
+                .map_err(|e| DevError::Failed(e.to_string()))?;
+        }
+        Ok(moved)
+    }
+
     fn history(&self, entry: Value) {
         use std::io::Write;
         let _ = std::fs::create_dir_all(&self.cfg.dir);
