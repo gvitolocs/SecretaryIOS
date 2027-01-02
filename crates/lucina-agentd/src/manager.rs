@@ -1201,7 +1201,7 @@ impl Manager {
                 work,
                 ids,
                 breaker,
-                left_cache: left::Cache::default(),
+                left_cache: left::Cache::open(Some(store.dir().join(left::CACHE_FILE))),
                 caps: Default::default(),
                 queue: Mutex::new(VecDeque::new()),
                 inflight_starts: Mutex::new(Vec::new()),
