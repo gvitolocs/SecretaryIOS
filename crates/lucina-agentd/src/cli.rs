@@ -1235,6 +1235,7 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
                 "model": a.model,
                 "cwd": cwd,
                 "workspaceId": workspace_id,
+                "createWorkspace": workspace_id.is_none(),
                 "allowMainCheckout": a.allow_main_checkout,
                 "prompt": a.prompt,
                 "title": a.title,

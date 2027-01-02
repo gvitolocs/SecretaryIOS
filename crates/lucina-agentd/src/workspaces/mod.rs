@@ -1044,6 +1044,7 @@ impl Registry {
                     auto_name: None,
                     removed_reason: None,
                     parent_workspace_id: None,
+                    auto_created: false,
                 };
                 self.lock()
                     .workspaces
@@ -1237,6 +1238,7 @@ impl Registry {
             }),
             removed_reason: None,
             parent_workspace_id: None,
+            auto_created: false,
         };
         self.lock()
             .workspaces
@@ -1592,6 +1594,20 @@ impl Registry {
         Ok(Some(updated))
     }
 
+    /// Mark a newly auto-registered workspace record (TC-C107).
+    pub(crate) fn mark_auto_created(&self, id: &str) -> Result<(), WsError> {
+        let updated = {
+            let mut st = self.lock();
+            let Some(w) = st.workspaces.get_mut(id) else {
+                return Ok(());
+            };
+            w.auto_created = true;
+            w.clone()
+        };
+        self.inner.store.save_workspace(&updated)?;
+        Ok(())
+    }
+
     /// Remove a workspace record from memory and the store without archiving it or touching
     /// any file, branch or worktree (TC-C107).
     pub(crate) fn remove_record(&self, id: &str) -> Result<Option<WorkspaceRecord>, WsError> {
@@ -1652,6 +1668,7 @@ impl Registry {
             auto_name: None,
             removed_reason: None,
             parent_workspace_id: None,
+            auto_created: false,
         };
         self.lock()
             .workspaces

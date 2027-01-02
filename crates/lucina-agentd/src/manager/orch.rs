@@ -411,7 +411,7 @@ impl Manager {
                 Some((
                     id.clone(),
                     depth,
-                    p.record.workspace_id.clone(),
+                    p.record.given_workspace_id().map(str::to_string),
                     p.record.cwd.clone(),
                 ))
             }

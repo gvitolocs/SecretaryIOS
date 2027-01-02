@@ -433,6 +433,7 @@ async fn archive_200_agents_under_one_second() {
             provider: lucina_agentd::mock::MOCK_ID.to_string(),
             cwd: cwd.clone(),
             workspace_id: None,
+            workspace_assigned: false,
             created_at: format!("2026-12-20T00:{:02}:{:02}.000Z", i / 60, i % 60),
             updated_at: "2026-12-20T00:00:00.000Z".to_string(),
             last_activity_at: Some("2026-12-20T00:00:00.000Z".to_string()),

@@ -9,8 +9,9 @@ mod common;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
@@ -968,5 +969,467 @@ async fn provider_create_session_refusal_rolls_back_new_workspace() {
     assert_eq!(
         mgr.workspaces().list(true)[0].workspace_id,
         existing.workspace_id
+    );
+}
+
+fn http_with_origin(
+    socket: &Path,
+    method: &str,
+    path: &str,
+    origin: Option<&str>,
+    body: Option<&Value>,
+) -> (u16, Value) {
+    let mut s = UnixStream::connect(socket).unwrap();
+    let body = body.map(|b| b.to_string()).unwrap_or_default();
+    let origin_hdr = origin
+        .map(|o| format!("X-Lucina-Origin: {o}\r\n"))
+        .unwrap_or_default();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{origin_hdr}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).unwrap();
+    let raw = String::from_utf8_lossy(&raw).to_string();
+    let (head, rest) = raw.split_once("\r\n\r\n").unwrap();
+    let status: u16 = head.split(' ').nth(1).unwrap().parse().unwrap();
+    let text = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        rest.split_once("\r\n")
+            .map(|(_, r)| r.rsplit_once("\r\n0\r\n").map(|(b, _)| b).unwrap_or(r))
+            .unwrap_or("")
+            .to_string()
+    } else {
+        rest.to_string()
+    };
+    (
+        status,
+        serde_json::from_str(text.trim()).unwrap_or(Value::String(text)),
+    )
+}
+
+/// Issue an HTTP request as `agent_id` (`Origin::Agent`), registering a live helper process
+/// in `state/procs/<pid>.json` with `LUCINA_AGENT_ID` set.
+fn http_as_agent(
+    e: &Env,
+    agent_id: &str,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> (u16, Value) {
+    let body_str = body.map(|b| b.to_string()).unwrap_or_default();
+    let script = r#"
+import os, socket, sys, time
+time.sleep(0.35)
+sock_path, method, path, body = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sock_path)
+req = f"{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {len(body.encode())}\r\n\r\n{body}"
+s.sendall(req.encode())
+chunks = []
+while True:
+    data = s.recv(65536)
+    if not data:
+        break
+    chunks.append(data)
+sys.stdout.buffer.write(b"".join(chunks))
+"#;
+    let child = Command::new("python3")
+        .args(["-c", script, &e.d.socket().display().to_string(), method, path, &body_str])
+        .env("LUCINA_AGENT_ID", agent_id)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let ticks: u64 = stat[stat.rfind(')').unwrap() + 2..]
+        .split(' ')
+        .nth(19)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let procs = e.d.state().join("procs");
+    std::fs::create_dir_all(&procs).unwrap();
+    let proc_file = procs.join(format!("{pid}.json"));
+    std::fs::write(
+        &proc_file,
+        json!({"pid": pid, "start_ticks": ticks, "program": "fake-provider"}).to_string(),
+    )
+    .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let _ = std::fs::remove_file(&proc_file);
+    assert!(
+        out.status.success(),
+        "python3 helper failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let raw = String::from_utf8_lossy(&out.stdout).to_string();
+    let (head, rest) = raw.split_once("\r\n\r\n").expect("http response");
+    let status: u16 = head.split(' ').nth(1).unwrap().parse().unwrap();
+    let text = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        rest.split_once("\r\n")
+            .map(|(_, r)| r.rsplit_once("\r\n0\r\n").map(|(b, _)| b).unwrap_or(r))
+            .unwrap_or("")
+            .to_string()
+    } else {
+        rest.to_string()
+    };
+    (
+        status,
+        serde_json::from_str(text.trim()).unwrap_or(Value::String(text)),
+    )
+}
+
+fn wait_idle(e: &Env, agent_id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let s = e.http("GET", &format!("/agents/{agent_id}"), None).1["status"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        if s == "idle" {
+            return;
+        }
+        assert!(Instant::now() < deadline, "agent {agent_id} stayed {s}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn first_user_message_id(e: &Env, agent_id: &str) -> String {
+    let tl = e
+        .http("GET", &format!("/agents/{agent_id}/timeline?limit=20"), None)
+        .1;
+    tl["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|r| {
+            let item = &r["item"];
+            (item["type"] == "user_message")
+                .then(|| item["messageId"].as_str().map(str::to_string))
+                .flatten()
+        })
+        .expect("user message id")
+}
+
+#[test]
+fn assigned_workspace_grants_no_rights_in_rewind_fork_swap_files_terminals_or_mcp() {
+    let e = Env::start();
+    let dir = e.root.path().join("guarded-dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("secret.txt"), "top-secret\n").unwrap();
+
+    // Agent 1: created via MCP tokAssigned WITHOUT workspaceId -> daemon assigns workspace.
+    let (st, assigned_snap) = http_with_origin(
+        &e.d.socket(),
+        "POST",
+        "/agents",
+        Some("mcp:tokAssigned"),
+        Some(&json!({
+            "provider": "mock/e2e-fast-stream",
+            "cwd": dir.display().to_string(),
+            "prompt": "lucina mock write a.txt=one"
+        })),
+    );
+    assert_eq!(st, 200, "{assigned_snap}");
+    assert_eq!(assigned_snap["workspaceAssigned"], true, "{assigned_snap}");
+    let assigned_id = assigned_snap["id"].as_str().unwrap().to_string();
+    let wid = assigned_snap["workspaceId"].as_str().unwrap().to_string();
+    wait_idle(&e, &assigned_id);
+
+    // 1. Rewind files as non-owner MCP token: MUST be 403 REWIND_FORBIDDEN.
+    let msg_id = first_user_message_id(&e, &assigned_id);
+    let (st, v) = http_with_origin(
+        &e.d.socket(),
+        "POST",
+        &format!("/agents/{assigned_id}/rewind"),
+        Some("mcp:tokAssigned"),
+        Some(&json!({"messageId": msg_id, "mode": "files"})),
+    );
+    assert_eq!(
+        (st, v["error"]["code"].as_str()),
+        (403, Some("REWIND_FORBIDDEN")),
+        "assigned workspace must not permit non-owner files rewind: {v}"
+    );
+
+    // 2. Fork of an assigned-workspace agent keeps workspaceAssigned=true and stays refused.
+    let (st, fork_v) = http_with_origin(
+        &e.d.socket(),
+        "POST",
+        &format!("/agents/{assigned_id}/fork"),
+        Some("mcp:tokAssigned"),
+        Some(&json!({"prompt": "lucina mock write f.txt=one"})),
+    );
+    assert_eq!(st, 200, "{fork_v}");
+    assert_eq!(
+        fork_v["agent"]["workspaceAssigned"], true,
+        "fork must not launder assigned workspace into given: {fork_v}"
+    );
+    let fork_id = fork_v["agent"]["id"].as_str().unwrap().to_string();
+    wait_idle(&e, &fork_id);
+    let fork_msg = first_user_message_id(&e, &fork_id);
+    let (st, v) = http_with_origin(
+        &e.d.socket(),
+        "POST",
+        &format!("/agents/{fork_id}/rewind"),
+        Some("mcp:tokAssigned"),
+        Some(&json!({"messageId": fork_msg, "mode": "files"})),
+    );
+    assert_eq!(
+        (st, v["error"]["code"].as_str()),
+        (403, Some("REWIND_FORBIDDEN")),
+        "fork of assigned-workspace agent must not permit files rewind: {v}"
+    );
+
+    // 3. Swap of an assigned-workspace agent keeps workspaceAssigned=true.
+    let (st, swap_v) = e.http(
+        "POST",
+        &format!("/agents/{assigned_id}/swap"),
+        Some(&json!({"provider": "mock/e2e-fast-stream"})),
+    );
+    assert_eq!(st, 200, "{swap_v}");
+    assert_eq!(
+        swap_v["agent"]["workspaceAssigned"], true,
+        "swap must not launder assigned workspace into given: {swap_v}"
+    );
+
+    // 4. Workspace file read by Origin::Agent with assigned workspace: MUST be 403 OWNER_ONLY.
+    let (st, v) = http_as_agent(&e, &assigned_id, "GET", &format!("/workspaces/{wid}/files"), None);
+    assert_eq!(
+        (st, v["error"]["code"].as_str()),
+        (403, Some("OWNER_ONLY")),
+        "assigned workspace must not grant file list access: {v}"
+    );
+    let (st, v) = http_as_agent(
+        &e,
+        &assigned_id,
+        "GET",
+        &format!("/workspaces/{wid}/file?path=secret.txt"),
+        None,
+    );
+    assert_eq!(
+        (st, v["error"]["code"].as_str()),
+        (403, Some("OWNER_ONLY")),
+        "assigned workspace must not grant file read access: {v}"
+    );
+
+    // 5. Terminals & scripts by Origin::Agent with assigned workspace: MUST be 403 TERMINAL_FORBIDDEN.
+    let (st, v) = http_as_agent(
+        &e,
+        &assigned_id,
+        "POST",
+        "/terminals",
+        Some(&json!({"workspaceId": wid})),
+    );
+    assert_eq!(
+        (st, v["error"]["code"].as_str()),
+        (403, Some("TERMINAL_FORBIDDEN")),
+        "assigned workspace must not allow opening terminals: {v}"
+    );
+    let (st, v) = http_as_agent(
+        &e,
+        &assigned_id,
+        "GET",
+        &format!("/workspaces/{wid}/scripts"),
+        None,
+    );
+    assert_eq!(
+        (st, v["error"]["code"].as_str()),
+        (403, Some("TERMINAL_FORBIDDEN")),
+        "assigned workspace must not allow listing scripts: {v}"
+    );
+
+    // 6. Scripts by Principal::Mcp whose only agent has an assigned workspace: MUST be 403.
+    let (st, v) = http_with_origin(
+        &e.d.socket(),
+        "GET",
+        &format!("/workspaces/{wid}/scripts"),
+        Some("mcp:tokAssigned"),
+        None,
+    );
+    assert_eq!(
+        (st, v["error"]["code"].as_str()),
+        (403, Some("TERMINAL_FORBIDDEN")),
+        "mcp token with only assigned workspace must not access scripts: {v}"
+    );
+
+    // 7. Subagent spawned by parent with assigned workspace (empty cwd, no workspaceId): stays assigned.
+    let (st, child_v) = http_as_agent(
+        &e,
+        &assigned_id,
+        "POST",
+        "/agents",
+        Some(&json!({"provider": "mock/e2e-fast-stream", "cwd": "", "prompt": "child"})),
+    );
+    assert_eq!(st, 200, "{child_v}");
+    assert_eq!(child_v["workspaceId"], wid);
+    assert_eq!(
+        child_v["workspaceAssigned"], true,
+        "subagent must not launder parent's assigned workspace into given: {child_v}"
+    );
+
+    // 8. A second bare POST /agents on the same auto-created folder STILL gets workspaceAssigned=true.
+    let (st, second_bare) = http_with_origin(
+        &e.d.socket(),
+        "POST",
+        "/agents",
+        Some("mcp:tokAssigned"),
+        Some(&json!({
+            "provider": "mock/e2e-fast-stream",
+            "cwd": dir.display().to_string(),
+            "prompt": "second bare"
+        })),
+    );
+    assert_eq!(st, 200, "{second_bare}");
+    assert_eq!(second_bare["workspaceId"], wid);
+    assert_eq!(
+        second_bare["workspaceAssigned"], true,
+        "second bare create must not launder auto-created workspace into given: {second_bare}"
+    );
+
+    // Contrast: agent 2 with EXPLICITLY GIVEN workspaceId DOES get those rights.
+    let (st, given_snap) = http_with_origin(
+        &e.d.socket(),
+        "POST",
+        "/agents",
+        Some("mcp:tokGiven"),
+        Some(&json!({
+            "provider": "mock/e2e-fast-stream",
+            "cwd": dir.display().to_string(),
+            "workspaceId": wid,
+            "prompt": "lucina mock write g.txt=one"
+        })),
+    );
+    assert_eq!(st, 200, "{given_snap}");
+    assert!(
+        given_snap.get("workspaceAssigned").is_none(),
+        "explicit workspaceId must not be marked assigned: {given_snap}"
+    );
+    let given_id = given_snap["id"].as_str().unwrap().to_string();
+    wait_idle(&e, &given_id);
+
+    let gmsg = first_user_message_id(&e, &given_id);
+    assert_eq!(
+        http_with_origin(
+            &e.d.socket(),
+            "POST",
+            &format!("/agents/{given_id}/rewind"),
+            Some("mcp:tokGiven"),
+            Some(&json!({"messageId": gmsg, "mode": "files"})),
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        http_as_agent(&e, &given_id, "GET", &format!("/workspaces/{wid}/files"), None).0,
+        200
+    );
+    assert_eq!(
+        http_as_agent(&e, &given_id, "GET", &format!("/workspaces/{wid}/scripts"), None).0,
+        200
+    );
+    assert_eq!(
+        http_with_origin(
+            &e.d.socket(),
+            "GET",
+            &format!("/workspaces/{wid}/scripts"),
+            Some("mcp:tokGiven"),
+            None,
+        )
+        .0,
+        200
+    );
+}
+
+#[test]
+fn join_duplicates_preserves_workspace_assigned_mark_and_legacy_records_parse_as_given() {
+    // Legacy JSON record with workspaceId and missing workspaceAssigned parses as given.
+    let legacy: lucina_agents::AgentRecord = serde_json::from_value(json!({
+        "id": "leg-1",
+        "provider": "mock",
+        "cwd": "/work-trees/legacy",
+        "workspaceId": "wks_legacy",
+        "createdAt": "2026-01-01T00:00:00.000Z",
+        "updatedAt": "2026-01-01T00:00:00.000Z",
+        "lastStatus": "closed",
+        "epoch": "e1"
+    }))
+    .unwrap();
+    assert!(!legacy.workspace_assigned);
+    assert_eq!(legacy.given_workspace_id(), Some("wks_legacy"));
+
+    let e = Env::start();
+    let dir = e.root.path().join("mark-dup");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Agent 1 created on a fresh folder without workspaceId -> auto-creates w1, marked assigned=true.
+    let (st, assigned_a) = e.http(
+        "POST",
+        "/agents",
+        Some(&json!({
+            "provider": "mock/e2e-fast-stream",
+            "cwd": dir.display().to_string(),
+            "prompt": "assigned"
+        })),
+    );
+    assert_eq!(st, 200, "{assigned_a}");
+    let w1 = assigned_a["workspaceId"].as_str().unwrap().to_string();
+    assert_eq!(assigned_a["workspaceAssigned"], true);
+    let assigned_id = assigned_a["id"].as_str().unwrap().to_string();
+
+    // Explicitly create a second workspace w2 and an agent with explicit workspaceId=w2 (given).
+    std::thread::sleep(Duration::from_millis(20));
+    let r = e.http(
+        "POST",
+        "/workspaces",
+        Some(&json!({"isolation": "local", "path": dir.display().to_string()})),
+    );
+    assert_eq!(r.0, 200, "{r:?}");
+    let w2 = r.1["workspace"]["workspaceId"].as_str().unwrap().to_string();
+    assert_ne!(w1, w2);
+
+    let (st, given_a) = e.http(
+        "POST",
+        "/agents",
+        Some(&json!({
+            "provider": "mock/e2e-fast-stream",
+            "cwd": dir.display().to_string(),
+            "workspaceId": w2,
+            "prompt": "given"
+        })),
+    );
+    assert_eq!(st, 200, "{given_a}");
+    assert!(
+        given_a.get("workspaceAssigned").is_none(),
+        "explicit workspaceId must not be marked assigned: {given_a}"
+    );
+    let given_id = given_a["id"].as_str().unwrap().to_string();
+    wait_idle(&e, &given_id);
+    wait_idle(&e, &assigned_id);
+
+    // Join duplicates: w1 is kept (oldest owning agent), given_a moves from w2 -> w1.
+    let applied = e.json(&["workspace", "join-duplicates", "--apply"]);
+    assert_eq!(applied["joined"][0]["kept"], w1, "{applied}");
+
+    let g_after = e.http("GET", &format!("/agents/{given_id}"), None).1;
+    let a_after = e.http("GET", &format!("/agents/{assigned_id}"), None).1;
+    assert_eq!(g_after["workspaceId"], w1);
+    assert!(
+        g_after.get("workspaceAssigned").is_none(),
+        "given agent must stay given: {g_after}"
+    );
+    assert_eq!(a_after["workspaceId"], w1);
+    assert_eq!(
+        a_after["workspaceAssigned"], true,
+        "assigned agent must stay assigned after join: {a_after}"
     );
 }

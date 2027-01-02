@@ -824,6 +824,7 @@ mod tests {
             provider: "mock".to_string(),
             cwd: std::env::temp_dir().display().to_string(),
             workspace_id: None,
+            workspace_assigned: false,
             created_at: created_at.to_string(),
             updated_at: created_at.to_string(),
             last_activity_at: None,
@@ -880,6 +881,7 @@ mod tests {
             auto_name: None,
             removed_reason: None,
             parent_workspace_id: None,
+            auto_created: false,
         }
     }
 

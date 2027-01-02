@@ -139,11 +139,11 @@ fn may_read_files(
     w: &WorkspaceRecord,
 ) -> Result<(), ApiError> {
     let o = origin(peer, headers, &m.provider_pids());
-    // Only an agent's own workspace counts; a caller agentd cannot place refuses with the rest.
+    // Only an agent's *explicitly given* workspace counts (TC-C107); a caller agentd cannot place
+    // refuses with the rest.
     let own = o == Origin::Agent
         && m.calling_agent(peer.pid)
-            .and_then(|agent| m.snapshot(&agent).ok())
-            .and_then(|s| s.workspace_id)
+            .and_then(|agent| m.given_workspace_id(&agent))
             .is_some_and(|id| id == w.workspace_id);
     if origin_may_read_files(&o, own) {
         Ok(())

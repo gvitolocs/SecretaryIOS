@@ -275,23 +275,56 @@ fn remap_session_workspaces(list: &mut Vec<String>, map: &HashMap<String, String
 }
 
 impl Manager {
+    /// An agent's workspace id only when a caller gave it (or the record predates
+    /// `workspace_assigned`). A workspace assigned by `ensure_workspace_for_cwd` confers no
+    /// permission, scope, or limit (TC-C107).
+    pub fn given_workspace_id(&self, agent_id: &str) -> Option<String> {
+        self.lock()
+            .get(agent_id)
+            .and_then(|a| a.record.given_workspace_id().map(str::to_string))
+    }
+
+    /// Whether `token` owns an agent whose *explicitly given* workspace is `workspace_id`
+    /// (TC-C107).
+    pub fn mcp_token_has_given_workspace(&self, token: &str, workspace_id: &str) -> bool {
+        self.lock().values().any(|a| {
+            a.record.given_workspace_id() == Some(workspace_id)
+                && a.record
+                    .labels
+                    .get(super::MCP_TOKEN_LABEL)
+                    .map(String::as_str)
+                    == Some(token)
+        })
+    }
+
     /// Ensure an active workspace exists for `cwd` (exact match after resolving links),
     /// serializing concurrent creates for the same `(store, folder)`.
     ///
-    /// Returns `(workspace_id, created_now_id)`. When `cwd` is not an existing local
-    /// directory and no active workspace matches, returns `(None, None)`.
+    /// Returns `(workspace_id, created_now_id, workspace_assigned)`.
+    /// - When `explicit_run` is true (e.g., `lagent run --cwd DIR` without `--workspace`), the
+    ///   workspace is treated as given (`workspace_assigned = false`), matching pre-TC-C107 CLI
+    ///   behavior while still reusing existing entries, serializing races, and rolling back on
+    ///   refusal.
+    /// - When `explicit_run` is false (`POST /agents` with no `workspaceId`), reusing a
+    ///   pre-existing explicit workspace matches pre-TC-C107 `find_by_cwd` (`false`); creating or
+    ///   reusing an `auto_created` workspace sets `workspace_assigned = true` so it gives no
+    ///   right the agent did not have before.
+    /// - When `cwd` is not an existing local directory and no active workspace matches, returns
+    ///   `(None, None, false)`.
     pub(super) async fn ensure_workspace_for_cwd(
         &self,
         cwd: &str,
-    ) -> Result<(Option<String>, Option<String>), ManagerError> {
+        explicit_run: bool,
+    ) -> Result<(Option<String>, Option<String>, bool), ManagerError> {
         let canon = canonical_folder(cwd);
         let lock = folder_lock(self.inner.store.dir(), &canon);
         let _guard = lock.lock().await;
         if let Some(w) = self.inner.workspaces.find_by_cwd(cwd) {
-            return Ok((Some(w.workspace_id), None));
+            let assigned = !explicit_run && w.auto_created;
+            return Ok((Some(w.workspace_id), None, assigned));
         }
         if !Path::new(cwd).is_dir() {
-            return Ok((None, None));
+            return Ok((None, None, false));
         }
         let (w, _) = self
             .inner
@@ -303,7 +336,10 @@ impl Manager {
             })
             .await?;
         let id = w.workspace_id;
-        Ok((Some(id.clone()), Some(id)))
+        if !explicit_run {
+            self.inner.workspaces.mark_auto_created(&id)?;
+        }
+        Ok((Some(id.clone()), Some(id), !explicit_run))
     }
 
     /// Take back a workspace that was registered for a create that was then refused or failed
@@ -345,6 +381,7 @@ impl Manager {
             agents.get_mut(aid).and_then(|a| {
                 if a.record.workspace_id.as_deref() == Some(wid) && a.session.is_none() {
                     a.record.workspace_id = None;
+                    a.record.workspace_assigned = false;
                     Some(a.record.clone())
                 } else {
                     None
@@ -748,6 +785,7 @@ mod tests {
             auto_name: None,
             removed_reason: None,
             parent_workspace_id: None,
+            auto_created: false,
         }
     }
 

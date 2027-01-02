@@ -480,7 +480,7 @@ impl Manager {
                 )
                 .or_else(|| taker.mode.clone()),
                 cwd: record.cwd.clone(),
-                workspace_id: record.workspace_id.clone(),
+                workspace_id: record.given_workspace_id().map(str::to_string),
                 title: record.title.clone(),
                 labels,
                 // Paseo's `toolPolicy` is the list of tools the owner took off the card for the

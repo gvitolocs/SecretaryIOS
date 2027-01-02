@@ -169,6 +169,12 @@ pub struct AgentRecord {
     pub cwd: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<String>,
+    /// True when the daemon matched or registered `workspace_id` for the agent's cwd on its own
+    /// (TC-C107). Missing on records written before this mark existed, so old records with a
+    /// `workspace_id` parse as `false` (explicitly given). A daemon-assigned workspace gives no
+    /// permission, scope, or limit that the agent did not have without one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace_assigned: bool,
     pub created_at: String,
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -241,6 +247,14 @@ impl AgentRecord {
     /// Paseo `shortId`: the first 7 characters of the id.
     pub fn short_id(&self) -> String {
         self.id.chars().take(7).collect()
+    }
+
+    /// The workspace id only when a caller gave it (or the record predates `workspace_assigned`).
+    /// Daemon-assigned workspaces confer no permission, scope, or limit (TC-C107).
+    pub fn given_workspace_id(&self) -> Option<&str> {
+        (!self.workspace_assigned)
+            .then_some(self.workspace_id.as_deref())
+            .flatten()
     }
 }
 
@@ -315,6 +329,12 @@ pub struct AgentSnapshot {
     pub cwd: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<String>,
+    /// True when the daemon matched or registered `workspace_id` for the agent's cwd on its own
+    /// (TC-C107). Missing on records written before this mark existed, so old records with a
+    /// `workspace_id` parse as `false` (explicitly given). A daemon-assigned workspace gives no
+    /// permission, scope, or limit that the agent did not have without one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace_assigned: bool,
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features: Option<Vec<Value>>,
