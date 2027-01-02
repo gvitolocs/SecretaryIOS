@@ -1164,8 +1164,9 @@ impl Manager {
                 let until = ["until", "cooldownUntil", "expiresAt"]
                     .iter()
                     .filter_map(|k| v.get(*k).and_then(Value::as_str))
-                    .find_map(read_time)
-                    .filter(|u| *u > now);
+                    .find_map(read_time);
+                // A reset that has passed is still an outage until a question is answered: the lane
+                // leaves `cooldown ls` on its own clock, and that is not a coming back (point 2).
                 let dead = v
                     .get("reason")
                     .and_then(Value::as_str)
@@ -1180,7 +1181,8 @@ impl Manager {
                 if !cd.cooling {
                     continue;
                 }
-                let until = cd.until.as_deref().and_then(read_time).filter(|u| *u > now);
+                // As above: a marker whose reset has passed is asked, not taken as back.
+                let until = cd.until.as_deref().and_then(read_time);
                 let dead = cd.reason.as_deref().is_some_and(dead_login_words);
                 if until.is_none() && !dead {
                     continue;
