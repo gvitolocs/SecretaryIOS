@@ -30,6 +30,8 @@ pub const MAX_NOTES: usize = 20_000;
 pub const TRASH_DAYS: i64 = 30;
 /// Tombstones of notes deleted forever stay this long for `changes`.
 pub const TOMBSTONE_DAYS: i64 = 60;
+/// Marks the cursor of a caller who is still reading every note from the start.
+pub const FROM_START: &str = "start-";
 pub const DEFAULT_LIST_LIMIT: usize = 200;
 pub const MAX_LIST_LIMIT: usize = 500;
 pub const DEFAULT_CHANGES_LIMIT: usize = 200;

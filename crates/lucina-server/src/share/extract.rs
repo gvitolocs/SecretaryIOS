@@ -481,6 +481,12 @@ async fn image(
     route: super::vision::Route,
 ) -> anyhow::Result<Extracted> {
     let source = source.unwrap_or(path);
+    // TC-C068 §4: for a picture that cannot leave this machine, decided before a word of it is read, the
+    // local model starts while the file is prepared — the card and the cold load run beside the thumbnail,
+    // the turning and the text recognition instead of in front of them. The reader's choice is
+    // `choose_reader`'s and is not duplicated here, and a picture the picture itself still decides starts
+    // nothing. It is stopped if this read ends before it reached the model.
+    let warming = super::vision::Warming::ask(st, route, from_owner_share, timing);
     let thumbnail = timing.begin("thumbnail", true);
     let jpg = vision_jpeg(path).await;
     let made = Outcome::of(&jpg);
@@ -622,6 +628,9 @@ async fn image(
         }
         _ => {}
     }
+    // The read is over: a start that is still coming up was not needed after all, and it is stopped here
+    // rather than left holding the card (`Server`'s own drop does the signalling).
+    drop(warming);
     Ok(x)
 }
 /// The words of a PDF: its text layer, plus a page read of the first page when the file is a scan. The model

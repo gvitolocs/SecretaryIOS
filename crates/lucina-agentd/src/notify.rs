@@ -34,21 +34,43 @@ pub struct Notifier {
 }
 
 impl Notifier {
+    pub fn new(base_url: &str, token: &str) -> Option<Self> {
+        if base_url.is_empty() || token.is_empty() {
+            return None;
+        }
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .ok()?;
+        Some(Notifier {
+            url: format!("{}/v1/notify", base_url.trim_end_matches('/')),
+            token: token.to_string(),
+            http,
+        })
+    }
+
     pub fn from_env() -> Option<Self> {
-        let url = std::env::var(URL_ENV).ok().filter(|u| !u.is_empty())?;
-        let token = std::env::var(TOKEN_ENV).ok().filter(|t| !t.is_empty())?;
-        let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build().ok()?;
-        Some(Notifier { url: format!("{}/v1/notify", url.trim_end_matches('/')), token, http })
+        let url = std::env::var(URL_ENV).ok()?;
+        let token = std::env::var(TOKEN_ENV).ok()?;
+        Self::new(&url, &token)
     }
 
     /// Send in the background; failures are logged.
     pub fn send(&self, push: Push) {
         let me = self.clone();
         tokio::spawn(async move {
-            let res = me.http.post(&me.url).bearer_auth(&me.token).json(&push).send().await;
+            let res = me
+                .http
+                .post(&me.url)
+                .bearer_auth(&me.token)
+                .json(&push)
+                .send()
+                .await;
             match res {
                 Ok(r) if r.status().is_success() => {}
-                Ok(r) => tracing::warn!(status = %r.status(), key = %push.dedup_key, "notify refused"),
+                Ok(r) => {
+                    tracing::warn!(status = %r.status(), key = %push.dedup_key, "notify refused")
+                }
                 Err(e) => tracing::warn!(error = %e, key = %push.dedup_key, "notify failed"),
             }
         });

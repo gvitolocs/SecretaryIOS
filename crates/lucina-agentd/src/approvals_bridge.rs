@@ -556,8 +556,12 @@ impl Bridge {
     /// Run until the daemon shuts down (`Manager::close_streams`). Never blocks the
     /// runtime: everything is async, and the single-use file is touched on a blocking thread.
     pub fn spawn(self: &Arc<Self>) -> JoinHandle<()> {
+        let guard = self.manager.register_approvals_bridge();
         let me = self.clone();
-        tokio::spawn(async move { me.supervise().await })
+        tokio::spawn(async move {
+            let _guard = guard;
+            me.supervise().await
+        })
     }
 
     fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -689,6 +693,8 @@ impl Bridge {
                         };
                     }
                     Err(e) if retryable(&e) => {
+                        self.manager
+                            .note_approval_failed(key.agent_id.as_deref(), &key.id);
                         if warned {
                             tracing::debug!(request = %key.id, error = %e, "could not file the owner approval; retrying");
                         } else {
@@ -701,6 +707,8 @@ impl Bridge {
                         }
                     }
                     Err(e) => {
+                        self.manager
+                            .note_approval_failed(key.agent_id.as_deref(), &key.id);
                         tracing::warn!(request = %key.id, error = %e, "the approvals server refused the request; it stays with the web and lagent");
                         self.tell(&key, &format!(
                             "Your phone approval could not be made for this request ({e}). \

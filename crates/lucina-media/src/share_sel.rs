@@ -41,6 +41,7 @@ struct Req {
     title: Option<String>,
     expires_in_days: Option<u32>,
     allow_original: Option<bool>,
+    allow_upload: Option<bool>,
 }
 
 fn bad(msg: &str) -> ApiError {
@@ -88,6 +89,7 @@ async fn create(
         expires_at: expiry_after(now, r.expires_in_days),
         revoked_at: None,
         allow_original: r.allow_original.unwrap_or(false),
+        allow_upload: r.allow_upload.unwrap_or(false),
         views: 0,
         last_view_at: None,
     };
@@ -156,7 +158,10 @@ mod tests {
     #[test]
     fn ids_are_counted_and_deduplicated_in_order() {
         assert!(clean_ids(&[]).is_err());
-        assert_eq!(clean_ids(&v(&["b", "a", "b", "", "c"])).unwrap(), v(&["b", "a", "c"]));
+        assert_eq!(
+            clean_ids(&v(&["b", "a", "b", "", "c"])).unwrap(),
+            v(&["b", "a", "c"])
+        );
         let many: Vec<String> = (0..501).map(|i| format!("itm_{i}")).collect();
         assert!(clean_ids(&many).is_err());
         assert_eq!(clean_ids(&many[..500]).unwrap().len(), 500);

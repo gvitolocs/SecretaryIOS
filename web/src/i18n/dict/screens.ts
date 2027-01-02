@@ -15,6 +15,11 @@ const en = {
   busy: "The screen is busy.",
   notFound: "The screen can't find it.",
   badRequest: "The screen did not take that.",
+  // TC-C072: the button stays findable with nothing listed, so the press says what is missing and how to fix it.
+  noTv: "No TV is set up for films yet",
+  noTvDetail: "The TV needs the Vesta plugin with film playback.",
+  checkAgain: "Check again",
+  onAir: "On TV",
 };
 
 export const screens: FeatureDictionary<typeof en> = {
@@ -30,6 +35,10 @@ export const screens: FeatureDictionary<typeof en> = {
     busy: "Lo schermo è occupato.",
     notFound: "Lo schermo non lo trova.",
     badRequest: "Lo schermo non ha accettato la richiesta.",
+    noTv: "Non è ancora stata configurata una TV per i film",
+    noTvDetail: "La TV ha bisogno del plugin Vesta con la riproduzione dei film.",
+    checkAgain: "Controlla di nuovo",
+    onAir: "In TV",
   },
   da: {
     cast: "Afspil på TV",
@@ -42,5 +51,9 @@ export const screens: FeatureDictionary<typeof en> = {
     busy: "Skærmen er optaget.",
     notFound: "Skærmen kan ikke finde den.",
     badRequest: "Skærmen tog ikke imod det.",
+    noTv: "Der er ikke sat en TV op til film endnu",
+    noTvDetail: "TV'en skal bruge Vesta-pluginet med filmafspilning.",
+    checkAgain: "Tjek igen",
+    onAir: "På TV",
   },
 };

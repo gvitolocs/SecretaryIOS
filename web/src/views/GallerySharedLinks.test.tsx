@@ -13,9 +13,11 @@ vi.mock("../api/gallery", async (original) => ({
   revokeShare: vi.fn(),
   listAlbums: vi.fn(),
   createAlbumShare: vi.fn(),
+  listGuestUploads: vi.fn(),
+  setShareUploads: vi.fn(),
 }));
 
-const { listShares, revokeShare, listAlbums, createAlbumShare } = vi.mocked(api);
+const { listShares, revokeShare, listAlbums, createAlbumShare, listGuestUploads, setShareUploads } = vi.mocked(api);
 
 const soon = () => new Date(Date.now() + 3 * 86_400_000 - 3_600_000).toISOString();
 
@@ -32,6 +34,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   listAlbums.mockResolvedValue([{ id: "alb_1", title: "Trip", count: 5, system: false }]);
   revokeShare.mockResolvedValue(undefined);
+  listGuestUploads.mockResolvedValue([]);
   listShares.mockResolvedValue([
     galleryShare("LIVE1", { title: "Weekend", count: 3, views: 4, lastViewAt: "2026-10-27T10:00:00Z", expiresAt: soon(), allowOriginal: true }),
     galleryShare("ALBUM", { kind: "album", albumId: "alb_1", title: "Trip", count: 12, views: 0 }),
@@ -125,6 +128,26 @@ describe("turning a link off", () => {
   });
 });
 
+describe("pictures from other people", () => {
+  it("lets people add pictures to a link, and stops it again", async () => {
+    setShareUploads.mockImplementation(async (token, allow) => galleryShare(token, { title: "Weekend", allowUpload: allow }));
+    open();
+    await screen.findByText("Weekend");
+    const row = () => screen.getByText("Weekend").closest("li")!;
+    fireEvent.click(within(row()).getByRole("button", { name: /Let people add pictures/ }));
+    await waitFor(() => expect(setShareUploads).toHaveBeenCalledWith("LIVE1", true));
+    expect(await within(row()).findByText(/People can add pictures/)).toBeInTheDocument();
+    fireEvent.click(within(row()).getByRole("button", { name: /Stop new pictures/ }));
+    await waitFor(() => expect(setShareUploads).toHaveBeenCalledWith("LIVE1", false));
+  });
+
+  it("shows the ones that wait above the links", async () => {
+    listGuestUploads.mockResolvedValue([{ id: "u1", token: "ALBUM", guest: "Anna", title: "Trip", albumId: "alb_1", preview: "/v1/media/share-uploads/u1/preview", width: 4, height: 3, createdAt: "2027-01-01T10:00:00Z" }]);
+    open();
+    expect(await screen.findByRole("heading", { name: "Waiting for your approval · 1" })).toBeInTheDocument();
+  });
+});
+
 describe("sharing an album", () => {
   it("picks an album and makes its link in the Share sheet", async () => {
     createAlbumShare.mockResolvedValue(galleryShare("NEWALB", { kind: "album", albumId: "alb_1", title: "Trip" }));
@@ -163,7 +186,7 @@ describe("on the page system (desktop)", () => {
     const row = (await screen.findByText("Weekend")).closest("li")!;
     fireEvent.click(within(row).getByRole("button", { name: /Turn off link/ }));
     expect(within(row).getByText("Turn it off for good?")).toBeInTheDocument();
-    expect(row.querySelector(".pg-btn--danger")).not.toBeNull();
+    expect(row.querySelector(".gb--danger")).not.toBeNull();
     expect(document.querySelectorAll(".pg-cta")).toHaveLength(1);
   });
 

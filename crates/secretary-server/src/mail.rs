@@ -16,6 +16,9 @@
 //! - `POST /v1/mail/register/finish` `{registration_id}` the approval the owner gave
 //! - `POST /v1/mail/register/account` `{protocol, email, secret, host/port?}` an address that opens with a password
 //!
+//! `POST /v1/mail/owner` `{subject, text}` is the one mail route for a service token: a letter from
+//! Lucina's own mailbox to the owner's login address. Neither address is the caller's to choose.
+//!
 //! The `secret` of a registration is read out of the body and put back into a
 //! body of its own, so nothing else the caller sent travels with it. It is
 //! never an argument, never a path and never part of a log line.
@@ -30,6 +33,9 @@ use serde_json::{json, Value};
 use crate::computer::caller;
 use crate::error::{ApiError, JsonBody};
 use crate::AppState;
+
+/// The mailbox Lucina writes to the owner from.
+const LUCINA_MAILBOX: &str = "mylucina20@gmail.com";
 
 type ApiResult = Result<(StatusCode, Json<serde_json::Value>), ApiError>;
 
@@ -169,23 +175,61 @@ async fn entities(State(st): State<AppState>, headers: HeaderMap) -> ApiResult {
     forward(&st, Call::mail_entities().with_caller(&caller(&headers))).await
 }
 
+/// The subject (one line) and the text of a letter.
+fn letter_of(body: &Value) -> Result<(&str, &str), ApiError> {
+    let subject = field(body, "subject")?;
+    let text = field(body, "text")?;
+    if subject.chars().count() > 200 || subject.chars().any(|c| c == '\n' || c == '\r') {
+        return Err(bad("the subject must be one line, at most 200 characters"));
+    }
+    if text.chars().count() > 20_000 || text.trim().is_empty() {
+        return Err(bad("the message is empty or too long"));
+    }
+    Ok((subject, text))
+}
+
+/// A service on the owner's machines tells the owner something by email.
+async fn to_owner(State(st): State<AppState>, JsonBody(body): JsonBody<Value>) -> ApiResult {
+    let (subject, text) = letter_of(&body)?;
+    let store = st.owner.clone();
+    let owner = tokio::task::spawn_blocking(move || store.load())
+        .await
+        .map_err(|_| ApiError::internal("owner account unreadable"))?
+        .map_err(|_| ApiError::internal("owner account unreadable"))?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "no_owner_account",
+                "no owner account, so there is nobody to write to",
+            )
+        })?;
+    let letter =
+        json!({ "to": owner.email, "subject": subject, "text": text, "account": LUCINA_MAILBOX });
+    // The answer names the address: a service gets only that the letter went out.
+    let (status, _) = forward(&st, Call::mail_send(letter).with_caller("service")).await?;
+    Ok((status, Json(json!({ "sent": status.is_success() }))))
+}
+
+/// Behind `require_service`.
+pub fn service_routes(state: AppState) -> Router<AppState> {
+    Router::new()
+        .route("/v1/mail/owner", post(to_owner))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state,
+            crate::service::require_service,
+        ))
+}
+
 async fn send(
     State(st): State<AppState>,
     headers: HeaderMap,
     JsonBody(body): JsonBody<Value>,
 ) -> ApiResult {
     let to = field(&body, "to")?;
-    let subject = field(&body, "subject")?;
-    let text = field(&body, "text")?;
+    let (subject, text) = letter_of(&body)?;
     let account = account_of(&body)?;
     if !email_ok(to) {
         return Err(bad("that is not an email address"));
-    }
-    if subject.chars().count() > 200 || subject.chars().any(|c| c == '\n' || c == '\r') {
-        return Err(bad("the subject must be one line, at most 200 characters"));
-    }
-    if text.chars().count() > 20_000 || text.trim().is_empty() {
-        return Err(bad("the message is empty or too long"));
     }
     forward(
         &st,

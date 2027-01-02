@@ -197,6 +197,8 @@ fn run_acp(args: &[String]) -> i32 {
                             "availableModels": [
                                 {"modelId": "gemini-4-neon-high"},
                                 {"modelId": "gemini-4-neon-low"},
+                                {"modelId": "gemini-helium"},
+                                {"modelId": "gemini-4-neon"},
                                 {"modelId": "claude-sonnet-4-5"}
                             ]
                         }
@@ -220,6 +222,8 @@ fn run_acp(args: &[String]) -> i32 {
                             "availableModels": [
                                 {"modelId": "gemini-4-neon-high"},
                                 {"modelId": "gemini-4-neon-low"},
+                                {"modelId": "gemini-helium"},
+                                {"modelId": "gemini-4-neon"},
                                 {"modelId": "claude-sonnet-4-5"}
                             ]
                         }

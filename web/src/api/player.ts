@@ -6,6 +6,25 @@ import { request } from "./client";
 
 export type MediaKind = "video" | "audio" | "photo";
 
+/** The series a film belongs to, as the server names it (TC-C087). `order` is the film's place in it, null when the
+ *  server does not know it; the name is the series' own words, which the page shows as they are. */
+export interface FilmSeriesRef {
+  id: string;
+  name: string;
+  order: number | null;
+}
+
+/** What the server says a file belongs to (TC-C087): every file of one film carries the same `key`. Absent on an
+ *  older server, where a file is a film on its own. `name` is the clean title, `year` null when unknown, `edition`
+ *  what tells this file from another of the same film as the file name says it, and `series` null for a film in none. */
+export interface FilmInfo {
+  key: string;
+  name: string;
+  year: number | null;
+  edition: string | null;
+  series: FilmSeriesRef | null;
+}
+
 export interface MediaItem {
   id: string;
   kind: MediaKind;
@@ -18,6 +37,16 @@ export interface MediaItem {
   height?: number | null;
   poster_url?: string;
   thumb_url?: string;
+  film?: FilmInfo | null;
+}
+
+/** A series of the library (`GET /v1/media/series?scope=films`), in the server's own order: how many films it holds and
+ *  how many files those films are. */
+export interface MediaSeries {
+  id: string;
+  name: string;
+  films: number;
+  items: number;
 }
 
 /** A folder on the server (`/v1/media/albums`); `system_key` marks the generated ones. */
@@ -79,6 +108,20 @@ export function clientProfile(ua = navigator.userAgent): "web_safari" | "web_chr
   return "web_chrome";
 }
 
+/** A series as the media server answers it; anything without both an id and a name is not one. The counts are the
+ *  server's and are only carried along: the page's shelves are made of the films it has. */
+function normalizeSeries(raw: unknown): MediaSeries | null {
+  if (!raw || typeof raw !== "object") return null;
+  const s = raw as Record<string, unknown>;
+  if (typeof s.id !== "string" || !s.id) return null;
+  return {
+    id: s.id,
+    name: typeof s.name === "string" && s.name ? s.name : s.id,
+    films: Number.isFinite(s.films) ? Number(s.films) : 0,
+    items: Number.isFinite(s.items) ? Number(s.items) : 0,
+  };
+}
+
 export const mediaApi = {
   async items(kind: MediaKind, cursor?: string): Promise<MediaPage> {
     const q = new URLSearchParams({ kind, limit: "200" });
@@ -116,6 +159,17 @@ export const mediaApi = {
       cursor = page.next_cursor ?? undefined;
     } while (cursor && all.length < 2000);
     return all;
+  },
+
+  /** The series the film library holds (TC-C087), in the order the server lists them. A server that has no such route
+   *  yet answers nothing rather than an error: the page reads as it did before series. */
+  async filmSeries(): Promise<MediaSeries[]> {
+    try {
+      const page = await request<{ series: unknown }>("GET", "/v1/media/series?scope=films");
+      return (Array.isArray(page?.series) ? page.series : []).map(normalizeSeries).filter((s): s is MediaSeries => !!s);
+    } catch {
+      return [];
+    }
   },
 
   play(id: string): Promise<PlayInfo> {

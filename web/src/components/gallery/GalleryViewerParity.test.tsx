@@ -58,7 +58,7 @@ describe("Share in the viewer", () => {
     const dialog = await screen.findByRole("dialog", { name: "Share this item" });
     createSelectionShare.mockResolvedValue({
       token: "T1", kind: "selection", albumId: null, title: "Shared photos", count: 1, coverItem: "a", coverThumb: null, createdAt: "", expiresAt: null,
-      revokedAt: null, allowOriginal: false, views: 0, lastViewAt: null, live: true, publicPath: "/a/T1",
+      revokedAt: null, allowOriginal: false, allowUpload: false, views: 0, lastViewAt: null, live: true, publicPath: "/a/T1",
     });
     fireEvent.click(within(dialog).getByRole("button", { name: "Create link" }));
     await waitFor(() => expect(createSelectionShare).toHaveBeenCalledWith(["a"], expect.objectContaining({ expiresInDays: 7 })));

@@ -817,7 +817,7 @@ async fn resumed_session_keeps_original_account_after_switch_and_restart() {
 }
 
 /// 8. An old manifest without `exhaustedUntil`, `reason`, `lastUsed`, `runTimestamps`, or `usage`
-/// loads cleanly and can be updated atomically.
+///    loads cleanly and can be updated atomically.
 #[test]
 fn old_manifest_loads_cleanly() {
     let dir = scratch_dir();

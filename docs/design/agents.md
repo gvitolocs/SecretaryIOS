@@ -172,7 +172,10 @@ multiple Google accounts side by side instead of sharing a single active account
   (`local`, signed-in owner devices, pipeline jobs, chains, quota continuations) that name no mode default to `full`
   on `antigravity` (`--dangerously-skip-permissions` plus instant broadest-allow for any permission request) and
   `bypass_permissions` on `qoder`. `claude` and `codex` are excluded and keep their defaults; non-owner callers (MCP,
-  subagents, services, outside callers) can never choose or inherit full-access modes.
+  subagents, services, outside callers) can never choose or inherit full-access modes. One function decides this
+  mode for every run (`full_access_mode_for_created_by` in `manager.rs`): a create applies it, and so does a chain
+  that moves the run to another lane's provider, on the agent's own creator — where the rule says nothing, the
+  provider's own default mode applies.
 - **How to see it:** `GET /providers/antigravity/accounts` (owner-only) returns every account's identity, `preferred`,
   `isHostProfile`, `addedAt`, `lastUsed`, `running` (`count` and agent `id`/`title` list), `runsThisWeek`, `held`
   (`until`, `reason`), `models`, and `usage` (`checkedAt`, `stale` when older than 1 hour, `groups[]`/`buckets[]` with
@@ -287,9 +290,19 @@ through the `permission_gate` kernel (Verus G1-G7):
   expires, with a timeline note.
 - **Tool policy:** an agent's `toolPolicy.preapproved` grants (exact `{kind: "mcp", server, tool}`) are allowed at
   once and never shown as pending. A grant can only allow an agent request, never an external one.
+- **Approve-all switch:** `lagent permit auto on|off|status` toggles a persistent switch (`approve-all.json` in the
+  daemon state folder, off by default) without restarting agentd. Only callers on the local unix socket may change it
+  (`Origin::Local`); MCP callers, agent processes, remote devices and loopback TCP callers are refused (403). While on,
+  tool permission requests (`kind: "tool"`) from agents supervised by this daemon are auto-approved immediately on the
+  preapproved path (never pending, no push, no owner approval, one redacted info log line), and switching it on allows
+  any already-pending local agent tool requests and withdraws their owner approvals. External requests (`ext_*`),
+  requests from external agents outside this daemon, questions (`kind: "question"`), plans/modes and anything else on
+  the signed owner approval path are never auto-approved.
 - **Pushes:** secretary-server pushes `agent` notifications (`data: {kind, agentId, reason, requestId, actions}`,
   with Allow and Deny actions) to the owner's devices. While an app is in front it keeps them in the inbox instead
-  (Paseo's rule).
+  (Paseo's rule). When the approvals bridge files an owner approval for a permission request, the separate `agent` push
+  for that same request is suppressed so each question sends one notification; when the bridge is off or fails to file
+  it, the `agent` push is sent as usual.
 
 **External requests** (the Infisical broker asking before it hands out a secret) use the same gate:
 

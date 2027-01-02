@@ -30,7 +30,7 @@ const routes = () => (
     <Route path="/plugins" component={PluginsView} />
     <Route path="/plugins/store" component={PluginStoreView} />
     <Route path="/plugins/:id" component={() => <p>Pane opened</p>} />
-    <Route path="/films" component={() => <p>Films opened</p>} />
+    <Route path="/films" component={() => <p>Theater opened</p>} />
   </>
 );
 
@@ -84,7 +84,7 @@ describe("Plugin store", () => {
       listUrl(c) ? ok({ ok: true, plugins: [summary()], catalog: [catalogEntry(), catalogEntry({ id: "demo", name: "Demo", installed: true })] }) : ok({ ok: true }),
     );
     await waitFor(() => expect(rowOf("LucinaTrading")).toBeDefined());
-    expect(rowOf("Films")).toBeDefined();
+    expect(rowOf("Theater")).toBeDefined();
     expect(rowOf("Demo")).toBeDefined();
     // Once each.
     const names = Array.from(document.querySelectorAll(".pluginstore-name")).map((n) => n.textContent);
@@ -96,7 +96,7 @@ describe("Plugin store", () => {
     renderStore((c) =>
       listUrl(c) ? ok({ ok: true, plugins: [summary()], catalog: [catalogEntry()] }) : ok({ ok: true }),
     );
-    expect(await buttonOf("Films")).toHaveTextContent("Installed");
+    expect(await buttonOf("Theater")).toHaveTextContent("Installed");
     expect(await buttonOf("Demo")).toHaveTextContent("Installed");
     expect(await buttonOf("LucinaTrading")).toHaveTextContent("Get");
   });
@@ -112,8 +112,8 @@ describe("Plugin store", () => {
 
   it("opens an app from its row, and a plugin pane for an installed plugin", async () => {
     renderStore((c) => (listUrl(c) ? ok({ ok: true, plugins: [summary()], catalog: [] }) : ok({ ok: true })));
-    fireEvent.click(await buttonOf("Films"));
-    expect(await screen.findByText("Films opened")).toBeInTheDocument();
+    fireEvent.click(await buttonOf("Theater"));
+    expect(await screen.findByText("Theater opened")).toBeInTheDocument();
   });
 
   it("opens an installed plugin's pane from its row", async () => {
@@ -196,7 +196,7 @@ describe("Plugin store", () => {
     expect(rowIcon("TV remote")).toBe(svgOf(RemoteIcon));
     expect(rowIcon("LucinaTrading")).toBe(svgOf(ChartUpIcon));
     expect(rowIcon("Demo")).toBe(svgOf(PlugIcon));
-    expect(rowIcon("Films")).toBe(svgOf(FilmIcon));
+    expect(rowIcon("Theater")).toBe(svgOf(FilmIcon));
   });
 
   it("draws the plug for a word the app does not know, and keeps the word off the page", async () => {
@@ -231,8 +231,8 @@ describe("Plugin store", () => {
 
   it("offers no removal for a built-in app", async () => {
     renderStore((c) => (listUrl(c) ? ok({ ok: true, plugins: [], catalog: [] }) : ok({ ok: true })));
-    await buttonOf("Films");
-    fireEvent.contextMenu(rowOf("Films")!);
+    await buttonOf("Theater");
+    fireEvent.contextMenu(rowOf("Theater")!);
     await new Promise((r) => setTimeout(r, 0));
     expect(screen.queryByRole("menuitem", { name: "Remove" })).toBeNull();
   });

@@ -13,6 +13,8 @@ export function Modal(props: {
   labelledBy: string;
   describedBy?: string;
   onClose: () => void;
+  /** A look of its own, next to the dialog's (gallery-viewer.css). */
+  class?: string;
   /** A request is running: Esc and a click outside do nothing. */
   busy?: boolean;
   /** Where focus starts (the first control by default). */
@@ -70,7 +72,7 @@ export function Modal(props: {
       >
         <div
           ref={dialog}
-          class="gv-dialog"
+          class={`gv-dialog ${props.class ?? ""}`}
           role="dialog"
           aria-modal="true"
           aria-labelledby={props.labelledBy}

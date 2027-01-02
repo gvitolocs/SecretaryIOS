@@ -391,6 +391,8 @@ async fn health(State(st): State<AppState>) -> Response {
             // The provider that answers her turns: `qoder` by default, and Mistral keeps naming the
             // endpoint it really is (a local one says "local"), as it did before.
             "modelProvider": match c.model_provider { crate::ModelProvider::Mistral => c.mistral.provider_label(), p => p.label() },
+            // The free models a turn may go to, and which of them sit out (`auto`: the first that is ready).
+            "freeModels": st.free.as_ref().map(|f| f.states()),
             "mistral": {"model": c.mistral.model, "hasKey": st.named_models.mistral.is_some()},
             "raffy": {"model": c.raffy.model, "hasKey": st.named_models.raffy.is_some()},
             "qoder": {
@@ -1902,8 +1904,11 @@ fn timeline_stream(st: &AppState, uri: &Uri, headers: &HeaderMap) -> ApiResult {
         // fix A): a line another writer committed late can carry a smaller id
         // than the client's Last-Event-ID and still be new to it. The cursor
         // is the last item sent, in arrival order; replayed and live items
-        // both go into `seen`, so nothing is sent twice.
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // both go into `seen` with their raw payload, so an unchanged item is
+        // never sent twice while an in-place edit (same id, changed line) goes
+        // through once per change.
+        let mut seen: std::collections::HashMap<String, std::sync::Arc<str>> =
+            std::collections::HashMap::new();
         let mut seen_order: std::collections::VecDeque<String> = std::collections::VecDeque::new();
         let mut cursor: Option<String> = match &last {
             Some(id) => {
@@ -1916,8 +1921,9 @@ fn timeline_stream(st: &AppState, uri: &Uri, headers: &HeaderMap) -> ApiResult {
                         return;
                     }
                     cur = it.id.clone();
-                    seen.insert(it.id.clone());
-                    seen_order.push_back(it.id.clone());
+                    if seen.insert(it.id.clone(), it.raw.clone()).is_none() {
+                        seen_order.push_back(it.id.clone());
+                    }
                 }
                 Some(cur)
             }
@@ -1929,17 +1935,23 @@ fn timeline_stream(st: &AppState, uri: &Uri, headers: &HeaderMap) -> ApiResult {
             Duration::from_secs(1),
         );
         loop {
-            let batch: Vec<lucina_store::timeline::StoredItem> = tokio::select! {
+            let (batch, from_live): (Vec<lucina_store::timeline::StoredItem>, bool) = tokio::select! {
                 msg = live.recv() => match msg {
-                    Ok(it) => vec![it],
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => store.after_arrival(cursor.as_deref(), TIMELINE_REPLAY_MAX).unwrap_or_default(),
+                    Ok(it) => (vec![it], true),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => (
+                        store.after_arrival(cursor.as_deref(), TIMELINE_REPLAY_MAX).unwrap_or_default(),
+                        false,
+                    ),
                     Err(_) => return,
                 },
                 _ = follow.tick() => {
                     // Publishes other writers' new lines (they arrive on `live`), then
                     // catches up on anything that arrived after the cursor and was missed.
                     let _ = store.poll();
-                    store.after_arrival(cursor.as_deref(), TIMELINE_REPLAY_MAX).unwrap_or_default()
+                    (
+                        store.after_arrival(cursor.as_deref(), TIMELINE_REPLAY_MAX).unwrap_or_default(),
+                        false,
+                    )
                 }
                 _ = ping_tick.tick() => {
                     if tx.send(Bytes::from_static(b": ping\n\n")).await.is_err() { return; }
@@ -1953,20 +1965,26 @@ fn timeline_stream(st: &AppState, uri: &Uri, headers: &HeaderMap) -> ApiResult {
                 _ = tx.closed() => return,
             };
             for it in batch {
-                // Replayed or already sent. Live items and the follow batch both
-                // come in arrival order, so the last one sent is the cursor.
-                if seen.contains(&it.id) {
+                // Replayed or already sent with the exact same payload. An in-place edit keeps the
+                // id and carries a new raw line, so it goes through once per change.
+                if seen
+                    .get(&it.id)
+                    .is_some_and(|raw| raw.as_ref() == it.raw.as_ref())
+                {
                     continue;
                 }
                 if tx.send(sse_item(&it)).await.is_err() {
                     return;
                 }
-                cursor = Some(it.id.clone());
-                seen.insert(it.id.clone());
-                seen_order.push_back(it.id.clone());
-                if seen_order.len() > 4096 {
-                    if let Some(old) = seen_order.pop_front() {
-                        seen.remove(&old);
+                if !from_live || store.is_after_arrival(cursor.as_deref(), &it.id) {
+                    cursor = Some(it.id.clone());
+                }
+                if seen.insert(it.id.clone(), it.raw.clone()).is_none() {
+                    seen_order.push_back(it.id.clone());
+                    if seen_order.len() > 4096 {
+                        if let Some(old) = seen_order.pop_front() {
+                            seen.remove(&old);
+                        }
                     }
                 }
             }

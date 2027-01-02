@@ -86,6 +86,7 @@ The agent routes are agentd's routes, prefixed. The table below adds what phase 
 | GET | `/v1/agents/{id}/provider-subagents/{subId}/timeline?afterSeq=&limit=&direction=after\|tail` | **P7:** a page of the child's timeline (below) |
 | POST | `/v1/agents/{id}/permissions/{requestId}` | answer (owner devices only) |
 | GET/POST | `/v1/agents/permissions[/{id}]` | the permission book; external requests |
+| GET/POST | `/permissions/auto` (local socket) | approve-all switch (`{enabled, updatedAt?}`); `POST {enabled}` is local-socket-only (never remote/MCP/agent) |
 | … | `/v1/agents/projects`, `/v1/agents/workspaces/…`, `/v1/agents/clone` | phase 4 routes (`api/workspaces.rs`) |
 | GET | `/v1/agents/providers` | provider infos, each with its `breaker`: `{"state":"closed"}` or `{"state":"open","reason","detail","since","until"?}` |
 | GET | `/v1/agents/stream` | SSE, see below |
@@ -454,7 +455,9 @@ actions?}` (phase 3), plus `scheduleId` and `parentAgentId` when they apply (pha
 
 When a permission request becomes pending (an agent's or an external one), agentd's approvals bridge files it as an
 owner approval (`POST /v1/approvals`, action `agent.permission`, `payloadHash` = sha256 of the canonical JSON
-`{agentId|null, requestId, kind, name, input}`) with the same service token as `/v1/notify`. The phone, the web pop-up
+`{agentId|null, requestId, kind, name, input}`) with the same service token as `/v1/notify`. When the bridge files
+that approval, agentd suppresses the separate `category: "agent"` push for the same request so the owner receives one
+notification; if the bridge is off or fails to file the approval, the `agent` push is sent as fallback. The phone, the web pop-up
 and Secretary Code then show the usual Yes/No prompt, with Face ID or the PIN for sensitive ones (external requests,
 tool input that mentions sudo, root or secrets). `PermissionView.approvalId` (absent until filed) is that approval's id,
 also in the stream's `permission` events; the web links it to `/approvals/<approvalId>`. The bridge long-polls the

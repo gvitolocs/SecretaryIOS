@@ -18,7 +18,7 @@ describe("Plugins", () => {
 
   it("lists the plugin cards", () => {
     renderPlugins();
-    for (const name of ["Voice memos", "Films", "Notes", "Tasks", "Connections", "Pokémon", "Lucina.s computer", "Lucina.s phone", "Wardrobe", "Server health"]) {
+    for (const name of ["Voice memos", "Theater", "Notes", "Tasks", "Connections", "Pokémon", "Lucina.s computer", "Lucina.s phone", "Wardrobe", "Server health"]) {
       expect(screen.getByRole("button", { name: new RegExp(name) })).toBeInTheDocument();
     }
   });
@@ -72,9 +72,9 @@ describe("Plugins", () => {
     expect(document.querySelector('[data-plugin="instagram"] .plugin-badge')).toBeNull();
   });
 
-  it("opens Films from its card and has no Media card", () => {
+  it("opens the Theater from its card and has no Media card", () => {
     renderPlugins();
-    expect(screen.getByRole("button", { name: "Films" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Theater" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /^Media/ })).toBeNull();
   });
 

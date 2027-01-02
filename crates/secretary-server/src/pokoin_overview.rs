@@ -447,6 +447,7 @@ pub fn build(
         sentinel,
         catalog_status.as_ref().ok(),
         catalog_tree.as_ref().ok(),
+        now,
     );
     for h in &hosts {
         let id = h.get("id").and_then(Value::as_str).unwrap_or("host");
@@ -572,10 +573,26 @@ fn is_pokoin_name(s: &str) -> bool {
         || lower.contains("cm-dump")
 }
 
+/// The first check of a host's report that is not ok, the worst first.
+fn first_failed_check(host: &Value) -> Option<String> {
+    let checks = host.pointer("/snapshot/checks")?.as_array()?;
+    let text = |c: &Value, key: &str| c.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
+    ["crit", "warn"].iter().find_map(|state| {
+        let check = checks.iter().find(|c| text(c, "state") == *state)?;
+        let (name, detail) = (text(check, "name"), text(check, "detail"));
+        Some(redact(&if detail.is_empty() {
+            format!("{name}: {state}")
+        } else {
+            format!("{name}: {detail}")
+        }))
+    })
+}
+
 fn extract_pokoin_hosts_and_services(
     sentinel: &Value,
     catalog_status: Option<&Value>,
     catalog_tree: Option<&Value>,
+    now: DateTime<Utc>,
 ) -> (Vec<Value>, Vec<Value>) {
     let mut pokoin_services: Vec<Value> = Vec::new();
     let mut host_ids: BTreeSet<String> =
@@ -660,7 +677,14 @@ fn extract_pokoin_hosts_and_services(
     let hosts: Vec<Value> = ordered
         .into_iter()
         .map(|id| {
-            let sen = sentinel_by_id.get(&id).copied();
+            let report = sentinel_by_id.get(&id).copied();
+            // A report the store calls stale says how the host was, not how it is.
+            let sen = report.filter(|s| s.get("stale").and_then(Value::as_bool) != Some(true));
+            let report_age_secs = report
+                .and_then(|s| s.get("received_at"))
+                .and_then(Value::as_str)
+                .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+                .map(|at| (now - at.with_timezone(&Utc)).num_seconds().max(0));
             let cat = cat_hosts.and_then(|m| m.get(&id));
             let reachable = cat
                 .and_then(|c| c.get("reachable"))
@@ -670,7 +694,10 @@ fn extract_pokoin_hosts_and_services(
             let load = cat
                 .and_then(|c| c.get("load"))
                 .cloned()
-                .or_else(|| sen.and_then(|s| s.pointer("/snapshot/load")).cloned())
+                .or_else(|| {
+                    sen.and_then(|s| s.pointer("/snapshot/metrics/load"))
+                        .cloned()
+                })
                 .unwrap_or(Value::Null);
             let cpus = cat
                 .and_then(|c| c.get("cpus"))
@@ -683,14 +710,14 @@ fn extract_pokoin_hosts_and_services(
                 .and_then(|c| c.get("mem_used_pct"))
                 .and_then(Value::as_f64)
                 .or_else(|| {
-                    sen.and_then(|s| s.pointer("/snapshot/mem_used_pct"))
+                    sen.and_then(|s| s.pointer("/snapshot/metrics/mem_used_pct"))
                         .and_then(Value::as_f64)
                 });
             let tctl = cat
                 .and_then(|c| c.get("tctl"))
                 .and_then(Value::as_f64)
                 .or_else(|| {
-                    sen.and_then(|s| s.pointer("/snapshot/tctl"))
+                    sen.and_then(|s| s.pointer("/snapshot/metrics/cpu_temp_c"))
                         .and_then(Value::as_f64)
                 });
             let uptime = cat
@@ -704,8 +731,14 @@ fn extract_pokoin_hosts_and_services(
                 .unwrap_or_default();
 
             let mut findings: Vec<String> = Vec::new();
-            let mut st = if reachable { "ok" } else { "crit" };
-            if !reachable {
+            // Nothing current is known about a host that only an old report names.
+            let unknown = cat.is_none() && sen.is_none();
+            let mut st = match (unknown, reachable) {
+                (true, _) => "unknown",
+                (false, true) => "ok",
+                (false, false) => "crit",
+            };
+            if !reachable && !unknown {
                 findings.push("Host unreachable".to_owned());
             }
             if let Some(mem) = mem_used_pct {
@@ -724,6 +757,7 @@ fn extract_pokoin_hosts_and_services(
                 let mapped = state_of(sen_state);
                 if severity_rank(mapped) > severity_rank(st) {
                     st = mapped;
+                    findings.extend(sen.and_then(first_failed_check));
                 }
             }
             for d in &disks {
@@ -761,6 +795,7 @@ fn extract_pokoin_hosts_and_services(
                 "uptime": uptime,
                 "disks": disks,
                 "findings": findings,
+                "report_age_secs": report_age_secs,
             })
         })
         .collect();
@@ -1089,6 +1124,68 @@ mod tests {
             "https://getsecretary.tech/v1/voxl/nespc/"
         );
         assert_eq!(challenge["action_label"], "Open voxl");
+    }
+
+    fn hosts_with(report: Value, catalog: Value) -> Value {
+        let down = || Err("off".to_owned());
+        build(
+            &down(),
+            &Err("off".to_owned()),
+            &Err("off".to_owned()),
+            &json!({"hosts": [report], "events": []}),
+            &Ok(json!({"hosts": catalog})),
+            &down(),
+            now(),
+        )
+    }
+
+    fn report(minutes_ago: i64, stale: bool) -> Value {
+        json!({
+            "host": "nespc",
+            "received_at": rfc(now() - chrono::Duration::minutes(minutes_ago)),
+            "stale": stale,
+            "snapshot": {
+                "overall": "crit",
+                "metrics": {"load": [1.0, 1.0, 1.0], "mem_used_pct": 97.0, "cpu_temp_c": 50.0},
+                "checks": [
+                    {"name": "disk", "state": "warn", "detail": "86%"},
+                    {"name": "unit x", "state": "crit", "detail": "failed"},
+                ],
+            },
+        })
+    }
+
+    fn host_attention(v: &Value) -> Vec<String> {
+        v["attention"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["key"].as_str().unwrap().starts_with("host:"))
+            .map(|a| a["summary"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn an_old_report_says_nothing_about_a_host_today() {
+        let healthy = json!({"nespc": {"reachable": true, "mem_used_pct": 40.0}});
+        let v = hosts_with(report(30 * 60, true), healthy);
+        assert_eq!(v["hosts"][0]["state"], "ok");
+        assert_eq!(v["hosts"][0]["report_age_secs"], 30 * 3600);
+        assert!(host_attention(&v).is_empty());
+
+        let v = hosts_with(report(30 * 60, true), json!({}));
+        assert_eq!(v["hosts"][0]["state"], "unknown");
+        assert_eq!(v["hosts"][0]["mem_used_pct"], Value::Null);
+        assert!(host_attention(&v).is_empty());
+    }
+
+    #[test]
+    fn a_current_report_names_what_failed() {
+        let healthy = json!({"nespc": {"reachable": true, "mem_used_pct": 40.0}});
+        let v = hosts_with(report(5, false), healthy);
+        assert_eq!(v["hosts"][0]["state"], "crit");
+        assert_eq!(host_attention(&v), ["unit x: failed"]);
+        assert_eq!(v["hosts"][0]["report_age_secs"], 300);
     }
 
     #[test]
