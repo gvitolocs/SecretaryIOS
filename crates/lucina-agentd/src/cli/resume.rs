@@ -69,7 +69,9 @@ fn format_line(item: &Value, dry_run: bool) -> String {
         }
         "queued" => format!("{label}  queued on {lane}  {new_id}"),
         "running" => format!("{label}  running  {old_id}  (left alone)"),
-        "completed" => format!("{label}  completed  {old_id}  (left alone; pass --again to resume)"),
+        "completed" => {
+            format!("{label}  completed  {old_id}  (left alone; pass --again to resume)")
+        }
         "already_resuming" => format!("{label}  already resuming  {old_id}"),
         "skipped" => format!("{label}  skipped  {old_id}  ({reason})"),
         "error" => format!("{label}  error  {old_id}  ({err})"),
@@ -89,9 +91,7 @@ pub async fn resume(client: &Client, a: &ResumeArgs) -> Result<Output, CmdError>
     }
     if a.targets.is_empty() && a.lead.is_none() && !a.all_cut_off {
         return Err(CmdError::new("INVALID_REQUEST", "Nothing to resume")).map_err(|e| {
-            e.details(
-                "Pass <agent id | run id | workspace> ..., --lead <LEAD>, or --all-cut-off.",
-            )
+            e.details("Pass <agent id | run id | workspace> ..., --lead <LEAD>, or --all-cut-off.")
         });
     }
     let mut body = json!({

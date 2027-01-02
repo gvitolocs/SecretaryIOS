@@ -166,7 +166,9 @@ pub async fn left(client: &Client, a: &LeftArgs) -> Result<Output, CmdError> {
                 .map(|t| trunc(t, 40))
                 .unwrap_or_default();
             let next = s(&r["next"]);
-            vec![repo_name, branch, head, uncmt, ahead, agent, end, title, next]
+            vec![
+                repo_name, branch, head, uncmt, ahead, agent, end, title, next,
+            ]
         })
         .collect();
 
