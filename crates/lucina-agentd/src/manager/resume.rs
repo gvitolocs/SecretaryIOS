@@ -2479,6 +2479,7 @@ mod tests {
                 provider: provider.into(),
                 cwd: cwd.into(),
                 workspace_id: None,
+                workspace_assigned: false,
                 created_at: now.clone(),
                 updated_at: now,
                 last_activity_at: None,
