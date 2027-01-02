@@ -46,8 +46,8 @@ use lucina_agents::{AgentSnapshot, AgentStatus, TimelineItem, TimelineRow};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    split_provider, ActiveTurnBehavior, BusEvent, Caller, CreateRequest, Manager, ManagerError,
-    CONTINUED_FROM_LABEL, CONTINUED_ON_LABEL, CONTINUED_PROVIDER_LABEL, DEPTH_LABEL,
+    split_provider_with_account, ActiveTurnBehavior, BusEvent, Caller, CreateRequest, Manager,
+    ManagerError, CONTINUED_FROM_LABEL, CONTINUED_ON_LABEL, CONTINUED_PROVIDER_LABEL, DEPTH_LABEL,
     MCP_TOKEN_LABEL, ORIGIN_LABEL, PARENT_LABEL, PEERS_LABEL,
 };
 use crate::provider::Rewind;
@@ -347,7 +347,8 @@ impl Manager {
             .provider
             .clone()
             .unwrap_or_else(|| source.provider.clone());
-        let (provider_id, embedded_model) = split_provider(&spec, None);
+        let (provider_id, embedded_model, embedded_account) =
+            split_provider_with_account(&spec, None, None)?;
         if provider_id == ext::PROVIDER {
             return Err(ManagerError::Invalid(
                 "An external agent's history can't seed an agent of the same kind; pass a provider"
@@ -364,6 +365,7 @@ impl Manager {
         };
         let mut create = CreateRequest {
             provider: provider_id,
+            account: embedded_account,
             model: req
                 .model
                 .or(embedded_model)
@@ -487,7 +489,8 @@ impl Manager {
             .clone()
             .filter(|p| !p.trim().is_empty())
             .unwrap_or_else(|| source.provider.clone());
-        let (provider_id, embedded_model) = split_provider(&spec, None);
+        let (provider_id, embedded_model, embedded_account) =
+            split_provider_with_account(&spec, None, None)?;
         if provider_id == ext::PROVIDER {
             return Err(ManagerError::Invalid(
                 "A chat can't be swapped onto an external agent: name a provider agentd runs"
@@ -501,6 +504,7 @@ impl Manager {
             |own: Option<String>, theirs: Option<String>| own.or(if same { theirs } else { None });
         let mut create = CreateRequest {
             provider: provider_id,
+            account: embedded_account,
             model: req
                 .model
                 .filter(|m| !m.trim().is_empty())

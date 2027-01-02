@@ -15,10 +15,11 @@
 //! | GET | `/catalog/events` | `?limit=` | health flips, newest last |
 //! | GET | `/providers/{id}/auth` | | one bring-your-own-subscription provider: `{provider, installed, signedIn, account, method, detail}` (`id` in `claude`, `codex`, `zcode`, `qoder`, `grokbuild`, `antigravity`) |
 //! | POST | `/providers/{id}/auth/login` | | owner only: starts the provider's own login command, `{provider, method, authUrl, userCode, instructions}` |
-//! | GET | `/providers/antigravity/accounts` | | owner only: the Antigravity Google accounts on this host: `{provider, installed, activeId, accounts: [{id, label, email, appDataDir, signedIn, active, isDefault, addedAt}]}` |
+//! | GET | `/providers/antigravity/accounts` | | owner only: the Antigravity Google accounts on this host with usage, models, running agents, holds and summary |
+//! | POST | `/providers/antigravity/accounts/refresh` | | owner only: refreshes Antigravity account usage on demand (one at a time, 25 s cap, skipped during login) and returns the same view |
 //! | POST | `/providers/antigravity/accounts/login` | | owner only: body `{label?, accountId?}`; starts a Google sign-in and answers `{loginId, accountId, label, authUrl, instructions}` |
 //! | POST | `/providers/antigravity/accounts/login/{loginId}/complete` | | owner only: body `{code}`; finishes that sign-in with the authorization code or callback URL, `{account, activeId, accounts}` |
-//! | POST | `/providers/antigravity/accounts/switch` | | owner only: body `{accountId}`; makes that account the one a run gets, `{provider, installed, activeId, accounts}` |
+//! | POST | `/providers/antigravity/accounts/switch` | | owner only: body `{accountId}`; makes that account the preferred one when none is named, `{provider, installed, activeId, accounts}` |
 //! | DELETE | `/providers/antigravity/accounts/{accountId}` | | owner only: removes an account and its profile directory, `{provider, installed, activeId, accounts}` |
 //!
 //! Errors: `CATALOG_UNAVAILABLE` (502) when the CLI is missing or fails, `CATALOG_NOT_FOUND`
@@ -63,6 +64,10 @@ pub fn routes() -> Router<Manager> {
         .route("/providers/{id}/auth", get(provider_auth))
         .route("/providers/{id}/auth/login", post(provider_auth_login))
         .route("/providers/antigravity/accounts", get(antigravity_accounts))
+        .route(
+            "/providers/antigravity/accounts/refresh",
+            post(antigravity_accounts_refresh),
+        )
         .route(
             "/providers/antigravity/accounts/login",
             post(antigravity_accounts_login),
@@ -376,15 +381,31 @@ fn account_error(e: antigravity::AccountError) -> ApiError {
     ApiError(status, code, e.to_string())
 }
 
-/// The Google accounts on this host and the one a run gets. Owner only: it exposes the owner's
-/// Google email list, so a non-owner agent or MCP caller must not read it.
+/// The Google accounts on this host with usage, models, running agents, holds, and summary.
+/// Owner only: it exposes the owner's Google email list, so a non-owner agent or MCP caller must
+/// not read it.
 async fn antigravity_accounts(
     State(m): State<Manager>,
     ConnectInfo(peer): ConnectInfo<Peer>,
     headers: HeaderMap,
 ) -> ApiResult {
     owner_only(&m, &peer, &headers, "list Antigravity accounts")?;
-    to_json(antigravity::list_accounts().map_err(account_error)?)
+    to_json(m.antigravity_accounts_view().map_err(account_error)?)
+}
+
+/// Refreshes Antigravity account usage on demand (one account at a time, 25 s max, skipped while
+/// a sign-in is open) and answers with the updated accounts view. Owner only.
+async fn antigravity_accounts_refresh(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+) -> ApiResult {
+    owner_only(&m, &peer, &headers, "refresh Antigravity account usage")?;
+    to_json(
+        m.refresh_antigravity_accounts()
+            .await
+            .map_err(account_error)?,
+    )
 }
 
 /// Starts a Google sign-in for one Antigravity account and answers with the link to open. Owner

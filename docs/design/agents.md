@@ -80,6 +80,7 @@ call, tool result, permission request, usage, turn end, error). Adapters:
 | opencode | `opencode serve` (HTTP + SSE) |
 | cursor | `cursor-agent --output-format stream-json` |
 | acp | any Agent Client Protocol agent over stdio: Copilot, Kimi, Kiro, Trae, generic |
+| antigravity | `agy acp --stdio --app-data-dir <profile>` (one Google account per profile directory under `~/.gemini/`); multiple accounts run concurrently |
 | pi, zcode | their headless CLIs (`zcode.cjs --json`, Pi's RPC mode) |
 | control | the Lucina control plane over HTTP (`lucina-control`) |
 | mock, mock-slow | test providers matching Paseo's: the same models (`e2e-fast-stream`, `ten-second-stream`, …) and prompt triggers ("emit synthetic turn failure", "emit synthetic plan approval", …), for the differential tests |
@@ -125,6 +126,66 @@ the lane its provider stands for, or a `code: quota` reply), continues as a new,
   `stall_secs`) as a quota stop too. An open tool call or a permission waiting for the owner is never a stall.
   `LUCINA_AGENTD_ACP_STALL_SECS` overrides every stall time (0 = off). Test: `tests/acp_watch.rs` with the fake
   agent `tests/support/fake_acp.rs`, which hangs like opencode.
+
+**Several Antigravity accounts at once (VS-C119).** `crates/lucina-agentd/src/providers/antigravity.rs` runs
+multiple Google accounts side by side instead of sharing a single active account:
+
+- **How to add one:** run `lagent accounts add [--label <name>]` (or `POST /providers/antigravity/accounts/login`
+  followed by `POST /providers/antigravity/accounts/login/{loginId}/complete`, owner-only). `lagent accounts add`
+  prints the Google sign-in link and reads the authorization code or callback URL from standard input (never from a
+  command-line argument). Each added account gets its own relative profile directory under
+  `~/.gemini/antigravity-cli-acct-<hex>` recorded in `~/.config/lucina-agentd/antigravity-accounts.json`. Sign-in is
+  checked solely by token file existence; credentials are never read, copied, or logged. Because `agy` checks the
+  desktop keyring first (`ChainedAuth: authenticated via keyring`) and has no flag to disable keyring auth, every
+  non-host account session, sign-in, `agy models`, and `agy usage --json` call runs with
+  `DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent` (the host's own default profile keeps keyring access). After a
+  session starts, agentd verifies the last `applyAuthResult: email=` in the profile's `cli.log` against the chosen
+  account; on mismatch the session is ended immediately and never counted toward that account's usage.
+  Two things stay shared and nothing leans on them: a session keeps the host's real `HOME` (only `agy usage --json`
+  and `agy models`, which have no `--app-data-dir`, get a throwaway `HOME` whose `.gemini/antigravity-cli` is a link
+  to that profile), so anything `agy` keeps *outside* the profile directory — `~/.gemini/projects.json`,
+  `~/.gemini/config` — is one file every account writes. agentd never reads or writes either path; the profile pin
+  and the post-start email check are what decide whose quota is spent. And the keyring block reaches what `agy`
+  starts itself: the client advertises `terminal: false` (`providers/acp.rs`) and the session environment is fixed
+  when `agy` is spawned, so there is no per-child environment that could hand the bus back, and `agy` has no flag
+  for its own keyring lookup alone. A tool inside such a session therefore cannot reach the session bus (`bq` and
+  `systemd-run --user` from inside the run fail); a run that must drive it goes on the host's own profile, which
+  keeps the bus.
+- **How runs are spread:** each session binds to its profile directory for its entire lifetime (persisted in session
+  metadata so resumes and daemon restarts stay on the same account). Pass `--account <id or label>`, `account` in
+  the create body, or `antigravity@<label>` (`antigravity@<label>/<model>`) to pin an account; unknown or signed-out
+  accounts are refused by name. Without an explicit account, agentd chooses among signed-in, non-held accounts with
+  `running < max_per_account` (default 2, `LUCINA_AGENTD_ANTIGRAVITY_MAX_PER_ACCOUNT`): accounts with `< 3%` left on
+  `gemini-weekly` or `gemini-5h` (or disabled) are taken last; the host's own profile is taken last when others are
+  free (`keepHostProfileForOwner`, on by default); then fewest running sessions; then soonest `gemini-weekly` renewal
+  first (so unused weekly quota is spent before renewal); then the preferred account set by `lagent accounts switch`;
+  then longest ago used (`lastUsed`). The third-party (`3p-*`) bucket group is displayed but never used: `antigravity`
+  refuses every model but `gemini-helium` and `gemini-4-hydrogen` (owner, 2027-01-02) unless `allowNonGemini` (`LUCINA_AGENTD_ANTIGRAVITY_ALLOW_NON_GEMINI`) is enabled. When
+  all accounts are full, `queue: true` waits in the daemon FIFO queue and non-queued creates return `429`. When a turn
+  hits quota (including `Individual quota reached. Please upgrade your subscription to increase your limits. Resets in
+  95h6m4s.` as the last line of an otherwise normal turn), the account is held until its reset time (default 5 h),
+  persisted atomically in `antigravity-accounts.json`, and the run automatically continues in the same directory on
+  another free account (at most once per account; temporary rate limits retry the same account up to twice). Idle and
+  errored agents hold no per-caller cap slot (`LUCINA_AGENTD_MAX_AGENTS_PER_CALLER`).
+- **Full access (`full_access_providers`):** `~/.config/lucina-agentd/config.toml` sets
+  `full_access_providers = ["antigravity", "qoder", "lucinacode"]` (owner decision, 2026-12-31). Owner-started runs
+  (`local`, signed-in owner devices, pipeline jobs, chains, quota continuations) that name no mode default to `full`
+  on `antigravity` (`--dangerously-skip-permissions` plus instant broadest-allow for any permission request) and
+  `bypass_permissions` on `qoder`. `claude` and `codex` are excluded and keep their defaults; non-owner callers (MCP,
+  subagents, services, outside callers) can never choose or inherit full-access modes. One function decides this
+  mode for every run (`full_access_mode_for_created_by` in `manager.rs`): a create applies it, and so does a chain
+  that moves the run to another lane's provider, on the agent's own creator — where the rule says nothing, the
+  provider's own default mode applies.
+- **How to see it:** `GET /providers/antigravity/accounts` (owner-only) returns every account's identity, `preferred`,
+  `isHostProfile`, `addedAt`, `lastUsed`, `running` (`count` and agent `id`/`title` list), `runsThisWeek`, `held`
+  (`until`, `reason`), `models`, and `usage` (`checkedAt`, `stale` when older than 1 hour, `groups[]`/`buckets[]` with
+  RFC 3339 `resetTime`), beside `summary` (`total`, `signedIn`, `freeNow`, `earliestRenewal`). Usage is polled one
+  account at a time (25 s cap, skipped during an open sign-in) via `agy usage --json` with a symlinked shim `HOME` at
+  daemon startup, every 15 minutes while active, every 6 hours while idle, after a run ends, and on demand via
+  `POST /providers/antigravity/accounts/refresh` (`lagent accounts refresh`). `lagent accounts` prints a local-time
+  table with relative countdowns (`in 3 d 22 h`); `lagent accounts --json` prints the full JSON; `lagent accounts dirs`
+  prints `<id> <appDataDir>` for signed-in non-held accounts (for `lane`); `lagent providers` shows `"X of Y accounts
+  free"`; and `lagent ls` shows `antigravity@<label>` and the run's mode.
 
 ### Agent lifecycle
 
@@ -469,7 +530,7 @@ Settings are environment variables of `lucina-agentd` (no config file). Code: `c
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `LUCINA_AGENTD_MAX_AGENTS_PER_CALLER` | 4 | live spawned agents (starting, running, idle) one caller may hold |
+| `LUCINA_AGENTD_MAX_AGENTS_PER_CALLER` | 4 | live spawned agents (starting, running, idle) one caller may hold; 0 = no limit, which is what nezopt runs with (owner, 2027-01-02) |
 | `LUCINA_AGENTD_MAX_CREATES_PER_MINUTE` | 4 | creates one caller may make in a rolling 60 s |
 | `LUCINA_AGENTD_MAX_AGENTS_HOST` | 12 | live spawned agents on the host |
 
@@ -478,6 +539,75 @@ Settings are environment variables of `lucina-agentd` (no config file). Code: `c
 An agent that turns `error` and is not being handed on releases its provider process and every process under it (its process group, plus descendants found through `/proc`); its row keeps status `error`, log and timeline, and a later `send` starts a new session.
 
 A turn that fails on authentication ("Failed to authenticate"), or on a quota or usage limit, trips that provider's breaker: `create` for it is refused (HTTP 503, `PROVIDER_TRIPPED`) before anything is spawned. A quota error that carries a reset time (`resets_at=<RFC 3339>`, `resets 8pm`, `resets Nov 4, 12pm (UTC)`) clears the breaker at that time. Otherwise it clears on the first successful turn of an agent with that provider, or by hand: `lagent providers clear <provider>` (owner only). The state is kept in `<state dir>/provider-breaker.json`. The trip is logged once as a `tracing` warning, `provider breaker tripped`. The owner sees it without the log: `GET /providers` answers each provider with a `breaker` (`{"state":"closed"}`, or `open` with its reason, detail, since and the reset time when there is one), and `lagent providers` shows that in a `BREAKER` column.
+
+## Who gets the work: free agents first (VS-C150)
+
+Owner, 2027-01-02: one of his Antigravity accounts stood at 100 % while the work went to Claude. Nothing looked
+at free quota before an agent was picked: `lagent run` started Claude unless told otherwise, `auto` knew Qoder and
+the local model, and a run that hit its limit was handed on along a list that held only Qoder.
+
+One decision now stands behind all of them (`src/router.rs`, pure; `src/manager/routing.rs` reads the live facts):
+`provider: auto`, which is what `lagent run` and `agent_run` do when no provider is named; the hand-off of a run
+that stopped on a limit; the "work goes on with …" of the provider watch; `GET /routing` and `lagent route`.
+
+- **The kind of work decides the tier.** `build` (the default) and `plan`: the free agents (Qoder, Antigravity; Zen
+  for public repositories only), then Claude Haiku. `easy`, which includes reading: Claude Haiku first, then the free
+  ones. `background`, work nobody waits for: the free ones, then the local model. Opus, Sonnet, Codex and the paid
+  lanes are never picked. A repository of `local_only_repos` (LucinaNet) goes to the local model only.
+- **Inside a tier, what would be lost soonest goes first:** the share that is left, divided by the hours until it
+  renews (the longest window counts for this). Qoder says no number; its free use ends every day at 16:00 UTC, so it
+  counts as a full day's window. An agent without a reading counts as a fresh week: it neither always wins nor starves.
+  A tie goes to the one with fewer runs, then to the configured order.
+- **Any spent window takes an agent out** until the last of them renews; a reading whose renewal has passed counts as
+  full again. 20 % of the owner's own Antigravity account and 15 % of the Claude limits stay his.
+- **Nobody is asked anything to decide.** Antigravity accounts are polled (`agy usage`, no tokens), Claude reports its
+  limits in every run (`rate_limit_event`), a tripped breaker and an outage that `lane` saw (`lane cooldown`) count.
+- **Nobody may go around it by habit:** `lagent run --provider claude` for work that is not `--kind easy` is refused
+  while a free agent is open, and says which; `--pin` insists.
+- The run says why it is where it is: `lucina.kind`, `lucina.routing-reason`, `lucina.fallback-from` and `-reason`.
+
+`[routing]` in `~/.config/lucina-agentd/config.toml`, read at every decision; each key has a default:
+`reserve` (0.03), `owner_account_reserve` (0.2), `subscription_reserve` (0.15), `public_repos` (`SecretaryIOS`, `Vesta`),
+`local_only_repos` (`LucinaNet`), and `agents`, the whole list with `name`, `provider`, `model`,
+`thinking`, `mode`, `tier` (`free`, `free_public`, `subscription`, `local`), `renews_daily_at`, `lane`.
+
+Where the idea comes from (read 2027-01-02, nothing copied): leveret #263 scores an account by what is left over the time
+to its renewal and gives an unknown one a fresh week; the expiring-first scheduler of CLIProxyAPI
+(Plugins-Store #249) uses the account that renews soonest, by its longest window, and trusts only recent readings;
+MultiLLM-Proxy #55 and subrouter #538 decide from readings that exist anyway and do not poll an account that is known
+to be empty.
+
+## When a provider runs out and comes back (VS-C130)
+
+A provider that runs out (a quota, a lane that is cooling, an Antigravity account that is held, a login that has died) used to stay refused until somebody tried it. Now the service follows it. Code: `crates/lucina-agentd/src/manager/provider_back.rs`. By hand: `lagent providers watch <provider>` (tell me when it is back), `lagent providers ask <provider>` (ask now), `lagent providers log` (the last 50 outs and backs).
+
+**What is followed.** A tripped breaker, an Antigravity account that is held, and a lane that is cooling or whose newest run ended on a quota. The lane is read with `lane cooldown ls` and `lane ls`. The path of `lane` is `LUCINA_AGENTD_LANE` (default `~/.local/bin/lane`); `off` turns the lane part off. Without a lane the providers are still followed.
+
+**When it asks.** At the reset time the provider gave, plus one minute. Besides that, every ten minutes, because a reset often comes earlier than said. One question at a time per provider, and never longer than 60 seconds. The question is the cheapest one there is: `lane probe --lane <name>` for a lane, the usage query for an Antigravity account, and otherwise the provider's own reply-with-ok run.
+
+**What is never asked.** A provider that costs money to ask. Only the providers and lanes in `free_only` are asked; the others are followed and never asked. A dead login is not asked at all: the owner is told to sign in, once.
+
+**Coming back.** The first good answer clears the breaker, the hold or the cooldown, and writes one `provider_back` event with the provider, the account, how long it was out and how many runs waited for it. A provider that comes back and runs out again within five minutes is not told as back on one good answer: the next notice waits for a second good answer one minute later. Several accounts of one provider within five minutes are one notice to the owner.
+
+**What is said.**
+- To the owner: a push titled `<Provider> is back`, for example `Qoder is back`, with the body `Out for 1 h 48 min. 5 paused jobs go on.` or `Nothing was waiting.`. When a provider runs out while something was running or waiting on it: `<Provider> is out until about 17:00. Work goes on with Antigravity.` Quiet hours are the server's, as everywhere else.
+- To the chats and agents that held or started a run that stopped on the provider, and to the ones that asked with `lagent providers watch`: one message each.
+- On the pages: `GET /providers`, `GET /capabilities` and `lagent providers` show `outSince` (out since), `expectedBack`, `lastAsked` (last asked) and `backSince` (back since). The event stream carries a `provider_back` event.
+
+**What waited goes on.** With `resume_on_provider_back` on, an agent that stopped on the provider is continued by itself, in its own session, oldest first, the owner's own runs before the others. At most two a minute, and never above the create caps. An agent that was archived, taken on by another agent, or replaced by a newer run in the same directory is left alone. For a lane the service runs `lane resume-held --lane <name>` when that command exists. Each continued run gets one line in its timeline that says why it goes on.
+
+**Restarts.** The watch keeps what it knows in `<state dir>/provider-watch.json`, beside the breaker's file, and reads it back when the service starts. The outages it follows are the live ones (the breaker file, the accounts manifest and the cooldown markers), so after a restart it asks again where it should.
+
+**Settings.** The watch's settings are in `~/.config/lucina-agentd/config.toml`, or in the file `LUCINA_AGENTD_CONFIG` names. A key that is not there keeps its default; a file that does not read gives the defaults.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `free_only` | `["qoder", "antigravity", "zen-free"]` | the providers and lanes that may be asked whether they are back; the others are never asked. An empty list keeps the default. |
+| `notify_provider_back` | `true` | one push to the owner when a provider comes back |
+| `notify_provider_out` | `true` | one push to the owner when a provider runs out and something was running or waiting on it |
+| `resume_on_provider_back` | `true` | continue what stopped on the provider, by itself, when it comes back |
+
+Fixed in the code, not settings: the question at the reset plus 1 minute and every 10 minutes; a question takes at most 60 seconds; the flap window is 5 minutes; the second good answer comes 1 minute after the first; at most 2 continued runs a minute.
 
 ## UIs
 

@@ -13,7 +13,9 @@ use serde_json::{json, Value};
 
 use crate::client::{Client, ClientError};
 use crate::config::{default_socket, shorten_path};
+use crate::router;
 
+pub mod accounts;
 mod attest;
 mod device;
 mod ids;
@@ -74,6 +76,10 @@ pub enum Command {
     Inspect { id: String },
     /// List providers; `providers clear <provider>` clears a provider whose breaker tripped
     Providers(ProvidersArgs),
+    /// Who would get the work right now, and why not the others
+    Route(RouteArgs),
+    /// Manage Antigravity Google accounts (usage, refresh, add, dirs, switch, remove)
+    Accounts(accounts::AccountsArgs),
     /// Manage permission requests
     #[command(subcommand)]
     Permit(PermitCommand),
@@ -335,6 +341,19 @@ pub enum ProvidersCommand {
         /// Provider id
         provider: String,
     },
+    /// Ask to be told when a provider that is out takes work again, and say what the watch holds;
+    /// without a provider: everything the watch knows (VS-C130)
+    Watch {
+        /// Provider id, or a lane name
+        provider: Option<String>,
+    },
+    /// Ask a provider the cheapest question now and say what it answered (owner only)
+    Ask {
+        /// Provider id, or a lane name
+        provider: String,
+    },
+    /// The last providers that ran out and came back, with their times
+    Log,
 }
 
 #[derive(Subcommand, Debug)]
@@ -390,15 +409,38 @@ pub enum PermitAutoCommand {
 }
 
 #[derive(Args, Debug)]
+pub struct RouteArgs {
+    /// What sort of work it is: easy (also reading), build, plan, background
+    #[arg(long, default_value = "build")]
+    pub kind: String,
+    #[arg(long)]
+    pub cwd: Option<String>,
+}
+
+#[derive(Args, Debug)]
 pub struct RunArgs {
     pub prompt: String,
     #[arg(long)]
     pub title: Option<String>,
-    /// Agent provider, or provider/model
-    #[arg(long, default_value = "claude")]
+    /// Agent provider, provider/model, or antigravity@<label>. Left out: the free agent with quota to
+    /// spare takes it (`lagent route` shows which)
+    #[arg(long, default_value = "auto")]
     pub provider: String,
+    /// What sort of work it is: easy (also reading), build, plan, background [default: build]
+    #[arg(long)]
+    pub kind: Option<String>,
+    /// Insist on the named provider although a free agent could take the work
+    #[arg(long)]
+    pub pin: bool,
+    /// Antigravity account id or label
+    #[arg(long)]
+    pub account: Option<String>,
+    /// Model id. `--provider claude` needs one: `claude-haiku-5-5` is the cheap one.
     #[arg(long)]
     pub model: Option<String>,
+    /// Let a Claude run on an Opus, Sonnet or Fable model start: it costs money (VS-C149).
+    #[arg(long)]
+    pub allow_costly: bool,
     #[arg(long)]
     pub thinking: Option<String>,
     #[arg(long)]
@@ -590,6 +632,65 @@ pub struct Output {
     pub text: String,
 }
 
+/// What `lagent run` refuses on the command line before it sends anything (VS-C149). A Claude run
+/// without a model starts Opus 5.6, and Opus, Sonnet and Fable cost money, so those need
+/// `--allow-costly`. Other providers are not looked at. The HTTP API and the apps are not either: the
+/// check belongs to this command alone, and `--chain` names its own lanes and is not checked here.
+fn costly_run_refusal(provider: &str, model: Option<&str>, allow_costly: bool) -> Option<CmdError> {
+    let (provider, provider_model) = match provider.split_once('/') {
+        Some((p, m)) if !m.is_empty() => (p, Some(m)),
+        _ => (provider, None),
+    };
+    if provider != "claude" {
+        return None;
+    }
+    let model = model.filter(|m| !m.trim().is_empty()).or(provider_model);
+    match model {
+        None => Some(CmdError::new(
+            "MODEL_REQUIRED",
+            "lagent run --provider claude needs --model: without one it starts Opus 5.6, which costs money. Use --model claude-haiku-5-5.",
+        )),
+        Some(m) => {
+            let lower = m.to_ascii_lowercase();
+            let costly = ["opus", "sonnet", "fable"].iter().any(|w| lower.contains(w));
+            (costly && !allow_costly).then(|| {
+                CmdError::new(
+                    "COSTLY_MODEL",
+                    format!("--model {m} costs money. Pass --allow-costly to run it, or use --model claude-haiku-5-5."),
+                )
+            })
+        }
+    }
+}
+
+fn parse_kind(s: &str) -> Result<router::Kind, CmdError> {
+    router::Kind::parse(s).ok_or_else(|| {
+        CmdError::new(
+            "INVALID_KIND",
+            format!("Unknown --kind {s}: one of {}", router::Kind::NAMES),
+        )
+    })
+}
+
+async fn routing(client: &Client, kind: router::Kind, cwd: &str) -> Result<Value, ClientError> {
+    let cwd = crate::mcp::urlencode(cwd);
+    client
+        .get(&format!("/routing?kind={}&cwd={cwd}", kind.name()))
+        .await
+}
+
+/// Why a run on the owner's subscription is not started by name: a free agent could take it (VS-C150).
+/// A daemon that cannot say keeps the run as it was asked for.
+async fn free_agent_waits(
+    client: &Client,
+    provider: &str,
+    kind: router::Kind,
+    cwd: &str,
+) -> Option<String> {
+    let v = routing(client, kind, cwd).await.ok()?;
+    router::free_first(v["agents"].as_array()?, provider, kind)
+}
+
 fn parse_duration_ms(s: &str) -> Option<u64> {
     let s = s.trim();
     let (num, mult) = if let Some(n) = s.strip_suffix("ms") {
@@ -650,19 +751,37 @@ fn resolved_model(snap: &Value) -> Option<String> {
     normalize_model(&snap["runtimeInfo"]["model"]).or_else(|| normalize_model(&snap["model"]))
 }
 
-/// Paseo `toListItem`.
+/// Paseo `toListItem`, enriched with Antigravity account label beside the provider and
+/// non-mock run mode.
 fn ls_item(snap: &Value) -> Value {
     let provider = snap["provider"].as_str().unwrap_or_default();
-    json!({
+    let account_label = snap["labels"][crate::manager::ACCOUNT_LABEL_LABEL]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let provider_base = match account_label {
+        Some(lbl) => format!("{provider}@{lbl}"),
+        None => provider.to_string(),
+    };
+    let mut item = json!({
         "id": snap["id"],
         "shortId": snap["id"].as_str().unwrap_or_default().chars().take(7).collect::<String>(),
         "name": snap["title"].as_str().unwrap_or("-"),
-        "provider": match resolved_model(snap) { Some(m) => format!("{provider}/{m}"), None => provider.to_string() },
+        "provider": match resolved_model(snap) {
+            Some(m) => format!("{provider_base}/{m}"),
+            None => provider_base,
+        },
         "thinking": snap["effectiveThinkingOptionId"].as_str().unwrap_or("auto"),
         "status": snap["status"],
         "cwd": shorten_path(snap["cwd"].as_str().unwrap_or_default()),
         "created": relative_time(snap["createdAt"].as_str().unwrap_or_default()),
-    })
+    });
+    if provider != "mock" {
+        if let Some(mode) = snap["currentModeId"].as_str() {
+            item["mode"] = json!(mode);
+        }
+    }
+    item
 }
 
 /// Paseo `toInspectData`.
@@ -760,6 +879,40 @@ fn breaker_cell(b: &Value) -> String {
         out.push_str(&format!(" until {}", s(&b["until"])));
     }
     out
+}
+
+/// The `WATCH` cell of `lagent providers` from a provider's `watch` (see
+/// `manager/provider_back.rs`, VS-C130): what is out, when it should be back, when it was last
+/// asked, or when it came back.
+fn watch_cell(w: &Value) -> String {
+    if !w.is_object() {
+        return "-".into();
+    }
+    if w["outSince"] == Value::Null {
+        return format!("back since {}", s(&w["backSince"]));
+    }
+    let mut out = format!("out since {}", s(&w["outSince"]));
+    if w["expectedBack"] != Value::Null {
+        out.push_str(&format!(", back about {}", s(&w["expectedBack"])));
+    }
+    if w["lastAsked"] != Value::Null {
+        out.push_str(&format!(", asked {}", s(&w["lastAsked"])));
+    }
+    if w["deadLogin"] == true {
+        out.push_str(" — sign in");
+    }
+    out
+}
+
+/// Renders the `ACCOUNTS` cell for `lagent providers` (e.g. `"3 of 4 accounts free"` for
+/// Antigravity, `"-"` for single-account providers).
+pub fn provider_accounts_cell(p: &Value) -> String {
+    let Some(summary) = p.get("accountsSummary").filter(|s| s.is_object()) else {
+        return "-".into();
+    };
+    let free = summary["freeNow"].as_u64().unwrap_or(0);
+    let total = summary["total"].as_u64().unwrap_or(0);
+    format!("{free} of {total} accounts free")
 }
 
 fn single(v: Value, keys: &[&str]) -> Output {
@@ -1054,9 +1207,23 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
                 return Err(CmdError::new("MISSING_PROMPT", "A prompt is required")
                     .details("Usage: lagent run [options] <prompt>"));
             }
+            let kind = parse_kind(a.kind.as_deref().unwrap_or_default())?;
+            if a.chain.is_none() {
+                if let Some(refusal) =
+                    costly_run_refusal(&a.provider, a.model.as_deref(), a.allow_costly)
+                {
+                    return Err(refusal);
+                }
+            }
+            if a.chain.is_none() && !a.pin && a.provider != "auto" {
+                if let Some(why) = free_agent_waits(&client, &a.provider, kind, &cwd).await {
+                    return Err(CmdError::new("FREE_AGENT_OPEN", why));
+                }
+            }
             let (workspace_id, cwd) = ws::for_run(&client, a, &cwd).await?;
             let body = json!({
                 "provider": a.provider,
+                "account": a.account,
                 "model": a.model,
                 "cwd": cwd,
                 "workspaceId": workspace_id,
@@ -1069,6 +1236,7 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
                 "thinkingOptionId": a.thinking,
                 "idempotencyKey": a.idempotency_key,
                 "chain": a.chain,
+                "kind": kind.name(),
                 "verify": a.verify,
                 "verifyHeavy": a.heavy,
                 "autoFix": a.auto_fix,
@@ -1168,15 +1336,21 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
                     .then_with(|| y["createdAt"].as_str().cmp(&x["createdAt"].as_str()))
             });
             let items: Vec<Value> = agents.iter().map(ls_item).collect();
-            let rows: Vec<Vec<String>> = items
+            let rows: Vec<Vec<String>> = agents
                 .iter()
-                .map(|i| {
-                    [
-                        "shortId", "name", "provider", "thinking", "status", "cwd", "created",
+                .zip(items.iter())
+                .map(|(snap, i)| {
+                    let mode = snap["currentModeId"].as_str().unwrap_or("-").to_string();
+                    vec![
+                        s(&i["shortId"]),
+                        s(&i["name"]),
+                        s(&i["provider"]),
+                        mode,
+                        s(&i["thinking"]),
+                        s(&i["status"]),
+                        s(&i["cwd"]),
+                        s(&i["created"]),
                     ]
-                    .iter()
-                    .map(|k| s(&i[*k]))
-                    .collect()
                 })
                 .collect();
             // One line the list cannot say: the runs that go through `lane` are not in it.
@@ -1190,7 +1364,7 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
                 .unwrap_or(false);
             let text = table(
                 &[
-                    "AGENT ID", "NAME", "PROVIDER", "THINKING", "STATUS", "CWD", "CREATED",
+                    "AGENT ID", "NAME", "PROVIDER", "MODE", "THINKING", "STATUS", "CWD", "CREATED",
                 ],
                 &rows,
             );
@@ -1535,6 +1709,41 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
                 json: Some(data),
             })
         }
+        Command::Route(a) => {
+            let cwd = match &a.cwd {
+                Some(c) => c.clone(),
+                None => std::env::current_dir()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+            };
+            let v = routing(&client, parse_kind(&a.kind)?, &cwd).await?;
+            let rows: Vec<Vec<String>> = v["agents"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .map(|r| {
+                    vec![
+                        if r["name"] == v["pick"] {
+                            "->"
+                        } else if r["open"] == true {
+                            ""
+                        } else {
+                            "out"
+                        }
+                        .to_string(),
+                        s(&r["name"]),
+                        s(&r["model"]),
+                        s(&r["running"]),
+                        s(&r["why"]),
+                    ]
+                })
+                .collect();
+            Ok(Output {
+                text: table(&["", "AGENT", "MODEL", "RUNNING", "WHY"], &rows),
+                json: Some(v),
+            })
+        }
         Command::Providers(ProvidersArgs {
             command: Some(ProvidersCommand::Clear { provider }),
         }) => {
@@ -1551,25 +1760,143 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
                 json: Some(v),
             })
         }
-        Command::Providers(_) => {
-            let v = client.get("/providers").await?;
-            let list = v.as_array().cloned().unwrap_or_default();
-            let rows: Vec<Vec<String>> = list
+        Command::Providers(ProvidersArgs {
+            command: Some(ProvidersCommand::Watch { provider: Some(p) }),
+        }) => {
+            let v = client
+                .post(&format!("/providers/{p}/watch"), &json!({}))
+                .await?;
+            let watch = v["watch"].clone();
+            let mut text = format!("Provider {p}: the watch tells you when it is back");
+            if watch.is_object() {
+                text = format!("{p}: {}", watch_cell(&watch));
+            }
+            Ok(Output {
+                text,
+                json: Some(v),
+            })
+        }
+        Command::Providers(ProvidersArgs {
+            command: Some(ProvidersCommand::Watch { provider: None }),
+        }) => {
+            let v = client.get("/providers/watch").await?;
+            let outages = v["outages"].as_array().cloned().unwrap_or_default();
+            let rows: Vec<Vec<String>> = outages
                 .iter()
-                .map(|p| {
+                .map(|o| {
                     vec![
-                        s(&p["id"]),
-                        s(&p["label"]),
-                        s(&p["defaultModeId"]),
-                        breaker_cell(&p["breaker"]),
+                        s(&o["kind"]),
+                        s(&o["name"]),
+                        s(&o["outSince"]),
+                        s(&o["expectedBack"]),
+                        s(&o["lastAsked"]),
+                        s(&o["waiting"]),
+                    ]
+                })
+                .collect();
+            let text = table(
+                &[
+                    "KIND",
+                    "NAME",
+                    "OUT SINCE",
+                    "EXPECTED BACK",
+                    "LAST ASKED",
+                    "WAITING",
+                ],
+                &rows,
+            );
+            Ok(Output {
+                text,
+                json: Some(v),
+            })
+        }
+        Command::Providers(ProvidersArgs {
+            command: Some(ProvidersCommand::Ask { provider }),
+        }) => {
+            let v = client
+                .post(&format!("/providers/{provider}/ask"), &json!({}))
+                .await?;
+            let answers = v["answers"].as_array().cloned().unwrap_or_default();
+            let rows: Vec<Vec<String>> = answers
+                .iter()
+                .map(|a| vec![s(&a["subject"]), s(&a["kind"]), s(&a["answer"])])
+                .collect();
+            Ok(Output {
+                text: table(&["SUBJECT", "KIND", "ANSWER"], &rows),
+                json: Some(v),
+            })
+        }
+        Command::Providers(ProvidersArgs {
+            command: Some(ProvidersCommand::Log),
+        }) => {
+            let v = client.get("/providers/watch/log").await?;
+            let rows: Vec<Vec<String>> = v
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .map(|l| {
+                    vec![
+                        s(&l["at"]),
+                        s(&l["kind"]),
+                        s(&l["provider"]),
+                        s(&l["account"]),
+                        s(&l["lane"]),
+                        s(&l["outFor"]),
+                        s(&l["waiting"]),
+                        s(&l["resumed"]),
                     ]
                 })
                 .collect();
             Ok(Output {
-                text: table(&["PROVIDER", "LABEL", "DEFAULT MODE", "BREAKER"], &rows),
+                text: table(
+                    &[
+                        "AT", "KIND", "PROVIDER", "ACCOUNT", "LANE", "OUT FOR", "WAITING",
+                        "RESUMED",
+                    ],
+                    &rows,
+                ),
+                json: Some(v),
+            })
+        }
+        Command::Providers(_) => {
+            let v = client.get("/providers").await?;
+            let list = v.as_array().cloned().unwrap_or_default();
+            let has_accounts = list
+                .iter()
+                .any(|p| p.get("accountsSummary").is_some_and(Value::is_object));
+            let has_watch = list
+                .iter()
+                .any(|p| p.get("watch").is_some_and(Value::is_object));
+            let mut headers: Vec<&str> = if has_accounts {
+                vec!["PROVIDER", "LABEL", "DEFAULT MODE", "ACCOUNTS", "BREAKER"]
+            } else {
+                vec!["PROVIDER", "LABEL", "DEFAULT MODE", "BREAKER"]
+            };
+            if has_watch {
+                headers.push("WATCH");
+            }
+            let rows: Vec<Vec<String>> = list
+                .iter()
+                .map(|p| {
+                    let mut r = vec![s(&p["id"]), s(&p["label"]), s(&p["defaultModeId"])];
+                    if has_accounts {
+                        r.push(provider_accounts_cell(p));
+                    }
+                    r.push(breaker_cell(&p["breaker"]));
+                    if has_watch {
+                        r.push(watch_cell(&p["watch"]));
+                    }
+                    r
+                })
+                .collect();
+            let text = table(&headers, &rows);
+            Ok(Output {
+                text,
                 json: Some(Value::Array(list)),
             })
         }
+        Command::Accounts(a) => accounts::accounts(&client, a).await,
         Command::Permit(PermitCommand::Ls { external }) => {
             let v = client.get("/agents?archived=true").await.map_err(|e| {
                 CmdError::new(
@@ -1916,5 +2243,63 @@ mod tests {
         let memory = inspect_data(&json!({"id": "abc1234", "projectMemoryHash": "abc123abc123"}));
         assert_eq!(memory["ProjectMemoryHash"], "abc123abc123");
         assert!(none.get("ProjectMemoryHash").is_none(), "{none}");
+    }
+}
+
+/// VS-C149: the command line's `run` refuses a costly Claude run it was not told to make.
+#[cfg(test)]
+mod run_refusal_tests {
+    use super::costly_run_refusal;
+
+    /// Fails when a Claude run without a model goes on to start Opus 5.6.
+    #[test]
+    fn a_claude_run_without_a_model_is_refused_with_the_way_out() {
+        let e = costly_run_refusal("claude", None, false).expect("refused");
+        assert_eq!(e.code, "MODEL_REQUIRED");
+        assert!(
+            e.message.contains("--model claude-haiku-5-5"),
+            "{}",
+            e.message
+        );
+        assert!(!e.message.contains('\n'), "one plain line: {}", e.message);
+        // A blank model is no model.
+        assert!(costly_run_refusal("claude", Some("  "), false).is_some());
+        // The flag does not stand in for a model: without one the run is still not made.
+        assert!(costly_run_refusal("claude", None, true).is_some());
+    }
+
+    /// Fails when the cheap model is refused, or when a Haiku run needs the flag.
+    #[test]
+    fn haiku_passes() {
+        assert!(costly_run_refusal("claude", Some("claude-haiku-5-5"), false).is_none());
+        assert!(costly_run_refusal("claude/claude-haiku-5-5", None, false).is_none());
+    }
+
+    /// Fails when an Opus, Sonnet or Fable run goes without `--allow-costly`.
+    #[test]
+    fn opus_sonnet_and_fable_are_refused_without_the_flag() {
+        for model in ["claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-2"] {
+            let e = costly_run_refusal("claude", Some(model), false).expect("refused");
+            assert_eq!(e.code, "COSTLY_MODEL");
+            assert!(e.message.contains("--allow-costly"), "{}", e.message);
+        }
+        assert!(costly_run_refusal("claude/claude-opus-5-6", None, false).is_some());
+    }
+
+    /// Fails when the flag does not let the costly run through.
+    #[test]
+    fn opus_with_the_flag_passes() {
+        assert!(costly_run_refusal("claude", Some("claude-opus-5-6"), true).is_none());
+        assert!(costly_run_refusal("claude", Some("claude-sonnet-5-6"), true).is_none());
+    }
+
+    /// Fails when another provider is refused, or when a provider's own model is looked at.
+    #[test]
+    fn other_providers_are_untouched() {
+        assert!(costly_run_refusal("qoder", None, false).is_none());
+        assert!(costly_run_refusal("antigravity", None, false).is_none());
+        assert!(costly_run_refusal("zen-free", None, false).is_none());
+        assert!(costly_run_refusal("qoder", Some("claude-opus-5-6"), false).is_none());
+        assert!(costly_run_refusal("antigravity@Alpha", None, false).is_none());
     }
 }

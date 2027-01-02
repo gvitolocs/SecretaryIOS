@@ -1,0 +1,14 @@
+# ~/.config/lucina-agentd/config.toml — Lucina Agents service configuration.
+#
+# Full access for owner-started runs (`local`, owner devices, pipeline jobs/chains/
+# continuations) when no explicit mode is named (owner decision, 2026-12-31):
+#   - antigravity -> mode "full" (--dangerously-skip-permissions)
+#   - qoder       -> mode "bypass_permissions" (instead of "dont_ask")
+#   - lucinacode  -> OC_PERMISSIONS allow * (deploy/lucina-agentd/lucinacode-acp.sh)
+# `claude` and `codex` are deliberately excluded and keep their own defaults.
+# Non-owner callers (MCP, subagents, services, outside callers) still cannot choose
+# or inherit a full-access mode.
+#
+# To go back: remove a provider from this list, set `full_access_providers = []`,
+# or set `LUCINA_AGENTD_FULL_ACCESS_PROVIDERS=""` in the service environment.
+full_access_providers = ["antigravity", "qoder", "lucinacode"]

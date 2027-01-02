@@ -210,5 +210,9 @@ esac
 export OC_EXTRA_BODY=$(extra_body "$effort")
 export OC_DATA="${LUCINACODE_ACP_DATA:-$HOME/.local/share/lucinacode-acp}"
 
+if [ "${LUCINACODE_FULL_ACCESS:-1}" = "0" ]; then
+    exec env -u OC_BASE -u OPENAI_API_KEY -u OC_PERMISSIONS \
+        "$HOME/.local/bin/oc-cli" acp
+fi
 exec env -u OC_BASE -u OPENAI_API_KEY \
     OC_PERMISSIONS='[{"action":"*","resource":"*","effect":"allow"}]' "$HOME/.local/bin/oc-cli" acp
