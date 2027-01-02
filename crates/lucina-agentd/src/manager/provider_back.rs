@@ -1569,6 +1569,9 @@ impl Manager {
             let mut st = state();
             st.back_at.insert(provider.clone(), now);
             st.back_since.insert(provider.clone(), now);
+            // A coming back ends the outage that was noticed: a run out again after it is a new
+            // outage, so its notice is not held back by the window of the last one.
+            st.out_notice_at.remove(&provider);
             if let Some(lane) = subject.lane() {
                 st.back_since.insert(lane.to_string(), now);
             }
