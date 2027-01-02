@@ -42,18 +42,20 @@ mod ids;
 mod orch;
 mod permissions;
 pub(crate) mod pipeline;
+mod provider_back;
 mod provider_subagents;
 mod rewind;
+mod routing;
 mod schedules;
 mod search;
 mod sessions;
 mod work;
 mod workspaces;
 
-pub use breaker::{Breaker, CapsConfig, QueueConfig, Trip, CALLER_LABEL};
+pub use breaker::{parse_reset, Breaker, CapsConfig, QueueConfig, Trip, CALLER_LABEL};
 pub use gate::{GateConfig, GateRequest, CONFIG_FILE};
 pub use handoff::{
-    CONTINUED_FROM_LABEL, CONTINUED_ON_LABEL, CONTINUED_PROVIDER_LABEL, HANDOFF_LABEL,
+    carry_mode, CONTINUED_FROM_LABEL, CONTINUED_ON_LABEL, CONTINUED_PROVIDER_LABEL, HANDOFF_LABEL,
 };
 pub use ids::{ImportIds, NewId, StateId};
 pub use orch::{Caller, DEPTH_LABEL, MAX_DEPTH, MCP_TOKEN_LABEL, ORIGIN_LABEL, PEERS_LABEL};
@@ -64,6 +66,7 @@ pub use permissions::{
 pub use pipeline::{
     AdoptTask, DeployRequest, LeaseRequest, MergeRequest, ReleaseRequest, StartTask, STALE_DAYS,
 };
+pub use provider_back::{Answer as ProviderAnswer, Subject as ProviderSubject, WatchSettings};
 pub use provider_subagents::{Direction as SubagentDirection, SubagentTimeline};
 pub use rewind::{
     ForkOutcome, ForkRequest, RewindOutcome, RewindRequest, SwapOutcome, SwapRequest,
@@ -120,6 +123,9 @@ pub struct Options {
     pub queue: QueueConfig,
     /// Where the provider breaker keeps its state (`<state>/provider-breaker.json`); `None`: memory only.
     pub breaker_file: Option<std::path::PathBuf>,
+    /// Providers whose owner-started runs default to full access when no mode is named
+    /// (`~/.config/lucina-agentd/config.toml` `full_access_providers`).
+    pub full_access_providers: Vec<String>,
 }
 
 impl Default for Options {
@@ -139,9 +145,18 @@ impl Default for Options {
             caps: CapsConfig::from_env(),
             queue: QueueConfig::from_env(),
             breaker_file: None,
+            full_access_providers: crate::config::ServiceConfig::default().full_access_providers,
         }
     }
 }
+
+/// Labels for Antigravity multi-account exhaustion state when no free account remains.
+pub const ANTIGRAVITY_STATE_LABEL: &str = "lucina.antigravity-state";
+pub const ANTIGRAVITY_EARLIEST_RESET_LABEL: &str = "lucina.antigravity-earliest-reset";
+
+/// The Antigravity account bound to this agent (id and display label).
+pub const ACCOUNT_ID_LABEL: &str = "lucina.account-id";
+pub const ACCOUNT_LABEL_LABEL: &str = "lucina.account-label";
 
 /// Label that links a child agent to its parent (Paseo `paseo.parent-agent-id`).
 pub const PARENT_LABEL: &str = "lucina.parent-agent-id";
@@ -454,6 +469,19 @@ pub enum BusEvent {
         title: String,
         body: String,
     },
+    /// A provider that was out answered again, and what waited for it goes on (VS-C130).
+    ProviderBack {
+        provider: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        lane: Option<String>,
+        out_since: String,
+        back_since: String,
+        out_for: i64,
+        waiting: usize,
+        resumed: usize,
+    },
     AgentCommand {
         agent_id: String,
         command_id: String,
@@ -478,9 +506,13 @@ impl BusEvent {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateRequest {
-    /// `provider` or `provider/model`. Empty or `auto` routes qoder-first with a qwen fallback.
+    /// `provider`, `provider/model`, `antigravity@<label>`, or `antigravity@<label>/<model>`.
+    /// Empty or `auto`: the best agent that is free right now ([`crate::router`]).
     #[serde(default)]
     pub provider: String,
+    /// Explicit provider account id or label (for `antigravity`; overrides `@<label>`).
+    #[serde(default)]
+    pub account: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     pub cwd: String,
@@ -504,6 +536,9 @@ pub struct CreateRequest {
     /// fall-through instead of one fixed provider.
     #[serde(default)]
     pub chain: Option<String>,
+    /// What sort of work it is, for `auto` ([`crate::router::Kind`]); nothing means `build`.
+    #[serde(default)]
+    pub kind: Option<String>,
     /// Paseo `toolPolicy` (`{preapproved: [{kind: "mcp", server, tool}]}`).
     #[serde(default)]
     pub tool_policy: Option<Value>,
@@ -634,6 +669,28 @@ struct Agent {
     /// The agent failed and gave up its session (and its provider processes); a new
     /// prompt starts a new one.
     released: bool,
+    /// Antigravity rate-limit retry or cross-account failover is in flight: `wait` keeps waiting
+    /// and `release_if_errored` leaves the session alone until recovery finishes.
+    antigravity_recovering: bool,
+    /// Same-account temporary rate-limit retries already attempted on the current account (max 2).
+    antigravity_rate_retries: u8,
+    /// Antigravity account ids already tried during this run (at most once per account).
+    antigravity_tried: Vec<String>,
+}
+
+/// Recovery action for a failed Antigravity turn.
+enum AntigravityRecovery {
+    RetrySame {
+        account_label: String,
+        retry_after: Duration,
+        attempt: u8,
+        reason: String,
+    },
+    Failover {
+        from_label: String,
+        until: chrono::DateTime<chrono::Utc>,
+        tried: Vec<String>,
+    },
 }
 
 impl Agent {
@@ -751,10 +808,53 @@ pub struct Manager {
 }
 
 fn split_provider(spec: &str, model: Option<String>) -> (String, Option<String>) {
-    match spec.split_once('/') {
-        Some((p, m)) if !m.is_empty() => (p.to_string(), model.or_else(|| Some(m.to_string()))),
-        _ => (spec.to_string(), model),
+    let (base, embedded_model) = match spec.split_once('/') {
+        Some((p, m)) if !m.is_empty() => (p, Some(m.to_string())),
+        _ => (spec, None),
+    };
+    let provider = match base.strip_prefix("antigravity@") {
+        Some(_) => crate::providers::antigravity::ID.to_string(),
+        None => base.to_string(),
+    };
+    (provider, model.or(embedded_model))
+}
+
+/// Splits `spec` into `(provider_id, model, account)`. Supports `antigravity@<label>` (including
+/// labels that contain `@`, such as email addresses) and `antigravity@<label>/<model>`, as well as
+/// an explicit `account` field.
+pub(crate) fn split_provider_with_account(
+    spec: &str,
+    model: Option<String>,
+    account: Option<String>,
+) -> Result<(String, Option<String>, Option<String>), ManagerError> {
+    let (base, embedded_model) = match spec.split_once('/') {
+        Some((p, m)) if !m.is_empty() => (p, Some(m.to_string())),
+        _ => (spec, None),
+    };
+    let explicit = account
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(after) = base.strip_prefix("antigravity@") {
+        let embedded = after.trim();
+        if embedded.is_empty() {
+            return Err(ManagerError::Invalid(
+                "Antigravity account name after `@` cannot be empty".into(),
+            ));
+        }
+        return Ok((
+            crate::providers::antigravity::ID.to_string(),
+            model.or(embedded_model),
+            explicit.or_else(|| Some(embedded.to_string())),
+        ));
     }
+    if base != crate::providers::antigravity::ID && explicit.is_some() {
+        return Err(ManagerError::Invalid(format!(
+            "`account` is only supported for provider `antigravity`, not `{base}`"
+        )));
+    }
+    Ok((base.to_string(), model.or(embedded_model), explicit))
 }
 
 /// The installed binary of a provider id, when agentd can name one (for `GET /capabilities`).
@@ -866,11 +966,45 @@ fn shared_target_env(
     out
 }
 
+/// Whether `created_by` belongs to the owner (`local`, signed-in owner devices) or an internal
+/// pipeline path (`None`: jobs, chains, owner schedules, quota continuations).
+pub(crate) fn is_owner_or_pipeline_caller(created_by: Option<&str>) -> bool {
+    match created_by {
+        None => true,
+        Some("local") => true,
+        Some(s) => s == "device" || s.starts_with("device:"),
+    }
+}
+
+/// The mode a run gets when nobody named one (VS-C119): the full-access mode of `provider_id` when
+/// that provider is listed in `full_access_providers` **and** `created_by` is the owner or an
+/// internal pipeline path ([`is_owner_or_pipeline_caller`]). Nothing — the provider's own default
+/// mode — for an unlisted provider (`claude`, `codex`), for a provider that takes full access
+/// through its environment (`lucinacode`), for a provider left out of the list, and for any other
+/// caller (`agent:x`, `mcp:x`, `service:lucina`, `unknown`). One rule decides the mode of a run
+/// everywhere: [`Manager::create`] and [`Manager::switch_lane`] both ask this and neither picks a
+/// mode of its own. A run this daemon does not execute itself — a hidden helper agent, an agent
+/// another host runs — is never asked about, so it keeps the provider's default there too.
+pub(crate) fn full_access_mode_for_created_by(
+    provider_id: &str,
+    full_access_providers: &[String],
+    created_by: Option<&str>,
+) -> Option<&'static str> {
+    if !is_owner_or_pipeline_caller(created_by) {
+        return None;
+    }
+    crate::config::full_access_mode_for(provider_id, full_access_providers)
+}
+
 fn session_config(record: &AgentRecord, env: Vec<(String, String)>) -> SessionConfig {
     SessionConfig {
         cwd: record.cwd.clone(),
         model: record.config.model.clone(),
-        mode_id: record.config.mode_id.clone(),
+        mode_id: record
+            .config
+            .mode_id
+            .clone()
+            .or_else(|| record.last_mode_id.clone()),
         thinking_option_id: record.config.thinking_option_id.clone(),
         feature_values: record.config.feature_values.clone().unwrap_or_default(),
         env,
@@ -880,6 +1014,36 @@ fn session_config(record: &AgentRecord, env: Vec<(String, String)>) -> SessionCo
         browser: browser(&record.labels),
         system: system(&record.labels),
         remote: None,
+        account: record.labels.get(ACCOUNT_ID_LABEL).cloned(),
+        has_initial_prompt: false,
+        exclude_accounts: Vec::new(),
+    }
+}
+
+/// Copies the bound account id and label from a provider session's persistence metadata onto the
+/// agent's labels so `lagent ls` and quota failover know which account owns the session.
+fn sync_account_labels(agent: &mut Agent, session: &dyn Session) {
+    let persistence = session.persistence();
+    let Some(meta) = persistence.metadata.as_ref() else {
+        return;
+    };
+    if let Some(id) = meta
+        .get(crate::providers::antigravity::META_ACCOUNT_ID)
+        .and_then(Value::as_str)
+    {
+        agent
+            .record
+            .labels
+            .insert(ACCOUNT_ID_LABEL.into(), id.to_string());
+    }
+    if let Some(label) = meta
+        .get(crate::providers::antigravity::META_ACCOUNT_LABEL)
+        .and_then(Value::as_str)
+    {
+        agent
+            .record
+            .labels
+            .insert(ACCOUNT_LABEL_LABEL.into(), label.to_string());
     }
 }
 
@@ -1119,6 +1283,9 @@ impl Manager {
                 gate_again: false,
                 rewinding: false,
                 released: false,
+                antigravity_recovering: false,
+                antigravity_rate_retries: 0,
+                antigravity_tried: Vec::new(),
             };
             manager.lock().insert(agent.record.id.clone(), agent);
         }
@@ -1150,6 +1317,133 @@ impl Manager {
         self.inner.closing.subscribe()
     }
 
+    /// The registered Antigravity provider, when `agy` is installed or registered in a test.
+    pub(crate) fn antigravity_provider(&self) -> Option<Arc<dyn Provider>> {
+        self.inner
+            .providers
+            .get(crate::providers::antigravity::ID)
+            .cloned()
+    }
+
+    /// Running Antigravity agents grouped by bound account id (for `GET /providers/antigravity/accounts`).
+    pub fn antigravity_running_agents(
+        &self,
+    ) -> HashMap<String, Vec<crate::providers::antigravity::RunningAgentRef>> {
+        let mut by_account: HashMap<String, Vec<crate::providers::antigravity::RunningAgentRef>> =
+            HashMap::new();
+        let agents = self.lock();
+        for a in agents.values() {
+            if a.record.provider != crate::providers::antigravity::ID
+                || a.record.internal
+                || a.record.archived_at.is_some()
+                || !matches!(a.k.status, AgentStatus::Running | AgentStatus::Initializing)
+            {
+                continue;
+            }
+            let acc_id = a
+                .record
+                .labels
+                .get(ACCOUNT_ID_LABEL)
+                .cloned()
+                .or_else(|| {
+                    a.record
+                        .persistence
+                        .as_ref()
+                        .and_then(|p| p.metadata.as_ref())
+                        .and_then(|m| m.get(crate::providers::antigravity::META_ACCOUNT_ID))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "default".to_string());
+            by_account.entry(acc_id).or_default().push(
+                crate::providers::antigravity::RunningAgentRef {
+                    id: a.record.id.clone(),
+                    title: a.record.title.clone(),
+                },
+            );
+        }
+        by_account
+    }
+
+    /// Full Antigravity accounts view combining the provider's live pool state, usage cache,
+    /// per-account models, and live running agent references.
+    pub fn antigravity_accounts_view(
+        &self,
+    ) -> Result<
+        crate::providers::antigravity::AccountsView,
+        crate::providers::antigravity::AccountError,
+    > {
+        let running_agents = self.antigravity_running_agents();
+        if let Some(p) = self.antigravity_provider() {
+            if let Some(agy) = p.antigravity() {
+                let fallback = agy.fallback_account_models();
+                return agy
+                    .pool()
+                    .list_view_with_agents(true, &running_agents, &fallback);
+            }
+        }
+        let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+        let pool = crate::providers::antigravity::AccountPool::new(
+            home,
+            false,
+            crate::providers::antigravity::AntigravityConfig::from_env(),
+            crate::providers::antigravity::system_clock(),
+        );
+        pool.list_view_with_agents(
+            crate::providers::antigravity::find_bin().is_some(),
+            &running_agents,
+            &[],
+        )
+    }
+
+    /// Refreshes Antigravity account usage on demand (one account at a time, 25 s cap, skipped
+    /// while a sign-in is open) and returns the updated accounts view.
+    pub async fn refresh_antigravity_accounts(
+        &self,
+    ) -> Result<
+        crate::providers::antigravity::AccountsView,
+        crate::providers::antigravity::AccountError,
+    > {
+        if let Some(p) = self.antigravity_provider() {
+            if let Some(agy) = p.antigravity() {
+                agy.pool().poll_all_accounts(&agy.bin, true).await;
+            }
+        }
+        self.antigravity_accounts_view()
+    }
+
+    /// Starts the background Antigravity usage poller: runs once at daemon start, then checks
+    /// every minute to poll active accounts every 15 minutes and idle accounts every 6 hours.
+    pub fn spawn_antigravity_poller(&self) {
+        let Some(p) = self.antigravity_provider() else {
+            return;
+        };
+        let Some(agy) = p.antigravity() else {
+            return;
+        };
+        let pool = agy.pool().clone();
+        let bin = agy.bin.clone();
+        let mut closing = self.closing();
+        tokio::spawn(async move {
+            pool.poll_all_accounts(&bin, true).await;
+            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            tick.tick().await;
+            loop {
+                tokio::select! {
+                    _ = closing.changed() => {
+                        if *closing.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tick.tick() => {
+                        pool.poll_all_accounts(&bin, false).await;
+                    }
+                }
+            }
+        });
+    }
+
     pub fn providers(&self) -> Vec<ProviderInfo> {
         // Nobody can start a Claude session from here.
         let mut v: Vec<ProviderInfo> = self
@@ -1171,18 +1465,6 @@ impl Manager {
             .values()
             .filter(|a| breaker::is_executing(a) && a.record.provider == provider)
             .count()
-    }
-
-    /// Whether `auto` routing may pick `id`: it is registered and its breaker is closed. The
-    /// string says why not, for the `lucina.routing-reason` label and the refusal.
-    fn provider_ready(&self, id: &str) -> (bool, String) {
-        if !self.inner.providers.contains_key(id) {
-            return (false, format!("provider {id} is not installed"));
-        }
-        match self.check_breaker(id) {
-            Ok(()) => (true, String::new()),
-            Err(e) => (false, e.to_string()),
-        }
     }
 
     // -----------------------------------------------------------------------
@@ -1234,7 +1516,12 @@ impl Manager {
     /// overrun the cap. A reservation is a start about to happen, so the total it claims must not
     /// exceed the cap (`<=`): filling the last slot exactly is allowed. A cap of `0` means no
     /// limit. Locks the agents table, then the reservation map — never both at once (LA-C156).
-    fn try_reserve_start(&self, caller: &str, provider: &str) -> Option<StartReservation> {
+    fn try_reserve_start(
+        &self,
+        caller: &str,
+        provider: &str,
+        account: Option<&str>,
+    ) -> Option<StartReservation> {
         let caps = self.inner.options.caps;
         let queue = self.inner.options.queue;
         // The executing counts now (agents lock taken and dropped above, before the reservation
@@ -1253,7 +1540,7 @@ impl Manager {
             if p == provider {
                 i_provider += 1;
             }
-            if c == caller {
+            if !caller.is_empty() && c == caller {
                 i_mine += 1;
             }
         }
@@ -1261,15 +1548,24 @@ impl Manager {
         let mine = e_mine + i_mine + 1;
         let host = e_host + i_host + 1;
         let on_provider = e_provider + i_provider + 1;
-        let provider_cap = match provider {
-            "lucinacode" => queue.qwen_max_concurrent,
-            "qoder" => queue.qoder_max_concurrent,
-            _ => 0,
+        let provider_ok = if provider == crate::providers::antigravity::ID {
+            match self
+                .antigravity_provider()
+                .and_then(|p| p.antigravity().map(|a| a.pool().free_slots(account)))
+            {
+                Some(free) => free > i_provider,
+                None => true,
+            }
+        } else {
+            let provider_cap = match provider {
+                "lucinacode" => queue.qwen_max_concurrent,
+                "qoder" => queue.qoder_max_concurrent,
+                _ => 0,
+            };
+            provider_cap == 0 || on_provider <= provider_cap
         };
-        let provider_ok = provider_cap == 0 || on_provider <= provider_cap;
-        let fits = (caps.per_caller == 0 || mine <= caps.per_caller)
-            && (caps.host == 0 || host <= caps.host)
-            && provider_ok;
+        let caller_ok = caller.is_empty() || caps.per_caller == 0 || mine <= caps.per_caller;
+        let fits = caller_ok && (caps.host == 0 || host <= caps.host) && provider_ok;
         if !fits {
             return None;
         }
@@ -1284,15 +1580,15 @@ impl Manager {
     /// starts when an execution slot is free — the per-minute burst cap does not apply to a
     /// batch, which is bounded by `max_queued_per_caller` and by the caller's own budget — and
     /// otherwise takes the next place in the queue, unless that queue is full too.
-    fn acquire_slot(&self, caller: &str, provider: &str) -> SlotAcquire {
-        if let Some(reservation) = self.try_reserve_start(caller, provider) {
+    fn acquire_slot(&self, caller: &str, provider: &str, account: Option<&str>) -> SlotAcquire {
+        if let Some(reservation) = self.try_reserve_start(caller, provider, account) {
             return SlotAcquire::Start(reservation);
         }
         let queue = self.inner.options.queue;
         let caller_queued = {
             let q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
             q.iter()
-                .filter(|qa| qa.caller.as_deref() == Some(caller))
+                .filter(|qa| qa.caller.as_deref().unwrap_or("") == caller)
                 .count()
         };
         if queue.max_queued_per_caller == 0 || caller_queued >= queue.max_queued_per_caller {
@@ -1321,8 +1617,11 @@ impl Manager {
             let Some((next, reservation)) = waiting.into_iter().find_map(|qa| {
                 // The reservation (M2) and the take are one step: whoever reserves first owns
                 // the start, and a slot that is gone by then is skipped, not retried in a loop.
-                let reservation =
-                    self.try_reserve_start(qa.caller.as_deref().unwrap_or(""), &qa.provider)?;
+                let reservation = self.try_reserve_start(
+                    qa.caller.as_deref().unwrap_or(""),
+                    &qa.provider,
+                    qa.config.account.as_deref(),
+                )?;
                 // It left the queue meanwhile (stopped, archived or deleted while it waited);
                 // the reservation goes back with it.
                 let next = self.take_queued(&qa.id)?;
@@ -1513,6 +1812,7 @@ impl Manager {
                 self.spawn_pump(id.clone(), rx);
                 let mut agents = self.lock();
                 if let Some(agent) = agents.get_mut(&id) {
+                    sync_account_labels(agent, session.as_ref());
                     agent.session = Some(session);
                     self.transition(agent, Event::HandshakeDone, None)?;
                     self.persist(agent);
@@ -1540,7 +1840,23 @@ impl Manager {
 
     /// The whole `GET /capabilities` answer: providers (registered and expected), lanes, chains,
     /// hosts, the caps in force and the browser tool (see [`crate::capabilities`]).
+    /// The whole answer, with the order `auto` would take right now ([`crate::router`], VS-C150).
     pub async fn capabilities(&self) -> Value {
+        let mut v = self.capabilities_fixed().await;
+        let open: Vec<String> = self
+            .route(crate::router::Kind::Build, "")
+            .into_iter()
+            .filter(|r| r.open())
+            .map(|r| r.entry.provider)
+            .collect();
+        if let Some(first) = open.first() {
+            v["defaultProvider"] = json!(first);
+            v["autoOrder"] = json!(open);
+        }
+        v
+    }
+
+    async fn capabilities_fixed(&self) -> Value {
         use crate::capabilities as caps_mod;
         let trips = self.tripped_providers();
         let info_of = |id: &str| self.inner.providers.get(id).map(|p| p.info());
@@ -1920,6 +2236,25 @@ impl Manager {
         v
     }
 
+    /// Current mode id per agent id (for enriching `GET /agents/items`).
+    pub fn agent_modes(&self, include_archived: bool) -> HashMap<String, String> {
+        let agents = self.lock();
+        agents
+            .values()
+            .filter(|a| include_archived || a.record.archived_at.is_none())
+            .filter(|a| !a.record.internal)
+            .filter_map(|a| {
+                let mode = a
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.current_mode())
+                    .or_else(|| a.record.last_mode_id.clone())
+                    .or_else(|| a.record.config.mode_id.clone())?;
+                Some((a.record.id.clone(), mode))
+            })
+            .collect()
+    }
+
     /// The agent's timeline: the rows after `after_seq`, oldest first, up to `limit`
     /// (`0` = [`MAX_TIMELINE_RETURN`], the hard cap). Only the slice the caller asked for is
     /// copied under the agents lock; what is not resident is read from
@@ -2262,17 +2597,55 @@ impl Manager {
                             .merged(&usage),
                     );
                 }
-                let r = self
-                    .transition(agent, Event::TurnCompleted, None)
-                    .map(|_| ());
-                agent.active_turn = None;
-                if r.is_ok() {
-                    self.breaker_observe_success(&agent.record.provider);
+                // Defense-in-depth for Antigravity turns that ended normally (`idle`) with a
+                // quota notice as their last line (e.g. `Individual quota reached. Please
+                // upgrade your subscription to increase your limits. Resets in 95h6m4s.`).
+                // Only inspect assistant output produced during this turn (after the latest user
+                // message or failover notification).
+                let turn_rows = match agent.rows.iter().rposition(|r| {
+                    matches!(
+                        r.item,
+                        TimelineItem::UserMessage { .. } | TimelineItem::Notification { .. }
+                    )
+                }) {
+                    Some(idx) => &agent.rows[idx + 1..],
+                    None => &agent.rows[..],
+                };
+                let idle_quota = (agent.record.provider == crate::providers::antigravity::ID)
+                    .then(|| last_assistant_text(turn_rows))
+                    .flatten()
+                    .and_then(|txt| crate::providers::acp::quota_reply_error(&txt));
+                if let Some(quota_line) = idle_quota {
+                    let message = format_turn_failed(&quota_line, Some("quota"), None);
+                    let r = self
+                        .transition(agent, Event::TurnFailed, Some(&message))
+                        .map(|_| ());
+                    agent.record.last_error = Some(quota_line);
+                    agent.active_turn = None;
+                    Self::gate_turn_ended(agent);
+                    if r.is_ok() {
+                        if let Some(recovery) = self.antigravity_recovery_check(agent) {
+                            self.spawn_antigravity_recovery(agent_id.to_string(), recovery);
+                        }
+                        self.breaker_observe_failure(agent);
+                        self.release_if_errored(agent);
+                        self.wake_queue();
+                    }
+                    r
+                } else {
+                    let r = self
+                        .transition(agent, Event::TurnCompleted, None)
+                        .map(|_| ());
+                    agent.active_turn = None;
+                    if r.is_ok() {
+                        agent.antigravity_rate_retries = 0;
+                        self.breaker_observe_success(&agent.record.provider);
+                    }
+                    if r.is_ok() && agent.turn_base.is_some() && !agent.record.internal {
+                        self.gate_turn_completed(agent);
+                    }
+                    r
                 }
-                if r.is_ok() && agent.turn_base.is_some() && !agent.record.internal {
-                    self.gate_turn_completed(agent);
-                }
-                r
             }
             StreamEvent::TurnFailed {
                 error,
@@ -2288,8 +2661,12 @@ impl Manager {
                 agent.active_turn = None;
                 Self::gate_turn_ended(agent);
                 if r.is_ok() {
-                    if let Some((class, detector)) = self.handoff_check(agent) {
-                        self.spawn_handoff(agent_id.to_string(), class, detector);
+                    if let Some(recovery) = self.antigravity_recovery_check(agent) {
+                        self.spawn_antigravity_recovery(agent_id.to_string(), recovery);
+                    } else if agent.record.provider != crate::providers::antigravity::ID {
+                        if let Some((class, detector)) = self.handoff_check(agent) {
+                            self.spawn_handoff(agent_id.to_string(), class, detector);
+                        }
                     }
                     self.breaker_observe_failure(agent);
                     self.release_if_errored(agent);
@@ -2306,8 +2683,16 @@ impl Manager {
                 r
             }
             StreamEvent::PermissionRequested { request, provider } => {
-                if self.register_agent_request(agent, &request) {
-                    // Preapproved by the tool policy: allowed at once, never pending.
+                let antigravity_full = agent.record.provider == crate::providers::antigravity::ID
+                    && agent
+                        .record
+                        .config
+                        .mode_id
+                        .as_deref()
+                        .or(agent.record.last_mode_id.as_deref())
+                        == Some(crate::providers::antigravity::FULL_MODE_ID);
+                if antigravity_full || self.register_agent_request(agent, &request) {
+                    // Preapproved by the tool policy or Antigravity `full` mode: allowed at once, never pending.
                     self.auto_allow(agent, &request.id);
                     Ok(())
                 } else {
@@ -2399,8 +2784,8 @@ impl Manager {
     // -----------------------------------------------------------------------
     // Operations
 
-    /// Provider normalization and auto-routing (LA-C156): `qwen` is `lucinacode`; an empty
-    /// or `auto` provider tries qoder first and falls back to lucinacode, recording why.
+    /// Provider normalization and auto-routing (LA-C156, VS-C150): `qwen` is `lucinacode`; an empty
+    /// or `auto` provider is the best open agent of [`crate::router`], recording why.
     /// Idempotent once `req.provider` names a real provider, so `prepare_create` may run it
     /// before `supervise` looks the provider up (LA-C158): an MCP or agent caller's `auto`
     /// resolves here, never reaches `supervise` as an unknown alias.
@@ -2412,30 +2797,7 @@ impl Manager {
             req.provider = "lucinacode".into();
         }
         if req.provider.trim().is_empty() || req.provider.eq_ignore_ascii_case("auto") {
-            let qoder_ready = self.provider_ready("qoder");
-            let qwen_ready = self.provider_ready("lucinacode");
-            if qoder_ready.0 {
-                req.provider = "qoder".into();
-                req.labels.insert("lucina.routing".into(), "auto".into());
-                req.labels
-                    .insert("lucina.fallback-provider".into(), "lucinacode".into());
-            } else if qwen_ready.0 {
-                req.provider = "lucinacode".into();
-                req.labels.insert("lucina.routing".into(), "auto".into());
-                req.labels
-                    .insert("lucina.fallback-from".into(), "qoder".into());
-                // The reason under both names (LA-C156, N9): secretary-mcp displays
-                // `lucina.fallback-reason`, and `routing-reason` stays for the diff read.
-                req.labels
-                    .insert("lucina.routing-reason".into(), qoder_ready.1.clone());
-                req.labels
-                    .insert("lucina.fallback-reason".into(), qoder_ready.1);
-            } else {
-                return Err(ManagerError::ProviderUnavailable(format!(
-                    "neither qoder nor lucinacode (qwen) can run this: qoder — {}; lucinacode — {}",
-                    qoder_ready.1, qwen_ready.1
-                )));
-            }
+            self.route_request(req)?;
         }
         Ok(())
     }
@@ -2455,11 +2817,13 @@ impl Manager {
                 .filter(|(_, p, _)| self.inner.providers.contains_key(*p))
                 .collect();
             let mut tripped = None;
-            lanes.retain(|(_, p, _)| match self.check_breaker(p) {
-                Ok(()) => true,
-                Err(e) => {
-                    tripped.get_or_insert(e);
-                    false
+            lanes.retain(|(_, p, _)| {
+                match self.check_paused(p).and_then(|()| self.check_breaker(p)) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tripped.get_or_insert(e);
+                        false
+                    }
                 }
             });
             let chain_cwd = if req.cwd.trim().is_empty() {
@@ -2506,8 +2870,13 @@ impl Manager {
             }
             return self.snapshot(&snap.id);
         }
+        let routed = req.provider.trim().is_empty() || req.provider.eq_ignore_ascii_case("auto");
         self.resolve_provider_alias(&mut req)?;
-        let (provider_id, model) = split_provider(&req.provider, req.model.clone());
+        if routed && req.mode_id.is_none() {
+            req.mode_id = self.routed_mode(&req.provider);
+        }
+        let (provider_id, model, requested_account) =
+            split_provider_with_account(&req.provider, req.model.clone(), req.account.clone())?;
         if !req.claude_session
             && (req.external || provider_id == ext::PROVIDER || ext::is_session(&provider_id))
         {
@@ -2573,6 +2942,34 @@ impl Manager {
             .get(&provider_id)
             .cloned()
             .ok_or_else(|| ManagerError::UnknownProvider(provider_id.clone()))?;
+        if let Some(agy) = provider.antigravity() {
+            use crate::providers::antigravity::PickError;
+            if let Err(msg) = agy.pool().check_model(model.as_deref()) {
+                return Err(ManagerError::Invalid(msg));
+            }
+            match agy.pool().check_availability(requested_account.as_deref()) {
+                Ok(()) => {}
+                Err(
+                    e @ (PickError::UnknownAccount(_)
+                    | PickError::AmbiguousAccount { .. }
+                    | PickError::SignedOut(_)),
+                ) => return Err(ManagerError::Invalid(e.to_string())),
+                Err(
+                    e @ (PickError::Held { .. }
+                    | PickError::AllHeld { .. }
+                    | PickError::NoneSignedIn),
+                ) => return Err(ManagerError::ProviderUnavailable(e.to_string())),
+                Err(e @ (PickError::AllFull { .. } | PickError::AccountFull { .. })) => {
+                    if !req.queue {
+                        return Err(ManagerError::TooManyAgents(e.to_string()));
+                    }
+                }
+                Err(PickError::Internal(msg)) => return Err(ManagerError::Provider(msg)),
+            }
+        }
+        if !req.external && !req.claude_session {
+            self.check_paused(&provider_id)?;
+        }
         self.check_breaker(&provider_id)?;
         // Caps (see `breaker`): only a create from the create route, for an agent whose provider
         // process agentd spawns. The slot is held from here until the agent is in the table.
@@ -2592,7 +2989,7 @@ impl Manager {
             if let Some(caller) = req.created_by.clone() {
                 req.labels.insert(CALLER_LABEL.into(), caller.clone());
                 if req.queue {
-                    match self.acquire_slot(&caller, &provider_id) {
+                    match self.acquire_slot(&caller, &provider_id, requested_account.as_deref()) {
                         SlotAcquire::Start(reservation) => in_flight = Some(reservation),
                         SlotAcquire::Queue => {
                             queued = true;
@@ -2603,9 +3000,45 @@ impl Manager {
                 } else {
                     slot = Some(self.reserve_slot(&caller)?);
                 }
+            } else if req.queue && provider_id == crate::providers::antigravity::ID {
+                match self.acquire_slot("", &provider_id, requested_account.as_deref()) {
+                    SlotAcquire::Start(reservation) => in_flight = Some(reservation),
+                    SlotAcquire::Queue => {
+                        queued = true;
+                        req.labels.insert(QUEUED_LABEL.into(), "true".into());
+                    }
+                    SlotAcquire::Full(msg) => return Err(ManagerError::TooManyAgents(msg)),
+                }
             }
         }
         let info = provider.info();
+        // Owner decision (2026-12-31): runs that name no mode get full access on the providers
+        // listed in `full_access_providers`, through one rule for every place a mode is decided
+        // (`full_access_mode_for_created_by`): `antigravity` -> `full`, `qoder` ->
+        // `bypass_permissions`, `lucinacode` -> `OC_PERMISSIONS`. A hidden helper agent
+        // (`internal`) and an agent another host runs (`external`) are not runs this daemon starts
+        // for its owner, so the rule is not asked for them, and unlisted providers (`claude`,
+        // `codex`, ...) keep their own default.
+        let started_here = !req.internal && !req.external;
+        if started_here && req.mode_id.is_none() {
+            if let Some(full_mode) = full_access_mode_for_created_by(
+                &provider_id,
+                &self.inner.options.full_access_providers,
+                req.created_by.as_deref(),
+            ) {
+                req.mode_id = Some(full_mode.to_string());
+            }
+        }
+        if provider_id == "lucinacode" && started_here {
+            let allow = is_owner_or_pipeline_caller(req.created_by.as_deref())
+                && crate::config::is_full_access_provider(
+                    "lucinacode",
+                    &self.inner.options.full_access_providers,
+                );
+            req.env
+                .entry("LUCINACODE_FULL_ACCESS".into())
+                .or_insert_with(|| if allow { "1".into() } else { "0".into() });
+        }
         // The Juno shell tool only ever attaches to a Claude agent in a mode that
         // asks before each call, with no juno tool preapproved (fork lands here too).
         if juno_tool(&req.labels) {
@@ -2706,6 +3139,8 @@ impl Manager {
         }
         let mut config = session_config(&record, env);
         config.remote = remote_session.clone();
+        config.account = requested_account.clone();
+        config.has_initial_prompt = req.prompt.as_deref().is_some_and(|p| !p.trim().is_empty());
         let owed = {
             let mut agents = self.lock();
             let mut agent = Agent {
@@ -2729,6 +3164,9 @@ impl Manager {
                 subagents: Vec::new(),
                 rewinding: false,
                 released: false,
+                antigravity_recovering: false,
+                antigravity_rate_retries: 0,
+                antigravity_tried: Vec::new(),
             };
             // What the new agent owes the store is taken under the lock and written once it
             // is dropped (LA-C169, P2-1).
@@ -2866,6 +3304,7 @@ impl Manager {
             .ok_or_else(|| ManagerError::NotFound(id.to_string()))?;
         match result {
             Ok(session) => {
+                sync_account_labels(agent, session.as_ref());
                 agent.session = Some(session.clone());
                 if released {
                     agent.released = false;
@@ -2953,6 +3392,14 @@ impl Manager {
         // ([`crate::project_memory`]). Both reads stay off the state mutex, and a
         // turn is never delayed for either. A title-only internal agent is not
         // given the project brief: that prompt is a naming instruction.
+        let provider = self
+            .lock()
+            .get(id)
+            .filter(|a| !a.record.external)
+            .map(|a| a.record.provider.clone());
+        if let Some(p) = provider {
+            self.check_paused(&p)?;
+        }
         let opening = self.guidelines_dir(id);
         let internal = self.lock().get(id).is_some_and(|a| a.record.internal);
         let (found, memory) = match opening {
@@ -3082,12 +3529,14 @@ impl Manager {
                     // those too, and its own version is what the record ends up naming.
                     agent.record.guidelines_hash = None;
                     agent.record.project_memory_hash = None;
-                    if let Some((class, detector)) =
-                        failed.then(|| self.handoff_check(agent)).flatten()
-                    {
-                        self.spawn_handoff(id.to_string(), class, detector);
-                    }
                     if failed {
+                        if let Some(recovery) = self.antigravity_recovery_check(agent) {
+                            self.spawn_antigravity_recovery(id.to_string(), recovery);
+                        } else if agent.record.provider != crate::providers::antigravity::ID {
+                            if let Some((class, detector)) = self.handoff_check(agent) {
+                                self.spawn_handoff(id.to_string(), class, detector);
+                            }
+                        }
                         self.breaker_observe_failure(agent);
                         self.release_if_errored(agent);
                         self.wake_queue();
@@ -3425,7 +3874,11 @@ impl Manager {
                     }
                 }
                 let gating = gate && a.pending.is_empty() && a.gate_pending;
-                let status = if gating || handing_off || (a.chain_active && a.pending.is_empty()) {
+                let status = if gating
+                    || handing_off
+                    || a.antigravity_recovering
+                    || (a.chain_active && a.pending.is_empty())
+                {
                     None
                 } else if !a.pending.is_empty() {
                     Some("permission")
@@ -3482,6 +3935,430 @@ impl Manager {
         }
     }
 
+    /// Classifies a failed Antigravity turn (called under the agents lock) and prepares either a
+    /// same-account rate-limit retry (up to twice) or an automatic failover to another account
+    /// (at most once per account). Returns `None` for signed-out or ordinary errors.
+    fn antigravity_recovery_check(&self, agent: &mut Agent) -> Option<AntigravityRecovery> {
+        use crate::providers::antigravity::{AccountErrorKind, ID, MAX_RATE_LIMIT_RETRIES};
+        let r = &agent.record;
+        if r.provider != ID
+            || r.internal
+            || r.external
+            || agent.chain_active
+            || agent.antigravity_recovering
+            || r.archived_at.is_some()
+        {
+            return None;
+        }
+        let provider = self.antigravity_provider()?;
+        let agy = provider.antigravity()?;
+        let last_system = Self::last_system_error(&agent.rows);
+        let text = format!(
+            "{}\n{}",
+            r.last_error.as_deref().unwrap_or_default(),
+            last_system.as_deref().unwrap_or_default()
+        );
+        let account_id = r
+            .labels
+            .get(ACCOUNT_ID_LABEL)
+            .cloned()
+            .or_else(|| {
+                r.persistence
+                    .as_ref()
+                    .and_then(|p| p.metadata.as_ref())
+                    .and_then(|m| m.get(crate::providers::antigravity::META_ACCOUNT_ID))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "default".into());
+        let account_label = r
+            .labels
+            .get(ACCOUNT_LABEL_LABEL)
+            .cloned()
+            .unwrap_or_else(|| account_id.clone());
+
+        match agy.pool().classify_error(&text) {
+            AccountErrorKind::Other => None,
+            AccountErrorKind::SignedOut { reason } => {
+                agy.pool().mark_signed_out(&account_id);
+                self.append(
+                    agent,
+                    TimelineItem::Notification {
+                        level: lucina_agents::timeline::NotificationLevel::Warning,
+                        message: format!(
+                            "Antigravity account {account_label} is signed out ({reason}); sign in again."
+                        ),
+                    },
+                    None,
+                );
+                None
+            }
+            AccountErrorKind::RateLimited {
+                retry_after,
+                reason,
+            } => {
+                if agent.antigravity_rate_retries >= MAX_RATE_LIMIT_RETRIES {
+                    return None;
+                }
+                agent.antigravity_rate_retries += 1;
+                agent.antigravity_recovering = true;
+                Some(AntigravityRecovery::RetrySame {
+                    account_label,
+                    retry_after,
+                    attempt: agent.antigravity_rate_retries,
+                    reason,
+                })
+            }
+            AccountErrorKind::OutOfQuota { until, reason } => {
+                if !agent.antigravity_tried.iter().any(|id| id == &account_id) {
+                    agent.antigravity_tried.push(account_id.clone());
+                }
+                if let Err(e) = agy.pool().mark_exhausted(&account_id, until, &reason) {
+                    tracing::warn!(
+                        agent = %r.id,
+                        account = %account_id,
+                        error = %e,
+                        "could not persist Antigravity quota hold"
+                    );
+                }
+                agent.antigravity_recovering = true;
+                Some(AntigravityRecovery::Failover {
+                    from_label: account_label,
+                    until,
+                    tried: agent.antigravity_tried.clone(),
+                })
+            }
+        }
+    }
+
+    fn spawn_antigravity_recovery(&self, id: String, recovery: AntigravityRecovery) {
+        let manager = self.clone();
+        tokio::spawn(async move {
+            manager.run_antigravity_recovery(id, recovery).await;
+        });
+    }
+
+    /// Reads the agent's original task (the first user message on its timeline, without any
+    /// continuation suffix).
+    fn antigravity_original_task(&self, id: &str) -> Option<String> {
+        self.hydrate(id);
+        let from_resident = {
+            let agents = self.lock();
+            let a = agents.get(id)?;
+            a.rows.iter().find_map(|r| match &r.item {
+                TimelineItem::UserMessage { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+        };
+        let raw = match from_resident {
+            Some(t) => Some(t),
+            None => self
+                .inner
+                .store
+                .load_rows_from(id, 0, 16)
+                .ok()
+                .and_then(|rows| {
+                    rows.into_iter().find_map(|r| match r.item {
+                        TimelineItem::UserMessage { text, .. } => Some(text),
+                        _ => None,
+                    })
+                }),
+        }?;
+        let cleaned = raw
+            .strip_suffix(crate::providers::antigravity::CONTINUATION_SENTENCE)
+            .unwrap_or(&raw)
+            .trim()
+            .to_string();
+        (!cleaned.is_empty()).then_some(cleaned)
+    }
+
+    fn antigravity_last_prompt(&self, id: &str) -> Option<String> {
+        self.hydrate(id);
+        let agents = self.lock();
+        let a = agents.get(id)?;
+        a.rows.iter().rev().find_map(|r| match &r.item {
+            TimelineItem::UserMessage { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+    }
+
+    async fn run_antigravity_recovery(&self, id: String, recovery: AntigravityRecovery) {
+        use lucina_agents::timeline::NotificationLevel::{Info, Warning};
+        match recovery {
+            AntigravityRecovery::RetrySame {
+                account_label,
+                retry_after,
+                attempt,
+                reason,
+            } => {
+                let secs = retry_after.as_secs_f64();
+                self.note(
+                    &id,
+                    Info,
+                    format!(
+                        "Account {account_label} hit a temporary rate limit ({reason}); retrying in {secs:.1}s (attempt {attempt}/{}).",
+                        crate::providers::antigravity::MAX_RATE_LIMIT_RETRIES
+                    ),
+                );
+                tokio::time::sleep(retry_after).await;
+                let prompt = self
+                    .antigravity_last_prompt(&id)
+                    .or_else(|| self.antigravity_original_task(&id));
+                let Some(prompt) = prompt else {
+                    self.finish_antigravity_recovery_error(&id, None, None);
+                    return;
+                };
+                let session = {
+                    let mut agents = self.lock();
+                    let Some(a) = agents.get_mut(&id) else {
+                        return;
+                    };
+                    if a.record.archived_at.is_some() || a.k.deleted {
+                        a.antigravity_recovering = false;
+                        return;
+                    }
+                    a.session.clone()
+                };
+                let session = match session {
+                    Some(s) => s,
+                    None => match self.ensure_loaded(&id).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            self.finish_antigravity_recovery_error(&id, Some(e.to_string()), None);
+                            return;
+                        }
+                    },
+                };
+                {
+                    let mut agents = self.lock();
+                    let Some(agent) = agents.get_mut(&id) else {
+                        return;
+                    };
+                    if self.transition(agent, Event::TurnStarted, None).is_err() {
+                        agent.antigravity_recovering = false;
+                        return;
+                    }
+                    agent.antigravity_recovering = false;
+                    self.persist(agent);
+                    self.publish_state(agent);
+                }
+                self.bump();
+                if let Err(e) = session.start_turn(&prompt, None).await {
+                    self.fail_antigravity_turn_start(&id, e.0);
+                }
+            }
+            AntigravityRecovery::Failover {
+                from_label,
+                until,
+                tried,
+            } => {
+                let until_iso = until.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let (old_session, record) = {
+                    let mut agents = self.lock();
+                    let Some(a) = agents.get_mut(&id) else {
+                        return;
+                    };
+                    if a.record.archived_at.is_some() || a.k.deleted {
+                        a.antigravity_recovering = false;
+                        return;
+                    }
+                    (a.session.take(), a.record.clone())
+                };
+                if let Some(s) = old_session {
+                    s.close().await;
+                }
+                let Some(task) = self.antigravity_original_task(&id) else {
+                    self.finish_antigravity_recovery_error(
+                        &id,
+                        Some(format!(
+                            "Account {from_label} ran out of quota (held until {until_iso}); no original task found to continue."
+                        )),
+                        None,
+                    );
+                    return;
+                };
+                let Some(provider) = self.antigravity_provider() else {
+                    self.finish_antigravity_recovery_error(
+                        &id,
+                        Some("Antigravity provider is not registered.".into()),
+                        None,
+                    );
+                    return;
+                };
+                let Some(agy) = provider.antigravity() else {
+                    self.finish_antigravity_recovery_error(
+                        &id,
+                        Some("Antigravity provider is unavailable.".into()),
+                        None,
+                    );
+                    return;
+                };
+                let mut env = vec![("LUCINA_AGENT_ID".into(), id.clone())];
+                if let Some(w) = &record.workspace_id {
+                    env.push(("LUCINA_WORKSPACE_ID".into(), w.clone()));
+                }
+                let mut config = session_config(&record, env);
+                config.account = None;
+                config.exclude_accounts = tried.clone();
+                config.has_initial_prompt = true;
+                config.remote = self.remote_of(&record);
+                let (tx, rx) = mpsc::unbounded_channel();
+                match provider.create_session(config, tx).await {
+                    Ok(new_session) => {
+                        let new_meta = new_session.persistence().metadata.unwrap_or_default();
+                        let new_id = new_meta
+                            .get(crate::providers::antigravity::META_ACCOUNT_ID)
+                            .and_then(Value::as_str)
+                            .unwrap_or("default")
+                            .to_string();
+                        let new_label = new_meta
+                            .get(crate::providers::antigravity::META_ACCOUNT_LABEL)
+                            .and_then(Value::as_str)
+                            .unwrap_or(&new_id)
+                            .to_string();
+                        let alive = {
+                            let mut agents = self.lock();
+                            match agents.get_mut(&id) {
+                                Some(agent)
+                                    if agent.record.archived_at.is_none() && !agent.k.deleted =>
+                                {
+                                    sync_account_labels(agent, new_session.as_ref());
+                                    agent.session = Some(new_session.clone());
+                                    agent.released = false;
+                                    agent.antigravity_rate_retries = 0;
+                                    if !agent.antigravity_tried.iter().any(|x| x == &new_id) {
+                                        agent.antigravity_tried.push(new_id.clone());
+                                    }
+                                    agent.record.labels.remove(ANTIGRAVITY_STATE_LABEL);
+                                    agent.record.labels.remove(ANTIGRAVITY_EARLIEST_RESET_LABEL);
+                                    self.append(
+                                        agent,
+                                        TimelineItem::Notification {
+                                            level: Info,
+                                            message: format!(
+                                                "Account {from_label} ran out of quota (held until {until_iso}); continuing on {new_label} in the same directory."
+                                            ),
+                                        },
+                                        None,
+                                    );
+                                    let _ = self.transition(agent, Event::TurnStarted, None);
+                                    agent.antigravity_recovering = false;
+                                    self.persist(agent);
+                                    self.publish_state(agent);
+                                    true
+                                }
+                                _ => false,
+                            }
+                        };
+                        if !alive {
+                            new_session.close().await;
+                            return;
+                        }
+                        self.spawn_pump(id.clone(), rx);
+                        self.bump();
+                        let cont_prompt = format!(
+                            "{task}\n\n{}",
+                            crate::providers::antigravity::CONTINUATION_SENTENCE
+                        );
+                        if let Err(e) = new_session.start_turn(&cont_prompt, None).await {
+                            self.fail_antigravity_turn_start(&id, e.0);
+                        }
+                    }
+                    Err(e) => {
+                        let earliest = agy.pool().earliest_reset();
+                        let (msg, earliest_iso) = match earliest {
+                            Some((dt, _)) => {
+                                let iso = dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                                (
+                                    format!(
+                                        "All Antigravity accounts are out of quota (all_accounts_exhausted); earliest free again at {iso}."
+                                    ),
+                                    Some(iso),
+                                )
+                            }
+                            None => (
+                                format!(
+                                    "Account {from_label} ran out of quota (held until {until_iso}) and no other Antigravity account is free ({e})."
+                                ),
+                                Some(until_iso),
+                            ),
+                        };
+                        // No account is left, but other agents may be (VS-C150).
+                        let goes_on = self.hand_on(&id);
+                        self.finish_antigravity_recovery_error(
+                            &id,
+                            Some(msg.clone()),
+                            earliest_iso,
+                        );
+                        self.note(&id, Warning, msg);
+                        if goes_on {
+                            self.spawn_handoff(
+                                id,
+                                lucina_agents::handoff::FailureClass::Quota,
+                                "every Antigravity account is out".into(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_antigravity_recovery_error(
+        &self,
+        id: &str,
+        error: Option<String>,
+        earliest_reset: Option<String>,
+    ) {
+        {
+            let mut agents = self.lock();
+            if let Some(agent) = agents.get_mut(id) {
+                agent.antigravity_recovering = false;
+                agent.record.labels.insert(
+                    ANTIGRAVITY_STATE_LABEL.into(),
+                    "all_accounts_exhausted".into(),
+                );
+                if let Some(iso) = earliest_reset {
+                    agent
+                        .record
+                        .labels
+                        .insert(ANTIGRAVITY_EARLIEST_RESET_LABEL.into(), iso);
+                }
+                if let Some(err) = error {
+                    agent.record.last_error = Some(err);
+                }
+                self.release_if_errored(agent);
+                self.persist(agent);
+                self.publish_state(agent);
+            }
+        }
+        self.bump();
+        self.wake_queue();
+    }
+
+    fn fail_antigravity_turn_start(&self, id: &str, err: String) {
+        let message = format_turn_failed(&err, None, None);
+        {
+            let mut agents = self.lock();
+            if let Some(agent) = agents.get_mut(id) {
+                let failed = self
+                    .transition(agent, Event::TurnFailed, Some(&message))
+                    .is_ok();
+                agent.record.last_error = Some(err);
+                if failed {
+                    if let Some(recovery) = self.antigravity_recovery_check(agent) {
+                        self.spawn_antigravity_recovery(id.to_string(), recovery);
+                    }
+                    self.release_if_errored(agent);
+                }
+                self.persist(agent);
+                self.publish_state(agent);
+            }
+        }
+        self.bump();
+        self.wake_queue();
+    }
+
     /// Note something on an agent's timeline (lane decisions).
     fn note(&self, id: &str, level: lucina_agents::timeline::NotificationLevel, message: String) {
         let mut agents = self.lock();
@@ -3525,7 +4402,23 @@ impl Manager {
         agent.record.provider = provider.to_string();
         agent.record.config.model = lane.model.clone();
         agent.record.config.thinking_option_id = lane.effort.clone();
-        agent.record.config.mode_id = None;
+        // The mode of the new lane follows the one rule of a run, on the agent's own creator
+        // (`lucina.created-by`, which only a create from the create route carries): an agent the
+        // owner or a pipeline path started keeps its full access through a change of lane, and any
+        // other agent gets the provider's default mode here too, as before VS-C119.
+        let creator = agent.record.labels.get(CALLER_LABEL).map(String::as_str);
+        let chain_mode = if agent.record.internal || agent.record.external {
+            None
+        } else {
+            full_access_mode_for_created_by(
+                provider,
+                &self.inner.options.full_access_providers,
+                creator,
+            )
+        }
+        .map(str::to_string);
+        agent.record.config.mode_id = chain_mode.clone();
+        agent.record.last_mode_id = chain_mode.or_else(|| info.default_mode_id.clone());
         agent.record.persistence = None;
         agent.record.runtime_info = None;
         agent
@@ -3876,6 +4769,43 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn one_rule_decides_the_mode_of_a_run() {
+        let listed = ["antigravity".to_string(), "qoder".to_string()];
+        let mode = |p: &str, by: Option<&str>| full_access_mode_for_created_by(p, &listed, by);
+        // The owner and an internal pipeline path (no creator: jobs, chains, owner schedules,
+        // quota continuations) get the full mode of a listed provider.
+        for by in [Some("local"), Some("device"), Some("device:dev_1"), None] {
+            assert_eq!(mode("qoder", by), Some("bypass_permissions"), "{by:?}");
+            assert_eq!(mode("antigravity", by), Some("full"), "{by:?}");
+        }
+        // Every other caller gets nothing, which is the provider's own default mode.
+        for by in [
+            "unknown",
+            "mcp:hermes",
+            "service:lucina",
+            "agent:7",
+            "service:infisical-broker",
+        ] {
+            assert_eq!(mode("qoder", Some(by)), None, "{by}");
+            assert_eq!(mode("antigravity", Some(by)), None, "{by}");
+        }
+        // A provider that takes full access through its environment grants no mode.
+        let with_lucinacode = ["lucinacode".to_string()];
+        assert_eq!(
+            full_access_mode_for_created_by("lucinacode", &with_lucinacode, Some("local")),
+            None
+        );
+        // An unlisted provider, and nothing listed at all.
+        for p in ["claude", "codex", "mock"] {
+            assert_eq!(mode(p, Some("local")), None, "{p}");
+        }
+        assert_eq!(
+            full_access_mode_for_created_by("qoder", &[], Some("local")),
+            None
+        );
     }
 
     #[test]

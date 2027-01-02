@@ -9,9 +9,10 @@
 //! - **Decision**: [`lucina_agents::handoff::decide`] (Verus-proven,
 //!   `verification/verus/agent_handoff.rs`): real failures, helpers, external agents,
 //!   explicit `--chain` runs, archived agents and runs carrying [`HANDOFF_OFF_LABEL`] stay;
-//!   otherwise the first lane of the `deep-lucina` chain (lane's order; `deep` without Codex when
-//!   it is missing) whose provider is registered, isn't Codex, isn't forbidden and wasn't tried by
-//!   this run or the runs it continues.
+//!   otherwise the first agent that is registered, isn't Codex, isn't forbidden and wasn't tried by
+//!   this run or the runs it continues. The order is the router's ([`crate::router`], VS-C150): the
+//!   agents that are open right now for this kind of work, free ones first. Behind them stand the lanes
+//!   of the owner's `deep-lucina` chain (`deep` when it is missing) that the router does not know.
 //! - **Continuation**: a new agent on that lane's provider and model, in the same cwd and
 //!   workspace (uncommitted changes stay as they are), seeded with the chat history
 //!   ([`lucina_agents::fork_context`]) and sent the original task with a note on what
@@ -32,8 +33,10 @@ use lucina_agents::timeline::NotificationLevel::{Info, Warning};
 use lucina_agents::worktree_guard::OWNER_OVERRIDE_LABEL;
 use lucina_agents::{AgentStatus, TimelineItem};
 
-use super::{rewind::FORKED_LABEL, Agent, CreateRequest, Manager, JUNO_LABEL};
+use super::breaker::is_subscription_failure;
+use super::{rewind::FORKED_LABEL, routing::KIND_LABEL, Agent, CreateRequest, Manager, JUNO_LABEL};
 use crate::lane::{self, Outcome};
+use crate::router::{Kind, Settings};
 use lucina_agents::external as ext;
 
 /// On the old run while the hand-off is decided (`pending`), or why none happened.
@@ -61,6 +64,8 @@ const TASK_CLOSE: &str = "</original-task>";
 /// continuation keeps the owner's choice: a run started in one gets one too when its
 /// new provider offers one, else the provider's default.
 const NO_ASK_MODES: &[&str] = &[
+    "full",
+    "bypass_permissions",
     "bypassPermissions",
     "full-access",
     "auto-approve",
@@ -68,10 +73,24 @@ const NO_ASK_MODES: &[&str] = &[
     "dontAsk",
 ];
 
+/// One agent that may take a run over.
+struct Taker {
+    name: String,
+    provider: String,
+    model: Option<String>,
+    thinking: Option<String>,
+    mode: Option<String>,
+    forbidden: bool,
+}
+
 /// Labels the continuation doesn't inherit.
 fn inherited(key: &str) -> bool {
     !(key.starts_with("lucina.handoff")
         || key.starts_with("lucina.continued-")
+        || key.starts_with("lucina.routing")
+        || key.starts_with("lucina.account-")
+        || key.starts_with("lucina.antigravity-")
+        || key.starts_with("lucina.fallback-")
         || key == "lucina.lane"
         || key == "lucina.chain"
         || key == FORKED_LABEL)
@@ -81,6 +100,19 @@ fn inherited(key: &str) -> bool {
 /// an absent label, keeps the hand-off on.
 fn handoff_off(labels: &std::collections::BTreeMap<String, String>) -> bool {
     labels.get(HANDOFF_OFF_LABEL).map(String::as_str) == Some("1")
+}
+
+/// Whether a run may be handed on at all, whatever it failed on.
+fn may_hand_off(agent: &Agent) -> bool {
+    let r = &agent.record;
+    !(r.internal
+        || r.external
+        || ext::is_session(&r.provider)
+        || r.provider == ext::PROVIDER
+        || agent.chain_active
+        || r.archived_at.is_some()
+        || r.labels.contains_key(CONTINUED_ON_LABEL)
+        || handoff_off(&r.labels))
 }
 
 /// Did the owner approve the directory this run works in, or did the directory simply pass the guard
@@ -175,18 +207,10 @@ impl Manager {
     /// failure, and when it may be handed on, mark it pending. Returns what the
     /// hand-off task needs (spawn [`Manager::hand_off`] with it).
     pub(super) fn handoff_check(&self, agent: &mut Agent) -> Option<(FailureClass, String)> {
-        let r = &agent.record;
-        if r.internal
-            || r.external
-            || ext::is_session(&r.provider)
-            || r.provider == ext::PROVIDER
-            || agent.chain_active
-            || r.archived_at.is_some()
-            || r.labels.contains_key(CONTINUED_ON_LABEL)
-            || handoff_off(&r.labels)
-        {
+        if !may_hand_off(agent) {
             return None;
         }
+        let r = &agent.record;
         let text = failure_text(agent);
         let outcome = if text.contains("code: quota") {
             Outcome::Quota("provider-quota-reply".into())
@@ -203,6 +227,9 @@ impl Manager {
         let (class, detector) = match outcome {
             Outcome::Quota(d) => (FailureClass::Quota, d),
             Outcome::Unavailable(d) => (FailureClass::Unavailable, d),
+            Outcome::Failed if is_subscription_failure(&text) => {
+                (FailureClass::Unavailable, "subscription".into())
+            }
             Outcome::Failed => return None,
         };
         agent
@@ -211,6 +238,21 @@ impl Manager {
             .insert(HANDOFF_LABEL.into(), PENDING.into());
         tracing::info!(agent = %agent.record.id, provider = %agent.record.provider, %detector, "run stopped on a limit; handing it on");
         Some((class, detector))
+    }
+
+    /// Hand `id` on although its failure was settled elsewhere: every Antigravity account is out, so
+    /// there is no account left to fail over to (VS-C150). Marks it pending; spawn the hand-off with
+    /// [`Manager::spawn_handoff`] once the run's own end is written. `false`: it stays where it is.
+    pub(super) fn hand_on(&self, id: &str) -> bool {
+        let mut agents = self.lock();
+        let Some(agent) = agents.get_mut(id).filter(|a| may_hand_off(a)) else {
+            return false;
+        };
+        agent
+            .record
+            .labels
+            .insert(HANDOFF_LABEL.into(), PENDING.into());
+        true
     }
 
     pub(super) fn spawn_handoff(&self, id: String, class: FailureClass, detector: String) {
@@ -259,6 +301,41 @@ impl Manager {
             .get(id)
             .map(|p| p.info().label)
             .unwrap_or_else(|| id.to_string())
+    }
+
+    /// Who may take over a run of `kind` in `cwd`, in order (module docs).
+    fn takers(&self, kind: Kind, category: &str, cwd: &str) -> Vec<Taker> {
+        let mut list: Vec<Taker> = self
+            .route(kind, cwd)
+            .into_iter()
+            .filter(|r| r.open())
+            .map(|r| Taker {
+                name: r.entry.name,
+                provider: r.entry.provider,
+                model: r.model,
+                thinking: r.entry.thinking,
+                mode: r.entry.mode,
+                forbidden: false,
+            })
+            .collect();
+        // An agent the router knows and left out is out, or is not for this work: the chain does not
+        // bring it back.
+        let settings = Settings::load();
+        let known = &settings.agents;
+        for (name, provider, lane) in self.inner.lanes.chain(category) {
+            if known.iter().any(|e| e.provider == provider) || settings.is_paused(provider) {
+                continue;
+            }
+            list.push(Taker {
+                forbidden: lane::is_forbidden(&name, &lane),
+                provider: provider.to_string(),
+                model: lane.model,
+                thinking: lane.effort,
+                mode: None,
+                name,
+            });
+        }
+        list
     }
 
     /// Start the continuation of `id` (module docs).
@@ -330,16 +407,21 @@ impl Manager {
         } else {
             "deep"
         };
-        let lanes = self.inner.lanes.chain(category);
+        let kind = record
+            .labels
+            .get(KIND_LABEL)
+            .and_then(|k| Kind::parse(k))
+            .unwrap_or_default();
+        let lanes = self.takers(kind, category, &record.cwd);
         let mut skipped: Vec<String> = Vec::new();
         loop {
             let candidates: Vec<Candidate> = lanes
                 .iter()
-                .map(|(name, p, l)| Candidate {
-                    registered: self.inner.providers.contains_key(*p),
-                    codex: *p == "codex",
-                    forbidden: lane::is_forbidden(name, l),
-                    tried: tried.iter().any(|t| t == p),
+                .map(|t| Candidate {
+                    registered: self.inner.providers.contains_key(&t.provider),
+                    codex: t.provider == "codex",
+                    forbidden: t.forbidden,
+                    tried: tried.contains(&t.provider),
                 })
                 .collect();
             let Some(i) = handoff::decide(&facts, &candidates) else {
@@ -360,7 +442,8 @@ impl Manager {
                 );
                 return;
             };
-            let (lane_name, provider, lane) = lanes[i].clone();
+            let taker = &lanes[i];
+            let provider = taker.provider.as_str();
             tried.push(provider.to_string());
             let target_modes: Vec<String> = self
                 .inner
@@ -380,18 +463,19 @@ impl Manager {
             labels.insert(CONTINUED_FROM_LABEL.into(), id.clone());
             labels.insert(TRIED_LABEL.into(), tried.join(","));
             labels.insert(COUNT_LABEL.into(), (handoffs + 1).to_string());
-            labels.insert("lucina.lane".into(), lane_name.clone());
+            labels.insert("lucina.lane".into(), taker.name.clone());
             let req = CreateRequest {
                 provider: provider.to_string(),
-                model: lane.model.clone(),
-                thinking_option_id: lane.effort.clone(),
+                model: taker.model.clone(),
+                thinking_option_id: taker.thinking.clone(),
                 mode_id: carry_mode(
                     record
                         .last_mode_id
                         .as_deref()
                         .or(record.config.mode_id.as_deref()),
                     &target_modes,
-                ),
+                )
+                .or_else(|| taker.mode.clone()),
                 cwd: record.cwd.clone(),
                 workspace_id: record.workspace_id.clone(),
                 title: record.title.clone(),

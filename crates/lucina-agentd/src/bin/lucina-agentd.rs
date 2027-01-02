@@ -118,6 +118,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         caps: lucina_agentd::manager::CapsConfig::from_env(),
         queue: lucina_agentd::manager::QueueConfig::from_env(),
         breaker_file: Some(state_dir.join("provider-breaker.json")),
+        full_access_providers: lucina_agentd::config::ServiceConfig::load().full_access_providers,
     };
     let manager = Manager::open_with(Store::open(&state_dir)?, providers, lanes, options)?;
     manager.spawn_sweeper();
@@ -133,6 +134,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     manager.spawn_scheduler();
     manager.spawn_finish_watcher();
     manager.spawn_indexer();
+    manager.spawn_antigravity_poller();
+    // VS-C130: notice when a provider that ran out takes work again, and set what waited going.
+    manager.spawn_provider_watch();
     // LA-C169, P1-11B: the store's hygiene, on a timer (and once more as the daemon stops).
     manager.spawn_maintenance();
     let bridge = lucina_agentd::approvals_bridge::spawn_from_env(&manager);

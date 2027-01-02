@@ -1,11 +1,125 @@
-//! Where the daemon keeps its state and listens.
+//! Where the daemon keeps its state and listens, plus service-wide settings
+//! (`~/.config/lucina-agentd/config.toml`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 /// `LUCINA_AGENTD_SOCKET`, honoured by the daemon and `lagent`.
 pub const SOCKET_ENV: &str = "LUCINA_AGENTD_SOCKET";
 /// `LUCINA_AGENTD_DEV=1` registers the mock providers (Paseo: `PASEO_NODE_ENV=development`).
 pub const DEV_ENV: &str = "LUCINA_AGENTD_DEV";
+/// Relative path under `$HOME` for the service configuration file.
+pub const SERVICE_CONFIG_REL: &str = ".config/lucina-agentd/config.toml";
+/// Optional path override for the service configuration file.
+pub const SERVICE_CONFIG_ENV: &str = "LUCINA_AGENTD_CONFIG";
+/// Optional comma-separated override for `full_access_providers` (empty string disables all).
+pub const FULL_ACCESS_PROVIDERS_ENV: &str = "LUCINA_AGENTD_FULL_ACCESS_PROVIDERS";
+
+/// Providers whose owner-started runs default to full access when no mode is named
+/// (owner decision, 2026-12-31). To go back to asking/workspace-fenced defaults, remove a
+/// provider from `full_access_providers` in `~/.config/lucina-agentd/config.toml`, set
+/// `full_access_providers = []`, or set `LUCINA_AGENTD_FULL_ACCESS_PROVIDERS=""`.
+/// `claude` and `codex` are deliberately excluded and keep their own defaults.
+pub const DEFAULT_FULL_ACCESS_PROVIDERS: &[&str] = &["antigravity", "qoder", "lucinacode"];
+
+fn default_full_access_providers() -> Vec<String> {
+    DEFAULT_FULL_ACCESS_PROVIDERS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+/// `$LUCINA_AGENTD_CONFIG`, else `$HOME/.config/lucina-agentd/config.toml`.
+pub fn service_config_path() -> Option<PathBuf> {
+    std::env::var_os(SERVICE_CONFIG_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(SERVICE_CONFIG_REL))
+        })
+}
+
+/// Service-wide configuration read from `~/.config/lucina-agentd/config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceConfig {
+    /// Providers that default to full access on owner-started runs (`local`, owner devices,
+    /// pipeline jobs/chains/continuations) when no mode is explicitly named.
+    /// Owner decision (2026-12-31); remove entries or set `[]` to revert.
+    #[serde(default = "default_full_access_providers")]
+    pub full_access_providers: Vec<String>,
+}
+
+impl Default for ServiceConfig {
+    fn default() -> Self {
+        Self {
+            full_access_providers: default_full_access_providers(),
+        }
+    }
+}
+
+impl ServiceConfig {
+    /// Loads the service configuration from `$LUCINA_AGENTD_CONFIG` or
+    /// `$HOME/.config/lucina-agentd/config.toml`, then applies `LUCINA_AGENTD_FULL_ACCESS_PROVIDERS`
+    /// if set. Missing or unreadable files fall back to [`ServiceConfig::default`].
+    pub fn load() -> Self {
+        let mut cfg = service_config_path()
+            .as_deref()
+            .map(Self::load_from_path)
+            .unwrap_or_default();
+        if let Ok(raw) = std::env::var(FULL_ACCESS_PROVIDERS_ENV) {
+            cfg.full_access_providers = raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
+        cfg
+    }
+
+    /// Loads the service configuration from a specific TOML file path.
+    pub fn load_from_path(path: &Path) -> Self {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        match toml::from_str::<ServiceConfig>(&text) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "unreadable lucina-agentd config.toml; using defaults"
+                );
+                Self::default()
+            }
+        }
+    }
+}
+
+/// The full-access mode id to apply when an owner-started run names no mode and `provider_id`
+/// is listed in `full_access_providers`. Returns `None` for unlisted providers (such as `claude`
+/// and `codex`) and for providers that enforce full access via environment (`lucinacode`).
+pub fn full_access_mode_for(
+    provider_id: &str,
+    full_access_providers: &[String],
+) -> Option<&'static str> {
+    if !full_access_providers.iter().any(|p| p == provider_id) {
+        return None;
+    }
+    match provider_id {
+        "antigravity" => Some(crate::providers::antigravity::FULL_MODE_ID),
+        "qoder" => Some("bypass_permissions"),
+        _ => None,
+    }
+}
+
+/// Whether `provider_id` is enabled in `full_access_providers`.
+pub fn is_full_access_provider(provider_id: &str, full_access_providers: &[String]) -> bool {
+    full_access_providers.iter().any(|p| p == provider_id)
+}
 
 /// The home directory a `HOME` value names: refused when it is missing, empty or relative, so
 /// nothing ever falls back to a shared directory like `/tmp` (LA-C088).

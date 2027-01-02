@@ -463,6 +463,15 @@ fn auth_failure(prompt: &str) -> bool {
         .starts_with("emit synthetic auth failure")
 }
 
+/// A prompt that starts with "emit synthetic subscription failure": what Claude Code answered to every run
+/// on 2027-01-02, word for word (VS-C150).
+fn subscription_failure(prompt: &str) -> bool {
+    prompt
+        .trim_start()
+        .to_lowercase()
+        .starts_with("emit synthetic subscription failure")
+}
+
 fn turn_failure(prompt: &str) -> bool {
     has_phrase(
         prompt,
@@ -929,6 +938,7 @@ enum Script {
     QuotaFailure,
     /// The login expired (agent failures of 2026-11-19).
     AuthFailure,
+    SubscriptionFailure,
     Streaming(String, u64),
     Settled(String),
     PlanApproval,
@@ -1096,6 +1106,23 @@ async fn run_script(ctx: TurnCtx, script: Script) {
                     turn_id: Some(c.turn_id.clone()),
                     error:
                         "Failed to authenticate: OAuth session expired and could not be refreshed"
+                            .into(),
+                    code: None,
+                    diagnostic: None,
+                })
+            });
+        }
+        Script::SubscriptionFailure => {
+            if !ctx.active() {
+                return;
+            }
+            ctx.started();
+            ctx.end(|c| {
+                c.emit(StreamEvent::TurnFailed {
+                    provider: MOCK_ID.into(),
+                    turn_id: Some(c.turn_id.clone()),
+                    error:
+                        "Claude Code can't use your Claude subscription, usually because your plan has ended or a payment is past due"
                             .into(),
                     code: None,
                     diagnostic: None,
@@ -1391,6 +1418,8 @@ impl Session for MockSession {
             });
             if auth_failure(prompt) {
                 Script::AuthFailure
+            } else if subscription_failure(prompt) {
+                Script::SubscriptionFailure
             } else if quota_failure(prompt) {
                 Script::QuotaFailure
             } else if turn_failure(prompt) {

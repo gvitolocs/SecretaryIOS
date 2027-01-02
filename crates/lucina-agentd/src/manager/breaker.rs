@@ -59,7 +59,8 @@ fn num(name: &str, default: usize) -> usize {
 /// The create caps. `0` turns a cap off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CapsConfig {
-    /// Live spawned agents one caller may hold (`LUCINA_AGENTD_MAX_AGENTS_PER_CALLER`, 4).
+    /// Running spawned agents one caller may hold (`LUCINA_AGENTD_MAX_AGENTS_PER_CALLER`, 4);
+    /// idle and errored agents hold no per-caller slot.
     pub per_caller: usize,
     /// Creates one caller may make in [`WINDOW`] (`LUCINA_AGENTD_MAX_CREATES_PER_MINUTE`, 4).
     pub per_minute: usize,
@@ -357,6 +358,23 @@ impl Breaker {
         None
     }
 
+    /// The trip that would refuse a create for `provider` at `now`, without taking the half-open probe:
+    /// for a decision that may still go elsewhere (VS-C150). [`Self::check`] takes it at the create.
+    pub fn holds(&self, provider: &str, now: DateTime<Utc>) -> Option<Trip> {
+        let trip = self.stored(provider)?;
+        let waited = match trip.until_time() {
+            Some(until) => until <= now,
+            None => trip_age(&trip.since, now) >= AUTH_BACKOFF_CAP,
+        };
+        let probing = self
+            .probes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(provider)
+            .is_some_and(|at| at.elapsed() < PROBE_TIMEOUT);
+        (!waited || probing).then_some(trip)
+    }
+
     /// Mark `provider` unavailable. Returns whether it was available before.
     ///
     /// A provider tripped again has waited longer: an authentication trip's wait grows with
@@ -444,6 +462,24 @@ fn trip_age(since: &str, now: DateTime<Utc>) -> Duration {
                 .unwrap_or(Duration::ZERO)
         })
         .unwrap_or(AUTH_BACKOFF_CAP)
+}
+
+/// Reason of a trip whose cause is the account behind the provider: the plan ended, or a payment is due.
+/// It names no time of its return, so it is probed like a dead login that waited its longest.
+pub const SUBSCRIPTION_REASON: &str = "subscription";
+
+/// Whether the provider says that the subscription behind it cannot be used (VS-C150). On 2027-01-02 every
+/// Claude run ended on this sentence, and the provider still counted as fine.
+pub fn is_subscription_failure(text: &str) -> bool {
+    let t = text.to_lowercase();
+    [
+        "can't use your claude subscription",
+        "plan has ended",
+        "payment is past due",
+        "subscription has expired",
+    ]
+    .iter()
+    .any(|k| t.contains(k))
 }
 
 /// Whether a failure is the provider refusing the login.
@@ -611,17 +647,23 @@ impl Manager {
     /// that follows counts the failed probe and waits longer before the next one.
     pub(super) fn breaker_observe_failure(&self, agent: &Agent) {
         let r = &agent.record;
-        if r.external || ext::is_session(&r.provider) || r.provider == ext::PROVIDER {
+        if r.external
+            || ext::is_session(&r.provider)
+            || r.provider == ext::PROVIDER
+            || r.provider == crate::providers::antigravity::ID
+        {
             return;
         }
         self.inner.breaker.probe_done(&r.provider);
         let text = failure_text(agent);
         // Qoder's failures carry many spellings of a dead login or a spent/throttled account
-        // (LA-C156, M6): read those too, so `provider: "auto"` falls through to lucinacode.
+        // (LA-C156, M6): read those too, so `provider: "auto"` goes to the next agent.
         let qoder = r.provider == "qoder";
         let auth = is_auth_failure(&text) || (qoder && is_qoder_auth_failure(&text));
         let (reason, until) = if auth {
             (AUTH_REASON, None)
+        } else if is_subscription_failure(&text) {
+            (SUBSCRIPTION_REASON, None)
         } else {
             let quota = text.contains("code: quota")
                 || (qoder && is_qoder_quota_failure(&text))
@@ -676,6 +718,7 @@ impl Manager {
         let r = &agent.record;
         if agent.k.status != AgentStatus::Error
             || agent.chain_active
+            || agent.antigravity_recovering
             || r.external
             || ext::is_session(&r.provider)
             || r.provider == ext::PROVIDER
@@ -702,6 +745,7 @@ impl Manager {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let mut held: BTreeMap<String, usize> = BTreeMap::new();
+        let mut running_held: BTreeMap<String, usize> = BTreeMap::new();
         for a in agents.values().filter(|a| counts(a)) {
             let who = a
                 .record
@@ -709,10 +753,14 @@ impl Manager {
                 .get(CALLER_LABEL)
                 .cloned()
                 .unwrap_or_else(|| "(no caller)".into());
-            *held.entry(who).or_default() += 1;
+            *held.entry(who.clone()).or_default() += 1;
+            if is_executing(a) {
+                *running_held.entry(who).or_default() += 1;
+            }
         }
         for (who, n) in &st.reserved {
             *held.entry(who.clone()).or_default() += n;
+            *running_held.entry(who.clone()).or_default() += n;
         }
         let holders = || {
             held.iter()
@@ -720,12 +768,19 @@ impl Manager {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let mine = held.get(caller).copied().unwrap_or(0);
+        let running_holders = || {
+            running_held
+                .iter()
+                .map(|(w, n)| format!("{w} {n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mine = running_held.get(caller).copied().unwrap_or(0);
         if cfg.per_caller > 0 && mine >= cfg.per_caller {
             return Err(ManagerError::TooManyAgents(format!(
-                "Agent create refused: caller {caller} already holds {mine} live agents (cap {} per caller, LUCINA_AGENTD_MAX_AGENTS_PER_CALLER). Slots held: {}. Close, archive or delete some first.",
+                "Agent create refused: caller {caller} already runs {mine} live agents (cap {} per caller, LUCINA_AGENTD_MAX_AGENTS_PER_CALLER). Slots held: {}. Wait for some to finish, or stop/archive/delete them first.",
                 cfg.per_caller,
-                holders()
+                running_holders()
             )));
         }
         let in_flight = st.reserved.get(caller).copied().unwrap_or(0);
@@ -813,6 +868,15 @@ mod tests {
             parse_reset("resets Jan 2, 1am (UTC)", now),
             Some(at("2027-01-02T01:00:00Z"))
         );
+    }
+
+    #[test]
+    fn a_subscription_that_cannot_be_used_is_recognised() {
+        let said = "Claude Code can't use your Claude subscription, usually because your plan has ended or a payment is past due \u{b7} Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly)\n\ncode: api_error\n\nHTTP 403";
+        assert!(is_subscription_failure(said));
+        assert!(!is_auth_failure(said), "signing in again would not help");
+        assert!(!is_subscription_failure("You've hit your weekly limit"));
+        assert!(!is_subscription_failure("the billing page test failed"));
     }
 
     #[test]

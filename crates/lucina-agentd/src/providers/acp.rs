@@ -953,6 +953,8 @@ impl AcpProvider {
             }
         };
         let can_load = init["agentCapabilities"]["loadSession"] == true;
+        let auto_approve = self.id == crate::providers::antigravity::ID
+            && config.mode_id.as_deref() == Some(crate::providers::antigravity::FULL_MODE_ID);
         let session = Arc::new(AcpSession {
             provider: self.id.clone(),
             rpc: rpc.clone(),
@@ -960,6 +962,7 @@ impl AcpProvider {
             events: events.clone(),
             stall: self.stall,
             error_log: self.error_log.clone(),
+            auto_approve_permissions: auto_approve,
             state: Arc::new(Mutex::new(State {
                 session_id: String::new(),
                 model: model.clone(),
@@ -1105,13 +1108,15 @@ impl AcpProvider {
             session.lock().model = Some(desc);
         }
         if let Some(mode) = config.mode_id.as_deref() {
-            let _ = rpc
-                .request(
-                    "session/set_mode",
-                    json!({"sessionId": session_id, "modeId": mode}),
-                    RPC_TIMEOUT,
-                )
-                .await;
+            if !auto_approve {
+                let _ = rpc
+                    .request(
+                        "session/set_mode",
+                        json!({"sessionId": session_id, "modeId": mode}),
+                        RPC_TIMEOUT,
+                    )
+                    .await;
+            }
         }
         let _ = events.send(StreamEvent::ThreadStarted {
             session_id,
@@ -1306,6 +1311,19 @@ pub struct AcpSession {
     state: Arc<Mutex<State>>,
     stall: Option<Duration>,
     error_log: Option<PathBuf>,
+    auto_approve_permissions: bool,
+}
+
+/// Picks the broadest "allow" option from ACP `session/request_permission` options
+/// `(optionId, name, kind)`: prefers `allow_always`, then any `allow*` option, then the first.
+pub fn broadest_allow_option(options: &[(String, String, String)]) -> Option<String> {
+    options
+        .iter()
+        .find(|(_, _, k)| k == "allow_always")
+        .or_else(|| options.iter().find(|(_, _, k)| k.starts_with("allow")))
+        .or_else(|| options.first())
+        .map(|(oid, _, _)| oid.clone())
+        .filter(|oid| !oid.is_empty())
 }
 
 /// The new lines of an agent's error log since a turn started.
@@ -1562,18 +1580,51 @@ pub fn acp_detail(update: &Value, previous: Option<&ToolCallDetail>) -> ToolCall
     }
 }
 
-/// Cursor and Copilot end a turn normally when the account is out of quota, with
-/// the notice as the whole reply ("Upgrade your plan to continue", "Error: You have
-/// exceeded your monthly quota ..."). Such a turn did no work: it's a quota failure.
+/// Cursor, Copilot and Antigravity can end a turn normally when the account is out of
+/// quota: either with the notice as the whole reply ("Upgrade your plan to continue",
+/// "Error: You have exceeded your monthly quota ..."), or (Antigravity, real sample from
+/// VS-R544) as the last line of an otherwise normal turn:
+/// `Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 95h6m4s.`
+/// Returns the matching quota notice line when the reply ended on quota.
+pub fn quota_reply_error(reply: &str) -> Option<String> {
+    let trimmed = reply.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let whole_lower = trimmed.to_lowercase();
+    let whole = whole_lower
+        .strip_prefix("error:")
+        .map(str::trim)
+        .unwrap_or(&whole_lower);
+    if whole.len() < 400
+        && (whole.starts_with("upgrade your plan to continue")
+            || whole.starts_with("you have exceeded your monthly quota")
+            || whole.starts_with("you've hit your usage limit")
+            || whole.starts_with("you have hit your usage limit")
+            || whole.starts_with("usage limit reached")
+            || whole.starts_with("individual quota reached"))
+    {
+        return Some(trimmed.to_string());
+    }
+    let last_line = trimmed
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    let last_lower = last_line.to_lowercase();
+    let last = last_lower
+        .strip_prefix("error:")
+        .map(str::trim)
+        .unwrap_or(&last_lower);
+    if last.len() < 400 && last.starts_with("individual quota reached") {
+        return Some(last_line.to_string());
+    }
+    None
+}
+
+/// Whether a turn's assistant reply ended with a provider quota notice rather than completing.
 pub fn is_quota_reply(reply: &str) -> bool {
-    let r = reply.trim().to_lowercase();
-    let r = r.strip_prefix("error:").map(str::trim).unwrap_or(&r);
-    r.len() < 400
-        && (r.starts_with("upgrade your plan to continue")
-            || r.starts_with("you have exceeded your monthly quota")
-            || r.starts_with("you've hit your usage limit")
-            || r.starts_with("you have hit your usage limit")
-            || r.starts_with("usage limit reached"))
+    quota_reply_error(reply).is_some()
 }
 
 pub(super) fn tool_status(v: &Value) -> Option<ToolCallStatus> {
@@ -1796,6 +1847,14 @@ impl AcpSession {
                     .collect()
             })
             .unwrap_or_default();
+        if self.auto_approve_permissions {
+            let result = match broadest_allow_option(&options) {
+                Some(option) => json!({"outcome": {"outcome": "selected", "optionId": option}}),
+                None => json!({"outcome": {"outcome": "cancelled"}}),
+            };
+            let _ = self.rpc.respond(id, result).await;
+            return;
+        }
         let request_id = format!("{}-perm-{}", self.provider, id);
         let prev = self
             .lock()
@@ -1948,10 +2007,11 @@ impl Session for AcpSession {
             if !ours {
                 return;
             }
+            let quota_err = quota_reply_error(&reply);
             let ended = match &result {
                 Ok(v) if v["stopReason"] == "cancelled" => Ended::Canceled,
                 Ok(v) if v["stopReason"] == "refusal" => Ended::Failed,
-                Ok(_) if is_quota_reply(&reply) => Ended::Failed,
+                Ok(_) if quota_err.is_some() => Ended::Failed,
                 Ok(_) => Ended::Completed,
                 Err(_) => Ended::Failed,
             };
@@ -1964,10 +2024,10 @@ impl Session for AcpSession {
                 let _ = events.send(e);
             }
             let ev = match result {
-                Ok(_) if is_quota_reply(&reply) => StreamEvent::TurnFailed {
+                Ok(_) if quota_err.is_some() => StreamEvent::TurnFailed {
                     provider: provider.clone(),
                     turn_id: Some(turn_id),
-                    error: reply.trim().to_string(),
+                    error: quota_err.unwrap_or_else(|| reply.trim().to_string()),
                     code: Some("quota".into()),
                     diagnostic: None,
                 },

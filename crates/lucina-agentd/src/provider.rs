@@ -72,6 +72,13 @@ pub struct SessionConfig {
     pub system: bool,
     /// The remote host this session runs on; `None` is the coordinator itself.
     pub remote: Option<crate::hosts::Host>,
+    /// An explicit provider account id or label (`--account` / `antigravity@<label>`).
+    pub account: Option<String>,
+    /// Whether an initial turn starts right after `create_session` (so a per-account running
+    /// slot stays reserved across the brief gap between handshake and `start_turn`).
+    pub has_initial_prompt: bool,
+    /// Account ids already tried by this run (for quota failover: at most once per account).
+    pub exclude_accounts: Vec<String>,
 }
 
 /// Local sessions need the binary and the workspace on this machine. A remote
@@ -142,6 +149,11 @@ pub trait Provider: Send + Sync {
     /// Reported in `GET /capabilities` and `GET /providers` so custom ACP entries and bundled
     /// CLIs such as ZCode do not depend on a duplicate hardcoded binary lookup table.
     fn executable_path(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+    /// The Antigravity provider handle, when this provider is `antigravity`, so the manager and
+    /// API routes can inspect accounts, run quota failover, and enforce per-account capacity.
+    fn antigravity(&self) -> Option<&crate::providers::antigravity::AntigravityProvider> {
         None
     }
     async fn create_session(
