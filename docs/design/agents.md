@@ -527,6 +527,38 @@ An agent that turns `error` and is not being handed on releases its provider pro
 
 A turn that fails on authentication ("Failed to authenticate"), or on a quota or usage limit, trips that provider's breaker: `create` for it is refused (HTTP 503, `PROVIDER_TRIPPED`) before anything is spawned. A quota error that carries a reset time (`resets_at=<RFC 3339>`, `resets 8pm`, `resets Nov 4, 12pm (UTC)`) clears the breaker at that time. Otherwise it clears on the first successful turn of an agent with that provider, or by hand: `lagent providers clear <provider>` (owner only). The state is kept in `<state dir>/provider-breaker.json`. The trip is logged once as a `tracing` warning, `provider breaker tripped`. The owner sees it without the log: `GET /providers` answers each provider with a `breaker` (`{"state":"closed"}`, or `open` with its reason, detail, since and the reset time when there is one), and `lagent providers` shows that in a `BREAKER` column.
 
+## When a provider runs out and comes back (VS-C130)
+
+A provider that runs out (a quota, a lane that is cooling, an Antigravity account that is held, a login that has died) used to stay refused until somebody tried it. Now the service follows it. Code: `crates/lucina-agentd/src/manager/provider_back.rs`. By hand: `lagent providers watch <provider>` (tell me when it is back), `lagent providers ask <provider>` (ask now), `lagent providers log` (the last 50 outs and backs).
+
+**What is followed.** A tripped breaker, an Antigravity account that is held, and a lane that is cooling or whose newest run ended on a quota. The lane is read with `lane cooldown ls` and `lane ls`. The path of `lane` is `LUCINA_AGENTD_LANE` (default `~/.local/bin/lane`); `off` turns the lane part off. Without a lane the providers are still followed.
+
+**When it asks.** At the reset time the provider gave, plus one minute. Besides that, every ten minutes, because a reset often comes earlier than said. One question at a time per provider, and never longer than 60 seconds. The question is the cheapest one there is: `lane probe --lane <name>` for a lane, the usage query for an Antigravity account, and otherwise the provider's own reply-with-ok run.
+
+**What is never asked.** A provider that costs money to ask. Only the providers and lanes in `free_only` are asked; the others are followed and never asked. A dead login is not asked at all: the owner is told to sign in, once.
+
+**Coming back.** The first good answer clears the breaker, the hold or the cooldown, and writes one `provider_back` event with the provider, the account, how long it was out and how many runs waited for it. A provider that comes back and runs out again within five minutes is not told as back on one good answer: the next notice waits for a second good answer one minute later. Several accounts of one provider within five minutes are one notice to the owner.
+
+**What is said.**
+- To the owner: a push titled `<Provider> is back`, for example `Qoder is back`, with the body `Out for 1 h 48 min. 5 paused jobs go on.` or `Nothing was waiting.`. When a provider runs out while something was running or waiting on it: `<Provider> is out until about 17:00. Work goes on with Antigravity.` Quiet hours are the server's, as everywhere else.
+- To the chats and agents that held or started a run that stopped on the provider, and to the ones that asked with `lagent providers watch`: one message each.
+- On the pages: `GET /providers`, `GET /capabilities` and `lagent providers` show `outSince` (out since), `expectedBack`, `lastAsked` (last asked) and `backSince` (back since). The event stream carries a `provider_back` event.
+
+**What waited goes on.** With `resume_on_provider_back` on, an agent that stopped on the provider is continued by itself, in its own session, oldest first, the owner's own runs before the others. At most two a minute, and never above the create caps. An agent that was archived, taken on by another agent, or replaced by a newer run in the same directory is left alone. For a lane the service runs `lane resume-held --lane <name>` when that command exists. Each continued run gets one line in its timeline that says why it goes on.
+
+**Restarts.** The watch keeps what it knows in `<state dir>/provider-watch.json`, beside the breaker's file, and reads it back when the service starts. The outages it follows are the live ones (the breaker file, the accounts manifest and the cooldown markers), so after a restart it asks again where it should.
+
+**Settings.** The watch's settings are in `~/.config/lucina-agentd/config.toml`, or in the file `LUCINA_AGENTD_CONFIG` names. A key that is not there keeps its default; a file that does not read gives the defaults.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `free_only` | `["qoder", "antigravity", "zen-free"]` | the providers and lanes that may be asked whether they are back; the others are never asked. An empty list keeps the default. |
+| `notify_provider_back` | `true` | one push to the owner when a provider comes back |
+| `notify_provider_out` | `true` | one push to the owner when a provider runs out and something was running or waiting on it |
+| `resume_on_provider_back` | `true` | continue what stopped on the provider, by itself, when it comes back |
+
+Fixed in the code, not settings: the question at the reset plus 1 minute and every 10 minutes; a question takes at most 60 seconds; the flap window is 5 minutes; the second good answer comes 1 minute after the first; at most 2 continued runs a minute.
+
 ## UIs
 
 - **Web** (Solid, `web/`): an Agents plugin at `/agents` in `PLUGIN_PATHS` (`web/src/views/Shell.tsx`) and the grid in
