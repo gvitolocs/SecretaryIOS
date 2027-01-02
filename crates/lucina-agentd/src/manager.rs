@@ -39,6 +39,7 @@ mod external_agents;
 mod gate;
 mod handoff;
 mod ids;
+mod left;
 mod orch;
 mod permissions;
 pub(crate) mod pipeline;
@@ -56,6 +57,7 @@ pub use handoff::{
     CONTINUED_FROM_LABEL, CONTINUED_ON_LABEL, CONTINUED_PROVIDER_LABEL, HANDOFF_LABEL,
 };
 pub use ids::{ImportIds, NewId, StateId};
+pub use left::{AgentEnd, LeftAgent, LeftQuery, LeftReport, LeftRow};
 pub use orch::{Caller, DEPTH_LABEL, MAX_DEPTH, MCP_TOKEN_LABEL, ORIGIN_LABEL, PEERS_LABEL};
 pub use permissions::{
     ApprovalCandidate, ApprovalsBridgeGuard, ApproveAllState, ExternalRequest, PermissionView,
@@ -733,6 +735,7 @@ struct Inner {
     ids: ids::Ids,
     /// Providers whose last turn failed on authentication or a quota ([`breaker`]).
     breaker: Breaker,
+    left_cache: left::Cache,
     caps: breaker::Caps,
     /// The lane cooldowns as last scanned, with a [`COOLDOWN_TTL`] lifetime (LA-C169, P3).
     cooldowns: Mutex<CooldownCache>,
@@ -1034,6 +1037,7 @@ impl Manager {
                 work,
                 ids,
                 breaker,
+                left_cache: left::Cache::default(),
                 caps: Default::default(),
                 queue: Mutex::new(VecDeque::new()),
                 inflight_starts: Mutex::new(Vec::new()),
