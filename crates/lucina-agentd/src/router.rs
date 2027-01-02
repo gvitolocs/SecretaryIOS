@@ -143,6 +143,8 @@ fn entry(name: &str, provider: &str, model: Option<&str>, tier: Tier) -> Entry {
 pub struct Settings {
     /// The agents, in the order that settles a tie.
     pub agents: Vec<Entry>,
+    /// Providers the owner has paused: nothing of them runs, named or not, until he takes them out.
+    pub paused: Vec<String>,
     /// An agent with less than this share left in any window is out.
     pub reserve: f64,
     /// The share of the owner's own Antigravity account that stays his.
@@ -194,6 +196,7 @@ impl Default for Settings {
                 },
                 entry("local", "lucinacode", None, Tier::Local),
             ],
+            paused: Vec::new(),
             reserve: 0.03,
             owner_account_reserve: 0.2,
             subscription_reserve: 0.15,
@@ -228,6 +231,10 @@ impl Settings {
                 Self::default()
             }
         }
+    }
+
+    pub fn is_paused(&self, provider: &str) -> bool {
+        self.paused.iter().any(|p| p == provider)
     }
 
     pub fn is_public(&self, repo: Option<&str>) -> bool {

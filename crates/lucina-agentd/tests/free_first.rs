@@ -42,7 +42,7 @@ pattern = '(?i)you.ve hit your (session |weekly |monthly |usage |daily )?limit|u
 
 struct Env {
     d: Daemon,
-    _cfg: tempfile::TempDir,
+    cfg: tempfile::TempDir,
     work: tempfile::TempDir,
 }
 
@@ -67,7 +67,16 @@ impl Env {
                 .current_dir(work.path()),
         );
         assert_eq!(init.code, 0, "{}", init.stderr);
-        Env { d, _cfg: cfg, work }
+        Env { d, cfg, work }
+    }
+
+    /// What the owner writes into the settings file while the service runs.
+    fn pause(&self, providers: &str) {
+        let text = ROUTING.replace(
+            "[routing]\n",
+            &format!("[routing]\npaused = [{providers}]\n"),
+        );
+        std::fs::write(self.cfg.path().join("config.toml"), text).unwrap();
     }
 
     fn cwd(&self) -> String {
@@ -230,4 +239,52 @@ fn a_subscription_that_cannot_be_used_is_out_and_its_run_goes_on() {
         "{v}"
     );
     assert_eq!(e.provider(&["--kind", "easy"]), "mock");
+}
+
+/// Owner, 2027-01-02: "pause claude use until i restore it". Nothing of a paused provider runs, however it
+/// is asked for, and taking the name out of the file brings it back without a restart.
+#[test]
+fn a_paused_provider_runs_nothing_until_it_is_taken_out_again() {
+    let e = Env::start();
+    let alt = "mock-alt/e2e-fast-stream";
+    let before = e.run(&["--provider", alt, "--kind", "easy"], "hello");
+    assert_eq!(before.code, 0, "{}{}", before.stdout, before.stderr);
+    let v: Value = serde_json::from_str(&before.stdout).unwrap();
+    let old = v["agentId"].as_str().unwrap().to_string();
+
+    e.pause("\"mock-alt\"");
+    assert_eq!(e.provider(&["--kind", "easy"]), "mock", "easy work too");
+    let count = e.agents().len();
+    for extra in [
+        &["--provider", alt, "--kind", "easy"][..],
+        &["--provider", alt, "--pin"][..],
+    ] {
+        let r = e.run(extra, "hello");
+        assert_ne!(r.code, 0, "{extra:?}");
+        let said = format!("{}{}", r.stdout, r.stderr);
+        assert!(said.contains("paused by the owner"), "{said}");
+    }
+    assert_eq!(e.agents().len(), count, "nothing was made");
+    let more = e.d.lagent(&["send", &old, "go on"]);
+    assert_ne!(more.code, 0, "no further turn either: {}", more.stdout);
+    assert!(
+        format!("{}{}", more.stdout, more.stderr).contains("paused by the owner"),
+        "{}",
+        more.stderr
+    );
+    // With the free one out as well, a run that stopped has nobody, and is not sent to the paused one.
+    let stopped = e.run(&[], "emit synthetic quota failure while fixing the parser");
+    let stopped: Value = serde_json::from_str(&stopped.stdout).unwrap();
+    assert_eq!(stopped["status"], "error", "{stopped}");
+    assert_eq!(stopped["provider"], "mock", "{stopped}");
+    assert!(e
+        .agents()
+        .iter()
+        .all(|a| { a["provider"] != "mock-alt" || a["id"].as_str() == Some(old.as_str()) }));
+
+    e.pause("");
+    assert_eq!(
+        e.provider(&["--provider", alt, "--kind", "easy"]),
+        "mock-alt"
+    );
 }

@@ -320,9 +320,10 @@ impl Manager {
             .collect();
         // An agent the router knows and left out is out, or is not for this work: the chain does not
         // bring it back.
-        let known = Settings::load().agents;
+        let settings = Settings::load();
+        let known = &settings.agents;
         for (name, provider, lane) in self.inner.lanes.chain(category) {
-            if known.iter().any(|e| e.provider == provider) {
+            if known.iter().any(|e| e.provider == provider) || settings.is_paused(provider) {
                 continue;
             }
             list.push(Taker {

@@ -2817,11 +2817,13 @@ impl Manager {
                 .filter(|(_, p, _)| self.inner.providers.contains_key(*p))
                 .collect();
             let mut tripped = None;
-            lanes.retain(|(_, p, _)| match self.check_breaker(p) {
-                Ok(()) => true,
-                Err(e) => {
-                    tripped.get_or_insert(e);
-                    false
+            lanes.retain(|(_, p, _)| {
+                match self.check_paused(p).and_then(|()| self.check_breaker(p)) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tripped.get_or_insert(e);
+                        false
+                    }
                 }
             });
             let chain_cwd = if req.cwd.trim().is_empty() {
@@ -2964,6 +2966,9 @@ impl Manager {
                 }
                 Err(PickError::Internal(msg)) => return Err(ManagerError::Provider(msg)),
             }
+        }
+        if !req.external && !req.claude_session {
+            self.check_paused(&provider_id)?;
         }
         self.check_breaker(&provider_id)?;
         // Caps (see `breaker`): only a create from the create route, for an agent whose provider
@@ -3387,6 +3392,14 @@ impl Manager {
         // ([`crate::project_memory`]). Both reads stay off the state mutex, and a
         // turn is never delayed for either. A title-only internal agent is not
         // given the project brief: that prompt is a naming instruction.
+        let provider = self
+            .lock()
+            .get(id)
+            .filter(|a| !a.record.external)
+            .map(|a| a.record.provider.clone());
+        if let Some(p) = provider {
+            self.check_paused(&p)?;
+        }
         let opening = self.guidelines_dir(id);
         let internal = self.lock().get(id).is_some_and(|a| a.record.internal);
         let (found, memory) = match opening {

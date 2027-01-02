@@ -122,6 +122,12 @@ impl Manager {
                 ..Facts::default()
             };
         }
+        if settings.is_paused(&e.provider) {
+            return Facts {
+                out: out("paused by the owner", None),
+                ..Facts::default()
+            };
+        }
         let mut f = match e.provider.as_str() {
             antigravity::ID => self.antigravity_accounts(settings, now),
             claude::ID => Facts {
@@ -237,6 +243,17 @@ impl Manager {
             label("lucina.fallback-reason", missed.why());
         }
         Ok(())
+    }
+
+    /// A provider the owner has paused starts nothing and answers nothing (VS-C153): not by name, not in
+    /// a chain, not as a takeover, not as another turn of an agent that is already there.
+    pub(super) fn check_paused(&self, provider: &str) -> Result<(), ManagerError> {
+        if !Settings::load().is_paused(provider) {
+            return Ok(());
+        }
+        Err(ManagerError::ProviderUnavailable(format!(
+            "{provider} is paused by the owner until he restores it. Leave the provider out and a free agent takes the work (`lagent route` says which)."
+        )))
     }
 
     /// The mode of a routed run that names none, for an agent that has no mode of its own.

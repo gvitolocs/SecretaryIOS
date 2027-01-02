@@ -566,6 +566,9 @@ that stopped on a limit; the "work goes on with …" of the provider watch; `GET
   while a free agent is open, and says which; `--pin` insists.
 - The run says why it is where it is: `lucina.kind`, `lucina.routing-reason`, `lucina.fallback-from` and `-reason`.
 
+- **`paused = ["claude"]` stops a provider** (VS-C153, owner, 2027-01-02): no run by name, no chain, no takeover, no further
+  turn, until the name is taken out of the file. No restart either way.
+
 `[routing]` in `~/.config/lucina-agentd/config.toml`, read at every decision; each key has a default:
 `reserve` (0.03), `owner_account_reserve` (0.2), `subscription_reserve` (0.15), `public_repos` (`SecretaryIOS`, `Vesta`),
 `local_only_repos` (`LucinaNet`), and `agents`, the whole list with `name`, `provider`, `model`,
