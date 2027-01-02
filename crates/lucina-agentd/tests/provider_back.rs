@@ -251,7 +251,7 @@ impl Session for StandInSession {
 
     fn runtime_info(&self) -> RuntimeInfo {
         RuntimeInfo {
-            provider: self.provider.id.clone().into(),
+            provider: self.provider.id.clone(),
             session_id: Some("stand-in".into()),
             model: None,
             thinking_option_id: None,
@@ -262,7 +262,7 @@ impl Session for StandInSession {
 
     fn persistence(&self) -> PersistenceHandle {
         PersistenceHandle {
-            provider: self.provider.id.clone().into(),
+            provider: self.provider.id.clone(),
             session_id: "stand-in".into(),
             native_handle: None,
             metadata: None,
@@ -431,7 +431,7 @@ impl World {
             .m
             .snapshots(true)
             .into_iter()
-            .filter(|a| a.labels.get("lucina.test").is_some())
+            .filter(|a| a.labels.contains_key("lucina.test"))
             .map(|a| (a.created_at.clone(), a.id))
             .collect();
         list.sort();

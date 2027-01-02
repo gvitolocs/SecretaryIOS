@@ -2249,9 +2249,9 @@ impl Manager {
         {
             let mut st = state();
             if owed > 0 {
-                st.keep_waiting(&subject);
+                st.keep_waiting(subject);
             } else {
-                st.drop_waiting(&subject);
+                st.drop_waiting(subject);
             }
             st.save();
         }
