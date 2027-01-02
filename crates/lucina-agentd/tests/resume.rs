@@ -388,6 +388,7 @@ fn disallowed_model_is_refused_with_allowed_names() {
     for body in [
         json!({ "allCutOff": true, "provider": "antigravity", "model": "gemini-neon" }),
         json!({ "allCutOff": true, "provider": "claude", "model": "claude-opus-5-6" }),
+        json!({ "allCutOff": true, "provider": "opencode", "model": "opencode/deepseek-v4.1" }),
         json!({ "allCutOff": true, "provider": "codex", "model": "gpt-6.1-sol" }),
     ] {
         let (code, resp) = e.post_resume(&body);
@@ -398,5 +399,6 @@ fn disallowed_model_is_refused_with_allowed_names() {
         assert!(msg.contains("gemini-4-hydrogen"), "{msg}");
         assert!(msg.contains("claude-haiku-5-5"), "{msg}");
         assert!(msg.contains("opencode"), "{msg}");
+        assert!(msg.contains("-free"), "{msg}");
     }
 }

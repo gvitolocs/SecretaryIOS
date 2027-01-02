@@ -84,7 +84,7 @@ pub async fn resume(client: &Client, a: &ResumeArgs) -> Result<Output, CmdError>
             "--model requires --provider",
         )
         .details(
-            "Pass --provider <P> --model <M>. Allowed lanes: qoder, antigravity (gemini-helium, gemini-4-hydrogen), claude (claude-haiku-5-5 at medium), opencode.",
+            "Pass --provider <P> --model <M>. Allowed lanes: qoder, antigravity (gemini-helium, gemini-4-hydrogen), claude (claude-haiku-5-5 at medium), opencode (models ending in -free).",
         ));
     }
     if a.targets.is_empty() && a.lead.is_none() && !a.all_cut_off {

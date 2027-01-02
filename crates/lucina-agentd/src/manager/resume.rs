@@ -51,7 +51,7 @@ pub const RESUME_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Human-readable summary of the lanes and models `lagent resume` may use.
 pub const ALLOWED_LANES_HELP: &str =
-    "allowed lanes: qoder, antigravity (gemini-helium, gemini-4-hydrogen), claude (claude-haiku-5-5 at medium), opencode";
+    "allowed lanes: qoder, antigravity (gemini-helium, gemini-4-hydrogen), claude (claude-haiku-5-5 at medium), opencode (models ending in -free)";
 
 const RESTART_NOTE: &str = "The agent daemon restarted; this run was interrupted.";
 
@@ -189,12 +189,35 @@ fn split_provider_spec(
     }
 }
 
+/// The free OpenCode model the router names (`src/router.rs`).
+fn default_opencode_model() -> String {
+    crate::router::Settings::default()
+        .agents
+        .into_iter()
+        .find(|e| e.provider == "opencode")
+        .and_then(|e| e.model)
+        .unwrap_or_else(|| "opencode/deepseek-v4.1-flash-free".to_string())
+}
+
 /// Validate a `(provider, model, thinking)` tuple against the owner's resume policy.
 /// Returns the normalized `(provider, model, thinking)` to launch with.
+/// `mock` and `mock-alt` are refused here; use [`validate_lane_with`] or
+/// [`Manager::validate_resume_lane`] when checking against a daemon's registered providers.
+#[cfg(test)]
 pub fn validate_lane(
     provider: &str,
     model: Option<&str>,
     thinking: Option<&str>,
+) -> Result<(String, Option<String>, Option<String>), String> {
+    validate_lane_with(provider, model, thinking, false)
+}
+
+/// Like [`validate_lane`], allowing `mock` and `mock-alt` only when `mock_registered` is true.
+pub fn validate_lane_with(
+    provider: &str,
+    model: Option<&str>,
+    thinking: Option<&str>,
+    mock_registered: bool,
 ) -> Result<(String, Option<String>, Option<String>), String> {
     let prov = provider.trim().to_ascii_lowercase();
     let model = model.map(str::trim).filter(|s| !s.is_empty());
@@ -214,11 +237,35 @@ pub fn validate_lane(
     }
 
     match prov.as_str() {
-        "qoder" | "opencode" | "mock" | "mock-alt" => Ok((
+        "qoder" => Ok((
             prov,
             model.map(str::to_string),
             thinking.map(str::to_string),
         )),
+        "opencode" => {
+            let m = match model {
+                Some(m) => m.to_string(),
+                None => default_opencode_model(),
+            };
+            if !m.to_ascii_lowercase().ends_with("-free") {
+                return Err(format!(
+                    "opencode model `{m}` is not allowed for resume (only models ending in -free); {ALLOWED_LANES_HELP}"
+                ));
+            }
+            Ok((prov, Some(m), thinking.map(str::to_string)))
+        }
+        "mock" | "mock-alt" => {
+            if !mock_registered {
+                return Err(format!(
+                    "provider `{prov}` is not registered in this daemon; {ALLOWED_LANES_HELP}"
+                ));
+            }
+            Ok((
+                prov,
+                model.map(str::to_string),
+                thinking.map(str::to_string),
+            ))
+        }
         antigravity::ID => {
             let m = model.unwrap_or(antigravity::ALLOWED_MODELS[0]);
             if !antigravity::may_use_model(m) {
@@ -702,6 +749,19 @@ impl Manager {
         Ok(resolved)
     }
 
+    /// Validate a lane against the resume policy, allowing `mock`/`mock-alt` only when this
+    /// daemon really has that provider registered.
+    fn validate_resume_lane(
+        &self,
+        provider: &str,
+        model: Option<&str>,
+        thinking: Option<&str>,
+    ) -> Result<(String, Option<String>, Option<String>), String> {
+        let key = provider.trim().to_ascii_lowercase();
+        let mock_registered = self.inner.providers.contains_key(&key);
+        validate_lane_with(provider, model, thinking, mock_registered)
+    }
+
     /// Choose the handover lane using [`Manager::route`] (never the raw chain, no second chooser).
     fn pick_resume_taker(
         &self,
@@ -745,7 +805,7 @@ impl Manager {
                 reasons.push(format!("{}: already tried/refused", r.entry.name));
                 continue;
             }
-            match validate_lane(prov, r.model.as_deref(), r.entry.thinking.as_deref()) {
+            match self.validate_resume_lane(prov, r.model.as_deref(), r.entry.thinking.as_deref()) {
                 Ok((p, m, th)) => {
                     return Ok(ChosenLane {
                         name: r.entry.name,
@@ -1234,8 +1294,9 @@ impl Manager {
 
         let forced_other_provider = override_lane
             .is_some_and(|(p, _, _)| p != &provider);
-        let old_lane_allowed =
-            validate_lane(&provider, model.as_deref(), thinking.as_deref()).is_ok();
+        let old_lane_allowed = self
+            .validate_resume_lane(&provider, model.as_deref(), thinking.as_deref())
+            .is_ok();
         let old_registered = self.inner.providers.contains_key(&provider);
         let try_same_session = !forced_other_provider
             && old_lane_allowed
@@ -1495,7 +1556,8 @@ impl Manager {
             split_provider_spec(req.provider.as_deref(), req.model.as_deref())?;
         let override_lane = match prov {
             Some(p) => {
-                let valid = validate_lane(&p, model.as_deref(), None)
+                let valid = self
+                    .validate_resume_lane(&p, model.as_deref(), None)
                     .map_err(ManagerError::Invalid)?;
                 Some(valid)
             }
@@ -1569,6 +1631,10 @@ mod tests {
     #[test]
     fn validates_allowed_lanes_and_refuses_others_with_names() {
         assert!(validate_lane("qoder", None, None).is_ok());
+        assert_eq!(
+            validate_lane("opencode", None, None).unwrap().1.as_deref(),
+            Some("opencode/deepseek-v4.1-flash-free")
+        );
         assert!(validate_lane("opencode", Some("opencode/deepseek-v4.1-flash-free"), None).is_ok());
         assert!(validate_lane("antigravity", Some("gemini-helium"), None).is_ok());
         assert!(validate_lane("antigravity", Some("gemini-4-hydrogen"), None).is_ok());
@@ -1595,6 +1661,9 @@ mod tests {
             ("claude", Some("claude-opus-5-5"), None),
             ("claude", Some("claude-sonnet-5-6"), None),
             ("claude", Some("claude-haiku-5-5"), Some("high")),
+            ("opencode", Some("opencode/deepseek-v4.1"), None),
+            ("opencode", Some("opencode/claude-sonnet-4"), None),
+            ("opencode", Some("opencode/model-paid-free"), None),
             ("codex", Some("gpt-6.1-sol"), None),
             ("deepseek-paid", None, None),
             ("qoder", Some("some-paid-model"), None),
@@ -1606,7 +1675,260 @@ mod tests {
             assert!(err.contains("gemini-4-hydrogen"), "{p}/{m:?}: {err}");
             assert!(err.contains("claude-haiku-5-5"), "{p}/{m:?}: {err}");
             assert!(err.contains("opencode"), "{p}/{m:?}: {err}");
+            assert!(err.contains("-free"), "{p}/{m:?}: {err}");
         }
+    }
+
+    /// A `Provider` wrapper presenting a mock backend under another provider id.
+    struct NamedMock {
+        id: String,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::provider::Provider for NamedMock {
+        fn info(&self) -> crate::provider::ProviderInfo {
+            let mut info = crate::mock::MockProvider.info();
+            info.id = self.id.clone();
+            info.label = self.id.clone();
+            info
+        }
+
+        async fn create_session(
+            &self,
+            config: crate::provider::SessionConfig,
+            events: crate::provider::EventSink,
+        ) -> Result<std::sync::Arc<dyn crate::provider::Session>, crate::provider::ProviderError> {
+            crate::mock::MockProvider.create_session(config, events).await
+        }
+
+        async fn resume_session(
+            &self,
+            handle: &lucina_agents::types::PersistenceHandle,
+            config: crate::provider::SessionConfig,
+            events: crate::provider::EventSink,
+        ) -> Result<std::sync::Arc<dyn crate::provider::Session>, crate::provider::ProviderError> {
+            crate::mock::MockProvider
+                .resume_session(handle, config, events)
+                .await
+        }
+    }
+
+    fn test_manager(
+        dir: &tempfile::TempDir,
+        providers: Vec<std::sync::Arc<dyn crate::provider::Provider>>,
+    ) -> Manager {
+        let store = crate::store::Store::open(dir.path()).unwrap();
+        let opts = crate::manager::Options {
+            breaker_file: Some(dir.path().join("breaker.json")),
+            ..crate::manager::Options::default()
+        };
+        Manager::open_with(store, providers, crate::lane::LaneConfig::default(), opts).unwrap()
+    }
+
+    fn insert_cut_off_agent(
+        m: &Manager,
+        cwd: &str,
+        provider: &str,
+        model: Option<&str>,
+        title: &str,
+        task: &str,
+    ) -> String {
+        let now = crate::now_iso();
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut agent = Agent {
+            k: lucina_agents::lifecycle::AgentState {
+                status: AgentStatus::Error,
+                archived: false,
+                deleted: false,
+                pending_permissions: 0,
+                internal: false,
+                requires_attention: false,
+                attention_reason: None,
+            },
+            record: lucina_agents::AgentRecord {
+                id: id.clone(),
+                provider: provider.into(),
+                cwd: cwd.into(),
+                workspace_id: None,
+                created_at: now.clone(),
+                updated_at: now,
+                last_activity_at: None,
+                last_user_message_at: None,
+                title: Some(title.into()),
+                labels: BTreeMap::new(),
+                last_status: AgentStatus::Error,
+                last_mode_id: None,
+                config: lucina_agents::types::AgentConfig {
+                    model: model.map(str::to_string),
+                    ..Default::default()
+                },
+                runtime_info: None,
+                persistence: None,
+                last_error: Some("interrupted".into()),
+                last_usage: None,
+                requires_attention: false,
+                attention_reason: None,
+                attention_timestamp: None,
+                internal: false,
+                archived_at: None,
+                idempotency_key: None,
+                epoch: uuid::Uuid::new_v4().to_string(),
+                gate: None,
+                gate_request: None,
+                external: false,
+                owner_device_id: None,
+                guidelines_hash: None,
+                project_memory_hash: None,
+                host: None,
+                seed_context: None,
+            },
+            session: None,
+            pending: Vec::new(),
+            active_turn: None,
+            rows: vec![lucina_agents::TimelineRow {
+                seq: 1,
+                timestamp: crate::now_iso(),
+                item: TimelineItem::UserMessage {
+                    text: task.into(),
+                    message_id: None,
+                    client_message_id: None,
+                },
+                turn_id: None,
+            }],
+            rows_loaded: true,
+            durable_seq: 1,
+            capabilities: lucina_agents::types::Capabilities::stored(),
+            modes: Vec::new(),
+            echoes_user_message: false,
+            chain_active: false,
+            turn_base: None,
+            gate_pending: false,
+            gate_running: false,
+            gate_again: false,
+            subagents: Vec::new(),
+            rewinding: false,
+            released: true,
+            antigravity_recovering: false,
+            antigravity_rate_retries: 0,
+            antigravity_tried: Vec::new(),
+        };
+        m.persist(&mut agent);
+        m.lock().insert(id.clone(), agent);
+        id
+    }
+
+    #[test]
+    fn mock_providers_allowed_only_when_registered() {
+        for p in ["mock", "mock-alt"] {
+            let err = validate_lane(p, None, None).unwrap_err();
+            assert!(err.contains("not registered"), "{p}: {err}");
+            assert!(err.contains("qoder"), "{p}: {err}");
+            assert!(err.contains("opencode"), "{p}: {err}");
+            assert!(validate_lane_with(p, None, None, true).is_ok());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let m = test_manager(&dir, vec![std::sync::Arc::new(crate::mock::MockProvider)]);
+        assert!(m.validate_resume_lane("mock", None, None).is_ok());
+        assert!(m.validate_resume_lane("mock-alt", None, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn paid_opencode_agent_hands_over_instead_of_continuing() {
+        struct EnvGuard(Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("LUCINA_AGENTD_CONFIG", v),
+                    None => std::env::remove_var("LUCINA_AGENTD_CONFIG"),
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg,
+            "[routing]\n[[routing.agents]]\nname = \"opencode\"\nprovider = \"opencode\"\nmodel = \"opencode/deepseek-v4.1-flash-free\"\ntier = \"free\"\n[[routing.agents]]\nname = \"backup\"\nprovider = \"mock-alt\"\nmodel = \"e2e-fast-stream\"\ntier = \"free\"\n",
+        )
+        .unwrap();
+        let _env = EnvGuard(std::env::var_os("LUCINA_AGENTD_CONFIG"));
+        std::env::set_var("LUCINA_AGENTD_CONFIG", &cfg);
+
+        let m = test_manager(
+            &dir,
+            vec![
+                std::sync::Arc::new(NamedMock {
+                    id: "opencode".into(),
+                }),
+                std::sync::Arc::new(NamedMock {
+                    id: "mock-alt".into(),
+                }),
+            ],
+        );
+        let old_id = insert_cut_off_agent(
+            &m,
+            &work.path().display().to_string(),
+            "opencode",
+            Some("opencode/deepseek-v4.1"),
+            "TC-R810: paid opencode run",
+            "finish the task",
+        );
+        let out = m
+            .resume(
+                &Caller::Owner("local".into()),
+                ResumeRequest {
+                    targets: vec![old_id.clone()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.items.len(), 1);
+        let item = &out.items[0];
+        assert_eq!(item.mode.as_deref(), Some("handover"), "{item:?}");
+        assert_eq!(item.status, "resumed", "{item:?}");
+        assert_eq!(item.provider.as_deref(), Some("mock-alt"), "{item:?}");
+        assert!(item.new_agent_id.is_some(), "{item:?}");
+        assert!(item.archived_old, "{item:?}");
+    }
+
+    #[tokio::test]
+    async fn qoder_paid_model_is_refused_by_qoder_provider_through_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let qoder = std::sync::Arc::new(crate::providers::qoder::QoderProvider {
+            bin: std::path::PathBuf::from("/bin/true"),
+            default_model: None,
+            registry: None,
+        });
+        let m = test_manager(&dir, vec![qoder]);
+        let old_id = insert_cut_off_agent(
+            &m,
+            &work.path().display().to_string(),
+            "qoder",
+            Some("auto-free"),
+            "TC-R811: qoder run",
+            "finish the task",
+        );
+        let out = m
+            .resume(
+                &Caller::Owner("local".into()),
+                ResumeRequest {
+                    targets: vec![old_id.clone()],
+                    provider: Some("qoder".into()),
+                    model: Some("ultimate".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.items.len(), 1);
+        let item = &out.items[0];
+        assert_eq!(item.status, "error", "{item:?}");
+        let err = item.error.as_deref().unwrap_or("");
+        assert!(err.contains("ultimate") && err.contains("costs credits"), "{err}");
+        // Only the original agent should exist; no stray agent left behind.
+        assert_eq!(m.lock().len(), 1);
     }
 
     #[test]
