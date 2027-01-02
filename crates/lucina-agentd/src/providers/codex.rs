@@ -1019,7 +1019,7 @@ mod tests {
             server["tools"]["create_agent"],
             json!({"approval_mode": "approve"})
         );
-        assert_eq!(server["enabled_tools"].as_array().unwrap().len(), 16);
+        assert_eq!(server["enabled_tools"].as_array().unwrap().len(), 20);
         // Resume carries the same override and the thread id.
         let (method, p) = thread_request("/w", preset, None, Some("t9"), Some(cfg));
         assert_eq!((method, &p["threadId"]), ("thread/resume", &json!("t9")));

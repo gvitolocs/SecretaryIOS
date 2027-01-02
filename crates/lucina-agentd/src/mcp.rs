@@ -294,6 +294,40 @@ fn agent_tools() -> Vec<Value> {
             json!({"query": s("Words to find"), "limit": {"type": "integer"}}),
             &["query"],
         ),
+        tool(
+            "agents_left",
+            "List worktrees and unfinished work left behind (`GET /left`).",
+            json!({"lead": s("Filter by lead code (e.g. TC)"), "repo": s("Filter by repository name"), "session": s("Filter by session id"), "all": {"type": "boolean", "description": "Include clean merged rows"}}),
+            &[],
+        ),
+        tool(
+            "agent_resume",
+            "Resume one or more cut-off or stopped agents (`POST /agents/resume`).",
+            json!({"targets": {"type": "array", "items": {"type": "string"}, "description": "Agent ids, run ids, or workspaces"},
+                   "lead": s("Filter by lead code"), "allCutOff": {"type": "boolean"},
+                   "provider": s("Override provider"), "model": s("Override model"),
+                   "dryRun": {"type": "boolean"}, "again": {"type": "boolean"}}),
+            &[],
+        ),
+        tool(
+            "agents_archive",
+            "Archive one or more agents in one pass (`POST /agents/archive`). With a filter, running agents and worktrees with uncommitted files or commits on no other branch are skipped unless named by id with force.",
+            json!({"targets": {"type": "array", "items": {"type": "string"}, "description": "Agent ids, run ids, or workspaces"},
+                   "lead": s("Filter by lead code"), "repo": s("Filter by repository name"),
+                   "ended": {"type": "boolean", "description": "Only ended agents (done, error, or stopped)"},
+                   "olderThan": s("Only agents older than this duration (e.g. 2d, 12h, 30m)"),
+                   "dryRun": {"type": "boolean"}, "force": {"type": "boolean"}}),
+            &[],
+        ),
+        tool(
+            "agents_unarchive",
+            "Unarchive one or more agents in one pass (`POST /agents/unarchive`), restoring their chat and position in the list. Warns if a worktree is gone and names the branch if it still exists.",
+            json!({"targets": {"type": "array", "items": {"type": "string"}, "description": "Agent ids, run ids, or workspaces"},
+                   "lead": s("Filter by lead code"), "repo": s("Filter by repository name"),
+                   "ended": {"type": "boolean"}, "olderThan": s("Only agents older than this duration (e.g. 2d, 12h, 30m)"),
+                   "dryRun": {"type": "boolean"}}),
+            &[],
+        ),
     ]
 }
 
@@ -1074,10 +1108,224 @@ async fn call(client: &Client, me: Option<&str>, name: &str, a: &Value) -> Resul
             }
             Ok(clip(out))
         }
+        "agents_left" | "agent_resume" | "agents_archive" | "agents_unarchive" => {
+            shelf_call(client, name, a).await
+        }
         "pipeline_board" | "job_list" | "job_show" | "job_log" | "task_list" | "work_list"
         | "work_show" | "id_list" | "id_show" | "id_trace" => pipeline_call(client, name, a).await,
         other => Err(format!("unknown tool {other}")),
     }
+}
+
+fn shelf_err(e: ClientError) -> String {
+    match e {
+        ClientError::Api { status: 404, .. } => "this daemon is older than the tool".into(),
+        other => err_text(other),
+    }
+}
+
+async fn shelf_call(client: &Client, name: &str, a: &Value) -> Result<String, String> {
+    match name {
+        "agents_left" => {
+            let mut q = Vec::new();
+            for k in ["lead", "repo", "session"] {
+                if let Some(v) = a[k].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    q.push(format!("{k}={}", urlencode(v)));
+                }
+            }
+            if a["all"].as_bool() == Some(true) {
+                q.push("all=true".into());
+            }
+            let path = if q.is_empty() {
+                "/left".to_string()
+            } else {
+                format!("/left?{}", q.join("&"))
+            };
+            let v = client.get(&path).await.map_err(shelf_err)?;
+            Ok(clip(format_left(&v)))
+        }
+        "agent_resume" => {
+            let mut body = json!({});
+            for k in [
+                "targets",
+                "lead",
+                "allCutOff",
+                "provider",
+                "model",
+                "dryRun",
+                "again",
+            ] {
+                if !a[k].is_null() {
+                    body[k] = a[k].clone();
+                }
+            }
+            let v = client
+                .post("/agents/resume", &body)
+                .await
+                .map_err(shelf_err)?;
+            Ok(clip(format_resume(&v)))
+        }
+        "agents_archive" | "agents_unarchive" => {
+            let route = if name == "agents_archive" {
+                "/agents/archive"
+            } else {
+                "/agents/unarchive"
+            };
+            let mut body = json!({});
+            for k in ["targets", "lead", "repo", "ended", "olderThan", "dryRun"] {
+                if !a[k].is_null() {
+                    body[k] = a[k].clone();
+                }
+            }
+            if name == "agents_archive" && !a["force"].is_null() {
+                body["force"] = a["force"].clone();
+            }
+            let v = client.post(route, &body).await.map_err(shelf_err)?;
+            Ok(clip(format_shelf(&v)))
+        }
+        _ => Err(format!("unknown tool {name}")),
+    }
+}
+
+fn format_left(v: &Value) -> String {
+    let rows = v["rows"].as_array().cloned().unwrap_or_default();
+    let total = v["totalCount"].as_u64().unwrap_or(rows.len() as u64);
+    let merged_clean = v["mergedCleanCount"].as_u64().unwrap_or(0);
+    let mut out = format!("{total} row(s)");
+    if merged_clean > 0 {
+        out.push_str(&format!(", {merged_clean} merged clean"));
+    }
+    if let Some(ms) = v["elapsedMs"].as_u64() {
+        out.push_str(&format!(" ({ms} ms)"));
+    }
+    out.push('\n');
+    for r in &rows {
+        let mut parts = Vec::new();
+        let label = match (r["repo"].as_str(), r["name"].as_str()) {
+            (Some(repo), Some(name)) => format!("{repo}/{name}"),
+            (None, Some(name)) => name.to_string(),
+            (Some(repo), None) => repo.to_string(),
+            (None, None) => r["path"].as_str().unwrap_or("-").to_string(),
+        };
+        parts.push(label);
+        if let Some(b) = r["branch"].as_str() {
+            parts.push(b.to_string());
+        }
+        if let Some(u) = r["uncommitted"].as_u64().filter(|n| *n > 0) {
+            parts.push(format!("{u} uncommitted"));
+        }
+        if let Some(ah) = r["ahead"].as_u64().filter(|n| *n > 0) {
+            parts.push(format!("+{ah}"));
+        }
+        if r["merged"].as_bool() == Some(true) {
+            parts.push("merged".into());
+        }
+        if let Some(end) = r["agentEnd"].as_str() {
+            parts.push(end.to_string());
+        }
+        if let Some(leads) = r["leads"].as_array().filter(|a| !a.is_empty()) {
+            let ls: Vec<&str> = leads.iter().filter_map(Value::as_str).collect();
+            if !ls.is_empty() {
+                parts.push(format!("lead={}", ls.join(",")));
+            }
+        }
+        if let Some(next) = r["next"].as_str() {
+            parts.push(format!("next: {next}"));
+        }
+        if let Some(err) = r["gitError"].as_str() {
+            parts.push(format!("gitError: {err}"));
+        }
+        out.push_str(&format!("- {}\n", parts.join(" · ")));
+    }
+    out.trim_end().to_string()
+}
+
+fn format_resume(v: &Value) -> String {
+    let dry = v["dryRun"].as_bool().unwrap_or(false);
+    let items = v["items"].as_array().cloned().unwrap_or_default();
+    let started = v["started"].as_array().map(Vec::len).unwrap_or(0);
+    let queued = v["queued"].as_array().map(Vec::len).unwrap_or(0);
+    let skipped = v["skipped"].as_array().map(Vec::len).unwrap_or(0);
+    let mut out = format!(
+        "{}{} item(s): {started} started, {queued} queued, {skipped} skipped\n",
+        if dry { "dry run · " } else { "" },
+        items.len()
+    );
+    for it in &items {
+        let mut parts = vec![
+            it["label"]
+                .as_str()
+                .or_else(|| it["target"].as_str())
+                .or_else(|| it["agentId"].as_str())
+                .unwrap_or("-")
+                .to_string(),
+            it["status"].as_str().unwrap_or("-").to_string(),
+        ];
+        if let Some(nid) = it["newAgentId"].as_str() {
+            parts.push(format!("-> {nid}"));
+        }
+        if let Some(p) = it["provider"].as_str() {
+            match it["model"].as_str() {
+                Some(m) => parts.push(format!("{p}/{m}")),
+                None => parts.push(p.to_string()),
+            }
+        }
+        if let Some(r) = it["reason"].as_str() {
+            parts.push(r.to_string());
+        }
+        if let Some(e) = it["error"].as_str() {
+            parts.push(format!("error: {e}"));
+        }
+        out.push_str(&format!("- {}\n", parts.join(" · ")));
+    }
+    out.trim_end().to_string()
+}
+
+fn format_shelf(v: &Value) -> String {
+    let dry = v["dryRun"].as_bool().unwrap_or(false);
+    let action = v["action"].as_str().unwrap_or("archive");
+    let done = v["done"].as_array().cloned().unwrap_or_default();
+    let skipped = v["skipped"].as_array().cloned().unwrap_or_default();
+    let not_found = v["notFound"].as_array().cloned().unwrap_or_default();
+    let verb = match (action, dry) {
+        ("unarchive", true) => "Would unarchive",
+        ("unarchive", false) => "Unarchived",
+        (_, true) => "Would archive",
+        (_, false) => "Archived",
+    };
+    let mut out = format!("{verb} {} agent(s)", done.len());
+    if !skipped.is_empty() {
+        out.push_str(&format!(", skipped {}", skipped.len()));
+    }
+    if !not_found.is_empty() {
+        out.push_str(&format!(", not found {}", not_found.len()));
+    }
+    out.push('\n');
+    for i in &done {
+        out.push_str(&format!(
+            "- {} · {} · {}",
+            i["shortId"].as_str().unwrap_or(""),
+            i["title"].as_str().unwrap_or("-"),
+            i["status"].as_str().unwrap_or("")
+        ));
+        if let Some(w) = i["warning"].as_str() {
+            out.push_str(&format!(" · Warning: {w}"));
+        }
+        out.push('\n');
+    }
+    for i in &skipped {
+        out.push_str(&format!(
+            "- skipped {} ({}): {}\n",
+            i["shortId"].as_str().unwrap_or(""),
+            i["status"].as_str().unwrap_or(""),
+            i["reason"].as_str().unwrap_or("")
+        ));
+    }
+    if !not_found.is_empty() {
+        let nf: Vec<&str> = not_found.iter().filter_map(Value::as_str).collect();
+        out.push_str(&format!("Not found: {}\n", nf.join(", ")));
+    }
+    out.trim_end().to_string()
 }
 
 /// Percent-encode a query value.
@@ -1194,7 +1442,7 @@ mod tests {
         assert_eq!(duration_ms("3d"), Some(259_200_000));
         assert_eq!(duration_ms("x"), None);
         assert_eq!(urlencode("a b/ü"), "a%20b%2F%C3%BC");
-        assert_eq!(tools().len(), 16);
+        assert_eq!(tools().len(), 20);
     }
 
     #[test]
@@ -1214,10 +1462,10 @@ mod tests {
             .iter()
             .map(|n| n.as_str().unwrap())
             .collect();
-        assert_eq!(names.len(), 16);
+        assert_eq!(names.len(), 20);
         assert!(names.contains(&"create_agent") && names.contains(&"search_agents"));
         let approvals = s["tools"].as_object().unwrap();
-        assert_eq!(approvals.len(), 16);
+        assert_eq!(approvals.len(), 20);
         assert!(names
             .iter()
             .all(|n| approvals[*n] == json!({"approval_mode": "approve"})));
@@ -1245,6 +1493,10 @@ mod tests {
         "delete_schedule",
         "delete_heartbeat",
         "search_agents",
+        "agents_left",
+        "agent_resume",
+        "agents_archive",
+        "agents_unarchive",
     ];
 
     /// The read-only pipeline tools the switch adds.

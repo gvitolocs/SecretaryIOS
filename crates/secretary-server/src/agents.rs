@@ -82,7 +82,7 @@ pub const STREAM_OPEN: &[u8] = b": connected\n\n";
 const LONG_POLL: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// The daemon's top-level routes.
-const TOP: [&str; 18] = [
+const TOP: [&str; 19] = [
     "capabilities",
     "permissions",
     "workspaces",
@@ -101,6 +101,7 @@ const TOP: [&str; 18] = [
     "devices",
     "work",
     "ids",
+    "left",
 ];
 const PASS: [HeaderName; 3] = [
     header::CONTENT_TYPE,
@@ -709,6 +710,10 @@ mod tests {
                 "/schedules/ab12cd34/run-once",
             ),
             ("/v1/agents/usage", "/usage"),
+            ("/v1/agents/left", "/left"),
+            ("/v1/agents/resume", "/agents/resume"),
+            ("/v1/agents/archive", "/agents/archive"),
+            ("/v1/agents/unarchive", "/agents/unarchive"),
             ("/v1/agents/search", "/agents/search"),
             ("/v1/agents/0b6e/prompts", "/agents/0b6e/prompts"),
             ("/v1/agents/0b6e/detach", "/agents/0b6e/detach"),
@@ -813,6 +818,33 @@ mod tests {
         ] {
             assert!(allowed(&mcp, &m, p).is_err(), "the MCP may not {m} {p}");
             assert!(allowed(&dev, &m, p).is_ok(), "the owner may {m} {p}");
+        }
+    }
+
+    #[test]
+    fn mcp_shelf_and_left_routes_pass_while_forbidden_stay_stopped() {
+        let mcp = Caller::Mcp("hermes".into());
+        for (m, p) in [
+            (Method::GET, "/left"),
+            (Method::POST, "/agents/resume"),
+            (Method::POST, "/agents/archive"),
+            (Method::POST, "/agents/unarchive"),
+        ] {
+            assert!(allowed(&mcp, &m, p).is_ok(), "{m} {p} should be allowed");
+        }
+        for (m, p) in [
+            (Method::POST, "/work/la-r1-x/resume"),
+            (Method::POST, "/ids/LA-C001/state"),
+            (Method::POST, "/ids/import"),
+            (Method::POST, "/pipeline/merge"),
+            (Method::POST, "/pipeline/deploy"),
+            (Method::POST, "/pipeline/tasks/adopt"),
+            (Method::POST, "/pipeline/jobs/jb_1/cancel"),
+            (Method::POST, "/workspaces/wks_1/push"),
+            (Method::POST, "/workspaces/wks_1/pr"),
+            (Method::POST, "/workspaces/wks_1/archive"),
+        ] {
+            assert!(allowed(&mcp, &m, p).is_err(), "{m} {p} must stay forbidden");
         }
     }
 
