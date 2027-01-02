@@ -335,6 +335,19 @@ pub enum ProvidersCommand {
         /// Provider id
         provider: String,
     },
+    /// Ask to be told when a provider that is out takes work again, and say what the watch holds;
+    /// without a provider: everything the watch knows (VS-C130)
+    Watch {
+        /// Provider id, or a lane name
+        provider: Option<String>,
+    },
+    /// Ask a provider the cheapest question now and say what it answered (owner only)
+    Ask {
+        /// Provider id, or a lane name
+        provider: String,
+    },
+    /// The last providers that ran out and came back, with their times
+    Log,
 }
 
 #[derive(Subcommand, Debug)]
@@ -766,6 +779,29 @@ fn breaker_cell(b: &Value) -> String {
     let mut out = format!("open: {} since {}", s(&b["reason"]), s(&b["since"]));
     if b["until"] != Value::Null {
         out.push_str(&format!(" until {}", s(&b["until"])));
+    }
+    out
+}
+
+/// The `WATCH` cell of `lagent providers` from a provider's `watch` (see
+/// `manager/provider_back.rs`, VS-C130): what is out, when it should be back, when it was last
+/// asked, or when it came back.
+fn watch_cell(w: &Value) -> String {
+    if !w.is_object() {
+        return "-".into();
+    }
+    if w["outSince"] == Value::Null {
+        return format!("back since {}", s(&w["backSince"]));
+    }
+    let mut out = format!("out since {}", s(&w["outSince"]));
+    if w["expectedBack"] != Value::Null {
+        out.push_str(&format!(", back about {}", s(&w["expectedBack"])));
+    }
+    if w["lastAsked"] != Value::Null {
+        out.push_str(&format!(", asked {}", s(&w["lastAsked"])));
+    }
+    if w["deadLogin"] == true {
+        out.push_str(" — sign in");
     }
     out
 }
@@ -1577,43 +1613,137 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
                 json: Some(v),
             })
         }
+        Command::Providers(ProvidersArgs {
+            command: Some(ProvidersCommand::Watch { provider: Some(p) }),
+        }) => {
+            let v = client
+                .post(&format!("/providers/{p}/watch"), &json!({}))
+                .await?;
+            let watch = v["watch"].clone();
+            let mut text = format!("Provider {p}: the watch tells you when it is back");
+            if watch.is_object() {
+                text = format!("{p}: {}", watch_cell(&watch));
+            }
+            Ok(Output {
+                text,
+                json: Some(v),
+            })
+        }
+        Command::Providers(ProvidersArgs {
+            command: Some(ProvidersCommand::Watch { provider: None }),
+        }) => {
+            let v = client.get("/providers/watch").await?;
+            let outages = v["outages"].as_array().cloned().unwrap_or_default();
+            let rows: Vec<Vec<String>> = outages
+                .iter()
+                .map(|o| {
+                    vec![
+                        s(&o["kind"]),
+                        s(&o["name"]),
+                        s(&o["outSince"]),
+                        s(&o["expectedBack"]),
+                        s(&o["lastAsked"]),
+                        s(&o["waiting"]),
+                    ]
+                })
+                .collect();
+            let text = table(
+                &[
+                    "KIND",
+                    "NAME",
+                    "OUT SINCE",
+                    "EXPECTED BACK",
+                    "LAST ASKED",
+                    "WAITING",
+                ],
+                &rows,
+            );
+            Ok(Output {
+                text,
+                json: Some(v),
+            })
+        }
+        Command::Providers(ProvidersArgs {
+            command: Some(ProvidersCommand::Ask { provider }),
+        }) => {
+            let v = client
+                .post(&format!("/providers/{provider}/ask"), &json!({}))
+                .await?;
+            let answers = v["answers"].as_array().cloned().unwrap_or_default();
+            let rows: Vec<Vec<String>> = answers
+                .iter()
+                .map(|a| vec![s(&a["subject"]), s(&a["kind"]), s(&a["answer"])])
+                .collect();
+            Ok(Output {
+                text: table(&["SUBJECT", "KIND", "ANSWER"], &rows),
+                json: Some(v),
+            })
+        }
+        Command::Providers(ProvidersArgs {
+            command: Some(ProvidersCommand::Log),
+        }) => {
+            let v = client.get("/providers/watch/log").await?;
+            let rows: Vec<Vec<String>> = v
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .map(|l| {
+                    vec![
+                        s(&l["at"]),
+                        s(&l["kind"]),
+                        s(&l["provider"]),
+                        s(&l["account"]),
+                        s(&l["lane"]),
+                        s(&l["outFor"]),
+                        s(&l["waiting"]),
+                        s(&l["resumed"]),
+                    ]
+                })
+                .collect();
+            Ok(Output {
+                text: table(
+                    &[
+                        "AT", "KIND", "PROVIDER", "ACCOUNT", "LANE", "OUT FOR", "WAITING",
+                        "RESUMED",
+                    ],
+                    &rows,
+                ),
+                json: Some(v),
+            })
+        }
         Command::Providers(_) => {
             let v = client.get("/providers").await?;
             let list = v.as_array().cloned().unwrap_or_default();
             let has_accounts = list
                 .iter()
                 .any(|p| p.get("accountsSummary").is_some_and(Value::is_object));
-            let text = if has_accounts {
-                let rows: Vec<Vec<String>> = list
-                    .iter()
-                    .map(|p| {
-                        vec![
-                            s(&p["id"]),
-                            s(&p["label"]),
-                            s(&p["defaultModeId"]),
-                            provider_accounts_cell(p),
-                            breaker_cell(&p["breaker"]),
-                        ]
-                    })
-                    .collect();
-                table(
-                    &["PROVIDER", "LABEL", "DEFAULT MODE", "ACCOUNTS", "BREAKER"],
-                    &rows,
-                )
+            let has_watch = list
+                .iter()
+                .any(|p| p.get("watch").is_some_and(Value::is_object));
+            let mut headers: Vec<&str> = if has_accounts {
+                vec!["PROVIDER", "LABEL", "DEFAULT MODE", "ACCOUNTS", "BREAKER"]
             } else {
-                let rows: Vec<Vec<String>> = list
-                    .iter()
-                    .map(|p| {
-                        vec![
-                            s(&p["id"]),
-                            s(&p["label"]),
-                            s(&p["defaultModeId"]),
-                            breaker_cell(&p["breaker"]),
-                        ]
-                    })
-                    .collect();
-                table(&["PROVIDER", "LABEL", "DEFAULT MODE", "BREAKER"], &rows)
+                vec!["PROVIDER", "LABEL", "DEFAULT MODE", "BREAKER"]
             };
+            if has_watch {
+                headers.push("WATCH");
+            }
+            let rows: Vec<Vec<String>> = list
+                .iter()
+                .map(|p| {
+                    let mut r = vec![s(&p["id"]), s(&p["label"]), s(&p["defaultModeId"])];
+                    if has_accounts {
+                        r.push(provider_accounts_cell(p));
+                    }
+                    r.push(breaker_cell(&p["breaker"]));
+                    if has_watch {
+                        r.push(watch_cell(&p["watch"]));
+                    }
+                    r
+                })
+                .collect();
+            let text = table(&headers, &rows);
             Ok(Output {
                 text,
                 json: Some(Value::Array(list)),

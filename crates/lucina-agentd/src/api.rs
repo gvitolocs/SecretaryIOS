@@ -4,7 +4,11 @@
 //! | Method | Path | Body / query | Returns |
 //! |---|---|---|---|
 //! | GET | `/health` | | `{ok, version}` |
-//! | GET | `/providers` | | provider infos, each with its breaker state |
+//! | GET | `/providers` | | provider infos, each with its breaker state and what the provider watch knows |
+//! | GET | `/providers/watch` | | everything the provider watch holds: outages, who asked, its settings |
+//! | GET | `/providers/watch/log` | | the last outs and backs, newest last |
+//! | POST | `/providers/{id}/watch` | | `{provider, watching}` — the caller is told when it is back |
+//! | POST | `/providers/{id}/ask` | | the answer of a question asked now (owner) |
 //! | POST | `/agents` | create request | snapshot |
 //! | GET | `/agents` | `?archived=true` | `{agents: [snapshot]}` |
 //! | GET | `/agents/items` | `?archived=true` | `{agents: [list item]}` |
@@ -166,7 +170,11 @@ pub fn router(manager: Manager) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/providers", get(providers))
+        .route("/providers/watch", get(provider_watch))
+        .route("/providers/watch/log", get(provider_watch_log))
         .route("/providers/{id}/clear", post(clear_provider))
+        .route("/providers/{id}/watch", post(watch_provider))
+        .route("/providers/{id}/ask", post(ask_provider))
         .route("/capabilities", get(capabilities))
         .route("/agents", get(list).post(create))
         .route("/agents/items", get(items))
@@ -240,6 +248,7 @@ fn breaker_state(trip: Option<&Trip>) -> Value {
 /// breaker state, and the availability facts `GET /capabilities` reports for it.
 async fn providers(State(m): State<Manager>) -> ApiResult {
     let trips = m.tripped_providers();
+    let watch = m.provider_watch();
     let cap = m.capabilities().await;
     let caps = cap["providers"].as_array().cloned().unwrap_or_default();
     let mut out = Vec::new();
@@ -247,6 +256,9 @@ async fn providers(State(m): State<Manager>) -> ApiResult {
         let mut v = serde_json::to_value(&p).unwrap_or_else(|_| json!({}));
         if let Some(obj) = v.as_object_mut() {
             obj.insert("breaker".into(), breaker_state(trips.get(&p.id)));
+            if let Some(w) = watch.get(&p.id) {
+                obj.insert("watch".into(), w.clone());
+            }
             if let Some(c) = caps
                 .iter()
                 .find(|c| c["id"].as_str() == Some(p.id.as_str()))
@@ -282,9 +294,66 @@ async fn providers(State(m): State<Manager>) -> ApiResult {
     to_json(out)
 }
 
-/// `GET /capabilities`: what the daemon can do right now (see [`crate::capabilities`]).
+/// `GET /capabilities`: what the daemon can do right now (see [`crate::capabilities`]), each provider
+/// with what the provider watch knows about it (VS-C130).
 async fn capabilities(State(m): State<Manager>) -> ApiResult {
-    to_json(m.capabilities().await)
+    let mut cap = m.capabilities().await;
+    let watch = m.provider_watch();
+    if let Some(list) = cap.get_mut("providers").and_then(Value::as_array_mut) {
+        for c in list.iter_mut() {
+            let known = c
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| watch.get(id));
+            if let Some(w) = known {
+                if let Some(obj) = c.as_object_mut() {
+                    obj.insert("watch".into(), w.clone());
+                }
+            }
+        }
+    }
+    to_json(cap)
+}
+
+/// `GET /providers/watch` (`lagent providers watch` with no provider): everything the watch holds.
+async fn provider_watch(State(m): State<Manager>) -> ApiResult {
+    to_json(m.watch_snapshot())
+}
+
+/// `GET /providers/watch/log` (`lagent providers log`): the last outs and backs with their times.
+async fn provider_watch_log(State(m): State<Manager>) -> ApiResult {
+    to_json(Value::Array(m.watch_log()))
+}
+
+/// `POST /providers/{id}/watch` (`lagent providers watch <p>`): the caller wants the notice when it
+/// is back, in its own session.
+async fn watch_provider(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
+    let agent = match who(&m, &peer, &headers) {
+        Caller::Agent(me) => Some(me),
+        _ => None,
+    };
+    to_json(m.add_provider_watcher(&id, agent.as_deref()))
+}
+
+/// `POST /providers/{id}/ask` (`lagent providers ask <p>`): ask the provider now, on the same
+/// cheapest question the watch uses.
+async fn ask_provider(
+    State(m): State<Manager>,
+    ConnectInfo(_peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
+    if !who(&m, &_peer, &headers).is_owner() {
+        return Err(
+            ManagerError::Forbidden("Only the owner asks a provider directly".into()).into(),
+        );
+    }
+    to_json(m.ask_provider_now(&id).await)
 }
 
 /// `POST /providers/{id}/clear` (`lagent providers clear <provider>`): the owner lets agents start

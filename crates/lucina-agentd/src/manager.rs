@@ -41,6 +41,7 @@ mod ids;
 mod orch;
 mod permissions;
 pub(crate) mod pipeline;
+mod provider_back;
 mod provider_subagents;
 mod rewind;
 mod schedules;
@@ -62,6 +63,7 @@ pub use permissions::{
 pub use pipeline::{
     AdoptTask, DeployRequest, LeaseRequest, MergeRequest, ReleaseRequest, StartTask, STALE_DAYS,
 };
+pub use provider_back::{Answer as ProviderAnswer, Subject as ProviderSubject, WatchSettings};
 pub use provider_subagents::{Direction as SubagentDirection, SubagentTimeline};
 pub use rewind::{
     ForkOutcome, ForkRequest, RewindOutcome, RewindRequest, SwapOutcome, SwapRequest,
@@ -463,6 +465,19 @@ pub enum BusEvent {
         reason: String,
         title: String,
         body: String,
+    },
+    /// A provider that was out answered again, and what waited for it goes on (VS-C130).
+    ProviderBack {
+        provider: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        lane: Option<String>,
+        out_since: String,
+        back_since: String,
+        out_for: i64,
+        waiting: usize,
+        resumed: usize,
     },
     AgentCommand {
         agent_id: String,

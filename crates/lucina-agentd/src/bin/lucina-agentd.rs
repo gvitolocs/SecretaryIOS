@@ -135,6 +135,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     manager.spawn_finish_watcher();
     manager.spawn_indexer();
     manager.spawn_antigravity_poller();
+    // VS-C130: notice when a provider that ran out takes work again, and set what waited going.
+    manager.spawn_provider_watch();
     // LA-C169, P1-11B: the store's hygiene, on a timer (and once more as the daemon stops).
     manager.spawn_maintenance();
     let bridge = lucina_agentd::approvals_bridge::spawn_from_env(&manager);
