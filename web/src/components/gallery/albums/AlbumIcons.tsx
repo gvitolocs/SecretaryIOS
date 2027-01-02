@@ -19,6 +19,17 @@ export function RemoveFromAlbumIcon() {
   );
 }
 
+/** Two rows of pictures under their names. */
+export function SectionIcon() {
+  return (
+    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M4 4.5h8M4 14h8" />
+      <rect x="4" y="7.5" width="16" height="3.5" rx="1.2" />
+      <rect x="4" y="17" width="16" height="3.5" rx="1.2" />
+    </svg>
+  );
+}
+
 export function RenamePenIcon() {
   return (
     <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">

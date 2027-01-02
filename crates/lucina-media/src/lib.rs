@@ -56,6 +56,7 @@ pub mod phash;
 pub mod protocol;
 pub mod renditions;
 pub mod resumable;
+pub mod sections;
 pub mod series;
 pub mod share;
 pub mod share_guest;

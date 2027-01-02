@@ -445,3 +445,162 @@ async fn a_link_is_rate_limited() {
         lucina_media::share::RATE_PER_MINUTE
     );
 }
+
+#[tokio::test]
+async fn sections_group_the_album_and_its_link() {
+    let (tmp, lib, app) = setup();
+    let (trip, items, private) = albums(&tmp, &lib, &app).await;
+    let token = share(&app, &trip, json!({})).await;
+    let uri = format!("/v1/media/albums/{trip}/section");
+    let put = |ids: Value, name: Value| json!({ "item_ids": ids, "section": name });
+    let (s, _) = json_of(
+        &app,
+        "PUT",
+        &uri,
+        Some(put(json!([items[0]]), json!("x"))),
+        false,
+    )
+    .await;
+    assert_ne!(s, StatusCode::OK, "only the owner sets a section");
+
+    // Without sections nothing changes for a client.
+    let (_, a) = json_of(&app, "GET", &format!("/v1/media/albums/{trip}"), None, true).await;
+    assert!(a.get("sections").is_none());
+
+    // Whichever of the two is first now goes into the section, and so comes last. A picture of another album stays out.
+    let (_, before) = json_of(
+        &app,
+        "GET",
+        &format!("/v1/media/a/{token}/items"),
+        None,
+        false,
+    )
+    .await;
+    let (first, second) = (
+        before["items"][0]["id"].clone(),
+        before["items"][1]["id"].clone(),
+    );
+    assert!(before["items"][0]["section"].is_null());
+    let (s, v) = json_of(
+        &app,
+        "PUT",
+        &uri,
+        Some(put(json!([first, private]), json!("  Pokopia  Camera "))),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v,
+        json!({ "changed": 1, "sections": [{ "title": "Pokopia Camera", "count": 1 }] })
+    );
+    let (_, page) = json_of(
+        &app,
+        "GET",
+        &format!("/v1/media/a/{token}/items"),
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(page["items"][0]["id"], second);
+    assert_eq!(page["items"][1]["id"], first);
+    assert_eq!(page["items"][1]["section"], "Pokopia Camera");
+    assert_eq!(page["sections"], v["sections"]);
+    // The pages of a link go on across the sections.
+    let (_, rest) = json_of(
+        &app,
+        "GET",
+        &format!("/v1/media/a/{token}/items?limit=1&cursor=1"),
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(rest["items"][0]["id"], first);
+
+    let (_, a) = json_of(&app, "GET", &format!("/v1/media/albums/{trip}"), None, true).await;
+    assert_eq!(
+        a["sections"],
+        json!([{ "title": "Pokopia Camera", "count": 1 }])
+    );
+    let (_, l) = json_of(
+        &app,
+        "GET",
+        &format!("/v1/media/items?album={trip}&section=Pokopia%20Camera"),
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(l["items"].as_array().unwrap().len(), 1);
+    assert_eq!(l["items"][0]["id"], first);
+
+    // The page opens with the album's cover, but never with a picture that is not in the album.
+    for (cover, want) in [
+        (
+            &first,
+            json!(format!("i/{}/large", first.as_str().unwrap())),
+        ),
+        (&json!(private), Value::Null),
+    ] {
+        json_of(
+            &app,
+            "PATCH",
+            &format!("/v1/media/albums/{trip}"),
+            Some(json!({ "cover_item": cover })),
+            true,
+        )
+        .await;
+        let (_, page) = json_of(
+            &app,
+            "GET",
+            &format!("/v1/media/a/{token}/items"),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(page["cover"], want);
+    }
+
+    // Another spelling joins the same section, and null takes a picture out again.
+    let (_, v) = json_of(
+        &app,
+        "PUT",
+        &uri,
+        Some(put(json!([second]), json!("pokopia camera"))),
+        true,
+    )
+    .await;
+    assert_eq!(
+        v["sections"],
+        json!([{ "title": "Pokopia Camera", "count": 2 }])
+    );
+    let (_, v) = json_of(
+        &app,
+        "PUT",
+        &uri,
+        Some(put(json!(items), Value::Null)),
+        true,
+    )
+    .await;
+    assert_eq!(v, json!({ "changed": 2, "sections": [] }));
+
+    for (uri, body, want) in [
+        (
+            uri.clone(),
+            put(json!([]), json!("x")),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            uri.clone(),
+            put(json!([items[0]]), json!("a".repeat(81))),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/v1/media/albums/alb_nope/section".into(),
+            put(json!([items[0]]), json!("x")),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let (s, _) = json_of(&app, "PUT", &uri, Some(body), true).await;
+        assert_eq!(s, want);
+    }
+}

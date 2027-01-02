@@ -267,8 +267,9 @@ pub fn merge(
     };
     for (album, added_at) in memberships {
         let moved = tx.execute(
-            "INSERT OR IGNORE INTO album_items (album_id, item_id, added_at) VALUES (?1, ?2, ?3)",
-            params![album, survivor, added_at],
+            "INSERT OR IGNORE INTO album_items (album_id, item_id, added_at, section) VALUES (?1, ?2, ?3, \
+               (SELECT section FROM album_items WHERE album_id = ?1 AND item_id = ?4))",
+            params![album, survivor, added_at, dup],
         )? > 0;
         undo.albums.push(AlbumMove {
             album,
@@ -388,8 +389,9 @@ pub fn undo(c: &mut Connection, dup: &str) -> rusqlite::Result<bool> {
     }
     for m in &info.albums {
         tx.execute(
-            "INSERT OR IGNORE INTO album_items (album_id, item_id, added_at) VALUES (?1, ?2, ?3)",
-            params![m.album, dup, m.added_at],
+            "INSERT OR IGNORE INTO album_items (album_id, item_id, added_at, section) VALUES (?1, ?2, ?3, \
+               (SELECT section FROM album_items WHERE album_id = ?1 AND item_id = ?4))",
+            params![m.album, dup, m.added_at, survivor],
         )?;
         if m.moved {
             tx.execute(

@@ -1,7 +1,7 @@
 import { Show, type JSX } from "solid-js";
 import { CloseIcon, DownloadIcon, RefreshIcon, TrashIcon } from "../Icons";
 import { t } from "../../i18n";
-import { RemoveFromAlbumIcon } from "./albums/AlbumIcons";
+import { RemoveFromAlbumIcon, SectionIcon } from "./albums/AlbumIcons";
 import { ArchiveBoxIcon } from "./browse/BrowseIcons";
 import { StackIcon } from "./stacks/StackIcons";
 
@@ -26,6 +26,8 @@ export interface SelectionBarProps {
   onArchive?: () => void;
   /** Inside an album: takes the selected photos out of it (they stay in the Gallery); no button without it. */
   onRemoveFromAlbum?: () => void;
+  /** Inside an album: puts the selected photos into one of its sections; no button without it. */
+  onSection?: () => void;
   /** Opens the Share sheet for the selection (components/gallery/share/ShareSheet.tsx); no button without it. */
   onShare?: () => void;
   /** Stacks the selected photos into one tile; the button shows only with two or more selected, and not without this. */
@@ -93,6 +95,7 @@ export function SelectionBar(props: SelectionBarProps) {
         {props.onShare ? act(t("galleryShare.shareSelection"), () => <ShareIcon />, props.onShare) : null}
         {act(t("gallery.addToAlbum"), () => <AlbumIcon />, props.onAlbum)}
         {props.onStack && props.count >= 2 && act(t("galleryDedup.selectionStack"), () => <StackIcon />, props.onStack)}
+        {props.onSection && act(t("galleryAlbums.section"), () => <SectionIcon />, props.onSection)}
         {props.onRemoveFromAlbum && act(t("galleryAlbums.removeFromAlbum"), () => <RemoveFromAlbumIcon />, props.onRemoveFromAlbum)}
         {props.onArchive && act(props.archive ? t("browse.unarchive") : t("browse.archive"), () => <ArchiveBoxIcon />, props.onArchive)}
         {act(t("gallery.download"), () => <DownloadIcon />, props.onDownload)}

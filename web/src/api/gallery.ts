@@ -106,6 +106,8 @@ export interface GalleryQuery {
   /** `west,south,east,north` in degrees: only pictures with a position inside it (a Places cluster). */
   bbox?: string;
   album?: string;
+  /** With `album`: only the pictures in this section of it. */
+  section?: string;
   /** Only pictures with a face of this person (the people API: `people/{id}/items`, and smart search's `person=`). */
   person?: string;
   /** Only pictures of this automatic category (`categories/{cat}/items`; set by the category page, not in the query string). */
@@ -308,6 +310,7 @@ export function galleryQueryString(q: GalleryQuery): string {
   if (q.archived) params.set("archived", "true");
   if (q.bbox) params.set("bbox", q.bbox);
   if (q.album) params.set("album", q.album);
+  if (q.album && q.section) params.set("section", q.section);
   if (q.person) params.set("person", q.person);
   if (q.cursor) params.set("cursor", q.cursor);
   params.set("limit", String(Math.min(500, Math.max(1, q.limit ?? 200))));
@@ -982,6 +985,12 @@ export async function cancelLabJob(id: string): Promise<void> {
 // An album as the server lists it, with the cover and the dates. Albums made for a photo-selection share (`share:` keys)
 // are not the owner's and are never shown; the other built-in albums (Lucina's) have a `systemKey` and can't be deleted.
 
+/** A named part of an album ("Pokopia Camera"); it exists while a picture of the album carries its name. */
+export interface AlbumSection {
+  title: string;
+  count: number;
+}
+
 export interface AlbumCard {
   id: string;
   title: string;
@@ -991,7 +1000,12 @@ export interface AlbumCard {
   count: number;
   createdAt: string;
   updatedAt: string;
+  /** Only from `getAlbum`, and only when the album has any. */
+  sections?: AlbumSection[];
 }
+
+const parseSections = (v: unknown): AlbumSection[] =>
+  (Array.isArray(v) ? v : []).map((s) => ({ title: str(obj(s).title) ?? "", count: num(obj(s).count) ?? 0 })).filter((s) => s.title !== "");
 
 export function parseAlbumCard(raw: unknown): AlbumCard | null {
   const r = obj(raw);
@@ -1005,6 +1019,7 @@ export function parseAlbumCard(raw: unknown): AlbumCard | null {
     count: num(r.count) ?? 0,
     createdAt: str(r.created_at) ?? "",
     updatedAt: str(r.updated_at) ?? "",
+    ...(Array.isArray(r.sections) ? { sections: parseSections(r.sections) } : {}),
   };
 }
 
@@ -1033,6 +1048,16 @@ export async function renameAlbum(id: string, title: string): Promise<AlbumCard>
   const album = parseAlbumCard(await request<unknown>("PATCH", `/v1/media/albums/${enc(id)}`, { body: { title } }));
   if (!album) throw new Error("album not renamed");
   return album;
+}
+
+/** Puts pictures of an album into one of its sections, or out of theirs (`null`); answers the album's sections after it. */
+export async function setAlbumSection(id: string, itemIds: string[], section: string | null): Promise<AlbumSection[]> {
+  let sections: AlbumSection[] = [];
+  for (let i = 0; i < itemIds.length; i += BATCH_MAX) {
+    const r = obj(await request<unknown>("PUT", `/v1/media/albums/${enc(id)}/section`, { body: { item_ids: itemIds.slice(i, i + BATCH_MAX), section } }));
+    sections = parseSections(r.sections);
+  }
+  return sections;
 }
 
 /** Deletes the album only; its photos stay in the Gallery. */

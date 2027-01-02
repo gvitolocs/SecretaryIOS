@@ -89,7 +89,10 @@ pub(crate) fn share_json(
             .as_deref()
             .is_some_and(|k| k.starts_with(db::SHARE_ALBUM_PREFIX))
     });
-    let cover = db::album_visible_items(c, &s.album_id, 0, 1)?.0.pop();
+    let cover = db::album_visible_items(c, &s.album_id, 0, 1)?
+        .0
+        .pop()
+        .map(|(it, _)| it);
     let cover_thumb = cover.as_ref().map(|it| match &lib.signer {
         Some(sg) => format!("{}/thumb.jpg", sg.base(&it.id).0),
         None => format!("/v1/media/items/{}/thumb?size=256&v={}", it.id, it.version),
@@ -334,19 +337,27 @@ async fn items(
         .unwrap_or(0);
     let limit = q.limit.unwrap_or(PAGE).clamp(1, 200);
     let album_id = row.album_id.clone();
-    let (title, list, total) = lib
+    let (title, cover, list, total, sections) = lib
         .db
         .call(move |c| {
-            let title = db::get_album_any(c, &album_id)?
-                .map(|a| a.title)
+            let (title, cover) = db::get_album_any(c, &album_id)?
+                .map(|a| (a.title, a.cover_item))
                 .unwrap_or_default();
+            // The album's own cover, while it is one of the pictures this link shows.
+            let cover = match cover {
+                Some(id) if db::item_visible_in_album(c, &album_id, &id)? => {
+                    db::get_item(c, &id)?.filter(|it| it.kind == "photo")
+                }
+                _ => None,
+            };
             let (list, total) = db::album_visible_items(c, &album_id, offset, limit)?;
-            Ok((title, list, total))
+            let sections = crate::sections::of_album(c, &album_id)?;
+            Ok((title, cover, list, total, sections))
         })
         .await?;
     let out: Vec<Value> = list
         .iter()
-        .map(|it| {
+        .map(|(it, section)| {
             let id = &it.id;
             let video = it.kind == "video";
             // Videos play from the stream router's play-token file route (/v1/media/s/…), which
@@ -362,6 +373,7 @@ async fn items(
             json!({
                 "id": id,
                 "kind": it.kind,
+                "section": section,
                 "width": it.width,
                 "height": it.height,
                 "taken_at": it.taken_at.as_deref().and_then(share::date_only),
@@ -375,7 +387,7 @@ async fn items(
         .collect();
     let next = (offset + list.len() < total as usize).then(|| (offset + list.len()).to_string());
     let mut res =
-        Json(json!({ "title": title, "total": total, "items": out, "next_cursor": next }))
+        Json(json!({ "title": title, "total": total, "cover": cover.map(|it| format!("i/{}/large", it.id)), "items": out, "sections": sections, "next_cursor": next }))
             .into_response();
     public_headers(&mut res, "private, no-store");
     Ok(res)

@@ -265,6 +265,11 @@ kernel DK3).
 - Albums:
   - `GET|POST albums`, `GET|PATCH|DELETE albums/{id}` (system albums can't be deleted);
   - `POST|PUT|DELETE albums/{id}/items` (`PUT` replaces the items; Lucina uses it for `sys-lucina`, "Lucina's picks").
+  - **Sections** (`sections.rs`): `PUT albums/{id}/section {item_ids, section}` puts pictures of the album under a name
+    (`null` takes them out) and answers `{changed, sections: [{title, count}]}`. `GET albums/{id}` lists `sections` when
+    there are any, `GET items?album=&section=` one of them. A share link's page shows the pictures without a section
+    first, then each section under its name, with a button per section at the top; its big picture is the album's
+    `cover_item`, else the first picture. A section exists while a picture carries its name.
 - Upload:
   1. `POST uploads {filename, size, hash?, meta}` answers `{duplicate, item_id}` when the bytes (or the same unchanged phone asset) are already in.
   2. Then `PUT uploads/{id}?offset=N` with the body; resume from `GET uploads/{id}`.

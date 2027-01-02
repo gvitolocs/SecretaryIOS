@@ -124,7 +124,7 @@ pub fn extract(path: &Path, mime: &str, client: &ClientMeta, tz: Tz, ffprobe: &P
         _ => {}
     }
     if x.kind == "photo" && (x.width.is_none() || x.height.is_none()) {
-        if let Ok((w, h)) = image::image_dimensions(path) {
+        if let Some((w, h)) = picture_size(path) {
             x.width = Some(w as i64);
             x.height = Some(h as i64);
         }
@@ -145,6 +145,16 @@ pub fn extract(path: &Path, mime: &str, client: &ClientMeta, tz: Tz, ffprobe: &P
     x.height = client.height.or(x.height);
     x.duration_ms = x.duration_ms.or(client.duration_ms);
     x
+}
+
+/// A picture's size from its first bytes. The name says nothing: a file on its way in has no extension.
+pub(crate) fn picture_size(path: &Path) -> Option<(u32, u32)> {
+    image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
 }
 
 fn exif_into(path: &Path, tz: Tz, x: &mut Extracted) {
@@ -471,6 +481,29 @@ pub fn parse_iso6709(s: &str) -> Option<(f64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A picture without EXIF in a file without an extension (how every upload arrives) still has its size.
+    #[test]
+    fn a_picture_without_exif_or_extension_has_its_size() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, format, mime) in [
+            ("jpeg", image::ImageFormat::Jpeg, "image/jpeg"),
+            ("png", image::ImageFormat::Png, "image/png"),
+        ] {
+            let path = tmp.path().join(name);
+            image::RgbImage::new(192, 108)
+                .save_with_format(&path, format)
+                .unwrap();
+            let x = extract(
+                &path,
+                mime,
+                &ClientMeta::default(),
+                chrono_tz::Europe::Copenhagen,
+                Path::new("ffprobe"),
+            );
+            assert_eq!((x.width, x.height), (Some(192), Some(108)), "{name}");
+        }
+    }
 
     #[test]
     fn iso6709_and_apple_dates_parse() {

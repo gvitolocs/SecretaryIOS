@@ -1,5 +1,5 @@
 import { Sheet } from "../../page";
-import { createSignal, Show } from "solid-js";
+import { createSignal, For, Show } from "solid-js";
 import { createAlbum, deleteAlbum, renameAlbum, type AlbumCard } from "../../../api/gallery";
 import { t } from "../../../i18n";
 import { Modal } from "../Modal";
@@ -34,23 +34,24 @@ function Errors(props: { message: string | null }) {
   );
 }
 
-/** A name for an album: used to make one and to rename one. */
-function NameDialog(props: { wide?: boolean; id: string; heading: string; submit: string; initial: string; onSave: (title: string) => Promise<void>; onCancel: () => void }) {
+/** A name for an album or a section: used to make one and to rename one. */
+function NameDialog(props: { wide?: boolean; id: string; heading: string; submit: string; initial: string; placeholder?: string; /** Names to choose from while typing. */ known?: string[]; /** No name is an answer too. */ optional?: boolean; onSave: (title: string) => Promise<void>; onCancel: () => void }) {
   const [title, setTitle] = createSignal(props.initial);
   const { busy, error, run } = useAction();
   const form = () => (
       <form id={`${props.id}-form`}
-        onSubmit={(e) => { e.preventDefault(); const name = title().trim(); if (name) void run(() => props.onSave(name)); }}>
+        onSubmit={(e) => { e.preventDefault(); const name = title().trim(); if (name || props.optional) void run(() => props.onSave(name)); }}>
         <Show when={!props.wide}><h2 id={`${props.id}-title`} class="gv-dialog-title">{props.heading}</h2></Show>
         <div class={props.wide ? "pg-field" : "gv-dialog-body"}>
           <label class={props.wide ? "pg-field-label" : "field-label"} for={`${props.id}-name`}>{t("galleryAlbums.nameLabel")}</label>
-          <input id={`${props.id}-name`} class={props.wide ? "pg-input" : "text-input"} type="text" maxLength={120} placeholder={t("galleryAlbums.namePlaceholder")} value={title()} disabled={busy()} onInput={(e) => setTitle(e.currentTarget.value)} />
+          <input id={`${props.id}-name`} class={props.wide ? "pg-input" : "text-input"} type="text" maxLength={props.known ? 80 : 120} list={props.known?.length ? `${props.id}-known` : undefined} placeholder={props.placeholder ?? t("galleryAlbums.namePlaceholder")} value={title()} disabled={busy()} onInput={(e) => setTitle(e.currentTarget.value)} />
+          <Show when={props.known?.length}><datalist id={`${props.id}-known`}><For each={props.known}>{(name) => <option value={name} />}</For></datalist></Show>
           <Errors message={error()} />
         </div>
         <Show when={!props.wide}><div class="gv-dialog-actions">{actions()}</div></Show>
       </form>
   );
-  const actions = () => <><button type="button" class={props.wide ? "pg-btn" : "btn"} disabled={busy()} onClick={() => props.onCancel()}>{t("common.cancel")}</button><button type="submit" form={`${props.id}-form`} class={props.wide ? "pg-cta" : "btn btn--primary"} disabled={busy() || !title().trim()}>{busy() ? t("common.saving") : props.submit}</button></>;
+  const actions = () => <><button type="button" class={props.wide ? "pg-btn" : "btn"} disabled={busy()} onClick={() => props.onCancel()}>{t("common.cancel")}</button><button type="submit" form={`${props.id}-form`} class={props.wide ? "pg-cta" : "btn btn--primary"} disabled={busy() || (!props.optional && !title().trim())}>{busy() ? t("common.saving") : props.submit}</button></>;
   return (
     <Show when={props.wide} fallback={<Modal labelledBy={`${props.id}-title`} busy={busy()} onClose={props.onCancel}>{form()}</Modal>}>
       <Sheet open title={props.heading} onClose={() => { if (!busy()) props.onCancel(); }} footer={actions()}>{form()}</Sheet>
@@ -80,6 +81,23 @@ export function RenameAlbumDialog(props: { album: AlbumCard; onRenamed: (album: 
       submit={t("common.save")}
       initial={props.album.title}
       onSave={async (title) => props.onRenamed(await renameAlbum(props.album.id, title))}
+      onCancel={props.onCancel}
+    />
+  );
+}
+
+/** The section the chosen pictures go into; an empty name takes them out of theirs. */
+export function SectionDialog(props: { initial: string; known: string[]; onSave: (section: string | null) => Promise<void>; onCancel: () => void }) {
+  return (
+    <NameDialog
+      id="al-section"
+      heading={t("galleryAlbums.section")}
+      submit={t("common.save")}
+      initial={props.initial}
+      placeholder={t("galleryAlbums.noSection")}
+      known={props.known}
+      optional
+      onSave={(name) => props.onSave(name || null)}
       onCancel={props.onCancel}
     />
   );

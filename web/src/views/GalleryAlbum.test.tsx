@@ -58,6 +58,7 @@ function backend(opts: { album?: unknown; missing?: boolean; empty?: boolean } =
       if (call.method === "DELETE") return { status: 204 };
       return { body: current };
     }
+    if (url.pathname === "/v1/media/albums/alb_1/section") return { body: { changed: 1, sections: (call.body as { section: string | null }).section ? [{ title: "Pokopia Camera", count: 2 }] : [] } };
     if (url.pathname === "/v1/media/sources") return { body: { sources: [], all: { photos: 4, videos: 0 } } };
     if (url.pathname === "/v1/media/items/batch") {
       const body = call.body as Backend["batches"][number];
@@ -187,6 +188,39 @@ describe("an album's view (/gallery/album/:id)", () => {
     expect(sheet).toHaveAttribute("data-kind", "album");
     expect(sheet).toHaveAttribute("data-album", "alb_1");
     expect(sheet).toHaveAttribute("data-title", "Holiday");
+  });
+
+  it("shows one section of the album and takes its last photo out of it", async () => {
+    const b = backend({ album: album({ sections: [{ title: "Pokopia Camera", count: 2 }] }) });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Pokopia Camera 2" }));
+    await waitFor(() => expect(b.lists.at(-1)!.get("section")).toBe("Pokopia Camera"));
+    expect(b.lists[0]!.has("section")).toBe(false);
+    await waitFor(() => expect(tiles()).toHaveLength(4));
+    fireEvent.click(open(0), { ctrlKey: true });
+    fireEvent.click(await screen.findByRole("button", { name: "Section" }));
+    const input = within(await screen.findByRole("dialog")).getByLabelText("Name") as HTMLInputElement;
+    expect(input.value).toBe("Pokopia Camera");
+    fireEvent.input(input, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    // The section went with it, so the whole album is listed again.
+    await waitFor(() => expect(b.lists.at(-1)!.has("section")).toBe(false));
+    expect(b.calls.find((c) => c.method === "PUT")?.body).toEqual({ item_ids: ["p1"], section: null });
+    expect(screen.queryByRole("button", { name: /Pokopia Camera/ })).toBeNull();
+  });
+
+  it("puts the selected photos into a new section", async () => {
+    const b = backend();
+    mount();
+    await waitFor(() => expect(tiles()).toHaveLength(4));
+    fireEvent.click(open(1), { ctrlKey: true });
+    fireEvent.click(open(2), { ctrlKey: true });
+    fireEvent.click(await screen.findByRole("button", { name: "Section" }));
+    fireEvent.input(within(await screen.findByRole("dialog")).getByLabelText("Name"), { target: { value: " Pokopia Camera " } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByRole("button", { name: "Pokopia Camera 2" })).toBeInTheDocument();
+    expect(b.calls.find((c) => c.method === "PUT")?.body).toEqual({ item_ids: ["p2", "p3"], section: "Pokopia Camera" });
+    expect(screen.queryByRole("toolbar", { name: "Actions for the selected photos" })).toBeNull();
   });
 
   it("removes the selected photos from the album and keeps them in the Gallery", async () => {

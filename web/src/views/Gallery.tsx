@@ -2,7 +2,7 @@ import { Button, Card, EmptyState, ErrorState, LoadingState, Page, PageGrid, use
 import { GalleryDetail, GalleryHeader } from "../components/gallery/GalleryHeader";
 import { Dynamic } from "solid-js/web";
 import { A, useNavigate, useSearchParams } from "@solidjs/router";
-import { createEffect, createMemo, createResource, createSignal, on, onCleanup, Show, Suspense } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, on, onCleanup, Show, Suspense } from "solid-js";
 import {
   batch,
   createStack,
@@ -16,6 +16,7 @@ import {
   listSimilar,
   listSources,
   searchSmart,
+  setAlbumSection,
   type EmbeddingStatus,
   type GalleryCategory,
   type GalleryItem,
@@ -24,6 +25,7 @@ import {
   type SourceKind,
 } from "../api/gallery";
 import { AlbumPicker } from "../components/gallery/AlbumPicker";
+import { SectionDialog } from "../components/gallery/albums/AlbumDialogs";
 import { AlbumTools } from "../components/gallery/albums/AlbumTools";
 import { DeleteDialog, type DeleteResult } from "../components/gallery/DeleteDialog";
 import { GalleryViewer } from "../components/gallery/GalleryViewer";
@@ -115,6 +117,8 @@ export default function GalleryView(props: { trash?: boolean; archive?: boolean;
   const [jxl] = createResource(supportsJxl);
   const navigate = useNavigate();
   const [album, { mutate: setAlbum }] = createResource(albumId, (id) => getAlbum(id).catch(() => null));
+  const [section, setSection] = createSignal<string | null>(null);
+  createEffect(on(albumId, () => setSection(null), { defer: true }));
   const albumGone = () => !!albumId() && !album.loading && !album();
   // A person's page: the same grid over the photos with that person's face (the people API pages them).
   const [person, { mutate: setPerson, refetch: refetchPerson }] = createResource(personId, (id) => getPerson(id, groupKind).catch(() => null));
@@ -166,6 +170,7 @@ export default function GalleryView(props: { trash?: boolean; archive?: boolean;
         archived: archive() || undefined,
         bbox: bbox(),
         album: albumId(),
+        section: section() ?? undefined,
         person: personId(),
         category: categoryId(),
       },
@@ -181,7 +186,7 @@ export default function GalleryView(props: { trash?: boolean; archive?: boolean;
   }, (request) => (request.category ? listCategoryItems(request.category, request) : request.person ? listPersonItems(request.person, request, groupKind) : listGallery(request)));
   const feed = createGalleryFeed(query, pager);
   const items = feed.items;
-  const filtered = () => kind() !== "all" || favorite() || !!from() || !!to() || !!q() || !!bbox() || similarOn();
+  const filtered = () => kind() !== "all" || favorite() || !!from() || !!to() || !!q() || !!bbox() || !!section() || similarOn();
 
   const [months, { refetch: refetchMonths }] = createResource(
     // The scrubber counts the whole library, so an album doesn't ask for it.
@@ -478,6 +483,22 @@ export default function GalleryView(props: { trash?: boolean; archive?: boolean;
     refreshCounts();
   }
 
+  const [sectionFor, setSectionFor] = createSignal<string[] | null>(null);
+  async function putInSection(name: string | null) {
+    const id = albumId();
+    const chosen = sectionFor();
+    if (!id || !chosen) return;
+    const sections = await setAlbumSection(id, chosen, name);
+    setAlbum((a) => (a ? { ...a, sections } : a));
+    setSectionFor(null);
+    clearSelection();
+    const shown = section();
+    if (shown === null) return;
+    // The list shows one section: what left it goes, and with its last picture the section itself.
+    if (!sections.some((s) => s.title === shown)) setSection(null);
+    else if (name?.toLowerCase() !== shown.toLowerCase()) feed.remove(chosen);
+  }
+
   async function restoreSelected(chosen = selectedItems()) {
     if (!chosen.length || busy()) return;
     const done = await run("restore", chosen);
@@ -572,6 +593,7 @@ export default function GalleryView(props: { trash?: boolean; archive?: boolean;
     setDraft("");
     setQ("");
     setSimilar(null);
+    setSection(null);
     if (bbox()) setParams({ bbox: undefined });
   };
 
@@ -685,12 +707,20 @@ export default function GalleryView(props: { trash?: boolean; archive?: boolean;
             archive={archive()}
             onArchive={() => void archiveSelected()}
             onRemoveFromAlbum={albumId() ? () => void removeFromAlbum() : undefined}
+            onSection={albumId() ? () => setSectionFor(selectedItems().map((i) => i.id)) : undefined}
           />
         </Show>
         <Show when={!shelf() && (sources()?.sources.length ?? 0) > 0}>
           <SourceBar sources={sources()!.sources} all={sources()!.all} value={origin()} onChange={chooseOrigin} />
         </Show>
         <div class="g-filters" role="group" aria-label={t("gallery.filters")}>
+          <For each={album()?.sections}>
+            {(s) => (
+              <button type="button" class="g-chip" aria-pressed={section() === s.title} onClick={() => setSection((v) => (v === s.title ? null : s.title))}>
+                {s.title} <span class="g-source__count">{s.count}</span>
+              </button>
+            )}
+          </For>
           <div class="g-seg" role="group" aria-label={t("gallery.typeLabel")}>
             {seg("all", t("gallery.typeAll"))}
             {seg("photo", t("gallery.typePhotos"))}
@@ -904,6 +934,9 @@ export default function GalleryView(props: { trash?: boolean; archive?: boolean;
       />
       <Show when={sharing()}>
         {(list) => <ShareSheet target={{ kind: "items", items: list() }} onClose={() => setSharing(null)} />}
+      </Show>
+      <Show when={sectionFor()}>
+        <SectionDialog initial={section() ?? ""} known={(album()?.sections ?? []).map((s) => s.title)} onSave={putInSection} onCancel={() => setSectionFor(null)} />
       </Show>
       <Show when={albumFor()}>
         {(list) => (

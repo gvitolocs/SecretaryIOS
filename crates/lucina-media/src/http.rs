@@ -130,6 +130,7 @@ pub fn router(lib: Library, extra: Option<Router>) -> Router {
         .merge(crate::share_http::owner_routes())
         .merge(crate::share_http::public_routes())
         .merge(crate::share_sel::routes())
+        .merge(crate::sections::routes())
         .merge(crate::share_guest::owner_routes())
         .merge(crate::share_guest::public_routes())
         .merge(crate::renditions::routes())
@@ -1549,7 +1550,13 @@ async fn get_album(
 ) -> ApiResult<Json<db::Album>> {
     Ok(Json(
         lib.db
-            .call(move |c| db::get_album(c, &id))
+            .call(move |c| {
+                let mut album = db::get_album(c, &id)?;
+                if let Some(a) = &mut album {
+                    a.sections = crate::sections::of_album(c, &a.id)?;
+                }
+                Ok(album)
+            })
             .await?
             .ok_or_else(not_found)?,
     ))

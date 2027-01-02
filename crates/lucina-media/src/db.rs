@@ -277,6 +277,8 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     crate::bgupload::migrate(conn)?;
     // Pictures added by people with a share link (2027-01-01): `share_guest.rs`.
     crate::share_guest::migrate(conn)?;
+    // Sections of an album (2027-01-02): `sections.rs`.
+    crate::sections::migrate(conn)?;
     Ok(())
 }
 
@@ -616,6 +618,8 @@ pub struct ListQuery {
     pub from: Option<String>,
     pub to: Option<String>,
     pub album: Option<String>,
+    /// With `album`: only the pictures in this section of it (`sections.rs`).
+    pub section: Option<String>,
     pub q: Option<String>,
     /// `lat,lon,km`
     pub near: Option<String>,
@@ -833,9 +837,16 @@ pub(crate) fn list_filters(q: &ListQuery) -> (Vec<String>, Vec<rusqlite::types::
         // An album id, or a title (the player apps filter by title).
         args.push(a.clone().into());
         let n = args.len();
+        let section = match &q.section {
+            Some(s) => {
+                args.push(s.clone().into());
+                format!(" AND ai.section = ?{}", args.len())
+            }
+            None => String::new(),
+        };
         wh.push(format!(
             "i.id IN (SELECT ai.item_id FROM album_items ai JOIN albums al ON al.id = ai.album_id \
-             WHERE (al.id = ?{n} OR al.title = ?{n} COLLATE NOCASE) AND {})",
+             WHERE (al.id = ?{n} OR al.title = ?{n} COLLATE NOCASE) AND {}{section})",
             not_share_album("al")
         ));
     }
@@ -965,6 +976,9 @@ pub struct Album {
     pub count: i64,
     pub created_at: String,
     pub updated_at: String,
+    /// Named parts of the album (`sections.rs`); filled only for one album (`GET albums/{id}`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<crate::sections::Section>,
 }
 
 /// `ListQuery::scope` as SQL on `items i`; the film labels go into `args` (numbered `?N`).
@@ -1213,13 +1227,14 @@ pub fn item_visible_in_album(
     .exists(params![album_id, item_id])
 }
 
-/// The visible items of an album, newest first, from `offset` (a share's page and its item list).
+/// The visible items of an album from `offset`, each with its section: first the ones without, then section by
+/// section (`sections.rs`), newest first in each (a share's page and its item list).
 pub fn album_visible_items(
     c: &Connection,
     album_id: &str,
     offset: usize,
     limit: usize,
-) -> rusqlite::Result<(Vec<Item>, i64)> {
+) -> rusqlite::Result<(Vec<(Item, Option<String>)>, i64)> {
     let total: i64 = c.query_row(
         "SELECT COUNT(*) FROM album_items ai JOIN items i ON i.id = ai.item_id \
          WHERE ai.album_id = ?1 AND i.trashed_at IS NULL AND i.hidden = 0",
@@ -1232,14 +1247,14 @@ pub fn album_visible_items(
         .collect::<Vec<_>>()
         .join(", ");
     let mut st = c.prepare(&format!(
-        "SELECT {cols} FROM album_items ai JOIN items i ON i.id = ai.item_id \
+        "SELECT {cols}, ai.section AS album_section FROM album_items ai JOIN items i ON i.id = ai.item_id \
          WHERE ai.album_id = ?1 AND i.trashed_at IS NULL AND i.hidden = 0 \
-         ORDER BY i.sort_at DESC, i.id DESC LIMIT ?2 OFFSET ?3"
+         ORDER BY ai.section IS NOT NULL, ai.section COLLATE NOCASE, ai.section, i.sort_at DESC, i.id DESC \
+         LIMIT ?2 OFFSET ?3"
     ))?;
-    let rows = st.query_map(
-        params![album_id, limit as i64, offset as i64],
-        item_from_row,
-    )?;
+    let rows = st.query_map(params![album_id, limit as i64, offset as i64], |r| {
+        Ok((item_from_row(r)?, r.get("album_section")?))
+    })?;
     Ok((rows.collect::<rusqlite::Result<_>>()?, total))
 }
 
@@ -1274,6 +1289,7 @@ fn album_from_row(r: &Row) -> rusqlite::Result<Album> {
         count: r.get(4)?,
         created_at: r.get(5)?,
         updated_at: r.get(6)?,
+        sections: Vec::new(),
     })
 }
 

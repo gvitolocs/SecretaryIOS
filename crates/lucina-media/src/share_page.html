@@ -44,6 +44,10 @@ h1 { margin: 0; font-size: clamp(28px, 6vw, 46px); font-weight: 700; letter-spac
 /* Rows that fill the width, every picture whole */
 #grid { display: flex; flex-wrap: wrap; gap: var(--gap); padding: 0 var(--pad) 120px; }
 #grid::after { content: ""; flex: 1e9 1 0; }
+.part { flex: 1 0 100%; scroll-margin-top: 14px; margin: 30px 4px 8px; font-size: 21px; font-weight: 700; letter-spacing: -.01em; animation: rise .55s var(--ease) both; } .part:first-child { margin-top: 4px; }
+#parts { display: flex; gap: 8px; overflow-x: auto; scrollbar-width: none; padding: 0 calc(var(--pad) + 4px) 14px; } #parts:empty { display: none; }
+#parts button { flex: none; display: flex; align-items: center; gap: 8px; height: 38px; padding: 0 15px; border-radius: 19px; font-size: 15px; font-weight: 600; animation: rise .55s var(--ease) both; transition: transform .25s var(--spring); } #parts button:active { transform: scale(.95); } #parts span { color: var(--dim); font-weight: 400; font-variant-numeric: tabular-nums; }
+.fill { flex: 1e9 1 0; margin-right: calc(-1 * var(--gap)); }
 .tile { position: relative; flex: var(--r) 1 calc(var(--r) * var(--row)); max-width: calc(var(--r) * var(--row) * 1.7); overflow: hidden; border-radius: 14px; background: var(--card); aspect-ratio: var(--r); animation: rise .55s var(--ease) both; animation-delay: var(--d); }
 .tile::before { content: ""; position: absolute; inset: 0; background: linear-gradient(100deg, #fff0 30%, #ffffff12 50%, #fff0 70%) 0 0 / 220% 100%; animation: shine 1.4s linear infinite; }
 .tile.in::before { display: none; }
@@ -143,6 +147,7 @@ h1 { margin: 0; font-size: clamp(28px, 6vw, 46px); font-weight: 700; letter-spac
 </svg>
 <header id="hero"><div><h1>{{TITLE}}</h1><p id="count"><svg aria-hidden="true"><use href="#i-pics"/></svg><span>{{COUNT}}</span></p></div>
   <div class="acts"><button id="pickMode" class="round glass"><svg><use href="#i-select"/></svg></button><button id="shareAll" class="round glass"><svg><use href="#i-share"/></svg></button><button id="saveAll" class="round glass"><svg><use href="#i-down"/></svg></button></div></header>
+<nav id="parts"></nav>
 <main id="grid"></main>
 <div id="end"></div>
 
@@ -216,10 +221,24 @@ h1 { margin: 0; font-size: clamp(28px, 6vw, 46px); font-weight: 700; letter-spac
       if (r.status === 404 || r.status === 410) { ended = true; if (!items.length) gone(); return; }
       if (!r.ok) throw new Error(r.status);
       const page = await r.json();
+      if (!items.length && page.items.length) {
+        $("parts").append(...(page.sections || []).map(part));
+        const c = document.createElement("img"); c.alt = ""; load(c, base + (page.cover || page.items[0].large), () => c.classList.add("in")); $("hero").prepend(c);
+      }
       page.items.forEach((it, k) => tile(it, k));
       cursor = page.next_cursor; ended = !cursor;
     } catch { await pause(3000); } finally { loading = false; }
     if (!ended) watch.unobserve($("end")), watch.observe($("end"));
+  }
+  /** The button at the top that goes to a section, loading the pictures before it. */
+  function part(s) {
+    const b = make("button", "glass", s.title, make("span", "", s.count));
+    b.addEventListener("click", async () => {
+      const head = () => [...grid.querySelectorAll(".part")].find(h => h.textContent === s.title);
+      while (!head() && !ended) { await more(); if (loading) await pause(120); }
+      head()?.scrollIntoView({ behavior: calm ? "instant" : "smooth" });
+    });
+    return b;
   }
   function gone() {
     const box = make("div", "", icon("off"), make("span", "", w.gone)); box.id = "gone";
@@ -227,6 +246,8 @@ h1 { margin: 0; font-size: clamp(28px, 6vw, 46px); font-weight: 700; letter-spac
   }
   function tile(it, k) {
     const i = items.push(it) - 1;
+    // The server sends the pictures without a section first, then section by section.
+    if (it.section && it.section !== items[i - 1]?.section) grid.append(make("i", "fill"), make("h2", "part", it.section));
     const b = make("button", "tile"), img = document.createElement("img");
     const ratio = it.width && it.height ? Math.min(2.4, Math.max(.6, it.width / it.height)) : 1;
     b.style.setProperty("--r", ratio.toFixed(3)); b.style.setProperty("--d", Math.min(k, 14) * 35 + "ms");
@@ -240,7 +261,6 @@ h1 { margin: 0; font-size: clamp(28px, 6vw, 46px); font-weight: 700; letter-spac
     b.addEventListener("contextmenu", e => { if (held || picking) e.preventDefault(); });
     b.addEventListener("click", e => { if (held) { held = false; return; } picking || e.target.closest(".tick") ? mark1(i) : open(i); });
     it.tile = b; grid.append(b); slide(it);
-    if (i === 0) { const c = document.createElement("img"); c.alt = ""; load(c, base + it.large, () => c.classList.add("in")); $("hero").prepend(c); }
   }
   async function everything() { while (!ended) { await more(); if (loading) await pause(200); } return items; }
 
@@ -264,7 +284,7 @@ h1 { margin: 0; font-size: clamp(28px, 6vw, 46px); font-weight: 700; letter-spac
   const picks = () => [...chosen].sort((a, b) => a - b).map(i => items[i]);
 
   // ---- taking pictures along ----
-  // The file people get is the original where the link allows it, else the large copy (no place, no camera).
+  // The file a visitor gets is the original where the link allows it, else the large copy (no place, no camera).
   const source = it => it.kind === "video" ? it.play : base + (it.original || it.large);
   const kinds = { "image/png": "png", "image/webp": "webp", "image/heic": "heic", "image/gif": "gif" };
   const named = (it, type) => `${title.replace(/[\\/:*?"<>|]+/g, " ").trim() || "album"} ${String(items.indexOf(it) + 1).padStart(3, "0")}.${it.kind === "video" ? "mp4" : kinds[type] || "jpg"}`;
