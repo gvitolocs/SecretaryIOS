@@ -402,12 +402,7 @@ impl World {
 
     /// As [`World::errored`], with labels the run starts with — `lucina.continued-on` for a run
     /// another agent has taken on, which the watch must not touch.
-    async fn run_with(
-        &self,
-        provider: &str,
-        by: Option<&str>,
-        extra: &[(&str, &str)],
-    ) -> String {
+    async fn run_with(&self, provider: &str, by: Option<&str>, extra: &[(&str, &str)]) -> String {
         let n = self.runs.fetch_add(1, Ordering::SeqCst);
         let cwd = self.dir.path().join(format!("run{n}"));
         std::fs::create_dir_all(&cwd).unwrap();
@@ -797,8 +792,7 @@ async fn a_dead_login_is_not_asked_and_says_sign_in_once() {
     qoder.blocks(AUTH, None);
     w.errored("qoder", None).await;
     until("the breaker tripped on the login", || {
-        w.m
-            .tripped_providers()
+        w.m.tripped_providers()
             .get("qoder")
             .is_some_and(|t| t.reason == "authentication")
     })
@@ -824,7 +818,11 @@ async fn a_dead_login_is_not_asked_and_says_sign_in_once() {
     w.pass(t0 + chrono::Duration::minutes(10)).await;
     w.pass(t0 + chrono::Duration::minutes(20)).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
-    assert_eq!(qoder.asks(), 0, "still not asked, ten and twenty minutes in");
+    assert_eq!(
+        qoder.asks(),
+        0,
+        "still not asked, ten and twenty minutes in"
+    );
     assert_eq!(
         w.pushes.count(),
         1,
@@ -840,10 +838,7 @@ async fn a_dead_login_is_not_asked_and_says_sign_in_once() {
         "one line in the log too: {log:?}"
     );
     assert_eq!(
-        w.m.watch_snapshot()["outages"]
-            .as_array()
-            .unwrap()
-            .len(),
+        w.m.watch_snapshot()["outages"].as_array().unwrap().len(),
         1,
         "and it is still followed"
     );
@@ -886,10 +881,7 @@ async fn a_provider_that_costs_money_is_never_asked() {
         "qoder is not in the list of providers a question is free for"
     );
     assert_eq!(
-        w.m.watch_snapshot()["outages"]
-            .as_array()
-            .unwrap()
-            .len(),
+        w.m.watch_snapshot()["outages"].as_array().unwrap().len(),
         1,
         "it is followed all the same"
     );
@@ -905,7 +897,11 @@ async fn a_provider_that_costs_money_is_never_asked() {
     w.pass(t0 + chrono::Duration::minutes(21)).await;
     let backs = w.backs();
     assert_eq!(backs.len(), 1, "the source said it is free: {backs:?}");
-    assert_eq!(qoder.asks(), 0, "and asking it cost nothing because it never happened");
+    assert_eq!(
+        qoder.asks(),
+        0,
+        "and asking it cost nothing because it never happened"
+    );
     w.waits_for(1).await;
     assert_eq!(
         w.pushes.titles().last().map(String::as_str),
@@ -942,10 +938,7 @@ async fn a_restart_keeps_what_the_watch_knew() {
         file.is_file(),
         "the watch keeps its file beside the breaker's"
     );
-    let outages = w.m.watch_snapshot()["outages"]
-        .as_array()
-        .unwrap()
-        .clone();
+    let outages = w.m.watch_snapshot()["outages"].as_array().unwrap().clone();
     assert_eq!(
         outages.len(),
         1,
@@ -972,7 +965,11 @@ async fn a_restart_keeps_what_the_watch_knew() {
         1,
         "the restarted watch still asks, and still tells"
     );
-    assert_eq!(qoder.asks(), 1, "one question, from the schedule the file kept");
+    assert_eq!(
+        qoder.asks(),
+        1,
+        "one question, from the schedule the file kept"
+    );
 }
 
 /// Point 4: a run the owner closed, or that another agent took on, is left alone.
@@ -1024,7 +1021,11 @@ async fn an_archived_run_is_left_alone() {
         AgentStatus::Closed,
         "the archived run is still closed"
     );
-    assert_eq!(w.status(&taken), AgentStatus::Error, "and so is the handed-on one");
+    assert_eq!(
+        w.status(&taken),
+        AgentStatus::Error,
+        "and so is the handed-on one"
+    );
     assert_eq!(
         qoder.starts(),
         3,
@@ -1052,12 +1053,7 @@ async fn an_archived_run_is_left_alone() {
 async fn quiet_settings_say_nothing_and_set_nothing_going() {
     let _gate = serial();
     let qoder = Arc::new(StandIn::new("qoder"));
-    let w = World::with(
-        vec![qoder.clone()],
-        None,
-        &config(&[], false, true, false),
-    )
-    .await;
+    let w = World::with(vec![qoder.clone()], None, &config(&[], false, true, false)).await;
     let reset = Utc::now() + chrono::Duration::seconds(2);
     qoder.blocks(&quota_error(reset), Some("quota"));
     let stopped = w.errored("qoder", None).await;
@@ -1088,7 +1084,11 @@ async fn quiet_settings_say_nothing_and_set_nothing_going() {
         json!(0),
         "resume_on_provider_back = off starts nothing"
     );
-    assert_eq!(w.pushes.count(), 0, "notify_provider_back = off pushes nothing");
+    assert_eq!(
+        w.pushes.count(),
+        0,
+        "notify_provider_back = off pushes nothing"
+    );
     assert_eq!(
         w.status(&stopped),
         AgentStatus::Error,
@@ -1170,19 +1170,22 @@ async fn what_waited_goes_in_order_and_at_a_pace() {
         AgentStatus::Error,
         "then the oldest of the others"
     );
-    assert_eq!(w.status(&middle), AgentStatus::Error, "the pace held these back");
+    assert_eq!(
+        w.status(&middle),
+        AgentStatus::Error,
+        "the pace held these back"
+    );
     assert_eq!(w.status(&newest), AgentStatus::Error);
     let lines = timeline(&w, &mine);
     assert!(
         lines.iter().any(|l| l.contains("Qoder is back")),
         "the timeline says why it goes on: {lines:?}"
     );
-    let back = w
-        .m
-        .watch_log()
-        .into_iter()
-        .find(|l| l["kind"] == json!("back"))
-        .expect("a back line");
+    let back =
+        w.m.watch_log()
+            .into_iter()
+            .find(|l| l["kind"] == json!("back"))
+            .expect("a back line");
     assert_eq!(back["resumed"], json!(2), "and the log says how many");
 
     // The next minute: the two it owed go on, and nothing is owed after that.
@@ -1192,4 +1195,190 @@ async fn what_waited_goes_in_order_and_at_a_pace() {
     })
     .await;
     assert_eq!(w.runs_of().len(), 4, "no run was started besides the four");
+}
+
+// -- the scenarios the header names for accounts and for no `lane` --------------------------
+
+const FAKE_AGY: &str = env!("CARGO_BIN_EXE_lucina-fake-agy");
+
+/// An Antigravity profile and its account entry in the manifest, as the pool reads them back.
+fn stage_account(home: &Path, id: &str, email: &str) {
+    let dir = home.join(".gemini").join(format!("antigravity-cli-{id}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("antigravity-oauth-token"), b"FAKE-TEST-TOKEN\n").unwrap();
+    std::fs::write(
+        dir.join("cli.log"),
+        format!("applyAuthResult: email={email}, authMethod=consumer\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("behavior.json"),
+        serde_json::to_string_pretty(&json!({ "log_email": email })).unwrap(),
+    )
+    .unwrap();
+}
+
+fn stage_manifest(home: &Path, accounts: Value) {
+    let path = home.join(".config/lucina-agentd/antigravity-accounts.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let body = json!({ "activeId": "acct-a", "accounts": accounts });
+    std::fs::write(path, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+}
+
+/// Point 6, "two accounts within 5 minutes": two Antigravity accounts of one provider are held
+/// until the same reset; both come back in one pass. The pages and the stream see both comings back,
+/// the owner gets one "is back" notice.
+///
+/// Fails when each account pushes its own notice for the one provider, so the owner is told the same
+/// thing twice within a minute.
+#[tokio::test]
+async fn two_accounts_of_one_provider_are_one_notice() {
+    let _gate = serial();
+    let keep = scratch();
+    let home = keep.path().join("agy-home");
+    stage_account(&home, "acct-a", "a@example.com");
+    stage_account(&home, "acct-b", "b@example.com");
+    stage_manifest(
+        &home,
+        json!([
+            {"id": "acct-a", "label": "Alpha", "email": "a@example.com", "appDataDir": "antigravity-cli-acct-a", "signedIn": true, "active": true, "isDefault": false},
+            {"id": "acct-b", "label": "Beta", "email": "b@example.com", "appDataDir": "antigravity-cli-acct-b", "signedIn": true, "active": false, "isDefault": false}
+        ]),
+    );
+    let start = Utc::now();
+    let clock_cell = Arc::new(Mutex::new(start));
+    let cell = clock_cell.clone();
+    let clock: lucina_agentd::providers::antigravity::Clock =
+        Arc::new(move || *cell.lock().unwrap());
+    let agy = lucina_agentd::providers::antigravity::AntigravityProvider::new_with(
+        PathBuf::from(FAKE_AGY),
+        None,
+        home.clone(),
+        lucina_agentd::providers::antigravity::AntigravityConfig::default(),
+        clock,
+    );
+    let reset = start + chrono::Duration::seconds(2);
+    for id in ["acct-a", "acct-b"] {
+        agy.pool().mark_exhausted(id, reset, "quota").unwrap();
+    }
+    let w = World::start(vec![agy.clone() as Arc<dyn Provider>]).await;
+
+    // Both are held: the pass sees two outages of one provider.
+    w.pass(start).await;
+    w.pushes.taken();
+
+    // The reset passes, both accounts answer, in one pass.
+    let back_at = reset + chrono::Duration::seconds(61);
+    *clock_cell.lock().unwrap() = back_at;
+    w.pass(back_at).await;
+    w.waits_for(1).await;
+    assert_eq!(
+        w.backs().len(),
+        2,
+        "each account's coming back is still said to the pages: {:?}",
+        w.backs()
+    );
+    assert_eq!(
+        w.pushes.count(),
+        1,
+        "one notice to the owner for the provider: {:?}",
+        w.pushes.titles()
+    );
+}
+
+/// Point 6, "`lane` absent": a service without a `lane` path, or with one that is not on disk,
+/// still follows its providers and says when they are back. Asked of the lane, the watch gets
+/// nothing and moves on.
+///
+/// Fails when the provider watch depends on `lane` being there, or when the missing binary is an
+/// error that stops the pass.
+async fn follows_a_provider_back_without_lane(lane: Option<PathBuf>) {
+    let qoder = Arc::new(StandIn::new("qoder"));
+    let w = World::with(vec![qoder.clone()], lane, "").await;
+    let reset = Utc::now() + chrono::Duration::seconds(2);
+    qoder.blocks(&quota_error(reset), Some("quota"));
+    w.errored("qoder", None).await;
+    until("the breaker tripped", || {
+        w.m.tripped_providers().contains_key("qoder")
+    })
+    .await;
+    w.pass(Utc::now()).await;
+    w.pushes.taken();
+    qoder.free();
+    w.pass(reset + chrono::Duration::seconds(61)).await;
+    assert_eq!(
+        w.backs().len(),
+        1,
+        "the provider is followed without a lane: {:?}",
+        w.backs()
+    );
+    w.waits_for(1).await;
+}
+
+#[tokio::test]
+async fn no_lane_binary_means_only_providers_are_followed() {
+    let _gate = serial();
+    let keep = scratch();
+    follows_a_provider_back_without_lane(None).await;
+    follows_a_provider_back_without_lane(Some(keep.path().join("no-such-lane"))).await;
+}
+
+/// Point 6 and the header's lane row: a lane that is cooling is asked with `lane probe`, and when it
+/// answers without a quota its cooldown marker is removed, so it is not seen as out any more. The
+/// stand-in `lane` answers from files the scenario writes; the service's own marker is the one it
+/// removes.
+///
+/// Fails when the marker is left in place after the lane is free, so the lane keeps refusing
+/// work, or when the lane's probe is never asked at its reset time.
+#[tokio::test]
+async fn a_lane_goes_on_when_the_installed_lane_says_so() {
+    let _gate = serial();
+    let keep = scratch();
+    let quota_flag = keep.path().join("quota-flag");
+    let lane_bin = keep.path().join("lane");
+    let start = Utc::now();
+    let until = start + chrono::Duration::seconds(2);
+    // The marker the service reads and removes, in the HOME the scenario gives the service.
+    let w = World::with(Vec::new(), Some(lane_bin.clone()), "").await;
+    let marker = w.path().join("home/.cache/lane/cooldowns/zen-free.json");
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(
+        &marker,
+        format!(
+            "{{\"lane\":\"zen-free\",\"until\":\"{}\"}}\n",
+            until.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        ),
+    )
+    .unwrap();
+    std::fs::write(&quota_flag, b"").unwrap();
+    let script = format!(
+        "#!/bin/sh\n\
+         case \"$1\" in\n\
+           cooldown) if [ -f '{marker}' ]; then echo '{{\"lane\":\"zen-free\",\"until\":\"{until}\"}}'; fi; exit 0;;\n\
+           probe) if [ -f '{flag}' ]; then echo 'quota: zen-free exhausted'; exit 1; fi; echo ok; exit 0;;\n\
+           resume-held) echo '[]'; exit 0;;\n\
+           *) exit 1;;\n\
+         esac\n",
+        marker = marker.display(),
+        until = until.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        flag = quota_flag.display(),
+    );
+    common::write_exec(&lane_bin, &script);
+
+    // Out: the cooldown says so, and the question is due at the reset plus a minute.
+    w.pass(start).await;
+    assert!(w.backs().is_empty(), "not back while the lane is cooling");
+    // The lane still answers with a quota: nothing is said.
+    let back_at = until + chrono::Duration::seconds(61);
+    w.pass(back_at).await;
+    assert!(w.backs().is_empty(), "a quota answer is not a coming back");
+    std::fs::remove_file(&quota_flag).unwrap();
+    w.pass(back_at + chrono::Duration::minutes(11)).await;
+    let backs = w.backs();
+    assert_eq!(backs.len(), 1, "the lane is told back once: {backs:?}");
+    assert!(
+        !marker.exists(),
+        "its cooldown marker is removed, so the lane takes work again"
+    );
+    w.waits_for(1).await;
 }
