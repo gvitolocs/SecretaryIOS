@@ -49,8 +49,11 @@ mod routing;
 mod schedules;
 mod search;
 mod sessions;
+mod shelf;
 mod work;
 mod workspaces;
+
+pub use shelf::{ShelfItem, ShelfReport, ShelfRequest, SkippedItem};
 
 pub use breaker::{parse_reset, Breaker, CapsConfig, QueueConfig, Trip, CALLER_LABEL};
 pub use gate::{GateConfig, GateRequest, CONFIG_FILE};
