@@ -42,7 +42,7 @@ async fn stand_in_with_routes() -> (String, Arc<Mutex<Seen>>) {
                             "rows": [{
                                 "repo": "SecretaryIOS",
                                 "name": "tc-agent-archive",
-                                "path": "/tmp/wt/tc-agent-archive",
+                                "path": "/work-trees/SecretaryIOS/tc-agent-archive",
                                 "workspaceId": "wks_1",
                                 "branch": "tc-agent-archive",
                                 "head": "abc1234",
@@ -156,7 +156,7 @@ async fn stand_in_with_routes() -> (String, Arc<Mutex<Seen>>) {
                             "worktreeMissing": true,
                             "branch": "tc-gone",
                             "branchExists": true,
-                            "warning": "worktree is gone (/tmp/gone); branch tc-gone still exists"
+                            "warning": "worktree is gone (/work-trees/SecretaryIOS/gone); branch tc-gone still exists"
                         }],
                         "skipped": [],
                         "notFound": []

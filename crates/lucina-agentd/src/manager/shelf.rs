@@ -389,10 +389,7 @@ async fn worktree_block_reason(dir: &Path) -> Option<String> {
         );
     }
     // Check if HEAD exists (an unborn branch has no commits).
-    let head = git::read(dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).await;
-    if head.is_none() {
-        return None;
-    }
+    git::read(dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).await?;
     // Named branch vs detached HEAD.
     let branch = git::read(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await;
     let out = match branch.as_deref() {
@@ -519,6 +516,13 @@ struct Candidate {
     explicit_by_id: bool,
 }
 
+struct ShelfSelection {
+    candidates: Vec<Candidate>,
+    not_found: Vec<String>,
+    ws_by_id: HashMap<String, WorkspaceRecord>,
+    proj_root_by_id: HashMap<String, String>,
+}
+
 impl Manager {
     fn save_records_batch(&self, records: &[AgentRecord]) -> Result<(), ManagerError> {
         if records.is_empty() {
@@ -569,15 +573,7 @@ impl Manager {
         &self,
         req: &ShelfRequest,
         include_archived: bool,
-    ) -> Result<
-        (
-            Vec<Candidate>,
-            Vec<String>,
-            HashMap<String, WorkspaceRecord>,
-            HashMap<String, String>,
-        ),
-        ManagerError,
-    > {
+    ) -> Result<ShelfSelection, ManagerError> {
         let has_targets = req.targets.iter().any(|t| !t.trim().is_empty());
         let has_filter = req.has_filter();
         if !has_targets && !has_filter {
@@ -777,7 +773,12 @@ impl Manager {
             .into_iter()
             .filter_map(|id| selected.remove(&id))
             .collect();
-        Ok((candidates, not_found, ws_by_id, proj_root_by_id))
+        Ok(ShelfSelection {
+            candidates,
+            not_found,
+            ws_by_id,
+            proj_root_by_id,
+        })
     }
 
     /// Archive many agents in one pass over the store (`POST /agents/archive`).
@@ -787,8 +788,11 @@ impl Manager {
         req: ShelfRequest,
     ) -> Result<ShelfReport, ManagerError> {
         let started = Instant::now();
-        let (candidates, not_found, _ws_by_id, _proj_root_by_id) =
-            self.select_shelf_candidates(&req, false)?;
+        let ShelfSelection {
+            candidates,
+            not_found,
+            ..
+        } = self.select_shelf_candidates(&req, false)?;
         let live_sessions: HashSet<String> = self
             .pipeline()
             .claude_sessions()
@@ -1055,8 +1059,12 @@ impl Manager {
         req: ShelfRequest,
     ) -> Result<ShelfReport, ManagerError> {
         let started = Instant::now();
-        let (candidates, not_found, ws_by_id, proj_root_by_id) =
-            self.select_shelf_candidates(&req, true)?;
+        let ShelfSelection {
+            candidates,
+            not_found,
+            ws_by_id,
+            proj_root_by_id,
+        } = self.select_shelf_candidates(&req, true)?;
 
         let mut to_unarchive: Vec<Candidate> = Vec::new();
         let mut skipped: Vec<SkippedItem> = Vec::new();
