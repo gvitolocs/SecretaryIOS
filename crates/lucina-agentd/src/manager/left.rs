@@ -2299,11 +2299,12 @@ mod tests {
     fn cache_file_persists_throttles_and_recovers_from_corruption() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("left-cache.json");
+        let entry_path = tmp.path().join("x");
 
         // Corrupt file becomes an empty cache.
         std::fs::write(&file, "{ not valid json").unwrap();
         let c1 = Cache::open(Some(file.clone()));
-        assert!(c1.get_any_entry(Path::new("/tmp/x")).is_none());
+        assert!(c1.get_any_entry(&entry_path).is_none());
 
         // Write one entry and save (first save always runs).
         let stamp = WorktreeStamp {
@@ -2315,7 +2316,7 @@ mod tests {
             base_ref: Some("origin/main".into()),
         };
         c1.put_entry(
-            PathBuf::from("/tmp/x"),
+            entry_path.clone(),
             CachedGit {
                 stamp,
                 branch: Some("tc-a".into()),
@@ -2339,7 +2340,7 @@ mod tests {
 
         // Reopen simulates daemon restart: entry and last_used survived.
         let c2 = Cache::open(Some(file));
-        let loaded = c2.get_any_entry(Path::new("/tmp/x")).unwrap();
+        let loaded = c2.get_any_entry(&entry_path).unwrap();
         assert_eq!(loaded.head_short.as_deref(), Some("abc1234"));
         assert_eq!(loaded.uncommitted, Some(3));
         assert_eq!(loaded.trailer_leads, vec!["TC"]);
@@ -2349,8 +2350,8 @@ mod tests {
     #[test]
     fn in_flight_guard_allows_only_one_read_per_worktree() {
         let cache = Cache::default();
-        let p = PathBuf::from("/tmp/wt-one");
-        let q = PathBuf::from("/tmp/wt-two");
+        let p = PathBuf::from("/work-trees/one");
+        let q = PathBuf::from("/work-trees/two");
         let g1 = cache.try_begin_read(&p);
         assert!(g1.is_some());
         assert!(cache.is_in_flight(&p));
