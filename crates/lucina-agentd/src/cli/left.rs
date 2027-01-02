@@ -1,5 +1,7 @@
 //! `lagent left`: one list of every unfinished worktree and registered workspace.
 
+use std::io::IsTerminal;
+
 use clap::Args;
 use serde_json::Value;
 
@@ -80,36 +82,21 @@ fn query_encode(raw: &str) -> String {
     out
 }
 
-pub async fn left(client: &Client, a: &LeftArgs) -> Result<Output, CmdError> {
-    let mut params: Vec<String> = Vec::new();
-    if let Some(lead) = a.lead.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        params.push(format!("lead={}", query_encode(lead)));
+fn terminal_width() -> Option<usize> {
+    if !std::io::stdout().is_terminal() {
+        return None;
     }
-    if let Some(repo) = a.repo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        params.push(format!("repo={}", query_encode(repo)));
-    }
-    if a.mine {
-        let session = pipe::session();
-        params.push(format!("session={}", query_encode(&session)));
-    }
-    if a.all {
-        params.push("all=true".to_string());
-    }
-    if a.wait {
-        params.push("wait=true".to_string());
-    }
-    let path = if params.is_empty() {
-        "/left".to_string()
-    } else {
-        format!("/left?{}", params.join("&"))
-    };
-    let v = client.get(&path).await?;
-    let rows = v["rows"].as_array().cloned().unwrap_or_default();
-    let hidden_merged = v["mergedCleanCount"].as_u64().unwrap_or(0);
-    let hidden_no_git = v["noGitCount"].as_u64().unwrap_or(0);
-    let hidden_broken = v["brokenCount"].as_u64().unwrap_or(0);
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&w| w > 0)
+}
 
-    let table_rows: Vec<Vec<String>> = rows
+fn format_left_table(rows: &[Value], term_width: Option<usize>) -> String {
+    if rows.is_empty() {
+        return "Nothing left.".to_string();
+    }
+    let full_rows: Vec<Vec<String>> = rows
         .iter()
         .map(|r| {
             let repo_name = format!("{}/{}", s(&r["repo"]), s(&r["name"]));
@@ -161,27 +148,73 @@ pub async fn left(client: &Client, a: &LeftArgs) -> Result<Output, CmdError> {
                 "-".to_string()
             };
             let end = s(&r["agentEnd"]);
+            let next = s(&r["next"]);
             let title = r["agent"]["title"]
                 .as_str()
                 .map(|t| trunc(t, 40))
                 .unwrap_or_default();
-            let next = s(&r["next"]);
             vec![
-                repo_name, branch, head, uncmt, ahead, agent, end, title, next,
+                repo_name, branch, head, uncmt, ahead, agent, end, next, title,
             ]
         })
         .collect();
 
-    let mut text = if rows.is_empty() {
-        "Nothing left.".to_string()
+    let full_headers = [
+        "WORKTREE", "BRANCH", "HEAD", "DIRTY", "AHEAD", "AGENT", "END", "NEXT", "TITLE",
+    ];
+    let full_table = table(&full_headers, &full_rows);
+    let max_line_width = full_table
+        .lines()
+        .map(|l| l.chars().count())
+        .max()
+        .unwrap_or(0);
+
+    // Keep NEXT visible (and leave out TITLE) when output is not a terminal or narrower than the row.
+    let show_title = term_width.is_some_and(|w| w >= max_line_width);
+    if show_title {
+        full_table
     } else {
-        table(
-            &[
-                "WORKTREE", "BRANCH", "HEAD", "DIRTY", "AHEAD", "AGENT", "END", "TITLE", "NEXT",
-            ],
-            &table_rows,
-        )
+        let compact_rows: Vec<Vec<String>> = full_rows
+            .into_iter()
+            .map(|mut r| {
+                r.pop();
+                r
+            })
+            .collect();
+        table(&full_headers[..full_headers.len() - 1], &compact_rows)
+    }
+}
+
+pub async fn left(client: &Client, a: &LeftArgs) -> Result<Output, CmdError> {
+    let mut params: Vec<String> = Vec::new();
+    if let Some(lead) = a.lead.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        params.push(format!("lead={}", query_encode(lead)));
+    }
+    if let Some(repo) = a.repo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        params.push(format!("repo={}", query_encode(repo)));
+    }
+    if a.mine {
+        let session = pipe::session();
+        params.push(format!("session={}", query_encode(&session)));
+    }
+    if a.all {
+        params.push("all=true".to_string());
+    }
+    if a.wait {
+        params.push("wait=true".to_string());
+    }
+    let path = if params.is_empty() {
+        "/left".to_string()
+    } else {
+        format!("/left?{}", params.join("&"))
     };
+    let v = client.get(&path).await?;
+    let rows = v["rows"].as_array().cloned().unwrap_or_default();
+    let hidden_merged = v["mergedCleanCount"].as_u64().unwrap_or(0);
+    let hidden_no_git = v["noGitCount"].as_u64().unwrap_or(0);
+    let hidden_broken = v["brokenCount"].as_u64().unwrap_or(0);
+
+    let mut text = format_left_table(&rows, terminal_width());
     if !a.all {
         let mut parts = Vec::new();
         if hidden_merged > 0 {
@@ -205,4 +238,51 @@ pub async fn left(client: &Client, a: &LeftArgs) -> Result<Output, CmdError> {
         text,
         json: Some(v),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn table_omits_title_when_not_tty_or_narrow_and_places_next_before_title() {
+        let rows = vec![json!({
+            "repo": "Demo",
+            "name": "tc-fix",
+            "branch": "tc-fix",
+            "head": "abc1234",
+            "headAge": "2m",
+            "uncommitted": 1,
+            "ahead": 2,
+            "agent": {
+                "id": "ag_1234567890",
+                "runId": "TC-R100",
+                "provider": "qoder",
+                "title": "A very long task title that would push next off the right edge"
+            },
+            "agentEnd": "quota",
+            "next": "lagent resume ag_1234567890"
+        })];
+
+        // Non-terminal (None): TITLE omitted, NEXT intact at the end.
+        let non_tty = format_left_table(&rows, None);
+        let header = non_tty.lines().next().unwrap();
+        assert!(!header.contains("TITLE"), "header={header}");
+        assert!(header.ends_with("NEXT"), "header={header}");
+        assert!(non_tty.contains("lagent resume ag_1234567890"));
+
+        // Narrow terminal: TITLE omitted, NEXT intact.
+        let narrow = format_left_table(&rows, Some(80));
+        assert!(!narrow.lines().next().unwrap().contains("TITLE"));
+        assert!(narrow.contains("lagent resume ag_1234567890"));
+
+        // Wide terminal: NEXT appears before TITLE.
+        let wide = format_left_table(&rows, Some(220));
+        let wide_hdr = wide.lines().next().unwrap();
+        let next_pos = wide_hdr.find("NEXT").unwrap();
+        let title_pos = wide_hdr.find("TITLE").unwrap();
+        assert!(next_pos < title_pos, "wide_hdr={wide_hdr}");
+        assert!(wide.contains("lagent resume ag_1234567890"));
+    }
 }

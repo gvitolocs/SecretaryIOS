@@ -18,7 +18,7 @@
 //! - Non-git and broken `.git` directories are omitted without `--all` and counted in the
 //!   last line (`noGitCount`, `brokenCount`); `--all` lists them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,14 +26,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::stream::{self, StreamExt};
-use lucina_agents::events::SYSTEM_ERROR_PREFIX;
 use lucina_agents::ids::{parse_id, Kind};
 use lucina_agents::workspace::WorkspaceRecord;
-use lucina_agents::{AgentStatus, TimelineItem};
+use lucina_agents::AgentStatus;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio::sync::{mpsc, Notify, Semaphore};
 
+use super::handoff::{CONTINUED_ON_LABEL, HANDOFF_LABEL};
+use super::resume::{classify_last_turn_parts, LastTurnOutcome};
 use super::Manager;
 use crate::trunks;
 
@@ -55,8 +56,8 @@ pub const BG_ACTIVE_WINDOW_SECS: i64 = 24 * 3600;
 pub const SLOW_MS: u64 = 1000;
 /// Filename inside the daemon state directory.
 pub const CACHE_FILE: &str = "left-cache.json";
-/// Disk cache format version.
-const CACHE_VERSION: u32 = 1;
+/// Disk cache format version (v2 stores only the head commit's `Lead:` trailer(s)).
+const CACHE_VERSION: u32 = 2;
 /// Error label shown when a worktree's git cannot be read or times out.
 pub const GIT_NO_ANSWER: &str = "git: no answer";
 /// Maximum distinct `Lead:` trailer values stored per worktree.
@@ -268,9 +269,14 @@ struct DiskCache {
     last_used_unix: Option<i64>,
 }
 
+/// Number of tail timeline rows read for an unloaded agent when determining its last turn outcome.
+const OUTCOME_TAIL_ROWS: usize = 32;
+
 struct CacheState {
     entries: HashMap<PathBuf, CachedGit>,
     trunks: HashMap<PathBuf, CachedTrunk>,
+    canon_cache: HashMap<PathBuf, PathBuf>,
+    outcome_cache: HashMap<String, (AgentStatus, u64, AgentEnd)>,
     last_used_unix: Option<i64>,
     dirty: bool,
     last_saved: Option<Instant>,
@@ -284,6 +290,7 @@ pub(super) struct Cache {
     in_flight: Arc<Mutex<HashSet<PathBuf>>>,
     read_done: Arc<Notify>,
     fg_sem: Arc<Semaphore>,
+    trunk_sem: Arc<Semaphore>,
     bg_sem: Arc<Semaphore>,
 }
 
@@ -316,6 +323,8 @@ impl Cache {
         let mut state = CacheState {
             entries: HashMap::new(),
             trunks: HashMap::new(),
+            canon_cache: HashMap::new(),
+            outcome_cache: HashMap::new(),
             last_used_unix: None,
             dirty: false,
             last_saved: None,
@@ -359,8 +368,44 @@ impl Cache {
             in_flight: Arc::new(Mutex::new(HashSet::new())),
             read_done: Arc::new(Notify::new()),
             fg_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_GIT)),
+            trunk_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_GIT)),
             bg_sem: Arc::new(Semaphore::new(BG_CONCURRENT_GIT)),
         }
+    }
+
+    fn canon_cached(&self, path: &Path) -> PathBuf {
+        {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(c) = st.canon_cache.get(path) {
+                return c.clone();
+            }
+        }
+        let canon = canon_or_raw(path);
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.canon_cache.len() > 8192 {
+            st.canon_cache.clear();
+        }
+        st.canon_cache.insert(path.to_path_buf(), canon.clone());
+        canon
+    }
+
+    fn get_cached_outcome(
+        &self,
+        id: &str,
+        status: AgentStatus,
+        durable_seq: u64,
+    ) -> Option<AgentEnd> {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let &(s, seq, end) = st.outcome_cache.get(id)?;
+        (s == status && seq == durable_seq).then_some(end)
+    }
+
+    fn put_cached_outcome(&self, id: String, status: AgentStatus, durable_seq: u64, end: AgentEnd) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.outcome_cache.len() > 8192 {
+            st.outcome_cache.clear();
+        }
+        st.outcome_cache.insert(id, (status, durable_seq, end));
     }
 
     fn mark_used(&self, now_unix: i64) {
@@ -882,7 +927,28 @@ pub fn extract_branch_lead(name: &str) -> Option<String> {
     }
 }
 
-/// Parse commit count and distinct `Lead:` trailer values from `git log --format=%H%x00%B%x1e`.
+/// Extract `Lead:` trailer values from one commit body.
+fn parse_commit_leads(body: &str) -> Vec<String> {
+    let mut leads = Vec::new();
+    for line in body.lines() {
+        if let Some(val) = line.strip_prefix("Lead:") {
+            let clean: String = val
+                .chars()
+                .filter(|c| !c.is_ascii_control())
+                .collect::<String>()
+                .trim()
+                .to_ascii_uppercase();
+            if !clean.is_empty() && !leads.contains(&clean) && leads.len() < MAX_LEADS {
+                leads.push(clean);
+            }
+        }
+    }
+    leads
+}
+
+/// Parse commit count and distinct `Lead:` trailer values from all commits in
+/// `git log --format=%H%x00%B%x1e`.
+#[cfg(test)]
 fn parse_ahead_and_leads(output: &str) -> (usize, Vec<String>) {
     let mut count = 0usize;
     let mut leads = Vec::new();
@@ -899,17 +965,9 @@ fn parse_ahead_and_leads(output: &str) -> (usize, Vec<String>) {
         }
         count += 1;
         if leads.len() < MAX_LEADS {
-            for line in body.lines() {
-                if let Some(val) = line.strip_prefix("Lead:") {
-                    let clean: String = val
-                        .chars()
-                        .filter(|c| !c.is_ascii_control())
-                        .collect::<String>()
-                        .trim()
-                        .to_ascii_uppercase();
-                    if !clean.is_empty() && !leads.contains(&clean) && leads.len() < MAX_LEADS {
-                        leads.push(clean);
-                    }
+            for clean in parse_commit_leads(body) {
+                if !leads.contains(&clean) && leads.len() < MAX_LEADS {
+                    leads.push(clean);
                 }
             }
         }
@@ -917,8 +975,44 @@ fn parse_ahead_and_leads(output: &str) -> (usize, Vec<String>) {
     (count, leads)
 }
 
+/// Parse commit count from `git log --format=%H%x00%B%x1e`, reading `Lead:` trailers
+/// ONLY from the first (head) commit. Trailers further back do not count.
+fn parse_ahead_and_head_leads(output: &str) -> (usize, Vec<String>) {
+    let mut count = 0usize;
+    let mut head_leads = Vec::new();
+    for rec in output.split('\x1e') {
+        let trimmed = rec.trim_matches(['\n', '\r']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((hash, body)) = trimmed.split_once('\0') else {
+            continue;
+        };
+        if hash.trim().is_empty() {
+            continue;
+        }
+        if count == 0 {
+            head_leads = parse_commit_leads(body);
+        }
+        count += 1;
+    }
+    (count, head_leads)
+}
+
+fn agent_end_of_outcome(outcome: &LastTurnOutcome) -> AgentEnd {
+    match outcome {
+        LastTurnOutcome::Running => AgentEnd::Running,
+        LastTurnOutcome::Completed => AgentEnd::Done,
+        LastTurnOutcome::Quota(_) => AgentEnd::Quota,
+        LastTurnOutcome::Refused(_) => AgentEnd::Refused,
+        LastTurnOutcome::Error(_) => AgentEnd::Error,
+        LastTurnOutcome::Stopped(_) => AgentEnd::Stopped,
+    }
+}
+
 /// Classify an agent's status and failure text into one of the seven words:
 /// `running`, `quota`, `refused`, `error`, `stopped`, `done`, `none`.
+#[cfg(test)]
 pub fn classify_agent_end(status: AgentStatus, failure_text: &str) -> AgentEnd {
     match status {
         AgentStatus::Running | AgentStatus::Initializing => AgentEnd::Running,
@@ -1063,12 +1157,19 @@ pub fn rank_and_next(
 struct AgentSnap {
     id: String,
     workspace_id: Option<String>,
+    raw_cwd: String,
     canon_cwd: PathBuf,
     title: Option<String>,
     provider: String,
+    status: AgentStatus,
+    last_error: Option<String>,
+    has_uncontinued_handoff: bool,
+    durable_seq: u64,
+    needs_tail: bool,
     end: AgentEnd,
+    created_at: String,
+    last_activity_at: String,
     updated_at: String,
-    archived: bool,
     session_ids: Vec<String>,
 }
 
@@ -1233,7 +1334,7 @@ async fn read_worktree_live(
         .await
         {
             Some(out) => {
-                let (c, l) = parse_ahead_and_leads(&out);
+                let (c, l) = parse_ahead_and_head_leads(&out);
                 (Some(c), l)
             }
             None => (None, Vec::new()),
@@ -1287,16 +1388,20 @@ async fn inspect_worktree(
     }
 }
 
-fn discover_candidates(
+fn discover_candidates_fast(
     wt_root: &Path,
     workspaces: Vec<WorkspaceRecord>,
     project_name: impl Fn(&WorkspaceRecord) -> String,
+    cache: &Cache,
+    cancel: Option<&AtomicBool>,
+    progress: Option<&Mutex<Vec<Candidate>>>,
 ) -> Vec<Candidate> {
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut by_canon: HashMap<PathBuf, usize> = HashMap::new();
+    let canon_wt_root = cache.canon_cached(wt_root);
 
     if let Ok(repos) = std::fs::read_dir(wt_root) {
-        let mut repo_dirs: Vec<(String, PathBuf)> = repos
+        let mut repo_dirs: Vec<(String, PathBuf, bool)> = repos
             .flatten()
             .filter_map(|e| {
                 let name = e.file_name().to_string_lossy().to_string();
@@ -1304,16 +1409,23 @@ fn discover_candidates(
                     return None;
                 }
                 let p = e.path();
-                p.is_dir().then_some((name, p))
+                match e.file_type() {
+                    Ok(ft) if ft.is_dir() => Some((name, p, false)),
+                    Ok(ft) if ft.is_symlink() => p.is_dir().then_some((name, p, true)),
+                    _ => None,
+                }
             })
             .collect();
         repo_dirs.sort_by(|a, b| a.0.cmp(&b.0));
 
-        for (repo, repo_path) in repo_dirs {
+        for (repo, repo_path, repo_is_link) in repo_dirs {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                break;
+            }
             let Ok(entries) = std::fs::read_dir(&repo_path) else {
                 continue;
             };
-            let mut wt_dirs: Vec<(String, PathBuf)> = entries
+            let mut wt_dirs: Vec<(String, PathBuf, bool)> = entries
                 .flatten()
                 .filter_map(|e| {
                     let name = e.file_name().to_string_lossy().to_string();
@@ -1321,13 +1433,21 @@ fn discover_candidates(
                         return None;
                     }
                     let p = e.path();
-                    p.is_dir().then_some((name, p))
+                    match e.file_type() {
+                        Ok(ft) if ft.is_dir() => Some((name, p, false)),
+                        Ok(ft) if ft.is_symlink() => p.is_dir().then_some((name, p, true)),
+                        _ => None,
+                    }
                 })
                 .collect();
             wt_dirs.sort_by(|a, b| a.0.cmp(&b.0));
 
-            for (name, path) in wt_dirs {
-                let canon_path = canon_or_raw(&path);
+            for (name, path, wt_is_link) in wt_dirs {
+                let canon_path = if !repo_is_link && !wt_is_link {
+                    canon_wt_root.join(&repo).join(&name)
+                } else {
+                    cache.canon_cached(&path)
+                };
                 let idx = candidates.len();
                 by_canon.insert(canon_path.clone(), idx);
                 candidates.push(Candidate {
@@ -1338,12 +1458,18 @@ fn discover_candidates(
                     workspace: None,
                 });
             }
+            if let Some(out) = progress {
+                *out.lock().unwrap_or_else(|p| p.into_inner()) = candidates.clone();
+            }
         }
     }
 
     for w in workspaces {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            break;
+        }
         let path = PathBuf::from(&w.cwd);
-        let canon_path = canon_or_raw(&path);
+        let canon_path = cache.canon_cached(&path);
         if let Some(&idx) = by_canon.get(&canon_path) {
             candidates[idx].workspace = Some(w);
         } else {
@@ -1375,53 +1501,43 @@ fn discover_candidates(
     candidates
 }
 
+/// Resolve the lead of a worktree in strict precedence order:
+/// 1. run id of its newest agent,
+/// 2. two letters before the first dash/slash of its directory name,
+/// 3. two letters before the first dash/slash of its branch name,
+/// 4. `Lead:` trailer(s) of its head commit (trailers further back do not count).
 fn collect_leads(
     run_id: Option<&str>,
     branch: Option<&str>,
     dir_name: Option<&str>,
     trailer_leads: &[String],
 ) -> Vec<String> {
-    let mut leads = Vec::new();
-    let mut push = |l: String| {
-        let u = l.to_ascii_uppercase();
-        if !u.is_empty() && !leads.contains(&u) {
-            leads.push(u);
-        }
-    };
     if let Some(r) = run_id {
         if let Some(p) = parse_id(r) {
-            push(p.prefix);
-        }
-    }
-    if let Some(b) = branch {
-        if let Some(l) = extract_branch_lead(b) {
-            push(l);
+            let u = p.prefix.to_ascii_uppercase();
+            if !u.is_empty() {
+                return vec![u];
+            }
         }
     }
     if let Some(d) = dir_name {
         if let Some(l) = extract_branch_lead(d) {
-            push(l);
+            return vec![l];
         }
     }
+    if let Some(b) = branch {
+        if let Some(l) = extract_branch_lead(b) {
+            return vec![l];
+        }
+    }
+    let mut leads = Vec::new();
     for t in trailer_leads {
-        push(t.clone());
+        let u = t.to_ascii_uppercase();
+        if !u.is_empty() && !leads.contains(&u) {
+            leads.push(u);
+        }
     }
     leads
-}
-
-fn agent_failure_text(a: &super::Agent) -> String {
-    let last_item = a.rows.iter().rev().find_map(|r| match &r.item {
-        TimelineItem::Error { message } => Some(message.clone()),
-        TimelineItem::AssistantMessage { text, .. } if text.starts_with(SYSTEM_ERROR_PREFIX) => {
-            Some(text.clone())
-        }
-        _ => None,
-    });
-    format!(
-        "{}\n{}",
-        a.record.last_error.clone().unwrap_or_default(),
-        last_item.unwrap_or_default()
-    )
 }
 
 struct Prepared {
@@ -1433,41 +1549,133 @@ struct Prepared {
     explicit_base: Option<String>,
 }
 
-impl Manager {
-    /// Snapshot non-internal agents without holding the mutex across awaits.
-    fn left_agent_snaps(&self) -> Vec<AgentSnap> {
-        let map = self.lock();
-        map.values()
-            .filter(|a| !a.record.internal)
-            .map(|a| {
-                let failure = if a.k.status == AgentStatus::Error {
-                    agent_failure_text(a)
+type ClassifiedDir = Option<(DirKind, Option<String>)>;
+
+/// Classify a slice of candidates (gitdir + fast HEAD branch), using bounded threads when large.
+fn classify_candidates(
+    candidates: &[Candidate],
+    cancel: Option<&AtomicBool>,
+    classify_fn: &(dyn Fn(&Path) -> (DirKind, Option<String>) + Sync),
+) -> Vec<ClassifiedDir> {
+    let n = candidates.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n <= 64 {
+        return candidates
+            .iter()
+            .map(|c| {
+                if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    None
                 } else {
-                    String::new()
-                };
-                let mut session_ids = vec![a.record.id.clone()];
-                if let Some(s) = a.record.labels.get("lucina.session") {
-                    session_ids.push(s.clone());
-                }
-                if let Some(s) = a.record.labels.get("lucina.created-by") {
-                    session_ids.push(s.clone());
-                }
-                if let Some(p) = &a.record.persistence {
-                    session_ids.push(p.session_id.clone());
-                }
-                AgentSnap {
-                    id: a.record.id.clone(),
-                    workspace_id: a.record.workspace_id.clone(),
-                    canon_cwd: canon_or_raw(Path::new(&a.record.cwd)),
-                    title: a.record.title.clone(),
-                    provider: a.record.provider.clone(),
-                    end: classify_agent_end(a.k.status, &failure),
-                    updated_at: a.record.updated_at.clone(),
-                    archived: a.record.archived_at.is_some(),
-                    session_ids,
+                    Some(classify_fn(&c.path))
                 }
             })
-            .collect()
+            .collect();
+    }
+    let workers = 4.min(n);
+    let chunk_size = n.div_ceil(workers);
+    let mut results: Vec<Vec<ClassifiedDir>> = Vec::with_capacity(workers);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = candidates
+            .chunks(chunk_size)
+            .map(|chunk| {
+                s.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|c| {
+                            if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                                None
+                            } else {
+                                Some(classify_fn(&c.path))
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for h in handles {
+            results.push(h.join().unwrap_or_default());
+        }
+    });
+    results.into_iter().flatten().collect()
+}
+
+impl Manager {
+    /// Snapshot non-internal agents without holding the mutex across filesystem I/O.
+    /// Canonical paths are resolved outside the lock (reusing candidate paths first).
+    fn left_agent_snaps(&self, raw_to_canon: &HashMap<PathBuf, PathBuf>) -> Vec<AgentSnap> {
+        let mut snaps: Vec<AgentSnap> = {
+            let map = self.lock();
+            map.values()
+                .filter(|a| !a.record.internal)
+                .map(|a| {
+                    let has_uncontinued_handoff = a.record.labels.contains_key(HANDOFF_LABEL)
+                        && !a.record.labels.contains_key(CONTINUED_ON_LABEL);
+                    let status = a.k.status;
+                    let needs_tail = !a.rows_loaded
+                        && matches!(status, AgentStatus::Closed | AgentStatus::Idle)
+                        && a.record
+                            .last_error
+                            .as_deref()
+                            .is_none_or(|s| s.trim().is_empty())
+                        && !has_uncontinued_handoff;
+                    let end = if needs_tail {
+                        AgentEnd::Done
+                    } else {
+                        agent_end_of_outcome(&classify_last_turn_parts(
+                            status,
+                            &a.record.provider,
+                            a.record.last_error.as_deref(),
+                            has_uncontinued_handoff,
+                            &a.rows,
+                        ))
+                    };
+                    let mut session_ids = vec![a.record.id.clone()];
+                    if let Some(s) = a.record.labels.get("lucina.session") {
+                        session_ids.push(s.clone());
+                    }
+                    if let Some(s) = a.record.labels.get("lucina.created-by") {
+                        session_ids.push(s.clone());
+                    }
+                    if let Some(p) = &a.record.persistence {
+                        session_ids.push(p.session_id.clone());
+                    }
+                    let last_activity_at = a
+                        .record
+                        .last_activity_at
+                        .clone()
+                        .unwrap_or_else(|| a.record.created_at.clone());
+                    AgentSnap {
+                        id: a.record.id.clone(),
+                        workspace_id: a.record.workspace_id.clone(),
+                        raw_cwd: a.record.cwd.clone(),
+                        canon_cwd: PathBuf::new(),
+                        title: a.record.title.clone(),
+                        provider: a.record.provider.clone(),
+                        status,
+                        last_error: a.record.last_error.clone(),
+                        has_uncontinued_handoff,
+                        durable_seq: a.durable_seq,
+                        needs_tail,
+                        end,
+                        created_at: a.record.created_at.clone(),
+                        last_activity_at,
+                        updated_at: a.record.updated_at.clone(),
+                        session_ids,
+                    }
+                })
+                .collect()
+        };
+        let cache = &self.inner.left_cache;
+        for a in &mut snaps {
+            let p = Path::new(&a.raw_cwd);
+            a.canon_cwd = raw_to_canon
+                .get(p)
+                .cloned()
+                .unwrap_or_else(|| cache.canon_cached(p));
+        }
+        snaps
     }
 
     /// Background refresh: runs right after daemon start and at most every [`BG_REFRESH_EVERY`]
@@ -1504,8 +1712,20 @@ impl Manager {
         let wt_root = self.inner.workspaces.config().wt_root.clone();
         let workspaces = self.inner.workspaces.list(true);
         let ws_reg = &self.inner.workspaces;
-        let candidates = discover_candidates(&wt_root, workspaces, |w| ws_reg.project_name(w));
-        let agents = self.left_agent_snaps();
+        let cache = &self.inner.left_cache;
+        let candidates = discover_candidates_fast(
+            &wt_root,
+            workspaces,
+            |w| ws_reg.project_name(w),
+            cache,
+            None,
+            None,
+        );
+        let raw_to_canon: HashMap<PathBuf, PathBuf> = candidates
+            .iter()
+            .map(|c| (c.path.clone(), c.canon_path.clone()))
+            .collect();
+        let agents = self.left_agent_snaps(&raw_to_canon);
         let mut by_ws: HashMap<&str, Vec<&AgentSnap>> = HashMap::new();
         let mut by_cwd: HashMap<&Path, Vec<&AgentSnap>> = HashMap::new();
         for a in &agents {
@@ -1514,7 +1734,6 @@ impl Manager {
             }
             by_cwd.entry(a.canon_cwd.as_path()).or_default().push(a);
         }
-        let cache = &self.inner.left_cache;
 
         let mut work: Vec<(bool, String, PathBuf, GitDirs, Option<String>)> = Vec::new();
         let mut unique_commons: HashSet<PathBuf> = HashSet::new();
@@ -1609,28 +1828,6 @@ impl Manager {
         let cache = self.inner.left_cache.clone();
         cache.mark_used(now_unix);
 
-        let wt_root = self.inner.workspaces.config().wt_root.clone();
-        let workspaces = self.inner.workspaces.list(true);
-        let ws_reg = &self.inner.workspaces;
-        let candidates = discover_candidates(&wt_root, workspaces, |w| ws_reg.project_name(w));
-        let agents = self.left_agent_snaps();
-
-        let mut by_ws: HashMap<&str, Vec<&AgentSnap>> = HashMap::new();
-        let mut by_cwd: HashMap<&Path, Vec<&AgentSnap>> = HashMap::new();
-        for a in &agents {
-            if let Some(wid) = a.workspace_id.as_deref() {
-                by_ws.entry(wid).or_default().push(a);
-            }
-            by_cwd.entry(a.canon_cwd.as_path()).or_default().push(a);
-        }
-
-        let tasks = self.pipeline().tasks();
-        let live_sessions = self.live_sessions_by_workspace();
-        let task_sessions: HashMap<&str, &str> = tasks
-            .iter()
-            .filter_map(|t| t.session.as_deref().map(|s| (t.workspace_id.as_str(), s)))
-            .collect();
-
         let repo_filter = q
             .repo
             .as_deref()
@@ -1651,7 +1848,77 @@ impl Manager {
             .map(str::to_string);
         let include_all = q.all.unwrap_or(false);
         let wait_all = q.wait.unwrap_or(false);
+        let deadline = (!wait_all).then(|| start + ANSWER_BUDGET);
 
+        let wt_root = self.inner.workspaces.config().wt_root.clone();
+        let workspaces = self.inner.workspaces.list(true);
+        let ws_reg = self.inner.workspaces.clone();
+
+        // 1. Walk directories off the async runtime, bounded by `deadline` when not `--wait`.
+        let walk_t0 = Instant::now();
+        let walk_cancel = Arc::new(AtomicBool::new(false));
+        let discovered_so_far: Arc<Mutex<Vec<Candidate>>> = Arc::new(Mutex::new(Vec::new()));
+        let walk_handle = {
+            let wt_root = wt_root.clone();
+            let cache = cache.clone();
+            let cancel = walk_cancel.clone();
+            let out = discovered_so_far.clone();
+            tokio::task::spawn_blocking(move || {
+                let cands = discover_candidates_fast(
+                    &wt_root,
+                    workspaces,
+                    |w| ws_reg.project_name(w),
+                    &cache,
+                    Some(&cancel),
+                    Some(&out),
+                );
+                *out.lock().unwrap_or_else(|p| p.into_inner()) = cands;
+            })
+        };
+        let walk_timed_out = match deadline {
+            Some(dl) => match tokio::time::timeout_at(dl.into(), walk_handle).await {
+                Ok(_) => false,
+                Err(_) => {
+                    walk_cancel.store(true, Ordering::Relaxed);
+                    true
+                }
+            },
+            None => {
+                let _ = walk_handle.await;
+                false
+            }
+        };
+        let candidates = discovered_so_far
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let walk_ms = walk_t0.elapsed().as_millis() as u64;
+
+        // 2. Snapshot agents outside the lock for canonical paths, reusing candidate paths.
+        let agents_t0 = Instant::now();
+        let raw_to_canon: HashMap<PathBuf, PathBuf> = candidates
+            .iter()
+            .map(|c| (c.path.clone(), c.canon_path.clone()))
+            .collect();
+        let agents = self.left_agent_snaps(&raw_to_canon);
+        let mut by_ws: HashMap<&str, Vec<&AgentSnap>> = HashMap::new();
+        let mut by_cwd: HashMap<&Path, Vec<&AgentSnap>> = HashMap::new();
+        for a in &agents {
+            if let Some(wid) = a.workspace_id.as_deref() {
+                by_ws.entry(wid).or_default().push(a);
+            }
+            by_cwd.entry(a.canon_cwd.as_path()).or_default().push(a);
+        }
+
+        let tasks = self.pipeline().tasks();
+        let live_sessions = self.live_sessions_by_workspace();
+        let task_sessions: HashMap<&str, &str> = tasks
+            .iter()
+            .filter_map(|t| t.session.as_deref().map(|s| (t.workspace_id.as_str(), s)))
+            .collect();
+        let agents_ms = agents_t0.elapsed().as_millis() as u64;
+
+        // Where several agents worked in one worktree the newest decides, regardless of archive state.
         let match_agent = |c: &Candidate| -> Option<&AgentSnap> {
             let mut best: Option<&AgentSnap> = None;
             let iter_ws = c
@@ -1668,8 +1935,15 @@ impl Manager {
                 let replace = match best {
                     None => true,
                     Some(b) => {
-                        (!a.archived, a.updated_at.as_str(), a.id.as_str())
-                            > (!b.archived, b.updated_at.as_str(), b.id.as_str())
+                        (
+                            a.last_activity_at.as_str(),
+                            a.created_at.as_str(),
+                            a.id.as_str(),
+                        ) > (
+                            b.last_activity_at.as_str(),
+                            b.created_at.as_str(),
+                            b.id.as_str(),
+                        )
                     }
                 };
                 if replace {
@@ -1679,12 +1953,8 @@ impl Manager {
             best
         };
 
-        let mut no_git_count = 0usize;
-        let mut broken_count = 0usize;
-        let mut prepared: Vec<Prepared> = Vec::new();
-        let mut unique_commons: HashSet<PathBuf> = HashSet::new();
-
-        // Filter BEFORE asking git: --repo, --mine, --lead, and hide no-git/broken without --all.
+        // 3. Pre-filter by --repo and --mine BEFORE classifying .git dirs on disk.
+        let mut prefiltered: Vec<(Candidate, Option<AgentSnap>)> = Vec::new();
         for c in candidates {
             if let Some(rf) = &repo_filter {
                 if c.repo.to_ascii_lowercase() != *rf {
@@ -1704,13 +1974,61 @@ impl Manager {
                     continue;
                 }
             }
+            prefiltered.push((c, agent));
+        }
 
-            let kind = classify_git_dirs(&c.path);
-            let fast_branch = match &kind {
-                DirKind::Ok(dirs) => fast_branch_from_dirs(dirs),
-                DirKind::NoGit | DirKind::Broken => None,
+        // 4. Classify .git dirs & fast HEAD branch off the async runtime (parallel when large).
+        let classify_t0 = Instant::now();
+        let classify_cancel = Arc::new(AtomicBool::new(false));
+        let pre_cands: Vec<Candidate> = prefiltered.iter().map(|(c, _)| c.clone()).collect();
+        let classified: Vec<Option<(DirKind, Option<String>)>> = if walk_timed_out {
+            vec![None; pre_cands.len()]
+        } else {
+            let cancel = classify_cancel.clone();
+            let handle = tokio::task::spawn_blocking(move || {
+                classify_candidates(&pre_cands, Some(&cancel), &|path| {
+                    let kind = classify_git_dirs(path);
+                    let fast_branch = match &kind {
+                        DirKind::Ok(dirs) => fast_branch_from_dirs(dirs),
+                        DirKind::NoGit | DirKind::Broken => None,
+                    };
+                    (kind, fast_branch)
+                })
+            });
+            match deadline {
+                Some(dl) if Instant::now() < dl => {
+                    match tokio::time::timeout_at(dl.into(), handle).await {
+                        Ok(Ok(v)) => v,
+                        _ => {
+                            classify_cancel.store(true, Ordering::Relaxed);
+                            vec![None; prefiltered.len()]
+                        }
+                    }
+                }
+                Some(_) => {
+                    classify_cancel.store(true, Ordering::Relaxed);
+                    vec![None; prefiltered.len()]
+                }
+                None => handle.await.unwrap_or_default(),
+            }
+        };
+        let classify_ms = classify_t0.elapsed().as_millis() as u64;
+
+        let mut no_git_count = 0usize;
+        let mut broken_count = 0usize;
+        let mut prepared: Vec<Prepared> = Vec::new();
+        let mut unclassified_paths: HashSet<PathBuf> = HashSet::new();
+        let mut unique_commons: HashSet<PathBuf> = HashSet::new();
+
+        for ((c, agent), cls) in prefiltered.into_iter().zip(classified) {
+            let (kind, fast_branch, timed_out_cls) = match cls {
+                Some((k, b)) => (k, b, false),
+                None => {
+                    unclassified_paths.insert(c.path.clone());
+                    (DirKind::NoGit, None, true)
+                }
             };
-            let cached = matches!(kind, DirKind::Ok(_))
+            let cached = (!timed_out_cls && matches!(kind, DirKind::Ok(_)) || timed_out_cls)
                 .then(|| cache.get_any_entry(&c.path))
                 .flatten();
 
@@ -1733,19 +2051,21 @@ impl Manager {
                 }
             }
 
-            match &kind {
-                DirKind::NoGit if !include_all => {
-                    no_git_count += 1;
-                    continue;
+            if !timed_out_cls {
+                match &kind {
+                    DirKind::NoGit if !include_all => {
+                        no_git_count += 1;
+                        continue;
+                    }
+                    DirKind::Broken if !include_all => {
+                        broken_count += 1;
+                        continue;
+                    }
+                    DirKind::Ok(dirs) => {
+                        unique_commons.insert(dirs.common_dir.clone());
+                    }
+                    _ => {}
                 }
-                DirKind::Broken if !include_all => {
-                    broken_count += 1;
-                    continue;
-                }
-                DirKind::Ok(dirs) => {
-                    unique_commons.insert(dirs.common_dir.clone());
-                }
-                _ => {}
             }
 
             let explicit_base = c.workspace.as_ref().and_then(|w| w.base_ref.clone());
@@ -1758,6 +2078,63 @@ impl Manager {
                 explicit_base,
             });
         }
+
+        // 5. Resolve last-turn outcome from store tails ONLY for winning agents of matched rows.
+        let store_t0 = Instant::now();
+        let mut tail_todo: Vec<(usize, AgentSnap)> = Vec::new();
+        for (idx, p) in prepared.iter_mut().enumerate() {
+            let Some(ref mut a) = p.agent else {
+                continue;
+            };
+            if !a.needs_tail {
+                continue;
+            }
+            if let Some(cached_end) = cache.get_cached_outcome(&a.id, a.status, a.durable_seq) {
+                a.end = cached_end;
+                a.needs_tail = false;
+            } else {
+                tail_todo.push((idx, a.clone()));
+            }
+        }
+        if !tail_todo.is_empty() {
+            let store = self.inner.store.clone();
+            let cache_c = cache.clone();
+            let handle = tokio::task::spawn_blocking(move || {
+                let mut resolved: Vec<(usize, AgentEnd)> = Vec::with_capacity(tail_todo.len());
+                for (idx, a) in tail_todo {
+                    let rows = store
+                        .load_rows_tail(&a.id, OUTCOME_TAIL_ROWS)
+                        .unwrap_or_default();
+                    let outcome = classify_last_turn_parts(
+                        a.status,
+                        &a.provider,
+                        a.last_error.as_deref(),
+                        a.has_uncontinued_handoff,
+                        &rows,
+                    );
+                    let end = agent_end_of_outcome(&outcome);
+                    cache_c.put_cached_outcome(a.id, a.status, a.durable_seq, end);
+                    resolved.push((idx, end));
+                }
+                resolved
+            });
+            let resolved = match deadline {
+                Some(dl) if Instant::now() < dl => tokio::time::timeout_at(dl.into(), handle)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default(),
+                Some(_) => Vec::new(),
+                None => handle.await.unwrap_or_default(),
+            };
+            for (idx, end) in resolved {
+                if let Some(ref mut a) = prepared[idx].agent {
+                    a.end = end;
+                    a.needs_tail = false;
+                }
+            }
+        }
+        let store_ms = store_t0.elapsed().as_millis() as u64;
 
         // Order reading priority: fast (<=1s) first, then most recently worked on by an agent.
         prepared.sort_by(|a, b| {
@@ -1778,11 +2155,10 @@ impl Manager {
                 .then_with(|| a.c.name.cmp(&b.c.name))
         });
 
-        let deadline = (!wait_all).then(|| start + ANSWER_BUDGET);
-
-        // Resolve trunks for the matching repos (also bounded by deadline unless --wait).
+        // 6. Resolve trunks for matching repos on their own semaphore (never blocked behind git reads).
+        let trunks_t0 = Instant::now();
         let mut resolved_trunks: HashMap<PathBuf, Option<String>> = HashMap::new();
-        {
+        if !unique_commons.is_empty() && deadline.is_none_or(|dl| Instant::now() < dl) {
             let (tx, mut rx) = mpsc::unbounded_channel::<(PathBuf, Option<String>)>();
             let mut pending = 0usize;
             for common in unique_commons {
@@ -1790,7 +2166,7 @@ impl Manager {
                 let tx = tx.clone();
                 pending += 1;
                 tokio::spawn(async move {
-                    let Ok(_permit) = cache.fg_sem.acquire().await else {
+                    let Ok(_permit) = cache.trunk_sem.acquire().await else {
                         return;
                     };
                     let t = resolve_trunk_cached(&cache, &common, false).await;
@@ -1815,71 +2191,117 @@ impl Manager {
                 }
             }
         }
+        let trunks_ms = trunks_t0.elapsed().as_millis() as u64;
 
-        // Kick off one background read per valid worktree not already in flight.
-        // While this request is waiting (within the 1.5 s budget), tasks use `fg_sem` (16 permits,
-        // normal priority). Once the request returns at the budget cutoff, any unstarted leftover
-        // tasks switch to `bg_sem` (4 permits, low priority) so subsequent filtered calls
-        // (`--lead TC`, `--repo SecretaryIOS`) are never starved behind leftover reads.
-        let fg_active = Arc::new(AtomicBool::new(true));
+        // 7. Bounded foreground git fan-out: spawn at most MAX_CONCURRENT_GIT (16) tasks
+        //    instead of hundreds at once. When `deadline` fires, only the unstarted remainder
+        //    is handed to a single low-priority background drain task (BG_CONCURRENT_GIT = 4),
+        //    so subsequent filtered calls never starve behind ghost in-flight entries.
+        let git_t0 = Instant::now();
         let mut fresh_results: HashMap<PathBuf, GitResult> = HashMap::new();
-        let (tx, mut rx) = mpsc::unbounded_channel::<(PathBuf, GitResult)>();
-        let mut pending = 0usize;
         let mut waiting_inflight: Vec<PathBuf> = Vec::new();
-
+        let mut work_queue: VecDeque<(PathBuf, GitDirs, Option<String>, Option<String>)> =
+            VecDeque::new();
         for p in &prepared {
             let DirKind::Ok(ref dirs) = p.kind else {
                 continue;
             };
-            let path = p.c.path.clone();
-            if let Some(guard) = cache.try_begin_read(&path) {
-                let cache = cache.clone();
-                let dirs = dirs.clone();
-                let explicit_base = p.explicit_base.clone();
-                let pre_trunk = resolved_trunks.get(&dirs.common_dir).cloned().flatten();
-                let tx = tx.clone();
-                let fg_active = fg_active.clone();
-                pending += 1;
-                tokio::spawn(async move {
-                    let _guard = guard;
-                    let res = if fg_active.load(Ordering::Relaxed) {
-                        match cache.fg_sem.acquire().await {
-                            Ok(permit) => {
-                                let low = !fg_active.load(Ordering::Relaxed);
-                                if low {
-                                    drop(permit);
-                                    match cache.bg_sem.acquire().await {
-                                        Ok(_bg) => {
-                                            read_worktree_live(
-                                                &cache,
-                                                &path,
-                                                dirs,
-                                                explicit_base.as_deref(),
-                                                pre_trunk.as_deref(),
-                                                true,
-                                            )
-                                            .await
-                                        }
-                                        Err(_) => GitResult::no_answer(None),
-                                    }
-                                } else {
-                                    read_worktree_live(
-                                        &cache,
-                                        &path,
-                                        dirs,
-                                        explicit_base.as_deref(),
-                                        pre_trunk.as_deref(),
-                                        false,
-                                    )
-                                    .await
-                                }
-                            }
-                            Err(_) => GitResult::no_answer(None),
-                        }
-                    } else {
-                        match cache.bg_sem.acquire().await {
-                            Ok(_bg) => {
-                                read_worktree_live(
+            if unclassified_paths.contains(&p.c.path) {
+                continue;
+            }
+            if cache.is_in_flight(&p.c.path) {
+                waiting_inflight.push(p.c.path.clone());
+                continue;
+            }
+            let pre_trunk = resolved_trunks.get(&dirs.common_dir).cloned().flatten();
+            work_queue.push_back((
+                p.c.path.clone(),
+                dirs.clone(),
+                p.explicit_base.clone(),
+                pre_trunk,
+            ));
+        }
+
+        let fg_active = Arc::new(AtomicBool::new(true));
+        let queue_arc = Arc::new(Mutex::new(work_queue));
+        let (tx, mut rx) = mpsc::unbounded_channel::<(PathBuf, GitResult)>();
+        let worker_count =
+            MAX_CONCURRENT_GIT.min(queue_arc.lock().unwrap_or_else(|p| p.into_inner()).len());
+        for _ in 0..worker_count {
+            let cache = cache.clone();
+            let q = queue_arc.clone();
+            let tx = tx.clone();
+            let fg_active = fg_active.clone();
+            tokio::spawn(async move {
+                while fg_active.load(Ordering::Relaxed) {
+                    let item = q.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
+                    let Some((path, dirs, explicit_base, pre_trunk)) = item else {
+                        break;
+                    };
+                    let Some(_guard) = cache.try_begin_read(&path) else {
+                        continue;
+                    };
+                    let Ok(_permit) = cache.fg_sem.acquire().await else {
+                        break;
+                    };
+                    let res = read_worktree_live(
+                        &cache,
+                        &path,
+                        dirs,
+                        explicit_base.as_deref(),
+                        pre_trunk.as_deref(),
+                        false,
+                    )
+                    .await;
+                    cache.maybe_save(false);
+                    let _ = tx.send((path, res));
+                }
+            });
+        }
+        drop(tx);
+
+        loop {
+            let next = match deadline {
+                Some(dl) if Instant::now() < dl => {
+                    match tokio::time::timeout_at(dl.into(), rx.recv()).await {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    }
+                }
+                Some(_) => break,
+                None => rx.recv().await,
+            };
+            match next {
+                Some((path, res)) => {
+                    fresh_results.insert(path, res);
+                }
+                None => break,
+            }
+        }
+        fg_active.store(false, Ordering::Relaxed);
+
+        // Hand any unstarted leftover worktrees to a single low-priority background drain.
+        let leftover: Vec<(PathBuf, GitDirs, Option<String>, Option<String>)> = queue_arc
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain(..)
+            .collect();
+        if !leftover.is_empty() && !wait_all {
+            let cache_bg = cache.clone();
+            tokio::spawn(async move {
+                stream::iter(leftover)
+                    .for_each_concurrent(
+                        BG_CONCURRENT_GIT,
+                        |(path, dirs, explicit_base, pre_trunk)| {
+                            let cache = cache_bg.clone();
+                            async move {
+                                let Some(_guard) = cache.try_begin_read(&path) else {
+                                    return;
+                                };
+                                let Ok(_bg) = cache.bg_sem.acquire().await else {
+                                    return;
+                                };
+                                let _ = read_worktree_live(
                                     &cache,
                                     &path,
                                     dirs,
@@ -1887,39 +2309,14 @@ impl Manager {
                                     pre_trunk.as_deref(),
                                     true,
                                 )
-                                .await
+                                .await;
+                                cache.maybe_save(false);
                             }
-                            Err(_) => GitResult::no_answer(None),
-                        }
-                    };
-                    cache.maybe_save(false);
-                    let _ = tx.send((path, res));
-                });
-            } else {
-                // Already being read in background: never start a duplicate read.
-                waiting_inflight.push(path);
-            }
+                        },
+                    )
+                    .await;
+            });
         }
-        drop(tx);
-
-        while pending > 0 {
-            let next = match deadline {
-                Some(dl) => match tokio::time::timeout_at(dl.into(), rx.recv()).await {
-                    Ok(v) => v,
-                    Err(_) => break,
-                },
-                None => rx.recv().await,
-            };
-            match next {
-                Some((path, res)) => {
-                    fresh_results.insert(path, res);
-                    pending -= 1;
-                }
-                None => break,
-            }
-        }
-        // Any remaining spawned tasks now continue on `bg_sem` at low priority.
-        fg_active.store(false, Ordering::Relaxed);
 
         // Under --wait, also wait for reads that were already in flight before this call.
         if wait_all && !waiting_inflight.is_empty() {
@@ -1931,8 +2328,7 @@ impl Manager {
                 notified.await;
             }
         }
-
-        cache.maybe_save(false);
+        let git_ms = git_t0.elapsed().as_millis() as u64;
 
         let mut cache_hits = 0usize;
         let mut cache_misses = 0usize;
@@ -1942,29 +2338,38 @@ impl Manager {
         let after_unix = chrono::Utc::now().timestamp();
 
         for p in prepared {
-            let git = match &p.kind {
-                DirKind::NoGit | DirKind::Broken => GitResult::no_answer(None),
-                DirKind::Ok(_) => {
-                    if let Some(res) = fresh_results.remove(&p.c.path) {
-                        res
-                    } else if wait_all {
-                        match cache.get_any_entry(&p.c.path) {
-                            Some(c) => {
-                                let mut r = GitResult::from_stale_cache(
-                                    c,
-                                    after_unix,
-                                    p.fast_branch.clone(),
-                                );
-                                r.read_age_secs = None;
-                                r.reading = false;
-                                r
-                            }
-                            None => GitResult::no_answer(p.fast_branch.clone()),
-                        }
-                    } else if let Some(cached) = cache.get_any_entry(&p.c.path).or(p.cached) {
+            let git = if unclassified_paths.contains(&p.c.path) {
+                match cache.get_any_entry(&p.c.path).or(p.cached) {
+                    Some(cached) => {
                         GitResult::from_stale_cache(cached, after_unix, p.fast_branch.clone())
-                    } else {
-                        GitResult::reading_new(p.fast_branch.clone())
+                    }
+                    None => GitResult::reading_new(p.fast_branch.clone()),
+                }
+            } else {
+                match &p.kind {
+                    DirKind::NoGit | DirKind::Broken => GitResult::no_answer(None),
+                    DirKind::Ok(_) => {
+                        if let Some(res) = fresh_results.remove(&p.c.path) {
+                            res
+                        } else if wait_all {
+                            match cache.get_any_entry(&p.c.path) {
+                                Some(c) => {
+                                    let mut r = GitResult::from_stale_cache(
+                                        c,
+                                        after_unix,
+                                        p.fast_branch.clone(),
+                                    );
+                                    r.read_age_secs = None;
+                                    r.reading = false;
+                                    r
+                                }
+                                None => GitResult::no_answer(p.fast_branch.clone()),
+                            }
+                        } else if let Some(cached) = cache.get_any_entry(&p.c.path).or(p.cached) {
+                            GitResult::from_stale_cache(cached, after_unix, p.fast_branch.clone())
+                        } else {
+                            GitResult::reading_new(p.fast_branch.clone())
+                        }
                     }
                 }
             };
@@ -2082,6 +2487,22 @@ impl Manager {
                 ))
         });
 
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        tracing::debug!(
+            walk_ms,
+            agents_ms,
+            classify_ms,
+            store_ms,
+            trunks_ms,
+            git_ms,
+            elapsed_ms,
+            total_count,
+            cache_hits,
+            cache_misses,
+            walk_timed_out,
+            "lagent left timing"
+        );
+
         LeftReport {
             rows,
             merged_clean_count,
@@ -2090,7 +2511,7 @@ impl Manager {
             total_count,
             cache_hits,
             cache_misses,
-            elapsed_ms: start.elapsed().as_millis() as u64,
+            elapsed_ms,
         }
     }
 }
@@ -2499,5 +2920,75 @@ mod tests {
         let r = inspect_worktree(&cache, &wt, None, trunk.as_deref()).await;
         assert_eq!(r.ahead, Some(1));
         assert_eq!(r.trunk_ref.as_deref(), Some("origin/lucina"));
+    }
+
+    #[test]
+    fn parse_ahead_and_head_leads_ignores_older_commit_trailers() {
+        let two_with_head = "bbb\0head commit\n\nLead: VS\n\x1e\
+                             aaa\0older commit\n\nLead: TC\n\x1e";
+        assert_eq!(
+            parse_ahead_and_head_leads(two_with_head),
+            (2, vec!["VS".to_string()])
+        );
+        let head_without_trailer = "bbb\0head commit without trailer\n\x1e\
+                                    aaa\0older commit\n\nLead: TC\n\x1e";
+        assert_eq!(
+            parse_ahead_and_head_leads(head_without_trailer),
+            (2, Vec::<String>::new())
+        );
+    }
+
+    #[test]
+    fn collect_leads_follows_strict_precedence() {
+        let tc = vec!["TC".to_string()];
+        // 1. Run id wins over dir, branch, and head trailer.
+        assert_eq!(
+            collect_leads(Some("VS-R100"), Some("pf-branch"), Some("la-dir"), &tc),
+            vec!["VS"]
+        );
+        // 2. Dir prefix wins over branch prefix and head trailer.
+        assert_eq!(
+            collect_leads(None, Some("pf-branch"), Some("la-dir"), &tc),
+            vec!["LA"]
+        );
+        // 3. Branch prefix wins over head trailer.
+        assert_eq!(
+            collect_leads(None, Some("pf-branch"), Some("feature-dir"), &tc),
+            vec!["PF"]
+        );
+        // 4. Head trailer used only when none of the above exist.
+        assert_eq!(
+            collect_leads(None, Some("feature-branch"), Some("feature-dir"), &tc),
+            vec!["TC"]
+        );
+    }
+
+    #[test]
+    fn classify_candidates_stops_promptly_on_slow_walk() {
+        let candidates: Vec<Candidate> = (0..10)
+            .map(|i| Candidate {
+                repo: "Demo".into(),
+                name: format!("wt-{i}"),
+                path: PathBuf::from(format!("/nonexistent/wt-{i}")),
+                canon_path: PathBuf::from(format!("/nonexistent/wt-{i}")),
+                workspace: None,
+            })
+            .collect();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        let timer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            cancel_bg.store(true, Ordering::Relaxed);
+        });
+        let t0 = Instant::now();
+        let out = classify_candidates(&candidates, Some(&cancel), &|_path| {
+            std::thread::sleep(Duration::from_millis(60));
+            (DirKind::NoGit, None)
+        });
+        timer.join().unwrap();
+        let took = t0.elapsed();
+        assert!(took < Duration::from_millis(300), "took {took:?}");
+        assert!(out.iter().any(|x| x.is_none()), "expected cancelled tail");
+        assert!(out.iter().any(|x| x.is_some()), "expected early items");
     }
 }

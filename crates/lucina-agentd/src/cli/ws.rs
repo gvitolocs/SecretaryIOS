@@ -138,14 +138,15 @@ fn source(
     Ok(v)
 }
 
-/// `lagent run`'s workspace (Paseo's precedence): `--workspace`, then
-/// `$LUCINA_WORKSPACE_ID` (set inside agents), then a new one (`--new-workspace`, or a
-/// local one for the cwd). Returns `(workspace id, cwd)`.
+/// `lagent run`'s workspace (Paseo's precedence, updated for TC-C107): `--workspace`, then
+/// `$LUCINA_WORKSPACE_ID` (set inside agents), then explicit `--new-workspace`/`--worktree`.
+/// A bare `lagent run --cwd DIR` sends no workspace id so the daemon reuses (or registers,
+/// and rolls back on refusal) one active workspace for that exact folder.
 pub async fn for_run(
     client: &Client,
     a: &RunArgs,
     cwd: &str,
-) -> Result<(String, String), CmdError> {
+) -> Result<(Option<String>, String), CmdError> {
     let new_ws = a
         .new_workspace
         .clone()
@@ -236,7 +237,10 @@ pub async fn for_run(
                 format!("Workspace not found: {id}"),
             ));
         }
-        return Ok((id, w["cwd"].as_str().unwrap_or(cwd).to_string()));
+        return Ok((Some(id), w["cwd"].as_str().unwrap_or(cwd).to_string()));
+    }
+    if new_ws.is_none() {
+        return Ok((None, cwd.to_string()));
     }
     let mut body = src;
     if new_ws.as_deref() == Some("worktree") {
@@ -261,7 +265,24 @@ pub async fn for_run(
     eprintln!(
         "Tip: pass --workspace <id> (or set LUCINA_WORKSPACE_ID) to run in an existing workspace."
     );
-    Ok((id, w["cwd"].as_str().unwrap_or(cwd).to_string()))
+    Ok((Some(id), w["cwd"].as_str().unwrap_or(cwd).to_string()))
+}
+
+/// Print the workspace the daemon picked (or registered) for a bare `lagent run` (TC-C107).
+pub async fn announce_run_workspace(client: &Client, created: &Value) {
+    let Some(id) = created["workspaceId"].as_str().filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if let Ok(w) = client.get(&format!("/workspaces/{id}")).await {
+        let name = w["name"].as_str().unwrap_or_default();
+        let label = match (w["isolation"].as_str(), w["branch"].as_str()) {
+            (Some("worktree"), Some(b)) => format!("{name} ({b})"),
+            _ => name.to_string(),
+        };
+        eprintln!("Using workspace {id} - {label}");
+    } else {
+        eprintln!("Using workspace {id}");
+    }
 }
 
 pub async fn project(client: &Client, cmd: &ProjectCommand) -> Result<Output, CmdError> {
@@ -711,6 +732,9 @@ pub async fn workspace(client: &Client, cmd: &WorkspaceCommand) -> Result<Output
                 text: table(&["WORKSPACE ID", "REASON"], &rows),
                 json: Some(v["removed"].clone()),
             })
+        }
+        WorkspaceCommand::JoinDuplicates { apply, dry_run } => {
+            super::ws_join::join_duplicates(client, *apply, *dry_run).await
         }
     }
 }

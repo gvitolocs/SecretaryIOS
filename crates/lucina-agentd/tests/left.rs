@@ -632,3 +632,233 @@ os.execv({real_git:?}, [{real_git:?}] + args)
     assert_eq!(after_row["uncommitted"], 2, "{after_row}");
     assert!(after_row["readAgeSecs"].is_u64(), "{after_row}");
 }
+
+#[test]
+fn left_and_resume_after_restart_respect_last_turn_outcome_and_newest_agent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let projects = root.join("Projects");
+    let wt_root = projects.join(".worktrees");
+    let repo = projects.join("Lucina").join("Demo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_ok(
+        &projects,
+        &["init", "-q", "-b", "main", &repo.display().to_string()],
+    );
+    git_ok(&repo, &["config", "user.email", "t@t"]);
+    git_ok(&repo, &["config", "user.name", "t"]);
+    write_file(&repo, "README.md", "hello\n");
+    git_ok(&repo, &["add", "-A"]);
+    git_ok(&repo, &["commit", "-q", "-m", "initial commit"]);
+
+    let wt_done = make_worktree(&repo, &wt_root, "Demo", "tc-done-after-restart");
+    write_file(&wt_done, "a.txt", "ahead\n");
+    git_ok(&wt_done, &["add", "-A"]);
+    git_ok(&wt_done, &["commit", "-q", "-m", "work\n\nLead: TC"]);
+
+    let wt_err = make_worktree(&repo, &wt_root, "Demo", "tc-err-after-restart");
+    let wt_newest = make_worktree(&repo, &wt_root, "Demo", "tc-newest-wins");
+    write_file(&wt_newest, "wip.txt", "uncommitted\n");
+
+    let mut d = Daemon::start_with_env(&[
+        ("WT_PROJECTS", projects.display().to_string()),
+        ("WT_ROOT", wt_root.display().to_string()),
+        ("LUCINA_AGENTD_MAX_AGENTS_HOST", "20".into()),
+        ("LUCINA_AGENTD_MAX_AGENTS_PER_CALLER", "20".into()),
+        ("LUCINA_AGENTD_MAX_CREATES_PER_MINUTE", "20".into()),
+    ]);
+
+    // 1. Completed normally before restart -> must stay `done`, NOT `stopped`!
+    let _ag_done = run_mock(
+        &d,
+        &wt_done,
+        "TC-R201 completed before restart",
+        Some("e2e-fast-stream"),
+        "say hi",
+        None,
+    );
+
+    // 2. Errored before restart -> must remain cut off (`quota` / `resume`).
+    let ag_err = run_mock(
+        &d,
+        &wt_err,
+        "TC-R202 quota before restart",
+        None,
+        "emit synthetic quota failure",
+        None,
+    );
+    let _ = d.lagent(&["providers", "clear", "mock"]);
+
+    // 3. Older agent ended in error (NOT archived), newer agent finished normally (AND archived!).
+    let ag_old_err = run_mock(
+        &d,
+        &wt_newest,
+        "TC-R203 older error",
+        None,
+        "emit synthetic turn failure",
+        None,
+    );
+    std::thread::sleep(Duration::from_millis(20));
+    let ag_new_done = run_mock(
+        &d,
+        &wt_newest,
+        "TC-R204 newer done",
+        Some("e2e-fast-stream"),
+        "say hi",
+        None,
+    );
+    // Archive the newer agent (and wait a moment, then confirm older unarchived error loses).
+    let _ = d.lagent(&["archive", &ag_new_done]);
+
+    // Restart the daemon cleanly with the same env.
+    assert_eq!(
+        d.guard.terminate(Duration::from_secs(5)),
+        Some(0),
+        "clean exit on SIGTERM"
+    );
+    d.guard = common::spawn_daemon_env(
+        d.dir.path(),
+        &[
+            ("WT_PROJECTS", projects.display().to_string()),
+            ("WT_ROOT", wt_root.display().to_string()),
+            ("LUCINA_AGENTD_MAX_AGENTS_HOST", "20".into()),
+            ("LUCINA_AGENTD_MAX_AGENTS_PER_CALLER", "20".into()),
+            ("LUCINA_AGENTD_MAX_CREATES_PER_MINUTE", "20".into()),
+        ],
+    );
+
+    let report = d.json(&["left", "--wait"]);
+    let row_done = find_row(&report, "tc-done-after-restart");
+    assert_eq!(row_done["agentEnd"], "done", "{row_done}");
+    assert!(
+        !row_done["next"]
+            .as_str()
+            .unwrap()
+            .starts_with("lagent resume"),
+        "{row_done}"
+    );
+
+    let row_err = find_row(&report, "tc-err-after-restart");
+    assert_eq!(row_err["agentEnd"], "quota", "{row_err}");
+    assert_eq!(row_err["next"], format!("lagent resume {ag_err}"));
+
+    let row_newest = find_row(&report, "tc-newest-wins");
+    assert_eq!(
+        row_newest["agent"]["id"], ag_new_done,
+        "older={ag_old_err} row={row_newest}"
+    );
+    assert_eq!(row_newest["agentEnd"], "done", "{row_newest}");
+    assert!(
+        row_newest["next"]
+            .as_str()
+            .unwrap()
+            .starts_with("review: lagent workspace diff "),
+        "{row_newest}"
+    );
+
+    // `lagent resume --lead TC --dry-run` must NOT pick up the completed agent!
+    let res_dry = d.json(&["resume", "--lead", "TC", "--dry-run"]);
+    let picked: Vec<&str> = res_dry["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["agentId"].as_str().unwrap())
+        .collect();
+    assert!(!picked.contains(&_ag_done.as_str()), "picked={picked:?}");
+    assert!(!picked.contains(&ag_new_done.as_str()), "picked={picked:?}");
+    assert!(picked.contains(&ag_err.as_str()), "picked={picked:?}");
+}
+
+#[test]
+fn left_lead_filter_uses_precedence_and_head_commit_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let projects = root.join("Projects");
+    let wt_root = projects.join(".worktrees");
+    let repo = projects.join("Lucina").join("Demo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_ok(
+        &projects,
+        &["init", "-q", "-b", "main", &repo.display().to_string()],
+    );
+    git_ok(&repo, &["config", "user.email", "t@t"]);
+    git_ok(&repo, &["config", "user.name", "t"]);
+    write_file(&repo, "README.md", "hello\n");
+    git_ok(&repo, &["add", "-A"]);
+    git_ok(&repo, &["commit", "-q", "-m", "initial commit"]);
+
+    // A: no agent run id, no dir/branch prefix; older commit has Lead: TC, head has Lead: VS.
+    let wt_a = make_worktree(&repo, &wt_root, "Demo", "feature-alpha");
+    write_file(&wt_a, "1.txt", "1\n");
+    git_ok(&wt_a, &["add", "-A"]);
+    git_ok(&wt_a, &["commit", "-q", "-m", "old\n\nLead: TC"]);
+    write_file(&wt_a, "2.txt", "2\n");
+    git_ok(&wt_a, &["add", "-A"]);
+    git_ok(&wt_a, &["commit", "-q", "-m", "head\n\nLead: VS"]);
+
+    // B: no agent run id, no dir/branch prefix; older commit has Lead: TC, head has NO Lead:.
+    let wt_b = make_worktree(&repo, &wt_root, "Demo", "feature-beta");
+    write_file(&wt_b, "1.txt", "1\n");
+    git_ok(&wt_b, &["add", "-A"]);
+    git_ok(&wt_b, &["commit", "-q", "-m", "old\n\nLead: TC"]);
+    write_file(&wt_b, "2.txt", "2\n");
+    git_ok(&wt_b, &["add", "-A"]);
+    git_ok(&wt_b, &["commit", "-q", "-m", "head without trailer"]);
+
+    // C: dir/branch prefix is `vs-`, head commit has Lead: TC -> VS wins!
+    let wt_c = make_worktree(&repo, &wt_root, "Demo", "vs-gamma");
+    write_file(&wt_c, "1.txt", "1\n");
+    git_ok(&wt_c, &["add", "-A"]);
+    git_ok(&wt_c, &["commit", "-q", "-m", "head\n\nLead: TC"]);
+
+    // D: agent run id is `VS-R301`, dir/branch prefix is `tc-` -> VS wins!
+    let wt_d = make_worktree(&repo, &wt_root, "Demo", "tc-delta");
+    write_file(&wt_d, "wip.txt", "wip\n");
+
+    let d = Daemon::start_with_env(&[
+        ("WT_PROJECTS", projects.display().to_string()),
+        ("WT_ROOT", wt_root.display().to_string()),
+        ("LUCINA_AGENTD_MAX_AGENTS_HOST", "20".into()),
+        ("LUCINA_AGENTD_MAX_AGENTS_PER_CALLER", "20".into()),
+        ("LUCINA_AGENTD_MAX_CREATES_PER_MINUTE", "20".into()),
+    ]);
+    let _ag_d = run_mock(
+        &d,
+        &wt_d,
+        "VS-R301 override dir prefix",
+        Some("e2e-fast-stream"),
+        "say hi",
+        None,
+    );
+
+    // Populate cache first with --wait.
+    let _ = d.json(&["left", "--wait"]);
+
+    let tc_names: Vec<String> = d.json(&["left", "--lead", "TC", "--wait"])["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        tc_names.is_empty(),
+        "none of A/B/C/D should belong to TC, got {tc_names:?}"
+    );
+
+    let vs_names: Vec<String> = d.json(&["left", "--lead", "VS", "--wait"])["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap().to_string())
+        .collect();
+    for expected in ["feature-alpha", "vs-gamma", "tc-delta"] {
+        assert!(
+            vs_names.iter().any(|n| n == expected),
+            "expected {expected} in VS rows: {vs_names:?}"
+        );
+    }
+    assert!(
+        !vs_names.iter().any(|n| n == "feature-beta"),
+        "feature-beta has no lead and must not match VS: {vs_names:?}"
+    );
+}

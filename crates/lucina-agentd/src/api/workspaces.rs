@@ -66,6 +66,7 @@ pub fn routes() -> Router<Manager> {
         .route("/projects/{id}/icon", get(project_icon))
         .route("/workspaces", get(list).post(create))
         .route("/workspaces/sweep", post(sweep))
+        .route("/workspaces/join-duplicates", post(join_duplicates))
         .route("/workspaces/{id}", get(inspect).patch(update))
         .route("/workspaces/{id}/labels", post(label))
         .route("/workspaces/{id}/archive", post(archive))
@@ -138,11 +139,11 @@ fn may_read_files(
     w: &WorkspaceRecord,
 ) -> Result<(), ApiError> {
     let o = origin(peer, headers, &m.provider_pids());
-    // Only an agent's own workspace counts; a caller agentd cannot place refuses with the rest.
+    // Only an agent's *explicitly given* workspace counts (TC-C107); a caller agentd cannot place
+    // refuses with the rest.
     let own = o == Origin::Agent
         && m.calling_agent(peer.pid)
-            .and_then(|agent| m.snapshot(&agent).ok())
-            .and_then(|s| s.workspace_id)
+            .and_then(|agent| m.given_workspace_id(&agent))
             .is_some_and(|id| id == w.workspace_id);
     if origin_may_read_files(&o, own) {
         Ok(())
@@ -771,6 +772,37 @@ async fn sweep(State(m): State<Manager>) -> ApiResult {
         .map(|(id, reason)| json!({"workspaceId": id, "reason": reason}))
         .collect();
     to_json(json!({"removed": removed}))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct JoinDuplicatesBody {
+    #[serde(default)]
+    apply: bool,
+    #[serde(default)]
+    dry_run: Option<bool>,
+}
+
+/// `POST /workspaces/join-duplicates`: dry run by default; `{"apply": true}` backs up the store
+/// beside itself and joins duplicate active entries for the same folder (owner only, TC-C107).
+async fn join_duplicates(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    body: Option<Json<JoinDuplicatesBody>>,
+) -> ApiResult {
+    owner_only(&m, &peer, &headers, "join duplicate workspaces")?;
+    let b = body.map(|Json(b)| b).unwrap_or_default();
+    if b.apply && b.dry_run == Some(true) {
+        return Err(bad(
+            "INVALID_OPTIONS",
+            "apply and dryRun cannot both be true",
+        ));
+    }
+    let apply = b.apply || b.dry_run == Some(false);
+    let report = m.join_duplicate_workspaces(apply).await?;
+    let v = serde_json::to_value(report).map_err(|e| bad("JOIN_FAILED", e.to_string()))?;
+    to_json(v)
 }
 
 #[derive(Deserialize, Default)]

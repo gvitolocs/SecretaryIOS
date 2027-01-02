@@ -1580,29 +1580,63 @@ pub fn acp_detail(update: &Value, previous: Option<&ToolCallDetail>) -> ToolCall
     }
 }
 
+/// Strip leading non-alphanumeric characters (warning signs, emoji with or without variation
+/// selectors, `*`, `>`, `-`, spaces, etc.) before comparing a reply against a provider phrase.
+pub(crate) fn strip_leading_notice_decor(s: &str) -> &str {
+    s.trim_start_matches(|c: char| !c.is_alphanumeric())
+}
+
+/// Normalize a reply or line for anchored provider-notice matching:
+/// strip leading non-alphanumeric characters, lowercase, then strip an optional `error:` prefix
+/// and any non-alphanumeric characters that follow it.
+pub(crate) fn normalize_notice_prefix(s: &str) -> String {
+    let stripped = strip_leading_notice_decor(s).to_lowercase();
+    match stripped.strip_prefix("error:") {
+        Some(rest) => strip_leading_notice_decor(rest).to_string(),
+        None => stripped,
+    }
+}
+
+/// True when `norm` opens with `phrase` and the phrase is followed by the end of the line
+/// or notice punctuation (not prose words like `" is now handled in left.rs"`).
+pub(crate) fn starts_with_notice_phrase(norm: &str, phrase: &str) -> bool {
+    let Some(rest) = norm.strip_prefix(phrase) else {
+        return false;
+    };
+    let after = rest.trim_start_matches([' ', '\t']);
+    match after.chars().next() {
+        None => true,
+        Some(c) => matches!(
+            c,
+            '.' | '!' | ':' | ';' | ',' | '(' | '*' | '`' | ')' | '\n' | '\r'
+        ),
+    }
+}
+
 /// Cursor, Copilot and Antigravity can end a turn normally when the account is out of
 /// quota: either with the notice as the whole reply ("Upgrade your plan to continue",
-/// "Error: You have exceeded your monthly quota ..."), or (Antigravity, real sample from
-/// VS-R544) as the last line of an otherwise normal turn:
-/// `Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 95h6m4s.`
-/// Returns the matching quota notice line when the reply ended on quota.
+/// "Error: You have exceeded your monthly quota ..."), or (Antigravity, real samples from
+/// VS-R544 and 2027-01-02) as the last line of an otherwise normal turn:
+/// `⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m48s.`
+/// Returns the matching quota notice line as it was written when the reply ended on quota.
 pub fn quota_reply_error(reply: &str) -> Option<String> {
     let trimmed = reply.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let whole_lower = trimmed.to_lowercase();
-    let whole = whole_lower
-        .strip_prefix("error:")
-        .map(str::trim)
-        .unwrap_or(&whole_lower);
+    const WHOLE_PHRASES: &[&str] = &[
+        "upgrade your plan to continue",
+        "you have exceeded your monthly quota",
+        "you've hit your usage limit",
+        "you have hit your usage limit",
+        "usage limit reached",
+        "individual quota reached",
+    ];
+    let whole = normalize_notice_prefix(trimmed);
     if whole.len() < 400
-        && (whole.starts_with("upgrade your plan to continue")
-            || whole.starts_with("you have exceeded your monthly quota")
-            || whole.starts_with("you've hit your usage limit")
-            || whole.starts_with("you have hit your usage limit")
-            || whole.starts_with("usage limit reached")
-            || whole.starts_with("individual quota reached"))
+        && WHOLE_PHRASES
+            .iter()
+            .any(|p| starts_with_notice_phrase(&whole, p))
     {
         return Some(trimmed.to_string());
     }
@@ -1611,12 +1645,8 @@ pub fn quota_reply_error(reply: &str) -> Option<String> {
         .rev()
         .map(str::trim)
         .find(|l| !l.is_empty())?;
-    let last_lower = last_line.to_lowercase();
-    let last = last_lower
-        .strip_prefix("error:")
-        .map(str::trim)
-        .unwrap_or(&last_lower);
-    if last.len() < 400 && last.starts_with("individual quota reached") {
+    let last = normalize_notice_prefix(last_line);
+    if last.len() < 400 && starts_with_notice_phrase(&last, "individual quota reached") {
         return Some(last_line.to_string());
     }
     None
@@ -2518,6 +2548,49 @@ mod tests {
         assert!(!is_quota_reply(
             "Here is how to upgrade your plan to continue using the API: ..."
         ));
+
+        let real_warning = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m48s.";
+        assert_eq!(
+            quota_reply_error(real_warning).as_deref(),
+            Some(real_warning)
+        );
+        assert_eq!(
+            quota_reply_error(&format!(
+                "Checked the repo and started edits.\n{real_warning}"
+            ))
+            .as_deref(),
+            Some(real_warning)
+        );
+        let with_fe0f = "⚠️ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m48s.";
+        assert_eq!(quota_reply_error(with_fe0f).as_deref(), Some(with_fe0f));
+        assert_eq!(
+            quota_reply_error(&format!("Done reading.\n{with_fe0f}")).as_deref(),
+            Some(with_fe0f)
+        );
+        let wrapped_bold = "**Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m48s.**";
+        assert_eq!(
+            quota_reply_error(wrapped_bold).as_deref(),
+            Some(wrapped_bold)
+        );
+        let wrapped_bold_warn = "**⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m48s.**";
+        assert_eq!(
+            quota_reply_error(wrapped_bold_warn).as_deref(),
+            Some(wrapped_bold_warn)
+        );
+        let vs_r544 = "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 95h6m4s.";
+        assert_eq!(quota_reply_error(vs_r544).as_deref(), Some(vs_r544));
+        assert_eq!(
+            quota_reply_error("- Individual quota reached is now handled in left.rs"),
+            None
+        );
+        assert_eq!(
+            quota_reply_error("Summary:\n- Individual quota reached is now handled in left.rs"),
+            None
+        );
+        assert_eq!(
+            quota_reply_error("> Individual quota reached now triggers failover."),
+            None
+        );
     }
 
     // --- the model list of a custom agent (`acp.toml` `default_model`, `models_url`) ---

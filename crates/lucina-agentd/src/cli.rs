@@ -29,6 +29,7 @@ mod shelf;
 mod term;
 mod work;
 mod ws;
+mod ws_join;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -318,6 +319,15 @@ pub enum WorkspaceCommand {
     Status { id: String },
     /// Remove worktrees whose branch is merged (Lucina only; also runs every 10 minutes)
     Sweep,
+    /// Join duplicate active workspaces for the same folder (dry run by default)
+    JoinDuplicates {
+        /// Apply the join (backs up the store beside itself first)
+        #[arg(long, conflicts_with = "dry_run")]
+        apply: bool,
+        /// Show what would be joined without changing anything (default)
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -1225,6 +1235,7 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
                 "model": a.model,
                 "cwd": cwd,
                 "workspaceId": workspace_id,
+                "createWorkspace": workspace_id.is_none(),
                 "allowMainCheckout": a.allow_main_checkout,
                 "prompt": a.prompt,
                 "title": a.title,
@@ -1267,6 +1278,9 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
                 other => other.into(),
             })?;
             let id = created["id"].as_str().unwrap_or_default().to_string();
+            if workspace_id.is_none() {
+                ws::announce_run_workspace(&client, &created).await;
+            }
             let (agent, status) = if wait {
                 let state = wait_for(&client, &id, timeout_ms, a.gate).await?;
                 let status = match state["status"].as_str().unwrap_or("idle") {

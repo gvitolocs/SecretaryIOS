@@ -294,6 +294,13 @@ fn run_acp(args: &[String]) -> i32 {
                         // Ends normally (agent would go to `idle` unless detected!).
                         reply(&out, &id, json!({"stopReason": "end_turn"}));
                     }
+                    Some("idle_message") => {
+                        let msg = turn_behavior["quota_message"].as_str().unwrap_or(
+                            "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m48s.",
+                        );
+                        say(&out, &session_id, msg);
+                        reply(&out, &id, json!({"stopReason": "end_turn"}));
+                    }
                     Some("rpc_quota") => {
                         let msg = turn_behavior["quota_message"].as_str().unwrap_or(
                             "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h0m0s.",
