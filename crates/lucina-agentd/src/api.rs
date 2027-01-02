@@ -85,7 +85,7 @@ use lucina_agents::PermissionResponse;
 use crate::journal::{Sequenced, Subscription};
 use crate::manager::{
     ActiveTurnBehavior, Caller, CreateRequest, ExternalRequest, Manager, ManagerError,
-    SubagentDirection, Trip,
+    ResumeRequest, SubagentDirection, Trip,
 };
 use crate::peer::{self, origin, Peer};
 use crate::workspaces::WsError;
@@ -183,6 +183,7 @@ pub fn router(manager: Manager) -> Router {
         .route("/agents", get(list).post(create))
         .route("/agents/items", get(items))
         .route("/agents/summary", get(summary))
+        .route("/agents/resume", post(resume))
         .route("/agents/{id}", get(inspect).delete(delete).patch(rename))
         .route("/agents/{id}/events", post(post_events))
         .route("/agents/{id}/commands/{command_id}/ack", post(ack_command))
@@ -233,6 +234,16 @@ pub fn router(manager: Manager) -> Router {
 
 async fn health() -> Json<Value> {
     Json(json!({"ok": true, "version": env!("CARGO_PKG_VERSION")}))
+}
+
+async fn resume(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Json(body): Json<ResumeRequest>,
+) -> ApiResult {
+    let caller = who(&m, &peer, &headers);
+    to_json(m.resume(&caller, body).await?)
 }
 
 /// The breaker of one provider (`manager/breaker.rs`): open while it is tripped.

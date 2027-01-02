@@ -21,6 +21,7 @@ mod device;
 mod ids;
 mod orch;
 mod pipe;
+mod resume;
 mod rewind;
 mod session;
 mod term;
@@ -114,6 +115,8 @@ pub enum Command {
     Fork(rewind::ForkArgs),
     /// Move a chat onto another model as one continuous thread (Lucina only)
     Swap(rewind::SwapArgs),
+    /// Resume agents that were cut off (Lucina only)
+    Resume(resume::ResumeArgs),
     /// The chats an agent is linked with, both directions (Lucina only)
     Peers(orch::PeersArgs),
     /// Link two chats so they talk to each other (Lucina only)
@@ -2022,6 +2025,7 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
         Command::Rewind(a) => rewind::rewind(&client, a).await,
         Command::Fork(a) => rewind::fork(&client, a).await,
         Command::Swap(a) => rewind::swap(&client, a).await,
+        Command::Resume(a) => resume::resume(&client, a).await,
         Command::Peers(a) => orch::peers(&client, a).await,
         Command::LinkPeer(a) => orch::link_peer(&client, a).await,
         Command::UnlinkPeer(a) => orch::unlink_peer(&client, a).await,
