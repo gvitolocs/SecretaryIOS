@@ -10,11 +10,18 @@
 
 use serde_json::{json, Value};
 
-/// The provider every `auto` create tries first, and the order `auto` falls through.
+/// The provider named as the default, and the order that settles a tie of `auto`: what it picks is
+/// decided by what is left right now ([`crate::router`]).
 pub const DEFAULT_PROVIDER: &str = "qoder";
-pub const AUTO_ORDER: [&str; 2] = ["qoder", "lucinacode"];
+pub const AUTO_ORDER: [&str; 4] = ["qoder", "antigravity", "opencode", "claude"];
 /// The aliases `auto` and `qwen` resolve to, as the answer spells them.
-pub const ALIASES: [(&str, &str); 2] = [("auto", "qoder -> lucinacode"), ("qwen", "lucinacode")];
+pub const ALIASES: [(&str, &str); 2] = [
+    (
+        "auto",
+        "the free agent with quota to spare, else claude haiku",
+    ),
+    ("qwen", "lucinacode"),
+];
 
 /// A provider the owner might expect, whether or not its binary is installed.
 #[derive(Debug, Clone)]
@@ -459,7 +466,11 @@ mod tests {
             true,
         );
         assert_eq!(v["defaultProvider"], "qoder");
-        assert_eq!(v["autoOrder"], json!(["qoder", "lucinacode"]));
+        assert_eq!(v["autoOrder"], json!(AUTO_ORDER));
+        assert!(
+            !AUTO_ORDER.contains(&"lucinacode"),
+            "nothing waits for the local model"
+        );
         assert_eq!(v["aliases"]["qwen"], "lucinacode");
         assert_eq!(v["browser"]["available"], true);
         assert_eq!(v["limits"]["maxAgentsPerCaller"], 8);

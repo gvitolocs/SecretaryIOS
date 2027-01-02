@@ -682,6 +682,7 @@ impl ClaudeSession {
             Some("assistant") => self.on_assistant(&msg["message"]),
             Some("user") => self.on_user(&msg["message"]),
             Some("result") => self.on_result(msg),
+            Some("rate_limit_event") => observe_limits(&msg["rate_limit_info"]),
             Some("control_request") => self.on_control_request(msg).await,
             _ => {}
         }
@@ -1084,9 +1085,78 @@ impl Session for ClaudeSession {
     }
 }
 
+/// What Claude last said about the subscription's limits. It reports them in every run
+/// (`rate_limit_event`), so knowing them costs nothing (VS-C150).
+static LIMITS: Mutex<Vec<crate::router::Window>> = Mutex::new(Vec::new());
+
+/// The subscription's windows as last reported; empty until a run has said something.
+pub fn limits() -> Vec<crate::router::Window> {
+    LIMITS.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+fn observe_limits(info: &Value) {
+    let seen = parse_limits(info);
+    if !seen.is_empty() {
+        *LIMITS.lock().unwrap_or_else(|p| p.into_inner()) = seen;
+    }
+}
+
+/// The windows of one `rate_limit_info`. A window without a number counts as full or spent by its
+/// status; one of a length that is not known is left out.
+fn parse_limits(info: &Value) -> Vec<crate::router::Window> {
+    let one = |name: &str, w: &Value| {
+        let hours = match name {
+            "five_hour" => 5,
+            n if n.starts_with("seven_day") => 7 * 24,
+            _ => return None,
+        };
+        let refused = w["status"] == "rejected";
+        let left = match w["utilization"].as_f64() {
+            _ if refused => 0.0,
+            Some(u) if u.is_finite() => (1.0 - u).clamp(0.0, 1.0),
+            _ => 1.0,
+        };
+        Some(crate::router::Window {
+            name: name.to_string(),
+            left,
+            renews_at: w["resetsAt"]
+                .as_i64()
+                .and_then(|t| chrono::DateTime::from_timestamp(t, 0)),
+            hours,
+        })
+    };
+    match info["unifiedWindows"].as_object() {
+        Some(all) if !all.is_empty() => all.iter().filter_map(|(n, w)| one(n, w)).collect(),
+        _ => info["rateLimitType"]
+            .as_str()
+            .and_then(|n| one(n, info))
+            .into_iter()
+            .collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_limits_claude_reports_are_read_from_its_stream() {
+        let said = json!({"status":"allowed","resetsAt":1799445600,"rateLimitType":"seven_day","unifiedWindows":{
+            "seven_day":{"utilization":0.01,"resetsAt":1799445600,"status":"allowed"},
+            "five_hour":{"utilization":0.4,"resetsAt":1798880000,"status":"allowed"},
+            "overage":{"status":"rejected"}}});
+        let got = parse_limits(&said);
+        assert_eq!(got.len(), 2, "a window of unknown length is left out");
+        let week = got.iter().find(|w| w.name == "seven_day").unwrap();
+        assert_eq!((week.hours, week.left), (168, 0.99));
+        assert_eq!(week.renews_at.unwrap().timestamp(), 1799445600);
+        // Older versions say one window only, and a refusal carries no number.
+        let old = parse_limits(
+            &json!({"status":"rejected","resetsAt":1798880000,"rateLimitType":"five_hour"}),
+        );
+        assert_eq!((old[0].hours, old[0].left), (5, 0.0));
+        assert!(parse_limits(&json!({"status":"allowed"})).is_empty());
+    }
 
     #[test]
     fn tool_details() {

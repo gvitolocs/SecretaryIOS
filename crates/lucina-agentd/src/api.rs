@@ -5,6 +5,7 @@
 //! |---|---|---|---|
 //! | GET | `/health` | | `{ok, version}` |
 //! | GET | `/providers` | | provider infos, each with its breaker state and what the provider watch knows |
+//! | GET | `/routing?kind=&cwd=` | | who would get the work now and why not the others ([`crate::router`]) |
 //! | GET | `/providers/watch` | | everything the provider watch holds: outages, who asked, its settings |
 //! | GET | `/providers/watch/log` | | the last outs and backs, newest last |
 //! | POST | `/providers/{id}/watch` | | `{provider, watching}` — the caller is told when it is back |
@@ -178,6 +179,7 @@ pub fn router(manager: Manager) -> Router {
         .route("/providers/{id}/watch", post(watch_provider))
         .route("/providers/{id}/ask", post(ask_provider))
         .route("/capabilities", get(capabilities))
+        .route("/routing", get(routing))
         .route("/agents", get(list).post(create))
         .route("/agents/items", get(items))
         .route("/agents/summary", get(summary))
@@ -319,6 +321,26 @@ async fn capabilities(State(m): State<Manager>) -> ApiResult {
         }
     }
     to_json(cap)
+}
+
+#[derive(Deserialize)]
+struct RoutingQuery {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    cwd: String,
+}
+
+/// `GET /routing` (`lagent route`): the agents for a kind of work, best first, each with its reason.
+async fn routing(State(m): State<Manager>, Query(q): Query<RoutingQuery>) -> ApiResult {
+    let kind = crate::router::Kind::parse(&q.kind).ok_or_else(|| {
+        ManagerError::Invalid(format!(
+            "unknown kind of work \"{}\" ({})",
+            q.kind,
+            crate::router::Kind::NAMES
+        ))
+    })?;
+    to_json(m.routing_view(kind, &q.cwd))
 }
 
 /// `GET /providers/watch` (`lagent providers watch` with no provider): everything the watch holds.

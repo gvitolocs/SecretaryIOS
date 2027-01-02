@@ -14,9 +14,9 @@
 //!   mode the provider marks dangerous (Claude `bypassPermissions`, Codex
 //!   `full-access`), and refuses providers that have no permission prompts at all. So
 //!   an MCP-started run can't get past the owner's permission answers.
-//! - `agent_run`'s provider is optional: `"auto"` (agentd's own order, the free Qoder
-//!   first and the local Qwen `lucinacode` as its fallback) is the default and `"qwen"`
-//!   is that alias. A mode is checked against the provider that runs it, so with `"auto"`
+//! - `agent_run`'s provider is optional: `"auto"` is the default (agentd picks the free agent
+//!   that has quota to spare right now, else the small Claude; `kind` says what sort of work it
+//!   is) and `"qwen"` is the alias of the local model `lucinacode`. A mode is checked against the provider that runs it, so with `"auto"`
 //!   none is forwarded at all.
 //! - `agents_providers` reads agentd's `/capabilities` (or `/providers` when the daemon
 //!   has no such route): live availability, lanes, hosts and limits. `project_create`
@@ -93,13 +93,15 @@ pub const LABEL_BROWSER: &str = "lucina.browser";
 /// always yolo, Pi has no permission system), so an MCP run can't use them.
 const UNSUPERVISED: [&str; 2] = ["zcode", "pi"];
 
-/// What `agent_run` runs when the caller names no provider: agentd resolves it, the
-/// free Qoder first and the local Qwen as the fallback ([`AUTO_ORDER`]).
+/// What `agent_run` runs when the caller names no provider: agentd resolves it by what is
+/// free right now ([`AUTO_ORDER`]).
 const AUTO_PROVIDER: &str = "auto";
 /// The provider `"qwen"` names: the local Qwen CLI.
 const QWEN_PROVIDER: &str = "lucinacode";
 /// The order agentd resolves `"auto"` in, when `/capabilities` does not say.
-const AUTO_ORDER: &str = "qoder -> lucinacode";
+const AUTO_ORDER: &str = "the free agents, then claude haiku";
+/// The sorts of work `kind` may name; agentd checks them too.
+const KINDS: [&str; 4] = ["easy", "build", "plan", "background"];
 /// The provider alias `/capabilities` does not spell out.
 const DEFAULT_ALIASES: &str = "qwen -> lucinacode";
 /// The lanes `work_start` may start: the free qoder lane, the daemon's own free
@@ -148,9 +150,12 @@ pub struct ListArgs {
 pub struct RunArgs {
     /// The task for the coding agent, in words (up to 50000 characters).
     pub prompt: String,
-    /// Provider id: "auto" (default: Qoder free first, automatic fallback to local Qwen/lucinacode), "qoder" (free), "qwen" (alias for local Qwen "lucinacode"), "lucinacode", "codex", "claude", "opencode", "cursor", "copilot", "mistral", "vibe". Call agents_providers first to inspect live availability. zcode and pi are not available from the MCP.
+    /// Provider id: "auto" (default: the free agent with quota to spare right now, else the small Claude model), "qoder" (free), "qwen" (alias for local Qwen "lucinacode"), "lucinacode", "codex", "claude", "opencode", "cursor", "copilot", "mistral", "vibe". Call agents_providers first to inspect live availability. zcode and pi are not available from the MCP.
     #[serde(default)]
     pub provider: Option<String>,
+    /// What sort of work it is, for "auto": "easy" (also reading and searching), "build" (default), "plan", or "background" (nobody waits for it).
+    #[serde(default)]
+    pub kind: Option<String>,
     /// Model id for that provider, e.g. claude-opus-5-5 or gpt-6.1-sol (default: the provider's). qoder only runs its free model (efficient); a paid model is refused.
     #[serde(default)]
     pub model: Option<String>,
@@ -923,8 +928,7 @@ fn provider_id(s: &str) -> Result<&str, ToolError> {
 }
 
 /// The provider `agent_run` runs: `"auto"` when the caller names none (agentd resolves
-/// it, the free Qoder first with the local Qwen as the fallback), `"qwen"` as the alias
-/// for that local Qwen, and anything else [`provider_id`] checks against the daemon.
+/// it, the free agents first), `"qwen"` as the alias for the local model, and anything else [`provider_id`] checks against the daemon.
 fn run_provider(asked: Option<&str>) -> Result<String, ToolError> {
     let s = asked
         .map(str::trim)
@@ -2385,6 +2389,13 @@ impl Tools<'_> {
                         "`mode` is a permission mode id such as plan, default or acceptEdits",
                     ));
                 }
+                let kind = a.kind.as_deref().map(str::trim).filter(|k| !k.is_empty());
+                if let Some(k) = kind.filter(|k| !KINDS.contains(k)) {
+                    return Err(bad(format!(
+                        "`kind` is one of {}, not {k:?}",
+                        KINDS.join(", ")
+                    )));
+                }
                 let browser = a.browser == Some(true);
                 let retries = a.max_retries.unwrap_or(0);
                 if retries > 3 {
@@ -2448,6 +2459,7 @@ impl Tools<'_> {
                     ("modeId", mode.clone()),
                     ("workspaceId", workspace.map(str::to_owned)),
                     ("host", a.host.clone()),
+                    ("kind", kind.map(str::to_owned)),
                 ];
                 for (k, v) in optional.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))) {
                     body[k] = json!(v);
@@ -4391,7 +4403,7 @@ mod tests {
         let bare = capabilities_text(&json!({"providers": [{"id": "claude"}]}), &cfg);
         assert!(
             bare.contains(
-                "default qoder, auto order qoder -> lucinacode, aliases qwen -> lucinacode."
+                "default qoder, auto order the free agents, then claude haiku, aliases qwen -> lucinacode."
             ),
             "{bare}"
         );

@@ -330,7 +330,12 @@ fn the_capabilities_endpoint_answers() {
     );
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["defaultProvider"], "qoder", "{body}");
-    assert_eq!(body["autoOrder"], json!(["qoder", "lucinacode"]), "{body}");
+    // None of them is installed here, so the order is the configured one; the local model is not in it.
+    assert_eq!(
+        body["autoOrder"],
+        json!(["qoder", "antigravity", "opencode", "claude"]),
+        "{body}"
+    );
     assert_eq!(body["aliases"]["qwen"], "lucinacode", "{body}");
     let providers = body["providers"].as_array().expect("providers array");
     assert!(
@@ -413,7 +418,7 @@ fn mcp_caller_auto_provider_resolves_through_prepare_create() {
 
     // LA-C158: an MCP caller's `auto` is resolved in `prepare_create`, before `supervise`
     // looks the provider up. The test daemon runs `--no-real-providers` with only the dev
-    // mocks, so neither qoder nor lucinacode is registered: the create must answer 503
+    // mocks, so no agent the router knows is registered: the create must answer 503
     // PROVIDER_TRIPPED from the resolver — never the old 400 UNKNOWN_PROVIDER naming the
     // alias itself, which is what `supervise` answered when it saw `auto` first.
     for provider in ["auto", ""] {
@@ -432,7 +437,7 @@ fn mcp_caller_auto_provider_resolves_through_prepare_create() {
         );
         let message = out["error"]["message"].as_str().unwrap_or_default();
         assert!(
-            message.contains("neither qoder nor lucinacode"),
+            message.contains("every agent is out") && message.contains("qoder: not installed"),
             "provider {provider:?}: {out}"
         );
         assert!(

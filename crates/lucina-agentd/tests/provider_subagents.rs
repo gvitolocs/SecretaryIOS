@@ -159,6 +159,8 @@ fn run(d: &Daemon, no_wait: bool) -> String {
         "run",
         "--provider",
         "claude",
+        "--model",
+        "claude-haiku-5-5",
         "--mode",
         "bypassPermissions",
         "--cwd",

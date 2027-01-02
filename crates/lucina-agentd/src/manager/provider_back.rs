@@ -561,7 +561,6 @@ enum Speak {
         provider: String,
         until: Option<DateTime<Utc>>,
         waiting: usize,
-        other: Option<String>,
     },
     SignIn {
         label: String,
@@ -994,7 +993,6 @@ impl Manager {
                                 provider,
                                 until: s.expected_back,
                                 waiting: s.waiting,
-                                other: self.other_provider(&s.subject.provider()),
                             });
                         }
                     }
@@ -1671,7 +1669,6 @@ impl Manager {
                 provider,
                 until,
                 waiting,
-                other,
             } => {
                 if !settings.notify_provider_out || waiting == 0 {
                     return;
@@ -1690,6 +1687,9 @@ impl Manager {
                     st.out_notice_at.insert(provider.clone(), now);
                     st.save();
                 }
+                // Asked here and not where the outage is noted: the router reads the watch's state, which
+                // is locked there.
+                let other = self.other_provider(&provider);
                 let when = until
                     .map(|u| about_back(u, now))
                     .unwrap_or_else(|| "until later".to_string());
@@ -1722,41 +1722,12 @@ impl Manager {
         }
     }
 
-    /// Another provider that could take the work: registered, and not out itself.
+    /// The provider that takes the work while `out` is out: the router's pick ([`crate::router`]).
     fn other_provider(&self, out: &str) -> Option<String> {
-        let now = Utc::now();
-        let mut ids: Vec<String> = self.inner.providers.keys().cloned().collect();
-        ids.extend(
-            crate::capabilities::AUTO_ORDER
-                .iter()
-                .map(|s| s.to_string()),
-        );
-        ids.sort();
-        ids.dedup();
-        for id in ids {
-            if id == out || !self.inner.providers.contains_key(&id) {
-                continue;
-            }
-            if self.inner.breaker.stored(&id).is_some() {
-                continue;
-            }
-            if id == crate::providers::antigravity::ID {
-                // Every Antigravity account held is not a provider that can take work.
-                let free = self
-                    .antigravity_accounts_view()
-                    .map(|v| {
-                        v.accounts.iter().any(|a| {
-                            a.entry.signed_in && !crate::providers::antigravity::is_held(a, now)
-                        })
-                    })
-                    .unwrap_or(false);
-                if !free {
-                    continue;
-                }
-            }
-            return Some(id);
-        }
-        None
+        self.route(crate::router::Kind::Build, "")
+            .into_iter()
+            .find(|r| r.open() && r.entry.provider != out)
+            .map(|r| r.entry.provider)
     }
 
     /// The push that says a provider is back.

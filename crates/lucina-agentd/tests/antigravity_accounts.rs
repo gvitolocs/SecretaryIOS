@@ -19,6 +19,7 @@ use lucina_agentd::manager::{
     ACCOUNT_ID_LABEL, ACCOUNT_LABEL_LABEL, ANTIGRAVITY_EARLIEST_RESET_LABEL,
     ANTIGRAVITY_STATE_LABEL,
 };
+use lucina_agentd::mock::MockAltProvider;
 use lucina_agentd::peer::Peer;
 use lucina_agentd::provider::Provider;
 use lucina_agentd::providers::acp::{broadest_allow_option, quota_reply_error};
@@ -673,6 +674,63 @@ async fn all_accounts_exhausted_ends_with_state_and_earliest_reset() {
         .expect("earliest reset label");
     // Beta resets in 2h (14:00Z), earlier than Alpha's 95h6m4s.
     assert!(earliest.starts_with("2026-12-31T14:00:00"), "{earliest}");
+}
+
+/// 5b. ... and the work does not end with them: the next agent takes it over (VS-C150).
+#[tokio::test]
+async fn work_goes_on_with_another_agent_when_every_account_is_out() {
+    let dir = scratch_dir();
+    let home = dir.path().join("home");
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    setup_profile(
+        &home,
+        "antigravity-cli-acct-a",
+        Some("a@example.com"),
+        json!({"log_email": "a@example.com", "quota_mode": "idle_real_sample"}),
+    );
+    write_manifest(
+        &home,
+        Some("acct-a"),
+        json!([{"id": "acct-a", "label": "Alpha", "email": "a@example.com", "appDataDir": "antigravity-cli-acct-a", "signedIn": true, "active": true, "isDefault": false}]),
+    );
+    let (_, clock) = fixed_clock(t0());
+    let agy = AntigravityProvider::new_with(
+        PathBuf::from(FAKE_AGY),
+        None,
+        home,
+        AntigravityConfig::default(),
+        clock,
+    );
+    let lanes = LaneConfig::parse(
+        "[lanes.other]\nkind = \"mock-alt\"\nmodel = \"e2e-fast-stream\"\n[categories]\ndeep-lucina = [\"other\"]\n",
+    )
+    .unwrap();
+    let mgr = Manager::open_with(
+        Store::open(&dir.path().join("state")).unwrap(),
+        vec![agy, Arc::new(MockAltProvider)],
+        lanes,
+        Options::default(),
+    )
+    .unwrap();
+    let snap = mgr
+        .create(CreateRequest {
+            provider: "antigravity".into(),
+            cwd: work.display().to_string(),
+            prompt: Some("Do work".into()),
+            ..CreateRequest::default()
+        })
+        .await
+        .unwrap();
+    let wait = wait_json(&mgr, &snap.id).await;
+    assert_eq!(wait["status"], "idle", "{wait}");
+    let last = &wait["final"];
+    assert_eq!(last["provider"], "mock-alt", "{wait}");
+    assert_eq!(last["labels"]["lucina.continued-from"], json!(snap.id));
+    assert!(
+        last["labels"][ACCOUNT_ID_LABEL].is_null(),
+        "the account was the other agent's: {wait}"
+    );
 }
 
 /// 6. Host profile is taken last when others are free, and used when it is the only free one.

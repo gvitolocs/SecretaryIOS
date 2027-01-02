@@ -45,6 +45,7 @@ pub(crate) mod pipeline;
 mod provider_back;
 mod provider_subagents;
 mod rewind;
+mod routing;
 mod schedules;
 mod search;
 mod sessions;
@@ -506,7 +507,7 @@ impl BusEvent {
 #[serde(rename_all = "camelCase")]
 pub struct CreateRequest {
     /// `provider`, `provider/model`, `antigravity@<label>`, or `antigravity@<label>/<model>`.
-    /// Empty or `auto` routes qoder-first with a qwen fallback.
+    /// Empty or `auto`: the best agent that is free right now ([`crate::router`]).
     #[serde(default)]
     pub provider: String,
     /// Explicit provider account id or label (for `antigravity`; overrides `@<label>`).
@@ -535,6 +536,9 @@ pub struct CreateRequest {
     /// fall-through instead of one fixed provider.
     #[serde(default)]
     pub chain: Option<String>,
+    /// What sort of work it is, for `auto` ([`crate::router::Kind`]); nothing means `build`.
+    #[serde(default)]
+    pub kind: Option<String>,
     /// Paseo `toolPolicy` (`{preapproved: [{kind: "mcp", server, tool}]}`).
     #[serde(default)]
     pub tool_policy: Option<Value>,
@@ -1463,18 +1467,6 @@ impl Manager {
             .count()
     }
 
-    /// Whether `auto` routing may pick `id`: it is registered and its breaker is closed. The
-    /// string says why not, for the `lucina.routing-reason` label and the refusal.
-    fn provider_ready(&self, id: &str) -> (bool, String) {
-        if !self.inner.providers.contains_key(id) {
-            return (false, format!("provider {id} is not installed"));
-        }
-        match self.check_breaker(id) {
-            Ok(()) => (true, String::new()),
-            Err(e) => (false, e.to_string()),
-        }
-    }
-
     // -----------------------------------------------------------------------
     // Bounded FIFO queue (LA-C156)
     // -----------------------------------------------------------------------
@@ -1848,7 +1840,23 @@ impl Manager {
 
     /// The whole `GET /capabilities` answer: providers (registered and expected), lanes, chains,
     /// hosts, the caps in force and the browser tool (see [`crate::capabilities`]).
+    /// The whole answer, with the order `auto` would take right now ([`crate::router`], VS-C150).
     pub async fn capabilities(&self) -> Value {
+        let mut v = self.capabilities_fixed().await;
+        let open: Vec<String> = self
+            .route(crate::router::Kind::Build, "")
+            .into_iter()
+            .filter(|r| r.open())
+            .map(|r| r.entry.provider)
+            .collect();
+        if let Some(first) = open.first() {
+            v["defaultProvider"] = json!(first);
+            v["autoOrder"] = json!(open);
+        }
+        v
+    }
+
+    async fn capabilities_fixed(&self) -> Value {
         use crate::capabilities as caps_mod;
         let trips = self.tripped_providers();
         let info_of = |id: &str| self.inner.providers.get(id).map(|p| p.info());
@@ -2776,8 +2784,8 @@ impl Manager {
     // -----------------------------------------------------------------------
     // Operations
 
-    /// Provider normalization and auto-routing (LA-C156): `qwen` is `lucinacode`; an empty
-    /// or `auto` provider tries qoder first and falls back to lucinacode, recording why.
+    /// Provider normalization and auto-routing (LA-C156, VS-C150): `qwen` is `lucinacode`; an empty
+    /// or `auto` provider is the best open agent of [`crate::router`], recording why.
     /// Idempotent once `req.provider` names a real provider, so `prepare_create` may run it
     /// before `supervise` looks the provider up (LA-C158): an MCP or agent caller's `auto`
     /// resolves here, never reaches `supervise` as an unknown alias.
@@ -2789,30 +2797,7 @@ impl Manager {
             req.provider = "lucinacode".into();
         }
         if req.provider.trim().is_empty() || req.provider.eq_ignore_ascii_case("auto") {
-            let qoder_ready = self.provider_ready("qoder");
-            let qwen_ready = self.provider_ready("lucinacode");
-            if qoder_ready.0 {
-                req.provider = "qoder".into();
-                req.labels.insert("lucina.routing".into(), "auto".into());
-                req.labels
-                    .insert("lucina.fallback-provider".into(), "lucinacode".into());
-            } else if qwen_ready.0 {
-                req.provider = "lucinacode".into();
-                req.labels.insert("lucina.routing".into(), "auto".into());
-                req.labels
-                    .insert("lucina.fallback-from".into(), "qoder".into());
-                // The reason under both names (LA-C156, N9): secretary-mcp displays
-                // `lucina.fallback-reason`, and `routing-reason` stays for the diff read.
-                req.labels
-                    .insert("lucina.routing-reason".into(), qoder_ready.1.clone());
-                req.labels
-                    .insert("lucina.fallback-reason".into(), qoder_ready.1);
-            } else {
-                return Err(ManagerError::ProviderUnavailable(format!(
-                    "neither qoder nor lucinacode (qwen) can run this: qoder — {}; lucinacode — {}",
-                    qoder_ready.1, qwen_ready.1
-                )));
-            }
+            self.route_request(req)?;
         }
         Ok(())
     }
@@ -2883,7 +2868,11 @@ impl Manager {
             }
             return self.snapshot(&snap.id);
         }
+        let routed = req.provider.trim().is_empty() || req.provider.eq_ignore_ascii_case("auto");
         self.resolve_provider_alias(&mut req)?;
+        if routed && req.mode_id.is_none() {
+            req.mode_id = self.routed_mode(&req.provider);
+        }
         let (provider_id, model, requested_account) =
             split_provider_with_account(&req.provider, req.model.clone(), req.account.clone())?;
         if !req.claude_session
@@ -4281,12 +4270,21 @@ impl Manager {
                                 Some(until_iso),
                             ),
                         };
+                        // No account is left, but other agents may be (VS-C150).
+                        let goes_on = self.hand_on(&id);
                         self.finish_antigravity_recovery_error(
                             &id,
                             Some(msg.clone()),
                             earliest_iso,
                         );
                         self.note(&id, Warning, msg);
+                        if goes_on {
+                            self.spawn_handoff(
+                                id,
+                                lucina_agents::handoff::FailureClass::Quota,
+                                "every Antigravity account is out".into(),
+                            );
+                        }
                     }
                 }
             }

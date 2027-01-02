@@ -358,6 +358,23 @@ impl Breaker {
         None
     }
 
+    /// The trip that would refuse a create for `provider` at `now`, without taking the half-open probe:
+    /// for a decision that may still go elsewhere (VS-C150). [`Self::check`] takes it at the create.
+    pub fn holds(&self, provider: &str, now: DateTime<Utc>) -> Option<Trip> {
+        let trip = self.stored(provider)?;
+        let waited = match trip.until_time() {
+            Some(until) => until <= now,
+            None => trip_age(&trip.since, now) >= AUTH_BACKOFF_CAP,
+        };
+        let probing = self
+            .probes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(provider)
+            .is_some_and(|at| at.elapsed() < PROBE_TIMEOUT);
+        (!waited || probing).then_some(trip)
+    }
+
     /// Mark `provider` unavailable. Returns whether it was available before.
     ///
     /// A provider tripped again has waited longer: an authentication trip's wait grows with
@@ -445,6 +462,24 @@ fn trip_age(since: &str, now: DateTime<Utc>) -> Duration {
                 .unwrap_or(Duration::ZERO)
         })
         .unwrap_or(AUTH_BACKOFF_CAP)
+}
+
+/// Reason of a trip whose cause is the account behind the provider: the plan ended, or a payment is due.
+/// It names no time of its return, so it is probed like a dead login that waited its longest.
+pub const SUBSCRIPTION_REASON: &str = "subscription";
+
+/// Whether the provider says that the subscription behind it cannot be used (VS-C150). On 2027-01-02 every
+/// Claude run ended on this sentence, and the provider still counted as fine.
+pub fn is_subscription_failure(text: &str) -> bool {
+    let t = text.to_lowercase();
+    [
+        "can't use your claude subscription",
+        "plan has ended",
+        "payment is past due",
+        "subscription has expired",
+    ]
+    .iter()
+    .any(|k| t.contains(k))
 }
 
 /// Whether a failure is the provider refusing the login.
@@ -622,11 +657,13 @@ impl Manager {
         self.inner.breaker.probe_done(&r.provider);
         let text = failure_text(agent);
         // Qoder's failures carry many spellings of a dead login or a spent/throttled account
-        // (LA-C156, M6): read those too, so `provider: "auto"` falls through to lucinacode.
+        // (LA-C156, M6): read those too, so `provider: "auto"` goes to the next agent.
         let qoder = r.provider == "qoder";
         let auth = is_auth_failure(&text) || (qoder && is_qoder_auth_failure(&text));
         let (reason, until) = if auth {
             (AUTH_REASON, None)
+        } else if is_subscription_failure(&text) {
+            (SUBSCRIPTION_REASON, None)
         } else {
             let quota = text.contains("code: quota")
                 || (qoder && is_qoder_quota_failure(&text))
@@ -831,6 +868,15 @@ mod tests {
             parse_reset("resets Jan 2, 1am (UTC)", now),
             Some(at("2027-01-02T01:00:00Z"))
         );
+    }
+
+    #[test]
+    fn a_subscription_that_cannot_be_used_is_recognised() {
+        let said = "Claude Code can't use your Claude subscription, usually because your plan has ended or a payment is past due \u{b7} Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly)\n\ncode: api_error\n\nHTTP 403";
+        assert!(is_subscription_failure(said));
+        assert!(!is_auth_failure(said), "signing in again would not help");
+        assert!(!is_subscription_failure("You've hit your weekly limit"));
+        assert!(!is_subscription_failure("the billing page test failed"));
     }
 
     #[test]

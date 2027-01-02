@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 
 use crate::client::{Client, ClientError};
 use crate::config::{default_socket, shorten_path};
+use crate::router;
 
 pub mod accounts;
 mod attest;
@@ -74,6 +75,8 @@ pub enum Command {
     Inspect { id: String },
     /// List providers; `providers clear <provider>` clears a provider whose breaker tripped
     Providers(ProvidersArgs),
+    /// Who would get the work right now, and why not the others
+    Route(RouteArgs),
     /// Manage Antigravity Google accounts (usage, refresh, add, dirs, switch, remove)
     Accounts(accounts::AccountsArgs),
     /// Manage permission requests
@@ -403,13 +406,29 @@ pub enum PermitAutoCommand {
 }
 
 #[derive(Args, Debug)]
+pub struct RouteArgs {
+    /// What sort of work it is: easy (also reading), build, plan, background
+    #[arg(long, default_value = "build")]
+    pub kind: String,
+    #[arg(long)]
+    pub cwd: Option<String>,
+}
+
+#[derive(Args, Debug)]
 pub struct RunArgs {
     pub prompt: String,
     #[arg(long)]
     pub title: Option<String>,
-    /// Agent provider, provider/model, or antigravity@<label>
-    #[arg(long, default_value = "claude")]
+    /// Agent provider, provider/model, or antigravity@<label>. Left out: the free agent with quota to
+    /// spare takes it (`lagent route` shows which)
+    #[arg(long, default_value = "auto")]
     pub provider: String,
+    /// What sort of work it is: easy (also reading), build, plan, background [default: build]
+    #[arg(long)]
+    pub kind: Option<String>,
+    /// Insist on the named provider although a free agent could take the work
+    #[arg(long)]
+    pub pin: bool,
     /// Antigravity account id or label
     #[arg(long)]
     pub account: Option<String>,
@@ -639,6 +658,34 @@ fn costly_run_refusal(provider: &str, model: Option<&str>, allow_costly: bool) -
             })
         }
     }
+}
+
+fn parse_kind(s: &str) -> Result<router::Kind, CmdError> {
+    router::Kind::parse(s).ok_or_else(|| {
+        CmdError::new(
+            "INVALID_KIND",
+            format!("Unknown --kind {s}: one of {}", router::Kind::NAMES),
+        )
+    })
+}
+
+async fn routing(client: &Client, kind: router::Kind, cwd: &str) -> Result<Value, ClientError> {
+    let cwd = crate::mcp::urlencode(cwd);
+    client
+        .get(&format!("/routing?kind={}&cwd={cwd}", kind.name()))
+        .await
+}
+
+/// Why a run on the owner's subscription is not started by name: a free agent could take it (VS-C150).
+/// A daemon that cannot say keeps the run as it was asked for.
+async fn free_agent_waits(
+    client: &Client,
+    provider: &str,
+    kind: router::Kind,
+    cwd: &str,
+) -> Option<String> {
+    let v = routing(client, kind, cwd).await.ok()?;
+    router::free_first(v["agents"].as_array()?, provider, kind)
 }
 
 fn parse_duration_ms(s: &str) -> Option<u64> {
@@ -1157,11 +1204,17 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
                 return Err(CmdError::new("MISSING_PROMPT", "A prompt is required")
                     .details("Usage: lagent run [options] <prompt>"));
             }
+            let kind = parse_kind(a.kind.as_deref().unwrap_or_default())?;
             if a.chain.is_none() {
                 if let Some(refusal) =
                     costly_run_refusal(&a.provider, a.model.as_deref(), a.allow_costly)
                 {
                     return Err(refusal);
+                }
+            }
+            if a.chain.is_none() && !a.pin && a.provider != "auto" {
+                if let Some(why) = free_agent_waits(&client, &a.provider, kind, &cwd).await {
+                    return Err(CmdError::new("FREE_AGENT_OPEN", why));
                 }
             }
             let (workspace_id, cwd) = ws::for_run(&client, a, &cwd).await?;
@@ -1180,6 +1233,7 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
                 "thinkingOptionId": a.thinking,
                 "idempotencyKey": a.idempotency_key,
                 "chain": a.chain,
+                "kind": kind.name(),
                 "verify": a.verify,
                 "verifyHeavy": a.heavy,
                 "autoFix": a.auto_fix,
@@ -1650,6 +1704,41 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
             Ok(Output {
                 text: table(&["KEY", "VALUE"], &rows),
                 json: Some(data),
+            })
+        }
+        Command::Route(a) => {
+            let cwd = match &a.cwd {
+                Some(c) => c.clone(),
+                None => std::env::current_dir()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+            };
+            let v = routing(&client, parse_kind(&a.kind)?, &cwd).await?;
+            let rows: Vec<Vec<String>> = v["agents"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .map(|r| {
+                    vec![
+                        if r["name"] == v["pick"] {
+                            "->"
+                        } else if r["open"] == true {
+                            ""
+                        } else {
+                            "out"
+                        }
+                        .to_string(),
+                        s(&r["name"]),
+                        s(&r["model"]),
+                        s(&r["running"]),
+                        s(&r["why"]),
+                    ]
+                })
+                .collect();
+            Ok(Output {
+                text: table(&["", "AGENT", "MODEL", "RUNNING", "WHY"], &rows),
+                json: Some(v),
             })
         }
         Command::Providers(ProvidersArgs {

@@ -530,7 +530,7 @@ Settings are environment variables of `lucina-agentd` (no config file). Code: `c
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `LUCINA_AGENTD_MAX_AGENTS_PER_CALLER` | 4 | live spawned agents (starting, running, idle) one caller may hold |
+| `LUCINA_AGENTD_MAX_AGENTS_PER_CALLER` | 4 | live spawned agents (starting, running, idle) one caller may hold; 0 = no limit, which is what nezopt runs with (owner, 2027-01-02) |
 | `LUCINA_AGENTD_MAX_CREATES_PER_MINUTE` | 4 | creates one caller may make in a rolling 60 s |
 | `LUCINA_AGENTD_MAX_AGENTS_HOST` | 12 | live spawned agents on the host |
 
@@ -539,6 +539,43 @@ Settings are environment variables of `lucina-agentd` (no config file). Code: `c
 An agent that turns `error` and is not being handed on releases its provider process and every process under it (its process group, plus descendants found through `/proc`); its row keeps status `error`, log and timeline, and a later `send` starts a new session.
 
 A turn that fails on authentication ("Failed to authenticate"), or on a quota or usage limit, trips that provider's breaker: `create` for it is refused (HTTP 503, `PROVIDER_TRIPPED`) before anything is spawned. A quota error that carries a reset time (`resets_at=<RFC 3339>`, `resets 8pm`, `resets Nov 4, 12pm (UTC)`) clears the breaker at that time. Otherwise it clears on the first successful turn of an agent with that provider, or by hand: `lagent providers clear <provider>` (owner only). The state is kept in `<state dir>/provider-breaker.json`. The trip is logged once as a `tracing` warning, `provider breaker tripped`. The owner sees it without the log: `GET /providers` answers each provider with a `breaker` (`{"state":"closed"}`, or `open` with its reason, detail, since and the reset time when there is one), and `lagent providers` shows that in a `BREAKER` column.
+
+## Who gets the work: free agents first (VS-C150)
+
+Owner, 2027-01-02: one of his Antigravity accounts stood at 100 % while the work went to Claude. Nothing looked
+at free quota before an agent was picked: `lagent run` started Claude unless told otherwise, `auto` knew Qoder and
+the local model, and a run that hit its limit was handed on along a list that held only Qoder.
+
+One decision now stands behind all of them (`src/router.rs`, pure; `src/manager/routing.rs` reads the live facts):
+`provider: auto`, which is what `lagent run` and `agent_run` do when no provider is named; the hand-off of a run
+that stopped on a limit; the "work goes on with …" of the provider watch; `GET /routing` and `lagent route`.
+
+- **The kind of work decides the tier.** `build` (the default) and `plan`: the free agents (Qoder, Antigravity; Zen
+  for public repositories only), then Claude Haiku. `easy`, which includes reading: Claude Haiku first, then the free
+  ones. `background`, work nobody waits for: the free ones, then the local model. Opus, Sonnet, Codex and the paid
+  lanes are never picked. A repository of `local_only_repos` (LucinaNet) goes to the local model only.
+- **Inside a tier, what would be lost soonest goes first:** the share that is left, divided by the hours until it
+  renews (the longest window counts for this). Qoder says no number; its free use ends every day at 16:00 UTC, so it
+  counts as a full day's window. An agent without a reading counts as a fresh week: it neither always wins nor starves.
+  A tie goes to the one with fewer runs, then to the configured order.
+- **Any spent window takes an agent out** until the last of them renews; a reading whose renewal has passed counts as
+  full again. 20 % of the owner's own Antigravity account and 15 % of the Claude limits stay his.
+- **Nobody is asked anything to decide.** Antigravity accounts are polled (`agy usage`, no tokens), Claude reports its
+  limits in every run (`rate_limit_event`), a tripped breaker and an outage that `lane` saw (`lane cooldown`) count.
+- **Nobody may go around it by habit:** `lagent run --provider claude` for work that is not `--kind easy` is refused
+  while a free agent is open, and says which; `--pin` insists.
+- The run says why it is where it is: `lucina.kind`, `lucina.routing-reason`, `lucina.fallback-from` and `-reason`.
+
+`[routing]` in `~/.config/lucina-agentd/config.toml`, read at every decision; each key has a default:
+`reserve` (0.03), `owner_account_reserve` (0.2), `subscription_reserve` (0.15), `public_repos` (`SecretaryIOS`, `Vesta`),
+`local_only_repos` (`LucinaNet`), and `agents`, the whole list with `name`, `provider`, `model`, `plan_model`,
+`thinking`, `mode`, `tier` (`free`, `free_public`, `subscription`, `local`), `renews_daily_at`, `lane`.
+
+Where the idea comes from (read 2027-01-02, nothing copied): leveret #263 scores an account by what is left over the time
+to its renewal and gives an unknown one a fresh week; the expiring-first scheduler of CLIProxyAPI
+(Plugins-Store #249) uses the account that renews soonest, by its longest window, and trusts only recent readings;
+MultiLLM-Proxy #55 and subrouter #538 decide from readings that exist anyway and do not poll an account that is known
+to be empty.
 
 ## When a provider runs out and comes back (VS-C130)
 

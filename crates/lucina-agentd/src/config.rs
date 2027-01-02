@@ -30,6 +30,18 @@ fn default_full_access_providers() -> Vec<String> {
         .collect()
 }
 
+/// `$LUCINA_AGENTD_CONFIG`, else `$HOME/.config/lucina-agentd/config.toml`.
+pub fn service_config_path() -> Option<PathBuf> {
+    std::env::var_os(SERVICE_CONFIG_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(SERVICE_CONFIG_REL))
+        })
+}
+
 /// Service-wide configuration read from `~/.config/lucina-agentd/config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceConfig {
@@ -53,15 +65,7 @@ impl ServiceConfig {
     /// `$HOME/.config/lucina-agentd/config.toml`, then applies `LUCINA_AGENTD_FULL_ACCESS_PROVIDERS`
     /// if set. Missing or unreadable files fall back to [`ServiceConfig::default`].
     pub fn load() -> Self {
-        let path = std::env::var_os(SERVICE_CONFIG_ENV)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(|h| PathBuf::from(h).join(SERVICE_CONFIG_REL))
-            });
-        let mut cfg = path
+        let mut cfg = service_config_path()
             .as_deref()
             .map(Self::load_from_path)
             .unwrap_or_default();
