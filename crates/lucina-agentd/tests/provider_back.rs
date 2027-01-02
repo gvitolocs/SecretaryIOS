@@ -24,7 +24,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -46,10 +46,10 @@ use tokio::sync::broadcast;
 /// The watch keeps its outages in one place per process, which is what one service means. A test
 /// binary runs several scenarios at once, so they take turns here: the state file, `HOME` and the
 /// settings path belong to whoever holds this.
-static SERIAL: Mutex<()> = Mutex::new(());
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn serial() -> MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|p| p.into_inner())
+async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().await
 }
 
 /// `HOME` and the service's config file, pointed at a scenario's own directory and put back after it.
@@ -566,7 +566,7 @@ fn config(free_only: &[&str], notify_back: bool, notify_out: bool, resume: bool)
 /// question is never asked, so nothing after it happens.
 #[tokio::test]
 async fn a_provider_is_told_back_at_the_time_it_promised() {
-    let _gate = serial();
+    let _gate = serial().await;
     let qoder = Arc::new(StandIn::new("qoder"));
     let w = World::start(vec![qoder.clone()]).await;
     let reset = Utc::now() + chrono::Duration::seconds(2);
@@ -679,7 +679,7 @@ async fn a_provider_is_told_back_at_the_time_it_promised() {
 /// minutes is still refused an hour later.
 #[tokio::test]
 async fn a_provider_that_came_back_earlier_than_said_is_told_early() {
-    let _gate = serial();
+    let _gate = serial().await;
     let qoder = Arc::new(StandIn::new("qoder"));
     let w = World::start(vec![qoder.clone()]).await;
     let reset = Utc::now() + chrono::Duration::hours(4);
@@ -718,7 +718,7 @@ async fn a_provider_that_came_back_earlier_than_said_is_told_early() {
 /// not really free.
 #[tokio::test]
 async fn back_and_out_again_within_five_minutes_is_told_once() {
-    let _gate = serial();
+    let _gate = serial().await;
     let qoder = Arc::new(StandIn::new("qoder"));
     let w = World::start(vec![qoder.clone()]).await;
     let reset = Utc::now() + chrono::Duration::seconds(2);
@@ -786,7 +786,7 @@ async fn back_and_out_again_within_five_minutes_is_told_once() {
 /// Fails when the watch spends a provider run on a dead login and repeats the same notice each pass.
 #[tokio::test]
 async fn a_dead_login_is_not_asked_and_says_sign_in_once() {
-    let _gate = serial();
+    let _gate = serial().await;
     let qoder = Arc::new(StandIn::new("qoder"));
     let w = World::start(vec![qoder.clone()]).await;
     qoder.blocks(AUTH, None);
@@ -855,7 +855,7 @@ async fn a_dead_login_is_not_asked_and_says_sign_in_once() {
 /// provider he pays for is working.
 #[tokio::test]
 async fn a_provider_that_costs_money_is_never_asked() {
-    let _gate = serial();
+    let _gate = serial().await;
     let qoder = Arc::new(StandIn::new("qoder"));
     let w = World::with(
         vec![qoder.clone()],
@@ -918,7 +918,7 @@ async fn a_provider_that_costs_money_is_never_asked() {
 /// `lagent providers log` is empty.
 #[tokio::test]
 async fn a_restart_keeps_what_the_watch_knew() {
-    let _gate = serial();
+    let _gate = serial().await;
     let qoder = Arc::new(StandIn::new("qoder"));
     let w = World::start(vec![qoder.clone()]).await;
     let reset = Utc::now() + chrono::Duration::seconds(2);
@@ -978,7 +978,7 @@ async fn a_restart_keeps_what_the_watch_knew() {
 /// the one another agent continued runs twice.
 #[tokio::test]
 async fn an_archived_run_is_left_alone() {
-    let _gate = serial();
+    let _gate = serial().await;
     let qoder = Arc::new(StandIn::new("qoder"));
     let w = World::start(vec![qoder.clone()]).await;
     let reset = Utc::now() + chrono::Duration::seconds(2);
@@ -1051,7 +1051,7 @@ async fn an_archived_run_is_left_alone() {
 /// owner who does not want pushes cannot see what is out.
 #[tokio::test]
 async fn quiet_settings_say_nothing_and_set_nothing_going() {
-    let _gate = serial();
+    let _gate = serial().await;
     let qoder = Arc::new(StandIn::new("qoder"));
     let w = World::with(vec![qoder.clone()], None, &config(&[], false, true, false)).await;
     let reset = Utc::now() + chrono::Duration::seconds(2);
@@ -1114,7 +1114,7 @@ async fn quiet_settings_say_nothing_and_set_nothing_going() {
 /// back takes four runs at once and runs out again, and the owner's own work waits behind a batch.
 #[tokio::test]
 async fn what_waited_goes_in_order_and_at_a_pace() {
-    let _gate = serial();
+    let _gate = serial().await;
     let qoder = Arc::new(StandIn::new("qoder"));
     let w = World::start(vec![qoder.clone()]).await;
     let reset = Utc::now() + chrono::Duration::seconds(2);
@@ -1233,7 +1233,7 @@ fn stage_manifest(home: &Path, accounts: Value) {
 /// thing twice within a minute.
 #[tokio::test]
 async fn two_accounts_of_one_provider_are_one_notice() {
-    let _gate = serial();
+    let _gate = serial().await;
     let keep = scratch();
     let home = keep.path().join("agy-home");
     stage_account(&home, "acct-a", "a@example.com");
@@ -1317,7 +1317,7 @@ async fn follows_a_provider_back_without_lane(lane: Option<PathBuf>) {
 
 #[tokio::test]
 async fn no_lane_binary_means_only_providers_are_followed() {
-    let _gate = serial();
+    let _gate = serial().await;
     let keep = scratch();
     follows_a_provider_back_without_lane(None).await;
     follows_a_provider_back_without_lane(Some(keep.path().join("no-such-lane"))).await;
@@ -1332,7 +1332,7 @@ async fn no_lane_binary_means_only_providers_are_followed() {
 /// work, or when the lane's probe is never asked at its reset time.
 #[tokio::test]
 async fn a_lane_goes_on_when_the_installed_lane_says_so() {
-    let _gate = serial();
+    let _gate = serial().await;
     let keep = scratch();
     let quota_flag = keep.path().join("quota-flag");
     let lane_bin = keep.path().join("lane");
