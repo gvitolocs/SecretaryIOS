@@ -869,6 +869,7 @@ mod tests {
             QoderResult {
                 session_id: None,
                 text: None,
+                errors: String::new(),
                 is_error: false,
                 subtype: None,
                 usage: None
@@ -880,6 +881,7 @@ mod tests {
             QoderResult {
                 session_id: None,
                 text: None,
+                errors: String::new(),
                 is_error: false,
                 subtype: None,
                 usage: None
