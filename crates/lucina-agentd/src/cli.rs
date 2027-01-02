@@ -19,6 +19,7 @@ pub mod accounts;
 mod attest;
 mod device;
 mod ids;
+mod left;
 mod orch;
 mod pipe;
 mod resume;
@@ -154,6 +155,8 @@ pub enum Command {
     Device(pipe::DeviceCommand),
     /// Every workspace's state, the queue, leases and recent deploys (Lucina only)
     Board,
+    /// Unfinished worktrees and workspaces in one list (Lucina only)
+    Left(left::LeftArgs),
     /// Worker runs that go through `lane`: start, list, show and wait (Lucina only)
     #[command(subcommand)]
     Work(work::WorkCommand),
@@ -2073,6 +2076,7 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
         Command::Session(cmd) => session::session_cmd(&client, cmd).await,
         Command::Device(cmd) => pipe::device(&client, cmd).await,
         Command::Board => pipe::board(&client).await,
+        Command::Left(a) => left::left(&client, a).await,
         Command::Work(cmd) => work::work(&client, cmd, cli.json || cli.format == "json").await,
         Command::Id(cmd) => ids::ids(&client, cmd).await,
         Command::Trace(a) => ids::trace(&client, a).await,

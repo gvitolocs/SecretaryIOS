@@ -172,6 +172,7 @@ fn to_json<T: serde::Serialize>(v: T) -> ApiResult {
 pub fn router(manager: Manager) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/left", get(left))
         .route("/providers", get(providers))
         .route("/providers/watch", get(provider_watch))
         .route("/providers/watch/log", get(provider_watch_log))
@@ -244,6 +245,13 @@ async fn resume(
 ) -> ApiResult {
     let caller = who(&m, &peer, &headers);
     to_json(m.resume(&caller, body).await?)
+}
+
+async fn left(
+    State(m): State<Manager>,
+    Query(q): Query<crate::manager::LeftQuery>,
+) -> ApiResult {
+    to_json(m.left(q).await)
 }
 
 /// The breaker of one provider (`manager/breaker.rs`): open while it is tripped.
