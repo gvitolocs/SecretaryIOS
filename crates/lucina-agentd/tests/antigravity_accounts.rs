@@ -25,10 +25,10 @@ use lucina_agentd::provider::Provider;
 use lucina_agentd::providers::acp::{broadest_allow_option, quota_reply_error};
 use lucina_agentd::providers::antigravity::{
     choose_account, classify_error, fetch_models_for_account, fetch_usage_for_account,
-    is_gemini_model, is_host_profile, keyring_env_for, parse_agy_usage_json, parse_reset_time,
-    switch_account_at, verify_session_email, AccountEntry, AccountErrorKind, AccountPool,
-    AccountView, AntigravityConfig, AntigravityProvider, Clock, RunningView, UsageView,
-    CONTINUATION_SENTENCE, FULL_MODE_ID, KEYRING_BLOCK_ENV,
+    is_gemini_model, is_host_profile, keyring_env_for, may_use_model, parse_agy_usage_json,
+    parse_reset_time, switch_account_at, verify_session_email, AccountEntry, AccountErrorKind,
+    AccountPool, AccountView, AntigravityConfig, AntigravityProvider, Clock, RunningView,
+    UsageView, CONTINUATION_SENTENCE, FULL_MODE_ID, KEYRING_BLOCK_ENV,
 };
 use lucina_agentd::providers::qoder;
 use lucina_agentd::store::Store;
@@ -380,7 +380,7 @@ async fn named_account_and_unknown_or_signed_out_refusals() {
     // By `antigravity@<label>/<model>` provider syntax.
     let s2 = mgr
         .create(CreateRequest {
-            provider: "antigravity@Work/gemini-4-neon-low".into(),
+            provider: "antigravity@Work/gemini-helium-low".into(),
             cwd: work.display().to_string(),
             prompt: Some("hi2".into()),
             ..CreateRequest::default()
@@ -1435,6 +1435,26 @@ async fn gemini_only_rule_refuses_non_gemini_by_default() {
     assert!(is_gemini_model("google/gemini-3-pro"));
     assert!(!is_gemini_model("claude-sonnet-4-5"));
     assert!(!is_gemini_model("gpt-oss-120b"));
+    // Owner, 2027-01-02: of Gemini, only Helium and Hydrogen, whatever the effort.
+    for ok in [
+        "gemini-helium",
+        "gemini-helium-high",
+        "google/gemini-helium-low",
+        "gemini-4-hydrogen",
+        "gemini-4-hydrogen-medium",
+    ] {
+        assert!(may_use_model(ok), "{ok}");
+    }
+    for no in [
+        "gemini-4-neon",
+        "gemini-4-neon-high",
+        "gemini-4-carbon-high",
+        "gemini-pro-orchestrator-neon",
+        "gemini-helium-orchestrator",
+        "claude-sonnet-4-5",
+    ] {
+        assert!(!may_use_model(no), "{no}");
+    }
 
     let dir = scratch_dir();
     let home = dir.path().join("home");
@@ -1477,6 +1497,20 @@ async fn gemini_only_rule_refuses_non_gemini_by_default() {
         .unwrap_err();
     assert!(matches!(err, ManagerError::Invalid(_)), "{err:?}");
     assert!(err.to_string().contains("Gemini"), "{err}");
+    let err = mgr_strict
+        .create(CreateRequest {
+            provider: "antigravity".into(),
+            model: Some("gemini-4-neon-high".into()),
+            cwd: work.display().to_string(),
+            ..CreateRequest::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("gemini-helium and gemini-4-hydrogen"),
+        "{err}"
+    );
 
     // With allowNonGemini = true, the non-Gemini model is accepted.
     let agy_allow = AntigravityProvider::new_with(

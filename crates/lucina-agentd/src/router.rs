@@ -110,9 +110,6 @@ pub struct Entry {
     pub provider: String,
     #[serde(default)]
     pub model: Option<String>,
-    /// The model for [`Kind::Plan`], when it is another.
-    #[serde(default)]
-    pub plan_model: Option<String>,
     #[serde(default)]
     pub thinking: Option<String>,
     /// The mode of a run that names none (else the provider's own default).
@@ -132,7 +129,6 @@ fn entry(name: &str, provider: &str, model: Option<&str>, tier: Tier) -> Entry {
         name: name.into(),
         provider: provider.into(),
         model: model.map(str::to_string),
-        plan_model: None,
         thinking: None,
         mode: None,
         tier,
@@ -169,7 +165,6 @@ impl Default for Settings {
                     ..entry("qoder", "qoder", Some("auto-free"), Tier::Free)
                 },
                 Entry {
-                    plan_model: Some("gemini-4-neon".into()),
                     thinking: Some("high".into()),
                     ..entry(
                         "antigravity",
@@ -298,7 +293,6 @@ pub struct Facts {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ranked {
     pub entry: Entry,
-    /// The model for this kind of work.
     pub model: Option<String>,
     /// `None`: it can take the work now.
     pub out: Option<Out>,
@@ -505,13 +499,9 @@ pub fn rank(
                             _ => b.score.total_cmp(&a.score),
                         })
                 })?;
-            let model = match kind {
-                Kind::Plan => e.plan_model.clone().or_else(|| e.model.clone()),
-                _ => e.model.clone(),
-            };
             Some(Ranked {
                 entry: e.clone(),
-                model,
+                model: e.model.clone(),
                 out: f.out.clone().or(j.out),
                 score: j.score,
                 account: account.label.clone(),

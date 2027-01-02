@@ -69,8 +69,7 @@ const ACCOUNT_DIR_PREFIX: &str = "antigravity-cli-acct-";
 /// The accounts and the active one, in the owner's config.
 const MANIFEST_REL: &str = ".config/lucina-agentd/antigravity-accounts.json";
 /// The model a run gets when it names none, and what the picker offers first: Google's model for
-/// carrying out a task and for agents side by side. Neon plans and Carbon thinks longest; they draw
-/// on the same quota, so a run asks for them by name.
+/// carrying out a task and for agents side by side.
 const DEFAULT_MODEL: &str = "gemini-helium-high";
 /// The efforts `agy models` appends to a model's name.
 const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
@@ -310,6 +309,17 @@ pub fn is_gemini_model(model: &str) -> bool {
     let lower = trimmed.to_ascii_lowercase();
     let base = lower.rsplit('/').next().unwrap_or(&lower);
     base.starts_with("gemini")
+}
+
+/// The models a run may use, without their effort (owner, 2027-01-02: "use only helium and hydrogen").
+/// Neon, Carbon and the orchestrators draw on the same quota and empty it many times faster.
+pub const ALLOWED_MODELS: [&str; 2] = ["gemini-helium", "gemini-4-hydrogen"];
+
+/// Whether a run may use `model`, named with or without a provider and an effort.
+pub fn may_use_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    base.is_empty() || ALLOWED_MODELS.contains(&model_and_effort(base).0)
 }
 
 /// Clock function for deterministic time handling (real daemon uses `Utc::now`; tests inject one).
@@ -984,7 +994,7 @@ fn advertised_with(models: &Arc<Mutex<ModelCacheState>>, allow_non_gemini: bool)
                 label: m.label.clone(),
                 description: m.description.clone(),
                 is_default: id == DEFAULT_MODEL,
-                is_selectable: allow_non_gemini || is_gemini_model(id),
+                is_selectable: allow_non_gemini || may_use_model(id),
                 default_thinking_option_id: None,
             })
         })
@@ -2702,16 +2712,22 @@ impl AccountPool {
         classify_error(text, self.now())
     }
 
-    /// Checks whether `model` is allowed under the owner's Gemini-only rule (`allowNonGemini`
-    /// is off by default).
+    /// Checks whether `model` is one of [`ALLOWED_MODELS`], the owner's rule for every way a run starts;
+    /// `allowNonGemini` (off by default) lifts it.
     pub fn check_model(&self, model: Option<&str>) -> Result<(), String> {
         let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(());
         };
         let manifest = load_account_manifest(&self.home);
         let cfg = self.effective_config(&manifest);
-        if cfg.allow_non_gemini || is_gemini_model(m) {
+        if cfg.allow_non_gemini || may_use_model(m) {
             return Ok(());
+        }
+        if is_gemini_model(m) {
+            return Err(format!(
+                "antigravity refuses `{m}` (owner rule: only {}); leave the model out and the run gets {DEFAULT_MODEL}",
+                ALLOWED_MODELS.join(" and ")
+            ));
         }
         Err(format!(
             "antigravity refuses non-Gemini model `{m}` (owner rule: Gemini models only; enable allowNonGemini to override)"
@@ -3592,7 +3608,10 @@ impl Provider for AntigravityProvider {
         let log_offset = log_len(&self.pool.home, &account.app_data_dir);
         let agent = self.agent_for(&account.app_data_dir, config.mode_id.as_deref());
         let inner = match agent
-            .create_session(self.prepare_config(for_agent(config), &account), wrapped_events)
+            .create_session(
+                self.prepare_config(for_agent(config), &account),
+                wrapped_events,
+            )
             .await
         {
             Ok(s) => s,

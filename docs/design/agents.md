@@ -160,7 +160,7 @@ multiple Google accounts side by side instead of sharing a single active account
   free (`keepHostProfileForOwner`, on by default); then fewest running sessions; then soonest `gemini-weekly` renewal
   first (so unused weekly quota is spent before renewal); then the preferred account set by `lagent accounts switch`;
   then longest ago used (`lastUsed`). The third-party (`3p-*`) bucket group is displayed but never used: `antigravity`
-  refuses non-Gemini models unless `allowNonGemini` (`LUCINA_AGENTD_ANTIGRAVITY_ALLOW_NON_GEMINI`) is enabled. When
+  refuses every model but `gemini-helium` and `gemini-4-hydrogen` (owner, 2027-01-02) unless `allowNonGemini` (`LUCINA_AGENTD_ANTIGRAVITY_ALLOW_NON_GEMINI`) is enabled. When
   all accounts are full, `queue: true` waits in the daemon FIFO queue and non-queued creates return `429`. When a turn
   hits quota (including `Individual quota reached. Please upgrade your subscription to increase your limits. Resets in
   95h6m4s.` as the last line of an otherwise normal turn), the account is held until its reset time (default 5 h),
@@ -568,7 +568,7 @@ that stopped on a limit; the "work goes on with …" of the provider watch; `GET
 
 `[routing]` in `~/.config/lucina-agentd/config.toml`, read at every decision; each key has a default:
 `reserve` (0.03), `owner_account_reserve` (0.2), `subscription_reserve` (0.15), `public_repos` (`SecretaryIOS`, `Vesta`),
-`local_only_repos` (`LucinaNet`), and `agents`, the whole list with `name`, `provider`, `model`, `plan_model`,
+`local_only_repos` (`LucinaNet`), and `agents`, the whole list with `name`, `provider`, `model`,
 `thinking`, `mode`, `tier` (`free`, `free_public`, `subscription`, `local`), `renews_daily_at`, `lane`.
 
 Where the idea comes from (read 2027-01-02, nothing copied): leveret #263 scores an account by what is left over the time
