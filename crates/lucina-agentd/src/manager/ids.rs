@@ -292,6 +292,27 @@ impl Ids {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Ids in the append-only store whose `where_` or `workspace` literally equals one of `ids`
+    /// (TC-C107: `ids.jsonl` is hash-chained and never rewritten, so callers report matches).
+    pub(super) fn find_workspace_refs(&self, ids: &HashSet<String>) -> Vec<String> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let st = self.lock();
+        let mut out: Vec<String> = st
+            .rows
+            .iter()
+            .filter(|r| {
+                ids.contains(&r.where_)
+                    || r.workspace.as_deref().is_some_and(|w| ids.contains(w))
+            })
+            .map(|r| r.id.clone())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
     /// Issues the next id of `kind` (for a lead or an area row `prefix` is the new code) and
     /// appends its row. `build` gets the id and returns the row's fields; it runs while the
     /// store is locked, so it must be quick and must not call the store. `owner` is the

@@ -396,6 +396,20 @@ fn free_port() -> Option<u16> {
         .map(|a| a.port())
 }
 
+/// Canonical path for comparing workspace folders: resolves symlinks when the path exists,
+/// otherwise normalizes `.` / trailing slashes without touching disk (TC-C107).
+pub fn canonical_folder(cwd: &str) -> PathBuf {
+    let p = Path::new(cwd);
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.components().collect())
+}
+
+fn created_key(w: &WorkspaceRecord) -> (Option<chrono::DateTime<chrono::Utc>>, &str, &str) {
+    let ts = chrono::DateTime::parse_from_rfc3339(&w.created_at)
+        .ok()
+        .map(|dt| dt.with_timezone(&chrono::Utc));
+    (ts, w.created_at.as_str(), w.workspace_id.as_str())
+}
+
 impl Registry {
     pub fn open(store: Arc<Store>, config: Config, publish: Publish) -> Result<Self, WsError> {
         let mut state = State::default();
@@ -1542,14 +1556,48 @@ impl Registry {
         });
     }
 
-    /// The workspace an agent's cwd belongs to, for its `workspaceId`.
+    /// The workspace an agent's cwd belongs to, for its `workspaceId`: newest active
+    /// workspace of that exact folder after resolving links (TC-C107).
     pub fn find_by_cwd(&self, cwd: &str) -> Option<WorkspaceRecord> {
+        let target = canonical_folder(cwd);
         self.lock()
             .workspaces
             .values()
-            .filter(|w| w.cwd == cwd && w.archived_at.is_none())
-            .max_by(|a, b| a.created_at.cmp(&b.created_at))
+            .filter(|w| w.archived_at.is_none() && canonical_folder(&w.cwd) == target)
+            .max_by(|a, b| created_key(a).cmp(&created_key(b)))
             .cloned()
+    }
+
+    /// Every workspace record (active and archived), for join-duplicates (TC-C107).
+    pub(crate) fn all_records(&self) -> Vec<WorkspaceRecord> {
+        self.lock().workspaces.values().cloned().collect()
+    }
+
+    /// Update only `parent_workspace_id` in memory and in the store, without bumping age or
+    /// touching files/worktrees (TC-C107).
+    pub(crate) fn set_parent_link(
+        &self,
+        id: &str,
+        parent_id: Option<String>,
+    ) -> Result<Option<WorkspaceRecord>, WsError> {
+        let updated = {
+            let mut st = self.lock();
+            let Some(w) = st.workspaces.get_mut(id) else {
+                return Ok(None);
+            };
+            w.parent_workspace_id = parent_id;
+            w.clone()
+        };
+        self.inner.store.save_workspace(&updated)?;
+        Ok(Some(updated))
+    }
+
+    /// Remove a workspace record from memory and the store without archiving it or touching
+    /// any file, branch or worktree (TC-C107).
+    pub(crate) fn remove_record(&self, id: &str) -> Result<Option<WorkspaceRecord>, WsError> {
+        let removed = self.lock().workspaces.remove(id);
+        self.inner.store.delete_workspace(id)?;
+        Ok(removed)
     }
 
     /// Register a worktree someone made by hand (`git worktree add`, `wt add`) as an owned

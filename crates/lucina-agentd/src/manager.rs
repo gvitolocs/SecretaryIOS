@@ -39,6 +39,7 @@ mod external_agents;
 mod gate;
 mod handoff;
 mod ids;
+mod one_workspace;
 mod orch;
 mod permissions;
 pub(crate) mod pipeline;
@@ -58,6 +59,7 @@ pub use handoff::{
     carry_mode, CONTINUED_FROM_LABEL, CONTINUED_ON_LABEL, CONTINUED_PROVIDER_LABEL, HANDOFF_LABEL,
 };
 pub use ids::{ImportIds, NewId, StateId};
+pub use one_workspace::{JoinReport, JoinedGroup, MovedCounts, SkippedGroup};
 pub use orch::{Caller, DEPTH_LABEL, MAX_DEPTH, MCP_TOKEN_LABEL, ORIGIN_LABEL, PEERS_LABEL};
 pub use permissions::{
     ApprovalCandidate, ApprovalsBridgeGuard, ApproveAllState, ExternalRequest, PermissionView,
@@ -3055,15 +3057,13 @@ impl Manager {
             )
             .await?;
         }
-        let workspace_id = match req.external && !req.claude_session {
+        let (workspace_id, created_workspace) = match req.external && !req.claude_session {
             // Its cwd is a path on another host.
-            true => None,
-            false => workspace.map(|w| w.workspace_id).or_else(|| {
-                self.inner
-                    .workspaces
-                    .find_by_cwd(&req.cwd)
-                    .map(|w| w.workspace_id)
-            }),
+            true => (None, None),
+            false => match workspace {
+                Some(w) => (Some(w.workspace_id), None),
+                None => self.ensure_workspace_for_cwd(&req.cwd).await?,
+            },
         };
         let (_, provisional) = resolve_titles(req.title.as_deref(), req.prompt.as_deref());
         let now = now_iso();
@@ -3113,7 +3113,11 @@ impl Manager {
             guidelines_hash: None,
             project_memory_hash: None,
         };
-        self.inner.store.save(&record)?;
+        if let Err(e) = self.inner.store.save(&record) {
+            self.rollback_new_workspace(created_workspace.as_deref(), None)
+                .await;
+            return Err(e.into());
+        }
         let id = record.id.clone();
         let provider_for_queue = record.provider.clone();
         let mut env: Vec<(String, String)> = req.env.clone().into_iter().collect();
@@ -3204,8 +3208,11 @@ impl Manager {
             self.wake_queue();
             return self.snapshot(&id);
         }
-        self.activate(id.clone(), config, req.prompt.clone())
-            .await?;
+        if let Err(e) = self.activate(id.clone(), config, req.prompt.clone()).await {
+            self.rollback_new_workspace(created_workspace.as_deref(), Some(&id))
+                .await;
+            return Err(e);
+        }
         self.snapshot(&id)
     }
 
